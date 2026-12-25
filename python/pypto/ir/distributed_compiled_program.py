@@ -116,7 +116,10 @@ class SimplerHostCallable:
         domain_prefix: str = "",
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     ) -> Callable[..., None]:
-        """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
+        """Bind caller-owned arguments to a root orchestration callback.
+
+        Register the result with worker.register(callback, kind="orch") and
+        pass that handle to worker.run() or worker.submit().
 
         Supply Simpler descriptors and the handles returned by the caller's Worker
         registration. For CPU tensors and generated scratch, call
@@ -815,9 +818,9 @@ class DistributedCompiledProgram:
             enable_sdma: Select mailbox transport for A2/A3 Host domains created
                 later with ``workspace_engines=("sdma",)``. Simpler owns the device
                 workspace. Compiled SDMA requirements also select mailbox transport.
-            disable_pgo: Disable online Calendar PGO for every chip function on
+            disable_pgo: Disable Calendar caching and training for every chip function on
                 an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
-            disable_pgo_for: Disable Calendar PGO for selected chip functions
+            disable_pgo_for: Disable Calendar caching and training for selected chip functions
                 on the same targets. Each name matches a ``next_levels/<name>``
                 directory in one or more prepared programs, including
                 ``extra_compiled``. Unknown names raise ``ValueError``.

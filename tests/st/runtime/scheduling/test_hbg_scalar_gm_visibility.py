@@ -42,6 +42,7 @@ def observe_reused_gm(
     payload: pl.InOut[pl.Tensor[[1, 32], pl.INT32]],
     out: pl.InOut[pl.Tensor[[2, 2], pl.INT32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         out, warm = pl.submit(snapshot, payload, out, 0)
         payload, done = pl.submit(publish, new_values, payload, deps=[warm])

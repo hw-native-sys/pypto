@@ -103,6 +103,10 @@ HBG 按架构选择 `src/<arch>/runtime/host_build_graph/common/orchestration_ap
 A5 上每次调用 `rt_submit_graph` 都会传入 `simpler::hbg::GraphSubmitOptions`，
 使用指定的 `calendar_hash`，默认使用该 Graph 配置的 0 号桶。
 A2/A3 省略该参数。Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
+顶层桶号独立设置。只有显式调用 `pl.system.set_outer_calendar_hash(key)` 时，编译器才会在原位置生成
+`rt_set_outer_calendar_hash(static_cast<uint64_t>(key))`。Simpler 在绑定时检查实际执行路径。
+PyPTO 自带的集合通信模板自行声明固定桶号或使用实际启动宽度分桶。
+
 内建入口模板通过 `current_orch_context()` 访问 HBG 上下文（Context），
 通过 `current_runtime()` 访问 TensorMap/RingBuffer 上下文。
 

@@ -15,7 +15,7 @@ from pypto._artifact_contract import ArtifactExecutionMode
 from pypto.runtime.kernel.context import get_process_kernel_state
 
 
-def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *, outer_calendar_hash: int) -> Any:
+def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     # This gate intentionally precedes binding, dependency discovery and imports
     # of optional Torch/native execution dependencies.
     state = get_process_kernel_state()
@@ -76,4 +76,4 @@ def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *, outer
         append_contexts=True,
     )
     launch.check_frame(frame, bound)
-    return launch.invoke(artifact, frame, bound, outer_calendar_hash=outer_calendar_hash)
+    return launch.invoke(artifact, frame, bound)

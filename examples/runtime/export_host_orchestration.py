@@ -81,9 +81,10 @@ def main() -> None:
         from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 
         bound = bind_host_tensors(worker, tensors)
-        worker.run(
-            exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=world_size)
+        entry = exported.bind(
+            tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=world_size
         )
+        worker.run(worker.register(entry, kind="orch"))
     finally:
         worker.close()
 

@@ -3709,9 +3709,9 @@ def get_op_tuple_result_aliases(op_name: str) -> dict[int, int]:
 def get_op_output_arity(op_name: str) -> int:
     """Number of values an operator produces.
 
-    0 for a buffer operator returning ``VoidType``; 1 for an ordinary operator;
-    N > 1 for a multi-output operator, whose deduced
-    result is a ``TupleType`` of exactly N elements. Codegen reads the arity from
+    A statement-only operator returning ``VoidType`` has arity 0. Ordinary operators
+    have arity 1. A multi-output operator has arity N > 1 and a deduced
+    result of ``TupleType`` with exactly N elements. Codegen reads the arity from
     here rather than restating it per emitter.
 
     Args:

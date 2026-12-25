@@ -2842,16 +2842,8 @@ def _generate_with_distributed(
             for path, content in chip_files.items():
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
-    # Only A5 HBG consumes per-CHIP Calendar overrides. Keep exported HOST
-    # modules self-contained by emitting the submission helper in host_orch.py.
-    target = _backend_core.get_ascend_target_spec() if _backend_core.is_backend_configured() else None
-    use_calendar = (
-        _passes.is_host_build_graph(runtime) and target is not None and target.pto_target_arch == "a5"
-    )
     cg = _codegen_core.DistributedCodegen()
-    result_files["orchestration/host_orch.py"] = cg.generate(
-        transformed_program, chip_results, host_slots, use_calendar=use_calendar
-    )
+    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results, host_slots)
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py

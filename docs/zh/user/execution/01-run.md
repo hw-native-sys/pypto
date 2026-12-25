@@ -154,7 +154,6 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
 | `calendar_pgo_mode` | A5 Host Build Graph（HBG）Calendar 缓存未命中时的性能反馈优化（PGO）策略 |
-| `outer_calendar_hash` | 用户指定的 A5 HBG 顶层调度桶号，取值为无符号 64 位整数，默认 `0` |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
 或 `compiled.prepare(config=...)` 中设置容量。后续调用可省略容量或重复传入相同值，
@@ -164,19 +163,40 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值
 会触发 `DeprecationWarning`。
 
-在 A5 HBG 上，派发编译后的程序时传入 `config=RunConfig(outer_calendar_hash=7)`，
-即时执行时使用 `op(x, out, outer_calendar_hash=7)`。PyPTO 原样传递桶号，
-不会根据张量形状、步长、别名关系或标量参数自动修改。派发时，PyPTO 将桶号写入
-`CallConfig.outer_calendar_hash`，由 Simpler 校验类型和范围。省略时使用 `0` 号桶。
+### 选择顶层 Calendar 桶号
 
-即时执行时，`outer_calendar_hash=` 是派发专用关键字。同名内核形参请按位置传入。
-例如，`op(x, 7, outer_calendar_hash=12)` 将 `7` 传给第二个形参，并选择 `12` 号桶。
-省略位置实参时使用该形参的默认值，缺少必填参数时会抛出 `TypeError`。
+在 A5 HBG（含 A5 仿真）上启用缓存时，每次执行顶层 CHIP 编排都要调用一次
+`pl.system.set_outer_calendar_hash(key)`。桶号支持完整的无符号 64 位整数范围。
+固定调度可以显式选择 `0`。PyPTO 不提供默认值。漏设、重复设置或在 Graph 内设置时，
+Simpler 会在绑定阶段报错。
 
-同一个已注册的可调用对象只有在顶层任务调度兼容时才能复用桶号。任务数量、启动核数、
-Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为每次 CHIP 派发单独指定桶号](../distributed/03-execution.md)。
-每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
-如果芯片程序在主机端读取张量数据来决定控制流，PyPTO 仍会在注册时关闭两级缓存。
+例如，任务数量仅由 `count` 决定时，可以直接用它分桶。
+
+```python
+import pypto.language as pl
+
+
+@pl.jit.incore
+def increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]):
+    tile = pl.load(x, [0, 0], [16, 32])
+    return pl.store(pl.add(tile, 1.0), [0, 0], x)
+
+
+@pl.jit
+def repeat_increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+    pl.system.set_outer_calendar_hash(count)
+    for _ in pl.range(count):
+        x = increment(x)
+    return x
+```
+
+同一注册内，如果任务顺序、数量、内核、启动宽度、依赖关系或 Graph 插入位置不兼容，
+请使用不同的桶号。每个 Graph 的 [`calendar_hash`](../language/01-functions.md)
+独立于顶层桶号。对于读取 HOST 控制张量的 CHIP 程序，PyPTO 仍会在注册时关闭缓存。
+
+原先在 `RunConfig`、即时调用、HOST 调用或 `pl.submit` 里通过 `outer_calendar_hash=`
+指定桶号的代码，需要将分桶逻辑移入 CHIP 函数体。使用新版 Simpler 头文件重新编译已有的编排产物。
+该接口在 A2/A3 和 TMR 上无操作。
 
 三种 `calendar_pgo_mode` 都复用已缓存的计划。缓存未命中时，`"default"`（`0`）训练顶层和 Graph 的计划，
 `"graph_only"`（`1`）只训练 Graph 的计划，`"disabled"`（`2`）两者都不训练。
@@ -185,7 +205,7 @@ Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为�
 使用即时执行模式时，可在 `pypto.torch.init()` 中设置一次或使用默认值。
 
 在 A5 真机或仿真的 `host_build_graph` 运行时上排查问题时，可用
-`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭在线 Calendar PGO。
+`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭 Calendar 缓存和训练。
 若要对比同一程序开启和关闭 PGO 的效果，可在默认开启 PGO 的 Worker 上分别调用
 `worker.register(compiled)` 和 `worker.register(compiled, disable_pgo=True)`，两个句柄使用独立的注册记录。
 `worker.run(compiled, ...)` 和 Worker 上下文内的 `compiled(...)` 使用默认注册。

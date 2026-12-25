@@ -512,7 +512,15 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   // Submit; view it as a Call so the dispatch is still emitted.
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
-    if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
+    if (IsOp(call, "system.set_outer_calendar_hash")) {
+      // Preserve the user's control flow. Only Simpler knows if this bind needs a key.
+      const auto& bucket = call->args_.at(0);
+      auto literal = As<ConstInt>(bucket);
+      const std::string value = literal && literal->dtype() == DataType::UINT64
+                                    ? std::to_string(static_cast<uint64_t>(literal->value_)) + "ULL"
+                                    : GenerateExprString(bucket);
+      EmitIndentedLine("rt_set_outer_calendar_hash(static_cast<uint64_t>(" + value + "));");
+    } else if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
       GenerateTensorOpCode(call, "", nullptr);
     } else if (!IsBuiltinOp(op_name)) {
       int task_idx_before = task_counter_;

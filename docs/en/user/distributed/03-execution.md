@@ -24,8 +24,9 @@ Create a Simpler Worker with `runtime=exported.runtime_name`. The
 `exported.enable_sdma` field describes CHIP prefetch and HOST peer-access
 requirements. Simpler manages the SDMA workspace per device. Register the CHIP
 and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
-registration handles with `exported.bind(...)` and pass the returned
-orchestration to `worker.run(...)`. Run the optional intermediate allocator
+registration handles with `callback = exported.bind(...)`. Register the root
+with `entry = worker.register(callback, kind="orch")` and call `worker.run(entry)`.
+Keep the entry registered until its runs finish. Run the optional intermediate allocator
 before initialization when using fork-inherited shared host tensors.
 The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
@@ -86,24 +87,11 @@ Call a same-level SubWorker directly without `worker=`.
 In a POD orchestrator, `worker=` indexes HOST workers. `pld.num_workers()`
 returns the number of immediate children. HOST code can still use `pld.world_size()`.
 
-On A5 HBG, CHIP calls inherit the HOST dispatch's
-[`RunConfig.outer_calendar_hash`](../execution/01-run.md). If the same CHIP
-program builds different task schedules within one HOST invocation, set
-`outer_calendar_hash=` on the individual call or `pl.submit`. For example,
-if `count` determines the number of tasks, use
-`chip(x, count, worker=0, outer_calendar_hash=count)`. The HOST evaluates the
-integer expression for that dispatch only. An explicit `0` overrides a nonzero
-HOST bucket. The next call without an override inherits the HOST value again.
-
-Inside `pld.spmd`, set `outer_calendar_hash=` on the CHIP call. For example,
-`chip(x[r], count, outer_calendar_hash=count)` selects the same bucket for
-every worker. The expression must be independent of `pld.rank_idx()` because
-the group shares one `CallConfig`.
-
-HOST-to-CHIP calls and `pl.submit` reserve both `worker=` and
-`outer_calendar_hash=` for dispatch. Pass same-named CHIP parameters
-positionally. For example, `chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
-passes `x`, `2` and `3` to the CHIP program and selects worker `0` and bucket `12`.
+On A5 HBG each CHIP orchestration [selects its own Calendar bucket](../execution/01-run.md)
+with `pl.system.set_outer_calendar_hash(key)`. Pass the inputs that determine
+the local schedule as ordinary CHIP arguments. This also works inside `pld.spmd`.
+Each member chooses its own key while the group retains one completion handle.
+The HOST still selects the worker for individual calls with `worker=`.
 
 ## DistributedWorker
 

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "pypto/core/dtype.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/type.h"
@@ -33,6 +34,20 @@ TypePtr DeduceInt32ScalarType(const std::vector<ExprPtr>& args,
 }
 
 }  // namespace
+
+// The bucket belongs to the active orchestration binding. Simpler validates
+// when the declaration runs, including conditional and repeated execution.
+REGISTER_OP("system.set_outer_calendar_hash")
+    .set_description("Select the outer Calendar bucket for this CHIP orchestration")
+    .set_op_category("TaskOp")
+    .set_output_arity(0)
+    .add_argument("bucket", "Integer scalar identifying a compatible outer schedule")
+    .no_arg_writes()
+    .f_deduce_type([](const auto& args, const auto&) {
+      CHECK(args.size() == 1 && IsValidCalendarHashExpr(args[0]))
+          << "system.set_outer_calendar_hash expects one integer scalar expression";
+      return GetVoidType();
+    });
 
 // system.available_cluster_count — this run's MIX cluster (= AIC) count.
 //

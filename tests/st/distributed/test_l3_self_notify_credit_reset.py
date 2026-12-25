@@ -189,16 +189,19 @@ class TestL3SelfNotifyCreditReset:
 
             def dispatch(**options):
                 outputs.fill_(-1)
-                worker.run(
-                    exported.bind(
-                        tensors=bound,
-                        callables=chips,
-                        sub_ids={},
-                        keepalive=[],
-                        world_size=2,
-                        **options,
-                    )
+                callback = exported.bind(
+                    tensors=bound,
+                    callables=chips,
+                    sub_ids={},
+                    keepalive=[],
+                    world_size=2,
+                    **options,
                 )
+                entry = worker.register(callback, kind="orch")
+                try:
+                    worker.run(entry)
+                finally:
+                    worker.unregister(entry)
                 self._assert_zeroed(outputs)
                 return worker.live_domains.get(options.get("domain_prefix", "") + "comm_d0")
 

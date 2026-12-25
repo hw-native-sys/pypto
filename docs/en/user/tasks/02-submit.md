@@ -115,7 +115,7 @@ its completion handle still carries the launch's dependencies. Codegen omits tha
 handle from the resource list because the empty launch occupies no cores.
 Empty lists, `None` entries and invalid loop seeds contribute no edges. When no valid
 resource TaskId remains, the task uses ordinary submission. Keep resource edges fixed for
-each [`outer_calendar_hash`](../execution/01-run.md). The model must match sends and
+each [outer Calendar bucket](../execution/01-run.md). The model must match sends and
 receives across ranks and reset signals before reuse.
 
 On `pl.submit` and `pl.spmd_submit`, pass any kernel parameter named `resource_deps`

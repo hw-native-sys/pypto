@@ -16,12 +16,36 @@ import pytest
 from pypto import ir
 from pypto.ir.op import system_ops
 from pypto.ir.utils import use_parser_span
+from pypto.language.parser.diagnostics import ParserSyntaxError
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
 
 
 class TestSystemOpsParsing:
     """Tests for parsing pl.system.* operations in the DSL."""
+
+    def test_outer_calendar_hash_is_a_void_statement(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, bucket: pl.Scalar[pl.INDEX]):
+                pl.system.set_outer_calendar_hash(bucket)
+
+        stmt = next(iter(Program.functions.values())).body
+        assert isinstance(stmt, ir.EvalStmt)
+        assert isinstance(stmt.expr.type, ir.VoidType)
+        assert ir.get_op_output_arity("system.set_outer_calendar_hash") == 0
+        ir.assert_structural_equal(Program, pl.parse_program(Program.as_python()))
+
+    @pytest.mark.parametrize("prefix", ["_ = ", "key = ", "return "])
+    def test_outer_calendar_hash_cannot_supply_a_value(self, prefix):
+        with pytest.raises(ParserSyntaxError, match="cannot use VoidType"):
+            pl.parse_program(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self):
+        {prefix}pl.system.set_outer_calendar_hash(0)
+""")
 
     def test_pipeline_flags_round_trip(self):
         @pl.program

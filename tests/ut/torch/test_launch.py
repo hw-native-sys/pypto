@@ -294,8 +294,7 @@ def _a5_frame(env, tmp_path, **options):
 
 
 @pytest.mark.parametrize("bound", [False, True])
-def test_a5_calendar_forwards_eager_bucket(eager_env, tmp_path, bound):
-    # Tensor layout, aliasing and scalar changes must leave the caller's bucket intact.
+def test_a5_calendar_eager_forwards_training_mode_only(eager_env, tmp_path, bound):
     env = eager_env
     artifact, _, config = _a5_frame(env, tmp_path, calendar_pgo_mode="disabled")
     meta = artifact.metadata
@@ -303,27 +302,22 @@ def test_a5_calendar_forwards_eager_bucket(eager_env, tmp_path, bound):
     params = tuple(replace(p, shape=(-1, 16)) if p.shape is not None else p for p in meta.parameters)
     artifact.metadata = replace(meta, parameters=params, lowered_parameters=params)
     signature = interop.CallSignature(params, return_aliases=(2,), platform="a5")
-    for rows, step, shared, bucket in [
-        (16, 1, False, 17),
-        (16, 2, False, 17),
-        (32, 1, False, 17),
-        (16, 1, True, 17),
-        (16, 1, False, 0),
-    ]:
+    for rows, step, shared in [(16, 1, False), (16, 2, False), (32, 1, False), (16, 1, True)]:
         x = env.tensor((rows, 16))
         out = x if shared else env.tensor((rows, 16))
         frame = signature.describe_call((x, step, out))
         if bound:
-            binding = launch.bind_eager(artifact, frame, config, outer_calendar_hash=bucket)
+            binding = launch.bind_eager(artifact, frame, config)
             assert binding.submit() is out
             binding.close()
         else:
-            assert launch.invoke(artifact, frame, config, outer_calendar_hash=bucket) is out
+            assert launch.invoke(artifact, frame, config) is out
     env.run_queue()
     assert env.events.count("register") == 1
     configs = [e[3] for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
     assert all(cfg.calendar_pgo_mode == 2 for cfg in configs)
-    assert [cfg.outer_calendar_hash for cfg in configs] == [17, 17, 17, 17, 0]
+    assert len(configs) == 4
+    assert all(not hasattr(cfg, "outer_calendar_hash") for cfg in configs)
     env.state.close()
 
 
@@ -542,7 +536,7 @@ def _a5_window(env):
     return window, window.as_torch_tensor("data", (16, 16), torch.float32)
 
 
-def test_a5_calendar_excludes_generated_shmem_pointers(eager_env, tmp_path):
+def test_a5_shmem_pointer_changes_leave_dispatch_config_unchanged(eager_env, tmp_path):
     env = eager_env
     artifact, _, config = _a5_frame(env, tmp_path)
     meta = artifact.metadata
@@ -571,8 +565,7 @@ def test_a5_calendar_excludes_generated_shmem_pointers(eager_env, tmp_path):
     env.run_queue()
     calls = [e for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
     assert calls[0][2].scalars[-1].value != calls[2][2].scalars[-1].value
-    # Neither generated pointers nor the ordinary UINT64 change the default bucket.
-    assert [call[3].outer_calendar_hash for call in calls] == [0, 0, 0]
+    assert all(not hasattr(call[3], "outer_calendar_hash") for call in calls)
     env.state.close()
 
 

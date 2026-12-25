@@ -30,6 +30,7 @@ void submit_allgather_kernel(const ChipTaskArgs &orch_args) {
   params.add_scalar(orch_args.scalar(0));  // nranks
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
+  rt_set_outer_calendar_hash(0);
   {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }

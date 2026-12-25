@@ -166,7 +166,7 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     assert runtime_env.ring_dep_pool == [16] * 4
     assert not hasattr(runtime_env, "enable_chip_swimlane")
     call_config = session.make_call_config(cfg, api.CallConfig)
-    assert call_config.outer_calendar_hash == 0
+    assert not hasattr(call_config, "outer_calendar_hash")
     assert not hasattr(call_config, "runtime_env")
     assert not hasattr(call_config, "aicpu_thread_num")
     assert call_config.enable_chip_swimlane == 4

@@ -29,6 +29,7 @@ void submit_all_to_all_kernel(const ChipTaskArgs &orch_args) {
   params.add_inout(signal);
   params.add_scalar(orch_args.scalar(0));  // Data/target context
   params.add_scalar(orch_args.scalar(1));  // Signal context
+  rt_set_outer_calendar_hash(0);
   {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }

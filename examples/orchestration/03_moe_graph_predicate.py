@@ -155,6 +155,7 @@ def moe_decode(
     out: pl.InOut[pl.Tensor],
 ):
     """The graph is recorded on the first layer and replayed on the rest."""
+    pl.system.set_outer_calendar_hash(0)
     for _ in pl.range(LAYERS):
         out = moe_block(x, w_gate, w_up, w_down, counts, out)
     return out

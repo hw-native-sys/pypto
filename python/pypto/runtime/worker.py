@@ -173,7 +173,7 @@ class ChipWorker(Worker):
             ``"tensormap_and_ringbuffer"``.
         enable_sdma: Accepted for compatibility. Simpler provisions the SDMA
             workspace for every owned program worker.
-        disable_pgo: Disable online Calendar PGO for every registration on
+        disable_pgo: Disable Calendar caching and training for every registration on
             this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
@@ -658,7 +658,7 @@ class ChipWorker(Worker):
         same *compiled* and *disable_pgo* return aliases of the same cid).
 
         On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
-        disables online Calendar PGO for this handle. Ordinary calls still use
+        disables Calendar caching and training for this handle. Ordinary calls still use
         the worker default. A worker-wide opt-out applies to all handles.
 
         Raises:
@@ -684,7 +684,7 @@ class ChipWorker(Worker):
     def _register_chip(
         self, chip_callable: Any, host_tensor_indices: Sequence[int], *, disable_pgo: bool = False
     ) -> Any:
-        # A host control tensor can change the schedule within a caller-selected bucket.
+        # A host control tensor can change the schedule within a single Calendar bucket.
         if host_tensor_indices and uses_calendar(self.platform, self.runtime):
             disable_pgo = True
         key = (chip_callable, disable_pgo)

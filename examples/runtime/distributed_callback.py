@@ -144,9 +144,8 @@ def run_with_callback(*, direct: bool = False) -> None:
             from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 
             bound = bind_host_tensors(worker, tensors)
-            worker.run(
-                exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
-            )
+            entry = exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
+            worker.run(worker.register(entry, kind="orch"))
     else:
         with compiled.prepare(callbacks=callbacks) as rt:
             rt(host_a, host_b, host_f)

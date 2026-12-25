@@ -333,6 +333,7 @@ def _build_hbg_deferred_program(in_graph: bool):
         out: pl.InOut[pl.Tensor[[rounds, _PAYLOAD_WIDTH], pl.INT32]],
         peer: pl.Scalar[pl.INT32],
     ):
+        pl.system.set_outer_calendar_hash(0)
         with pl.manual_scope():
             if in_graph:
                 done = pl.system.task_invalid()

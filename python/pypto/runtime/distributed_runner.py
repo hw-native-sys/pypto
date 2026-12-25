@@ -858,7 +858,7 @@ def _register_callables(
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
-    # A host control tensor can change the schedule within a caller-selected bucket.
+    # A host control tensor can change the schedule within a single Calendar bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
         disable_pgo_for = disable_pgo_for.union(
@@ -972,8 +972,7 @@ def _make_call_config(
 
     Args:
         dc: The program's distributed configuration (baseline).
-        run_config: Optional per-dispatch :class:`RunConfig` with Calendar PGO mode,
-            outer bucket and DFX overrides. ``None`` selects bucket zero.
+        run_config: Optional per-dispatch :class:`RunConfig` with Calendar PGO mode and DFX overrides.
         dfx_base: Directory under which DFX artifacts are written
             (``<output_dir>/dfx_outputs``). Required whenever *run_config*
             enables a DFX flag; created if missing.
@@ -1628,8 +1627,40 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     return orch_fn
 
 
+class _RootOrchestration:
+    """Reuse one local Simpler registration for the lifetime of an L3 worker.
+
+    Simpler builds each DAG synchronously in submit(). Prepared workers serialize
+    that part with _dispatch_submit_mu, including external domain creation. Only
+    the frame's buffers and the registered entry must outlive graph construction.
+    """
+
+    def __init__(self, worker: Any) -> None:
+        self._worker = worker
+        self._callback: Callable[..., None] | None = None
+
+    @cached_property
+    def _handle(self) -> Any:
+        # Worker.close() retires this entry after all accepted runs have settled.
+        return self._worker.register(self._invoke, kind="orch")
+
+    def _invoke(self, orch: Any, args: Any, config: Any) -> None:
+        assert self._callback is not None
+        self._callback(orch, args, config)
+
+    def submit(self, callback: Callable[..., None], args: TaskArgs | None = None) -> Any:
+        self._callback = callback
+        try:
+            if args is None:
+                return self._worker.submit(self._handle)
+            return self._worker.submit(self._handle, args)
+        finally:
+            # Do not retain a completed or rejected dispatch's tensors on the worker.
+            self._callback = None
+
+
 def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
-    w: Any,
+    root: _RootOrchestration,
     entry_fn: Any,
     tensors: dict[str, Any],
     chip_cids: dict[str, Any],
@@ -1658,9 +1689,7 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
         window_sources=window_sources,
         rdma_config=rdma_config,
     )
-    if entry_args is not None:
-        return w.submit(orch_fn, entry_args)
-    return w.submit(orch_fn)
+    return root.submit(orch_fn, entry_args)
 
 
 def _dispatch(
@@ -1675,7 +1704,7 @@ def _dispatch(
     """Blocking compatibility composition of submit plus result."""
     keepalive: list[Any] = []
     native_handle = _submit_dispatch(
-        w,
+        _RootOrchestration(w),
         entry_fn,
         tensors,
         chip_cids,
@@ -1985,7 +2014,7 @@ class DistributedWorker(Worker):
     the domain. Compiled SDMA requirements also select mailbox transport.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
-    disables online Calendar PGO across the worker. Use ``disable_pgo_for``
+    disables Calendar caching and training across the worker. Use ``disable_pgo_for``
     to select chip functions by name across all prepared programs.
 
     ``inherited_host_tensors`` keeps such a host range alive for the worker's
@@ -2216,6 +2245,7 @@ class DistributedWorker(Worker):
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
             self._register_and_start_worker(loaded, config, disabled_names)
+            self._root = _RootOrchestration(self._w)
 
             self._bind_intermediates()
 
@@ -2451,7 +2481,7 @@ class DistributedWorker(Worker):
         if self._persistent_error is not None:
             raise self._persistent_error
         return _submit_dispatch(
-            self._w,
+            self._root,
             state["entry_fn"],
             tensors,
             state["chip_cids"],

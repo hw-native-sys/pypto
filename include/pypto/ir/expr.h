@@ -990,14 +990,6 @@ inline constexpr const char* kAttrTaskTimingSlot = "task_timing_slot";
  */
 inline constexpr const char* kAttrCalendarHash = "calendar_hash";
 
-/// Integer ExprPtr evaluated by the HOST for one CHIP Call or Submit. Omission
-/// inherits the dispatch's outer Calendar bucket, including an explicit zero.
-inline constexpr const char* kAttrOuterCalendarHash = "outer_calendar_hash";
-
-[[nodiscard]] inline bool IsCalendarHashAttr(const std::string& key) {
-  return key == kAttrCalendarHash || key == kAttrOuterCalendarHash;
-}
-
 /// Boolean, per-invocation HBG root-preparation hint on Graph scopes and dispatches.
 inline constexpr const char* kAttrPrestageRoots = "prestage_roots";
 
@@ -1025,7 +1017,7 @@ inline constexpr const char* kAttrPrestageRoots = "prestage_roots";
  * separately because a Var is remapped rather than recursed into.
  */
 [[nodiscard]] inline bool IsExprValuedCallAttr(const std::string& key) {
-  return key == kAttrWorker || key == kAttrCoreNum || IsCalendarHashAttr(key);
+  return key == kAttrWorker || key == kAttrCoreNum || key == kAttrCalendarHash;
 }
 
 /**

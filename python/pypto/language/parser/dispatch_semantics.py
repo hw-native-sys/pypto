@@ -736,58 +736,34 @@ class DispatchSemantics:
             extra_attrs["task_timing_slot"] = slot
         return slot
 
-    def parse_calendar_hash_kwarg(
-        self, construct: str, keywords: list[ast.keyword], key: str = "calendar_hash"
-    ) -> "ir.Expr | None":
-        """Read a Graph bucket or a HOST-to-CHIP outer bucket in the caller's scope."""
-        kw = next((k for k in keywords if k.arg == key), None)
+    def parse_calendar_hash_kwarg(self, construct: str, keywords: list[ast.keyword]) -> ir.Expr | None:
+        """Read an optional Graph bucket in the caller's scope."""
+        kw = next((kw for kw in keywords if kw.arg == "calendar_hash"), None)
         if kw is None or (isinstance(kw.value, ast.Constant) and kw.value.value is None):
             return None
-        value_span = self.services.span_tracker.get_span(kw.value)
-        hint = f"Pass an integer bucket ID (e.g. `{key}=0` or `{key}=seq_len // 128`)."
-        if key == "outer_calendar_hash":
-            # ConstInt stores int64_t. Keep the bits of high uint64 buckets and
-            # mark them unsigned so the HOST printer and codegen recover the ID.
-            value = kw.value.value if isinstance(kw.value, ast.Constant) else None
-            if isinstance(kw.value, ast.Name) and self.services.scope_manager.lookup_var(kw.value.id) is None:
-                value = self.services.expr_evaluator.closure_vars.get(kw.value.id)
-            if type(value) is int and value >= 1 << 63:
-                if value >= 1 << 64:
-                    raise ParserTypeError(f"{key} must fit uint64, got {value}", span=value_span)
-                return ir.ConstInt(value - (1 << 64), DataType.UINT64, value_span)
         expr = self.callbacks.expression(kw.value)
-        expr_type = expr.type
-        if not isinstance(expr_type, ir.ScalarType) or expr_type.dtype not in INTEGER_DTYPES:
+        if not isinstance(expr.type, ir.ScalarType) or expr.type.dtype not in INTEGER_DTYPES:
             raise ParserTypeError(
-                f"'{construct}' {key} must be an integer scalar expression, got {expr_type}",
-                span=value_span,
-                hint=hint,
+                f"'{construct}' calendar_hash must be an integer scalar expression, got {expr.type}",
+                span=self.services.span_tracker.get_span(kw.value),
+                hint="Pass an integer bucket ID (e.g. calendar_hash=0 or calendar_hash=seq_len // 128).",
             )
-        # A UINT64 ConstInt with bit 63 set has a negative int64_t storage value.
-        if (
-            key == "outer_calendar_hash"
-            and isinstance(expr, ir.ConstInt)
-            and expr_type.dtype != DataType.UINT64
-            and expr.value < 0
-        ):
-            raise ParserTypeError(f"{key} must fit uint64, got {expr.value}", span=value_span)
         return expr
 
     def record_calendar_hash_attr(
         self, construct: str, keywords: list[ast.keyword], extra_attrs: dict[str, Any], span: "ir.Span"
-    ) -> "ir.Expr | None":
-        """Record the single Calendar bucket applicable to this dispatch."""
-        keys = [kw.arg for kw in keywords if kw.arg in ("calendar_hash", "outer_calendar_hash")]
-        if not keys:
+    ) -> ir.Expr | None:
+        """Record an explicit Calendar bucket on a Graph call or submit."""
+        count = sum(kw.arg == "calendar_hash" for kw in keywords)
+        if not count:
             return None
-        key = keys[0]
-        if len(keys) > 1 or key in extra_attrs:
+        if count > 1 or "calendar_hash" in extra_attrs:
             raise ParserSyntaxError(
-                f"Function '{construct}' got duplicate '{key}' in dispatch metadata", span=span
+                f"Function '{construct}' got duplicate 'calendar_hash' in dispatch metadata", span=span
             )
-        bucket = self.parse_calendar_hash_kwarg(construct, keywords, key)
+        bucket = self.parse_calendar_hash_kwarg(construct, keywords)
         if bucket is not None:
-            extra_attrs[key] = bucket
+            extra_attrs["calendar_hash"] = bucket
         return bucket
 
     def parse_submit_predicate_kwarg(self, method_name: str, keywords: list[ast.keyword]) -> ir.Expr | None:

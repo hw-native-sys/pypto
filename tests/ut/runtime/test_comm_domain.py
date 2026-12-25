@@ -102,7 +102,7 @@ def test_native_specs_and_rank_order_initialization():
         return native
 
     orch.allocate_domain.side_effect = allocate
-    worker._w.submit.side_effect = lambda cb: (cb(orch, None, None), MagicMock())[1]
+    worker._root.submit.side_effect = lambda cb: (cb(orch, None, None), MagicMock())[1]
     domain = allocate_external_domain(worker, [2, 0], specs, "host", (), sources)
     assert domain.tensor("b").buffer_index == 1
     assert domain.members == (2, 0)

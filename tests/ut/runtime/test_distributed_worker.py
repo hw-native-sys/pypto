@@ -57,6 +57,7 @@ from pypto.runtime.distributed_runner import (
     _load_orch_entry,
     _make_call_config,
     _register_callables,
+    _RootOrchestration,
     _submit_dispatch,
     validate_host_domain_runtime,
 )
@@ -215,6 +216,8 @@ def patched_setup():
     worker._building_run_resources = None
     worker.alloc_child_tensor.return_value = _FakeBuffer(0xDEAD0000, 1 << 20)
     worker.create_buffer.side_effect = lambda nbytes: _FakeBuffer(0, nbytes, host=True)
+    # This fake uses the registered root function itself as its opaque handle.
+    worker.register.side_effect = lambda fn, **kwargs: fn if kwargs.get("kind") == "orch" else MagicMock()
     worker.submit.side_effect = lambda fn: (fn(worker._orch, None, None), _ImmediateNativeHandle())[1]
 
     mod = "pypto.runtime.distributed_runner"
@@ -312,6 +315,31 @@ def test_prepared_host_entry_receives_bound_shards_in_logical_order(patched_setu
         stacked = rt.alloc_stacked_tensor(torch.zeros(2, 4, 4), worker_ids=[1, 0])
         rt.run(compiled, stacked)
     patched_setup["submit_dispatch"].assert_called_once()
+
+
+def test_root_registration_is_reused_and_releases_each_dispatch():
+    """An opaque registered handle survives rejection. A rejected callback must not."""
+    native = MagicMock()
+    handle = object()
+    native.register.return_value = handle
+    root = _RootOrchestration(native)
+    first = MagicMock(side_effect=ValueError("rejected"))
+    second = MagicMock()
+    args = MagicMock()
+
+    def submit(entry, frame=None):
+        assert entry is handle
+        native.register.call_args.args[0](native._orch, frame, None)
+        return _ImmediateNativeHandle()
+
+    native.submit.side_effect = submit
+    with pytest.raises(ValueError, match="rejected"):
+        root.submit(first)
+    assert root._callback is None
+    root.submit(second, args).result()
+    native.register.assert_called_once_with(root._invoke, kind="orch")
+    second.assert_called_once_with(native._orch, args, None)
+    assert root._callback is None
 
 
 class TestSetupOnce:
@@ -731,7 +759,7 @@ class TestAsyncDispatchHandle:
 class TestWorkerRingSizing:
     """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
-    # ``_submit_dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
+    # ``_submit_dispatch(root, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
     def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
@@ -931,7 +959,8 @@ class TestPreparedSwimlaneTwoPass:
 
         assert events == ["deps", "timing", "collect"]
         assert m["submit_dispatch"].call_count == 2
-        assert all(call.args[0] is m["worker"] for call in m["submit_dispatch"].call_args_list)
+        assert rt._root._worker is m["worker"]
+        assert all(call.args[0] is rt._root for call in m["submit_dispatch"].call_args_list)
         assert m["construct"].call_count == 1
         assert m["worker"].init.call_count == 1
         assert handle.capture_directory is not None

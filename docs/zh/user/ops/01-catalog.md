@@ -204,6 +204,7 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 
 | 算子 | 可达 | 作用 |
 | ---- | ---- | ---- |
+| `set_outer_calendar_hash` | `pl.system.` | 选择本次 CHIP 执行的[顶层 Calendar 桶号](../execution/01-run.md) |
 | [`submit`][pypto.language.submit] [`spmd_submit`][pypto.language.spmd_submit] | `pl.` | 派发 kernel 并捕获其生产者 TaskId |
 | `deps=` | `pl.at`、内联捕获形式 `pl.spmd` | 添加严格 TaskId 依赖；deferred waiter 使用同一条依赖路径 |
 | [`no_dep`][pypto.language.tensor.no_dep] | `pl.` | 让单个任务的单个实参退出依赖跟踪 |
