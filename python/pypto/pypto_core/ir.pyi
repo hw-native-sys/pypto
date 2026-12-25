@@ -1194,6 +1194,15 @@ class AsyncSessionType(Type):
         """Get the shared singleton AsyncSessionType instance."""
         ...
 
+class MemRefScope(enum.Enum):
+    """Ownership scope of a declared MemRef allocation."""
+
+    Local = 0
+    """Private to a single kernel (default)."""
+
+    Group = 1
+    """Shared across sibling kernels inside a ``pl.group``."""
+
 class MemRef(Var):
     """Memory reference variable for shaped types (inherits from Var)."""
 
@@ -1217,6 +1226,15 @@ class MemRef(Var):
     (None when the declaration is unsubscripted). An expression rather than an int so the
     index may be a runtime value; `InitMemRef` scales it into ``byte_offset_``."""
 
+    declared_space_: MemorySpace | None
+    """Optional explicit on-chip MemorySpace declared on ``pl.MemRef`` (None when inferred)."""
+
+    scope_: MemRefScope
+    """Ownership scope of this allocation (``MemRefScope.Local`` or ``MemRefScope.Group``)."""
+
+    slot_bytes_: int
+    """Optional explicit fixed slot capacity in bytes before alignment rounding (0 means auto-inferred)."""
+
     def __getitem__(self, slot: int) -> MemRef:
         """Select one slot of a multi-slot declared allocation by constant index.
 
@@ -1237,9 +1255,24 @@ class MemRef(Var):
         ...
 
     @overload
-    def __init__(self, span: Span = ..., slots: int = ...) -> None: ...
+    def __init__(
+        self,
+        span: Span = ...,
+        slots: int = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
+    ) -> None: ...
     @overload
-    def __init__(self, name: str, span: Span = ..., slots: int = ...) -> None: ...
+    def __init__(
+        self,
+        name: str,
+        span: Span = ...,
+        slots: int = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
+    ) -> None: ...
     @overload
     def __init__(
         self,
@@ -1250,6 +1283,9 @@ class MemRef(Var):
         is_pinned: bool = ...,
         slots: int = ...,
         slot: Expr | None = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
     ) -> None: ...
     @overload
     def __init__(
@@ -1260,9 +1296,23 @@ class MemRef(Var):
         span: Span = ...,
         slots: int = ...,
         slot: Expr | None = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
     ) -> None: ...
     @overload
-    def __init__(self, base: str, byte_offset: int, size: int, span: Span = ...) -> None: ...
+    def __init__(
+        self,
+        base: str,
+        byte_offset: int,
+        size: int,
+        span: Span = ...,
+        slots: int = ...,
+        slot: Expr | None = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
+    ) -> None: ...
     @overload
     def __init__(self, addr: int, size: int, id: int, span: Span = ...) -> None: ...
     @overload

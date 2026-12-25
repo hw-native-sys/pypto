@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_MEMREF_COLLECTORS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_MEMREF_COLLECTORS_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -28,6 +29,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
@@ -67,6 +69,26 @@ inline std::set<const Var*> CollectMxFp8Bases(const StmtPtr& body, bool* has_unb
   if (has_unbound) *has_unbound = collector.unbound;
   return collector.bases;
 }
+
+/// Extra alignment beyond the space policy, keyed by physical allocation.
+/// MemoryReuse must price the same padding that either planner will apply.
+class BaseAlignment {
+ public:
+  explicit BaseAlignment(const StmtPtr& body) {
+    if (!body) return;
+    mx_bases_ = CollectMxFp8Bases(body);
+    shared_mat_bases_ = CollectSharedMatOwnerBases(body);
+  }
+
+  uint64_t operator()(const Var* base) const {
+    const uint64_t mx = mx_bases_.count(base) ? kMxFp8OperandAlignment : 1;
+    return shared_mat_bases_.count(base) ? std::max(mx, CrossCoreBaseAlignment(MemorySpace::Mat)) : mx;
+  }
+
+ private:
+  std::set<const Var*> mx_bases_;
+  std::set<const Var*> shared_mat_bases_;
+};
 
 /// Collects unique (MemRefPtr, MemorySpace) pairs from TileType variables.
 ///

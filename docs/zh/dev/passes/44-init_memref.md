@@ -26,7 +26,7 @@
 
 | C++ | Python | 级别 |
 | --- | ------ | ---- |
-| `pass::InitMemRef()` | `passes.init_mem_ref()` | 函数级 |
+| `pass::InitMemRef()` | `passes.init_mem_ref()` | 程序级 |
 
 **工厂函数**：
 
@@ -167,6 +167,21 @@ t2: pl.Tile[[64, 64], pl.FP32, ping, pl.Mem.Vec] = pl.exp(t1)  # 与 t0 共用
 ping: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384, pinned=True)
 pong: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384, pinned=True)
 ```
+
+### A5 核组内的共享分配
+
+AIC 拥有 Mat（L1），AIV 拥有 Vec（UB）。在同一个 Group 中，一侧通过
+`pl.MemRef("data")` 访问另一侧的存储空间时，编译器按名称匹配所有者一侧的唯一声明。
+两侧各自使用本地空间时，同名不会触发共享。在 IR 层，若访问端显式指定
+`ir.MemRefScope.Group`，所有者也须声明 Group 作用域。`declared_space` 必须与
+Tile 一致，两侧槽数也须相同。参与绑定的成员函数进入此 Pass 时应仅属于一个 Group。
+无法唯一绑定时会在分配前报错。
+
+每槽须容纳两侧所有视图中最大的「字节偏移加物理大小」。非零 `slot_bytes`
+指定对齐前的容量。两侧共用同一槽步长，Mat 按 512 字节对齐，Vec 按 32 字节对齐。
+两条 `tile.alloc` 携带相同的组内标识 `shared_id`，仅访问端带有 `is_remote=True`。
+寄存器初始化检查按分配对象识别对端的 `tile.assemble` 和直接 `tpush_to_aiv` 写入。
+核函数仍负责同步和所读窗口的数据完整性。
 
 ## 示例
 

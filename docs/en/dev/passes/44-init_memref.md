@@ -26,7 +26,7 @@ The default pipeline runs [MaterializeAsyncSessions](43-materialize_async_sessio
 
 | C++ | Python | Level |
 | --- | ------ | ----- |
-| `pass::InitMemRef()` | `passes.init_mem_ref()` | Function-level |
+| `pass::InitMemRef()` | `passes.init_mem_ref()` | Program-level |
 
 **Factory function**:
 
@@ -191,6 +191,26 @@ becomes two pinned allocations, with `t0` and `t2` on `ping`:
 ping: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384, pinned=True)
 pong: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384, pinned=True)
 ```
+
+### Shared allocations in an A5 core group
+
+An AIC owns Mat (L1) storage and an AIV owns Vec (UB) storage. Within a
+Group, a named `pl.MemRef("data")` used on the other core refers to the
+owner's unique declaration of that name. Two ordinary local declarations
+do not request sharing. At the IR level, a peer that explicitly requests
+`ir.MemRefScope.Group` needs a Group declaration on the owner as well.
+`declared_space` must agree with the tile and both cores must agree on the
+slot count. A kernel participating in this binding must already belong to
+one Group. Ambiguous bindings fail before placement.
+
+The pass sizes each slot for the largest physical view including its byte
+offset on either core. A nonzero `slot_bytes` sets the capacity before
+alignment. The common stride respects Mat's 512-byte or Vec's 32-byte
+alignment. Both `tile.alloc` statements carry the same group-qualified
+`shared_id`. Only the peer carries `is_remote=True`. A peer write through
+`tile.assemble` or direct `tpush_to_aiv` counts as initialization at the
+allocation level for register checking. The kernel remains responsible
+for synchronization and for the contents of the windows it reads.
 
 ## Example
 

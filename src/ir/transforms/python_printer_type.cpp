@@ -271,6 +271,17 @@ void IRPythonPrinter::PrintShapeDims(std::ostringstream& oss, const std::vector<
 std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
   std::ostringstream oss;
 
+  auto append_optional_metadata = [&]() {
+    if (memref.slot_count_ > 1) oss << ", slots=" << memref.slot_count_;
+    if (memref.declared_space_.has_value()) {
+      oss << ", declared_space=" << prefix_ << ".Mem." << MemorySpaceToString(*memref.declared_space_);
+    }
+    if (memref.scope_ != MemRefScope::kLocal) {
+      oss << ", scope=" << prefix_ << ".MemRefScope." << MemRefScopeToString(memref.scope_);
+    }
+    if (memref.slot_bytes_ != 0) oss << ", slot_bytes=" << memref.slot_bytes_;
+  };
+
   // An author-declared allocation prints in the one-argument form: it carries no
   // size or address to print, since InitMemRef derives both. Printing it with the
   // invented pair would make it indistinguishable from a compiler allocation on
@@ -282,9 +293,9 @@ std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
     } else {
       oss << std::quoted(GetVarName(memref.base_.get()));
     }
-    // `slots=` is what makes the subscript below legal on reparse, so it has to
-    // ride along; omitted at 1 so an unsubscripted declaration prints as before.
-    if (memref.slot_count_ > 1) oss << ", slots=" << memref.slot_count_;
+    // `slots=` and cross-core declaration metadata ride along only when non-default,
+    // so ordinary single-slot local declarations print identically to before.
+    append_optional_metadata();
     oss << ")";
     if (memref.slot_index_.has_value() && *memref.slot_index_) {
       // The index may be a runtime expression, so print it through the expression
@@ -317,11 +328,9 @@ std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
   // Print size
   oss << ", " << memref.size_;
 
-  // Slot geometry survives InitMemRef (it says which slot of what this MemRef is,
-  // not merely how to compute its offset), so a resolved slot has to print it too
-  // or the reparsed MemRef silently becomes an ordinary one at the same offset —
-  // and PTO codegen would emit N unrelated allocs instead of one multi-buffer.
-  if (memref.slot_count_ > 1) oss << ", slots=" << memref.slot_count_;
+  // Slot geometry and cross-core metadata survive InitMemRef and participate in
+  // structural equality/hashing, so resolved MemRefs print non-default fields too.
+  append_optional_metadata();
   oss << ")";
   if (memref.slot_index_.has_value() && *memref.slot_index_) {
     // The index may be a runtime expression, so print it through the expression

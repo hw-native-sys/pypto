@@ -930,6 +930,11 @@ std::map<const Var*, uint64_t> CollectPinnedAllocSizes(const StmtPtr& body, cons
   std::map<const Var*, uint64_t> pinned_allocations;
   auto collect = [&](const StmtPtr& stmt) {
     auto base = GetPinnedAllocBase(stmt);
+    if (!base && GetSharedAllocId(stmt) && !IsRemoteAllocStmt(stmt)) {
+      if (auto [assign, call] = MatchAllocStmt(stmt); assign && assign->var_ && call) {
+        base = assign->var_;
+      }
+    }
     if (!base) return;
     auto assign = As<AssignStmt>(stmt);
     auto call = assign ? As<Call>(assign->value_) : nullptr;
@@ -946,6 +951,27 @@ std::map<const Var*, uint64_t> CollectPinnedAllocSizes(const StmtPtr& body, cons
     collect(body);
   }
   return pinned_allocations;
+}
+
+/// Collect cross-core proxy allocation bases (`is_remote=True`) hoisted to the
+/// function body's top level. They mirror a peer core's SRAM allocation, so
+/// MemoryReuse excludes them from local packing while ValidateDeclaredAllocs
+/// still checks co-live static same-slot bugs on the remote core.
+std::set<const Var*> CollectRemoteAllocBases(const StmtPtr& body, const Span& span,
+                                             const std::string& consumer) {
+  INTERNAL_CHECK_SPAN(body, span) << consumer << " expected a non-null function body";
+
+  std::set<const Var*> remote_bases;
+  auto collect = [&](const StmtPtr& stmt) {
+    if (auto base = GetRemoteAllocBase(stmt)) remote_bases.insert(base.get());
+  };
+
+  if (auto top_level = As<SeqStmts>(body)) {
+    for (const auto& stmt : top_level->stmts_) collect(stmt);
+  } else {
+    collect(body);
+  }
+  return remote_bases;
 }
 
 // Share the registry/backend access facts without requiring the lifetime
@@ -991,6 +1017,7 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     static_cast<void>(size);
     result.declared_allocation_bases.insert(base);
   }
+  result.remote_allocation_bases = CollectRemoteAllocBases(func->body_, func->span_, consumer);
   ValidateDeclaredAllocs(func->body_, result.declared_allocation_bases, lifetimes);
   CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.

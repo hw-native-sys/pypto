@@ -2465,19 +2465,15 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
           << "FP4E2M1X2 UB alias requires a planned tile; MemRef-less inputs such as "
              "tile.tpop_from_aic are unsupported. Load a dense byte-carrier tile from GM before aliasing";
 
-      // Slice types omit the parent pitch. InitMemRef retains the touched byte
-      // envelope, including inter-row gaps, through aliases and reshapes. Only
-      // a tight carrier span can be relabeled in either direction without losing pitch.
+      // InitMemRef checks contiguity through the entire view chain. A declared
+      // slot can reserve more bytes than the dense carrier, e.g. for a larger peer.
       const auto rows = ir::As<ir::ConstInt>(source_tile->shape_[0]);
       const auto cols = ir::As<ir::ConstInt>(source_tile->shape_[1]);
       const uint64_t span_bytes = (*source_tile->memref_)->size_;
-      CHECK_SPAN(
-          rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
-              span_bytes / static_cast<uint64_t>(rows->value_) == static_cast<uint64_t>(cols->value_) &&
-              span_bytes % static_cast<uint64_t>(rows->value_) == 0,
-          op->span_)
-          << "FP4E2M1X2 UB alias requires a contiguous byte-carrier tile with a tight byte span; "
-             "noncontiguous UB slices are unsupported. Slice the GM tensor and load the window instead";
+      CHECK_SPAN(rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
+                     span_bytes / static_cast<uint64_t>(rows->value_) >= static_cast<uint64_t>(cols->value_),
+                 op->span_)
+          << "FP4E2M1X2 UB alias requires a static byte-carrier tile that fits in its storage window";
       if (const auto* window = codegen.GetSubviewMaterialization(codegen.GetExprAsCode(op->args_[0]))) {
         CHECK_SPAN(
             window->const_offset && (window->view_rows == 1 ||
