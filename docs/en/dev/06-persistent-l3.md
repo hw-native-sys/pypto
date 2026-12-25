@@ -27,6 +27,17 @@ records each use against the current Run, including cache hits.
 | `compiled.prepare(persistent=True)` | Explicit opt-in | The prepared Worker retains the domain until close. |
 | `exported.bind(...)` | `persistent=True` | The caller can release the handle after its Runs finish or let Worker close reclaim it. Pass `persistent=False` for per-Run allocation. |
 
+## HOST buffer reuse
+
+When a generated HOST entry accesses tensor data on the CPU, it uses one
+Simpler `ImportRegistry` per invocation. The entry and its SPMD helpers share
+the mapping for each buffer. Each access checks permissions and uses the
+current view's offset, shape and strides.
+
+The entry closes the registry on return or exception. The next call starts
+with a fresh registry, even for fork-inherited buffers and workers prepared
+with `persistent=True`.
+
 ## Window contents
 
 A retained Host or Device window keeps its contents across Runs. Simpler runs
@@ -192,6 +203,11 @@ For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
 `SpmdTaskArgs.add_scalar` call with a constant tuple of logical ranks.
 For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
 worker 1. A shared scalar occupies one slot in each member's argument list.
+For a per-rank scalar the helper passes an ordered list or tuple to the same
+API. It maps read-only HOST inputs for `pl.read` using the current descriptor.
+A direct rank lookup in a one-dimensional input reads the group prefix once.
+Dynamic scalar calculations share a single loop over logical ranks. Tensor
+bindings and submission stay outside that loop.
 
 For a dense `pl.Tensor`, `x[r]` passes the original descriptor to
 `SpmdTaskArgs.add_tensor` with the local shape, strides and byte distance between rows, including

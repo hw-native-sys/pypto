@@ -27,6 +27,15 @@ with decode.prepare(persistent=True) as worker:
 | `compiled.prepare(persistent=True)` | 显式开启 | Worker 保留域直到关闭。 |
 | `exported.bind(...)` | `persistent=True` | 调用方可在相关 Run 完成后释放句柄，也可由 Worker 关闭时回收。传入 `persistent=False` 可逐轮分配。 |
 
+## HOST 缓冲区复用
+
+生成的 HOST 入口在 CPU 上访问张量数据时，每次调用使用一个 Simpler
+`ImportRegistry`。同一次调用中，入口和 SPMD 辅助函数复用同一缓冲区的映射。
+每次访问都会校验权限，并使用当前视图的偏移、形状和步长。
+
+入口在正常返回或异常退出时关闭注册表。即使缓冲区通过 fork 继承，或 Worker
+以 `persistent=True` 创建，下一次调用仍会使用新的注册表。
+
 ## Window 内容
 
 持久化的 Host 和 Device 窗口会保留上轮内容。Simpler 每次分配只执行一次初始化。
@@ -156,7 +165,10 @@ Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。同一数
 当 CHIP 的标量参数绑定到 `pld.rank_idx()` 时，HOST 调用一次
 `SpmdTaskArgs.add_scalar`，传入由逻辑 Rank 组成的常量元组。
 对于 Worker 列表 `[3, 1]`，元组 `(0, 1)` 将 0 传给 Worker 3，将 1 传给
-Worker 1。共享标量在每个成员的参数列表中占一个槽位。
+Worker 1。共享标量在每个成员的参数列表中占一个槽位。对于逐 Rank 标量，包装函数向
+同一接口传入有序列表或元组。`pl.read` 按当前描述符映射只读 HOST 输入。
+用逻辑 Rank 直接索引一维输入时，一次读取前 N 个元素，N 为组大小。
+动态标量计算共用一个遍历逻辑 Rank 的循环，Tensor 绑定和整组提交均在循环外执行。
 
 对于稠密的 `pl.Tensor`，`x[r]` 向 `SpmdTaskArgs.add_tensor` 传入原始描述符、本地形状、步长和包含填充的
 行间字节距离。六维 HOST Tensor 仍绑定为一个描述符，构造 Group 时将选中的五维视图形状

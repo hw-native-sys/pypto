@@ -704,6 +704,43 @@ def test_host_tensor_array_specialization_preserves_element_rank(tmp_path, spmd)
         reloaded(torch.zeros(2, M, N), torch.zeros(2, M, N))
 
 
+def test_host_spmd_scalar_read_and_computation(tmp_path):
+    """Run the entire HOST pipeline with a control tensor consumed only by the group."""
+
+    @jit
+    def chip(
+        x: pl.Tensor[[M, N], pl.FP32], y: pl.Out[pl.Tensor[[M, N], pl.FP32]], offset: pl.Scalar[pl.INT32]
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            tile = pl.load(x, [0, 0], [M, N])
+            pl.store(pl.add(tile, pl.cast(offset, pl.FP32)), [0, 0], y)
+
+    @jit.host
+    def host(
+        x: pl.Tensor[[2, M, N], pl.FP32],
+        offsets: pl.Tensor[[2], pl.INT32],
+        y: pl.Out[pl.Tensor[[2, M, N], pl.FP32]],
+    ):
+        with pld.spmd([1, 0]):
+            r = pld.rank_idx()
+            n = pl.read(offsets, [r])
+            chip(x[r], y[r], n + 1)
+
+    compile_ir(
+        host.specialize(),
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+    )
+    source = (tmp_path / "orchestration" / "host_orch.py").read_text()
+    compile(source, "<host_orch>", "exec")
+    assert source.count("orch.submit_next_level_group(") == 1
+    assert source.count(".add_tensor(") == 2
+    assert source.count(".add_scalar(") == 1
+    assert source.count(".tolist()") == 1
+
+
 def test_host_specialization_requires_array_for_stacked_tensor():
     from pypto.runtime import DeviceTensor, StackedDeviceTensor  # noqa: PLC0415
 

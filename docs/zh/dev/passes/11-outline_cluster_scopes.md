@@ -178,10 +178,13 @@ Orchestration 代码生成通过 `EffectiveLaunchSpec` 读取该规格：优先�
 `dispatch_level="HOST"`。Block 启动相关 Pass 跳过该包装函数。
 
 包装函数捕获完整的 Tensor 数组和输入视图。由 HOST 提供全部操作数的窗口声明移到分配所在层。
-逻辑 Rank、元素选择和切片留在域内。分布式代码生成沿 SSA 绑定找到唯一的 CHIP 调用，
-生成一份 `SpmdTaskArgs` 并调用一次 `submit_next_level_group`。捕获的 TaskId 在所有成员完成后才就绪。
+逻辑 Rank、元素选择、标量运算和对 HOST 只读输入的读取留在域内。代码生成器为包装函数
+生成 Python 函数，绑定捕获的实参并构造一份 `SpmdTaskArgs`。HOST 调用方添加显式依赖和
+CCU 绑定，调用一次 `submit_next_level_group`。捕获的 TaskId 在所有成员完成后才就绪。
 
-编译器化简切片起点并证明它可表示为 `b + a*r`。绑定时检查首尾 Rank 在各维的边界。
+代码生成器按 SSA 顺序传播共享值、仿射系数 `(b, a)` 和其他逐 Rank 标量。
+只有 Tensor 切片起点需要表示为 `b + a*r`。例如，`r % 2` 可以用作 CHIP 标量，
+不能用作稠密 Tensor 的切片起始行。绑定时检查首尾 Rank 在各维的边界。
 嵌套切片按当前视图的元素步长累加相对偏移，再删除长度为一的索引维度。
 原始字节偏移保留在源描述符中。反向选取可产生负的 Rank 步长。
 HOST/H2D 要求所选视图连续。

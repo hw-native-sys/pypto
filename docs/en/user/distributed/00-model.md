@@ -210,6 +210,25 @@ must supply one accessible element per member, in logical order. For a single
 stacked Tensor, `x[r]` selects a view of its leading dimension instead.
 Use `pld.rank(ctx)` to read the rank within a communication domain.
 
+A CHIP scalar argument may depend on the logical rank. For example, let
+`counts` be a read-only CPU input to the HOST function with type
+`pl.Tensor[[2], pl.INT32]`. The CHIP function `process` takes two additional
+`pl.Scalar[pl.INT32]` arguments for the item count and the number of blocks.
+
+```python
+with pld.spmd([1, 0]):
+    r = pld.rank_idx()
+    n = pl.read(counts, [r])
+    process(state[r], out[r], n, (n + 127) // 128)
+```
+
+For `counts = [64, 257]`, worker 1 receives `(64, 1)` and worker 0 receives
+`(257, 3)`. HOST reads the values at each dispatch. Scalars independent of
+`r` are broadcast. Tensor slice sizes must still be uniform, and their
+starting offsets must be affine in `r`. On A5 HBG, each CHIP orchestration
+selects its [Calendar bucket](03-execution.md) with
+`pl.system.set_outer_calendar_hash(key)` using the inputs that determine its schedule.
+
 The group completes when every member finishes, even for a consumer that only
 reads `out[0]`. Capture the group's task ID with `as done` and pass `deps=[done]`
 to another group for an explicit ordering edge. Member-local names stay inside
