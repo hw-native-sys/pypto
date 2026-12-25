@@ -204,8 +204,10 @@ view metadata triggers rebinding. After dispatch completes, updating values
 in place with `copy_()` preserves the binding. Unregistering a program drops
 its cached HOST descriptors.
 
-Rebuild older HOST entries before replay if they expect PyTorch tensors,
-per-domain tensor arguments, or a rank count for scratch allocation.
+Recompile saved distributed programs before replay. The HOST entry no longer
+takes per-domain ordering tensors, and its scratch allocator takes no rank
+count. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
+schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays.
 
 The generated `host_orch.py` uses Simpler directly. Its `_intermediate_specs()`
 lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
@@ -301,7 +303,7 @@ correctness re-checks and L3 runtime diagnostics.
 
 ### Rebinding arrays after reload
 
-For a HOST signature containing tensor arrays, schema 11 of `distributed_meta.json`
+For a HOST signature containing tensor arrays, schema 14 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
 direction. Dynamic dimensions are stored as `-1`. The entry digest covers
 the generated HOST source, including ordered worker lists,

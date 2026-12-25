@@ -99,7 +99,7 @@ Simpler 缓存域句柄并在关闭时回收。旧版 HOST 产物需重新编译
 HOST 入口。每个入口以静态、连续 ND 的 `pld.DistributedTensor` 声明窗口。
 每次调用传入的 `DomainTensor` 决定域和槽位。
 
-schema 10 和 11 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
+schema 13 和 14 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
 冷加载时按这个顺序恢复 scalar 后缀。每个窗口占一个 scalar 槽，存放
 buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次为按小端编码的
 8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。

@@ -115,7 +115,7 @@ its named windows to independently compiled HOST entries. Each entry declares a
 static, contiguous ND `pld.DistributedTensor` for each window. Each invocation
 selects the owner and slot through its actual `DomainTensor` arguments.
 
-The schema 10 and 11 sidecars mark external parameters with `is_distributed` in declaration order.
+The schema 13 and 14 sidecars mark external parameters with `is_distributed` in declaration order.
 Reload uses these parameters to reconstruct the scalar suffix. Each window
 occupies one scalar slot holding its buffer index. The paired hidden context at
 the end occupies three uint64 slots for the eight-byte little-endian owner ID,

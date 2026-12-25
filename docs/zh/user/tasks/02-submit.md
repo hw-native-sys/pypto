@@ -8,15 +8,19 @@
 
 普通的 kernel 调用也会成为任务，但你拿不到它的句柄。要声明一条推导够不着的边，你需要一个 **TaskId** —— 指代某一次派发的句柄 —— 以及把它作为依赖交给后续任务的办法。
 
-有三种写法，用哪些取决于函数是怎么写的，而不是偏好：
+根据任务的声明方式选择写法。
 
 | 写法 | 可用于 | 命名的是 |
 | ---- | ------ | -------- |
 | `with pl.at(level=..., deps=[...]) as tid:` | `@pl.jit` 与 `@pl.function` | 一个内联区域 |
 | `with pl.spmd(n, deps=[...]) as tid:` | `@pl.jit` 与 `@pl.function` | 一个内联的多 block 区域 |
-| `result, tid = pl.submit(self.kernel, ...)` | 仅 `@pl.program` 类 | 一个预先声明的 kernel |
+| `result, tid = pl.submit(self.kernel, ...)` | `@pl.program` 类 | 类中声明的方法 |
+| `result, tid = pl.submit(stage, ...)` | `@pl.jit` 或 `@pl.jit.host` | 已命名的 JIT 函数 |
 
-两种作用域写法用 `as` 绑定 TaskId；`pl.submit` 则是返回它。`pl.submit` 要求被调方写成 `self.<kernel>` —— 外层 `@pl.program` 类的一个方法 —— 所以在 `@pl.jit` 函数里够不着它，因为那里的 kernel 是普通的模块级函数。三者喂给的是同一套 `deps=` 机制。
+两种作用域写法用 `as` 绑定 TaskId，两种 `pl.submit` 写法直接返回 TaskId。四种写法都支持 `deps=`。
+在 `@pl.jit` 函数中，可以用 `pl.submit(stage, x, y, deps=[first_done])` 提交 `@pl.jit.graph`
+函数。在 `@pl.jit.host` 中，可以用 `pl.submit(publish, data, worker=rank, deps=[read_done])`
+提交 CHIP 编排。
 
 **显式边与手动作用域无关。** `deps=` 与自动跟踪是叠加的 —— 最终等待集合是两者的并集 —— 所以显式边待在普通的 auto 作用域里完全正常。在那里把它当作精修工具，补上推导够不着的那一条边；只有当你想要整张图时才动用 [`pl.manual_scope`](01-scopes.md)。
 
@@ -110,7 +114,7 @@ result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], resource_deps=[..
                         allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
 
-被调方之后的位置槽是 kernel 自己的实参；其余都是可选关键字。被调方**必须**写成 `self.<kernel>`，其他任何表达式都是解析错误。
+在程序类中，用 `self.<kernel>` 引用方法。方法名后面传 kernel 的实参，派发选项使用关键字参数。
 
 显式传入被调函数的所有参数，包括 `Out` 张量。需要临时输出时用 `pl.create_tensor(...)` 分配。
 省略尾部 `Out` 参数会在解析时触发实参数量错误。
@@ -200,7 +204,7 @@ out, _ = pl.submit(self.consumer, data, out, deps=[tids])
 
 | 症状 | 可能原因 | 修复 |
 | ---- | -------- | ---- |
-| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | 在 `@pl.jit` 函数里用了 `pl.submit` | 改用 `with pl.at(..., deps=[...]) as tid:` —— 多 block 派发则用 `with pl.spmd(n, deps=[...]) as tid:` |
+| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | 程序类中直接使用了方法名 | 在类中传入 `self.kernel` |
 | **`pl.submit is a DSL parser construct and cannot be called directly`** | 在被装饰函数体外使用 | 移进被装饰的函数体内 |
 | **`unpacks 1 result value(s) but kernel returns 0`** | kernel 写的是 `Out` 参数且没声明返回类型 | 只解包 kernel 真正返回的东西，或给它加上返回类型 |
 | **`deps= entries must be a TaskId variable`** | TaskId 是对扁平 submit 结果做下标得到的 | 把 TaskId 绑定到独立的名字再传 |
