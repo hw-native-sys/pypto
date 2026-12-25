@@ -626,7 +626,7 @@ follow — the restriction `set_flag` / `wait_flag` already carry.
 | `system.get_buf` / `system.rls_buf` | A5 intra-core hardware buffer token (mode 0) | One INDEX operand in [0, 31], static or dynamic. AIC pipes: M, FIX, MTE1, MTE2. AIV pipes: V, MTE2, MTE3. |
 | `system.task_invalid` | Sentinel `TaskId::invalid()` — "no producer" seed for a TaskId carry | None |
 | `system.task_is_valid` | Test whether a `TASK_ID` value is a valid (non-sentinel) handle | None; sole positional arg is the TaskId Var |
-| `system.set_outer_calendar_hash` | Declare the outer Calendar bucket in a CHIP orchestration. Side-effecting `EvalStmt`, lowered to `rt_set_outer_calendar_hash` | One integer scalar |
+| `system.set_outer_calendar_hash` | Declare the outer Calendar bucket in a CHIP orchestration. Returns `VoidType` and must appear in an `EvalStmt`. Lowers to `rt_set_outer_calendar_hash` | One integer scalar |
 | `system.available_cluster_count` | This run's MIX cluster (= AIC) count, read from the device. Result `Scalar[INT32]` | None |
 | `system.available_aiv_count` | This run's standalone AIV core count, read from the device. Result `Scalar[INT32]` | None |
 

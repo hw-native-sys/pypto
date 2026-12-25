@@ -803,10 +803,11 @@ def task_dummy(*, deps: Sequence[Scalar | Array | None]) -> Scalar:
 def set_outer_calendar_hash(bucket: IntLike, *, span: Span | None = None) -> Call:
     """Select the current CHIP orchestration's outer Calendar bucket.
 
-    Call once per execution in the top-level CHIP orchestration when A5 HBG
-    caching is enabled. Simpler checks the declaration at bind time. Use the
-    same key only for compatible schedules, including task counts, launch
-    widths and dependencies. Graph buckets (``calendar_hash=``) are independent.
+    Use this as a standalone statement once per execution of the top-level CHIP
+    orchestration when A5 HBG caching is enabled. It produces no value.
+    Simpler checks the declaration at bind time. Use the same key only for
+    compatible schedules, including task counts, launch widths and dependencies.
+    Graph buckets (``calendar_hash=``) are independent.
 
     Args:
         bucket: Integer scalar expression for this chip. Use ``0`` explicitly for

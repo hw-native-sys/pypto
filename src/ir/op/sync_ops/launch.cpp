@@ -40,12 +40,13 @@ TypePtr DeduceInt32ScalarType(const std::vector<ExprPtr>& args,
 REGISTER_OP("system.set_outer_calendar_hash")
     .set_description("Select the outer Calendar bucket for this CHIP orchestration")
     .set_op_category("TaskOp")
+    .set_output_arity(0)
     .add_argument("bucket", "Integer scalar identifying a compatible outer schedule")
     .no_arg_writes()
     .f_deduce_type([](const auto& args, const auto&) {
       CHECK(args.size() == 1 && IsValidCalendarHashExpr(args[0]))
           << "system.set_outer_calendar_hash expects one integer scalar expression";
-      return GetUnknownType();
+      return GetVoidType();
     });
 
 // system.available_cluster_count — this run's MIX cluster (= AIC) count.

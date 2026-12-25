@@ -1160,8 +1160,9 @@ def _outer_calendar_bucket(bucket: object, span: Span) -> Expr:
 def set_outer_calendar_hash(bucket: int | Expr, *, span: Span | None = None) -> Call:
     """Select the current CHIP orchestration's outer Calendar bucket.
 
-    A bucket identifies compatible task schedules within a registration. Simpler
-    checks the declaration at bind time. Graph buckets are independent.
+    The call has ``VoidType`` and belongs in an ``EvalStmt``. A bucket identifies
+    compatible task schedules within a registration. Simpler checks the
+    declaration at bind time. Graph buckets are independent.
     """
     actual_span = _get_span_or_capture(span)
     key = _outer_calendar_bucket(bucket, actual_span)
