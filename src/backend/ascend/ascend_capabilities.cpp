@@ -378,6 +378,13 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
         "pld.system.wait_event", "pld.system.defer_wait_event"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) { return Unsupported(backend, name); });
   }
+  for (const auto* name : {"system.set_task_cluster_pin", "system.set_task_cluster_lease"}) {
+    backend.RegisterOpSupportRule(name, [&backend, name](const auto&) {
+      return backend.RequireExtension<AscendTargetSpec>().supports_task_cluster_placement
+                 ? Supported()
+                 : Unsupported(backend, name);
+    });
+  }
   for (const auto* name : {"tile.sin", "tile.cos", "tile.select", "tile.scatter_update", "tile.aiv_shard",
                            "tile.aic_gather", "tensor.aiv_shard", "tensor.aic_gather"}) {
     backend.RegisterOpSupportRule(name, [](const auto&) { return Supported(); });

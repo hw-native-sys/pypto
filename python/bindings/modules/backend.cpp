@@ -270,6 +270,7 @@ void BindBackend(nb::module_& m) {
       .def_ro("supports_scalar_dcache_bypass", &AscendTargetSpec::supports_scalar_dcache_bypass)
       .def_ro("supports_atomic_add_bf16", &AscendTargetSpec::supports_atomic_add_bf16)
       .def_ro("supports_intra_block_pipe_s", &AscendTargetSpec::supports_intra_block_pipe_s)
+      .def_ro("supports_task_cluster_placement", &AscendTargetSpec::supports_task_cluster_placement)
       .def_ro("max_intra_block_static_event_id", &AscendTargetSpec::max_intra_block_static_event_id)
       .def_prop_ro("supports_packed_fp4_incore",
                    [](const AscendTargetSpec& spec) { return spec.toolchain.supports_packed_fp4_incore; })

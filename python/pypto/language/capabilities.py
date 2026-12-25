@@ -191,6 +191,8 @@ def _register_contracts() -> None:
     _register_async_communication()
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
+    _register("pl.system.set_task_cluster_pin", "system.set_task_cluster_pin", gated=True)
+    _register("pl.system.set_task_cluster_lease", "system.set_task_cluster_lease", gated=True)
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)
     _register(
         "pl.rem",
@@ -268,6 +270,8 @@ def get_contract(api_or_name: object) -> ApiContract:
             key = _promoted_names[api_or_name]
         elif module.rsplit(".", 1)[-1].startswith("_tile_") and f"pl.tile.{name}" in _contracts:
             key = f"pl.tile.{name}"
+        elif f"pl.{leaf}.{name}" in _contracts:
+            key = f"pl.{leaf}.{name}"
         else:
             key = f"pl.{name}"
     else:

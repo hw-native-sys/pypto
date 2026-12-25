@@ -1137,6 +1137,76 @@ def task_invalid(*, span: Span | None = None) -> Call:
     return _ir_core.create_op_call("system.task_invalid", [], {}, actual_span)
 
 
+def _cluster_constant(value: int | ConstInt, name: str) -> int:
+    if isinstance(value, ConstInt):
+        return value.value
+    if type(value) is not int:
+        raise TypeError(f"{name} must be a compile-time integer")
+    return value
+
+
+def set_task_cluster_pin(
+    task_id: Expr,
+    cluster_base: int | ConstInt,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Pin an already submitted HBG task to a zero-based physical cluster base.
+
+    Maps logical block ``i`` of ``task_id`` to physical cluster ``cluster_base + i``
+    (or standalone AIV lane ``2 * cluster_base + i`` for vector-only tasks).
+    Supported on Ascend 950 (A5) ``HOST_BUILD_GRAPH`` orchestration only.
+
+    Args:
+        task_id: ``Scalar[TASK_ID]`` returned by an outer ``pl.submit`` dispatch.
+        cluster_base: Non-negative compile-time integer in ``[0, 65535]``.
+        span: Optional source span (auto-captured if not provided).
+
+    Returns:
+        Void-like ``Call`` (``UnknownType``) emitted in orchestration codegen.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    return _ir_core.create_op_call(
+        "system.set_task_cluster_pin",
+        [task_id],
+        {"cluster_base": _cluster_constant(cluster_base, "cluster_base")},
+        actual_span,
+    )
+
+
+def set_task_cluster_lease(
+    consumer_task_id: Expr,
+    producer_task_id: Expr,
+    space_mask: int | ConstInt,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Attach a local-memory residency lease between two ordered HBG tasks.
+
+    Retains on-chip L1 (bit 0 = ``1``) and/or lane-local UB (bit 1 = ``2``)
+    across the dependency edge from ``producer_task_id`` to ``consumer_task_id``.
+    Bit 2 (``4``) additionally marks a proven block-local dependency where each
+    consumer block only requires its matching producer block.
+
+    Args:
+        consumer_task_id: Distinct ``Scalar[TASK_ID]`` of the dependent consumer task.
+        producer_task_id: Distinct ``Scalar[TASK_ID]`` of the producer task.
+        space_mask: Compile-time bitmask selecting L1 (``1``) and/or UB (``2``),
+            with optional block-local dependency flag (``4``).
+        span: Optional source span (auto-captured if not provided).
+
+    Returns:
+        Void-like ``Call`` (``UnknownType``) emitted in orchestration codegen.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    return _ir_core.create_op_call(
+        "system.set_task_cluster_lease",
+        [consumer_task_id, producer_task_id],
+        {"space_mask": _cluster_constant(space_mask, "space_mask")},
+        actual_span,
+    )
+
+
 # ============================================================================
 # SPMD launch-shape queries
 # ============================================================================

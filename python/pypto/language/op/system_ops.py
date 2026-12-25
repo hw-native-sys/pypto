@@ -80,6 +80,8 @@ __all__ = [
     "tfree_to_aiv",
     "task_invalid",
     "task_dummy",
+    "set_task_cluster_pin",
+    "set_task_cluster_lease",
     "available_cluster_count",
     "available_aiv_count",
 ]
@@ -773,6 +775,59 @@ def task_invalid(*, span: Span | None = None) -> Scalar:
     """
     call = _ir_ops.task_invalid(span=span)
     return Scalar(DataType.TASK_ID, call)
+
+
+def set_task_cluster_pin(
+    task_id: Scalar,
+    cluster_base: int | ConstInt,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Pin an already submitted A5 HBG task to a zero-based physical cluster base.
+
+    Maps logical block ``i`` of ``task_id`` to physical cluster ``cluster_base + i``
+    (or standalone AIV lane ``2 * cluster_base + i`` for vector-only tasks).
+    This primitive requires the Ascend 950 (A5) ``HOST_BUILD_GRAPH`` runtime and
+    takes an outer orchestration ``TaskId`` rather than a recorded Graph subtask.
+
+    Args:
+        task_id: ``pl.Scalar[pl.TASK_ID]`` returned by ``pl.submit``.
+        cluster_base: Non-negative compile-time physical cluster ordinal in ``[0, 65535]``.
+        span: Optional source span.
+
+    Returns:
+        IR ``Call`` emitted as a placement annotation in orchestration code.
+    """
+    return _ir_ops.set_task_cluster_pin(task_id.unwrap(), cluster_base, span=span)
+
+
+def set_task_cluster_lease(
+    consumer_task_id: Scalar,
+    producer_task_id: Scalar,
+    space_mask: int | ConstInt,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Retain L1 (1) and/or lane-local UB (2) across an ordered task pair.
+
+    The consumer must already have a direct dependency on the producer and both
+    tasks must be pinned to matching physical clusters. Set bit 2 (``4``) only
+    when every consumer block requires only its matching producer block. The
+    runtime validates placement and lease exclusivity before execution.
+
+    Args:
+        consumer_task_id: ``pl.Scalar[pl.TASK_ID]`` of the dependent consumer task.
+        producer_task_id: ``pl.Scalar[pl.TASK_ID]`` of the producer task.
+        space_mask: Compile-time bitmask selecting L1 (``1``) and/or UB (``2``),
+            optionally ORed with ``4`` for a proven block-local dependency.
+        span: Optional source span.
+
+    Returns:
+        IR ``Call`` emitted as a lease annotation in orchestration code.
+    """
+    return _ir_ops.set_task_cluster_lease(
+        consumer_task_id.unwrap(), producer_task_id.unwrap(), space_mask, span=span
+    )
 
 
 def task_dummy(*, deps: Sequence[Scalar | Array | None]) -> Scalar:

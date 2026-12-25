@@ -336,6 +336,10 @@ void OrchestrationStmtCodegen::VisitStmt_(const AssignStmtPtr& assign) {
       EmitIndentedLine("uint64_t " + var_name + " = " + ctx_it->second + ";");
       return;
     }
+    if (IsOp(call, "system.set_task_cluster_pin") || IsOp(call, "system.set_task_cluster_lease")) {
+      CHECK_SPAN(false, assign->span_)
+          << op_name << " is a placement annotation with no return value and cannot be assigned";
+    }
 
     if (IsTensorOp(op_name)) {
       if (IsOp(call, "tensor.assemble")) {
@@ -512,6 +516,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   // Submit; view it as a Call so the dispatch is still emitted.
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
+    if (EmitTaskClusterPlacement(call)) return;
     if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
       GenerateTensorOpCode(call, "", nullptr);
     } else if (!IsBuiltinOp(op_name)) {
