@@ -345,6 +345,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/return_lineage_utils.cpp
     src/ir/transforms/utils/result_alias_utils.cpp
     src/ir/transforms/utils/scalar_offset_facts.cpp
+    src/ir/transforms/utils/valid_extent_proofs.cpp
     src/ir/transforms/utils/scalar_output_hoist.cpp
     src/ir/transforms/utils/host_spmd.cpp
     src/ir/transforms/utils/scope_outline_utils.cpp

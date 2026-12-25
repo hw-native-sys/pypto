@@ -598,6 +598,7 @@ void BufferIREmitter::GenerateFunction(const ir::FunctionPtr& func) {
   }
   core.current_function = func;
   core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  cg_.PrepareProvenNonEmptyAccesses(func);
   stream << "  func.func @" << func->name_ << "(";
   for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
     const auto& param = parameters.abi_order[i];
@@ -852,7 +853,8 @@ bool BufferIREmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     // Cache the shared tensor view outside the guard so later accesses can
     // reuse it without referring to a value defined only in this branch.
     const auto tensor_view = cg_.GetOrCreateTensorView(tensor);
-    const bool guarded = backend::pto_ops_detail::BeginNonEmptyRegion(extents->elements_, cg_, extent_values);
+    const bool guarded =
+        backend::pto_ops_detail::BeginNonEmptyRegion(call, extents->elements_, cg_, extent_values);
     const std::string partition = backend::pto_ops_detail::EmitPartitionViewPTO(
         tensor->name_hint_, tensor_view, cg_.GetTensorViewTypeString(type.get(), tensor_view), partition_type,
         offset_values, extent_values, cg_);

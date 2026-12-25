@@ -42,6 +42,11 @@ namespace pypto::ir::scalar_offset_facts {
 
 namespace {
 
+bool IsBlockIndex(const CallPtr& call) {
+  return IsOp(call, "tensor.get_block_idx") || IsOp(call, "tile.get_block_idx") ||
+         IsOp(call, "buffer.get_block_idx");
+}
+
 bool CanPreserveScalarFacts(const ExprPtr& source, DataType target_dtype) {
   if (!source || !target_dtype.IsInt()) return false;
   auto source_type = As<ScalarType>(source->GetType());
@@ -93,7 +98,7 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
           if (seen.size() > kScalarOffsetProofStepBudget || !seen.insert(site.core_num.get()).second) {
             return false;
           }
-          launch_counts_[fn].push_back(site.core_num);
+          store_.launch_counts_[fn].push_back(site.core_num);
           return true;
         });
       }
@@ -110,7 +115,7 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
         const auto& width = first->first;
         propagate(first->second, [&](const Function* fn) {
           if (!settled.insert(fn).second) return false;
-          auto& counts = launch_counts_[fn];
+          auto& counts = store_.launch_counts_[fn];
           auto previous = counts.empty() ? nullptr : As<ConstInt>(counts.back());
           if (!previous || previous->value_ != width->value_ ||
               !arith::detail::ConstIntFitsDtype(previous->value_, previous->dtype())) {
@@ -132,7 +137,6 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     store_.definitions_.erase(var);
     store_.non_negative_vars_.erase(var);
     store_.loop_bindings_.erase(var);
-    store_.block_counts_.erase(var);
     store_.unknown_params_.insert(var);
     return false;
   }
@@ -155,19 +159,25 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     if (var_type && RecordBinding(op->var_) && CanPreserveScalarFacts(op->value_, var_type->dtype_)) {
       store_.definitions_[op->var_] = op->value_;
       auto call = As<Call>(op->value_);
-      if (call && (IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num") ||
-                   IsOp(call, "tensor.get_block_idx") || IsOp(call, "tensor.get_block_num"))) {
+      if (call && (IsBlockIndex(call) || IsOp(call, "tensor.get_block_num") ||
+                   IsOp(call, "tile.get_block_num") || IsOp(call, "buffer.get_block_num"))) {
         store_.non_negative_vars_.insert(op->var_);
-        if (IsOp(call, "tile.get_block_idx") || IsOp(call, "tensor.get_block_idx")) {
-          auto launch = launch_counts_.find(current_function_);
-          if (launch != launch_counts_.end()) store_.block_counts_[op->var_] = launch->second;
-        }
       }
     }
     IRVisitor::VisitStmt_(op);
   }
 
-  // Control-flow results bind fresh values even when pre-SSA IR reuses a Var.
+  // Control-flow and SIMT bindings introduce fresh values even when pre-SSA IR reuses a Var.
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    RecordScalarBindings(op->results_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const SimtScopeStmtPtr& op) override {
+    RecordScalarBindings(op->private_scalars_);
+    IRVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     RecordScalarBindings(op->return_vars_);
     IRVisitor::VisitStmt_(op);
@@ -178,11 +188,19 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
                                      loop->start_ && loop->stop_ && loop->step_) {
       store_.loop_bindings_[loop->loop_var_] = {loop->start_, loop->stop_, loop->step_};
     }
+    for (const auto& arg : op->iter_args_) {
+      if (arg && As<ScalarType>(arg->GetType())) RecordBinding(arg);
+    }
     RecordScalarBindings(op->return_vars_);
     IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitExpr_(const CallPtr& op) override {
+    if (IsBlockIndex(op)) {
+      // An expression shared across functions has no single launch context.
+      auto [it, inserted] = store_.block_owners_.try_emplace(op, current_function_);
+      if (!inserted && it->second != current_function_) it->second = nullptr;
+    }
     RecordCall(op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
@@ -227,7 +245,6 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   const Function* current_function_ = nullptr;
-  std::unordered_map<const Function*, std::vector<ExprPtr>> launch_counts_;
   ScalarOffsetFactStore& store_;
   const ProgramPtr& program_;
   std::unordered_map<std::string, CalleeSources> callees_;
@@ -237,6 +254,13 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
 
 ScalarOffsetFactStore::ScalarOffsetFactStore(const ProgramPtr& program) {
   if (program) Collector(*this, program).VisitProgram(program);
+}
+
+const std::vector<ExprPtr>* ScalarOffsetFactStore::BlockCounts(const CallPtr& query) const {
+  const auto owner = block_owners_.find(query);
+  if (owner == block_owners_.end()) return nullptr;
+  const auto counts = launch_counts_.find(owner->second);
+  return counts == launch_counts_.end() ? nullptr : &counts->second;
 }
 
 ScalarOffsetFacts ScalarOffsetFactStore::Facts() const {
@@ -250,8 +274,8 @@ ScalarOffsetFacts ScalarOffsetFactStore::Facts() const {
     return it == loop_bindings_.end() ? LoopRange{} : it->second;
   };
   facts.block_counts = [this](const VarPtr& var) -> const std::vector<ExprPtr>* {
-    auto it = block_counts_.find(var);
-    return it == block_counts_.end() ? nullptr : &it->second;
+    const auto def = definitions_.find(var);
+    return def == definitions_.end() ? nullptr : BlockCounts(As<Call>(def->second));
   };
   facts.is_non_negative = [this](const VarPtr& var) { return non_negative_vars_.count(var) != 0; };
   facts.parameter_sources = [this](const VarPtr& var) -> const std::vector<ExprPtr>* {

@@ -45,6 +45,9 @@ struct PTOCodegen::FunctionState {
     std::vector<std::string> yield_buffer;
     // Prepared before emission. Missing signed operations require floor semantics.
     std::unordered_set<const ir::Expr*> truncating_floor_div_mod;
+    // Access calls whose dynamic valid extents are proven strictly positive on
+    // every path reaching them. Prepared per function before emission.
+    std::unordered_set<const ir::Call*> proven_non_empty_accesses;
     /// Slot remainders proven to have nonnegative operands in canonical loops.
     std::set<const ir::Expr*> unsigned_slot_remainders;
 
@@ -63,6 +66,7 @@ struct PTOCodegen::FunctionState {
       current_expr_value.clear();
       yield_buffer.clear();
       truncating_floor_div_mod.clear();
+      proven_non_empty_accesses.clear();
       unsigned_slot_remainders.clear();
     }
   };

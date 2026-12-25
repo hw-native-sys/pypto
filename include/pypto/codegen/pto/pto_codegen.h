@@ -139,6 +139,9 @@ class PTOCodegen : public CodegenBase {
   [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
   // The complete lowered program supplies caller/launch facts for units emitted separately.
   void SetScalarOffsetProgram(const ir::ProgramPtr& program);
+  /// Analyze the current function's dynamic valid extents for guard elision.
+  void PrepareProvenNonEmptyAccesses(const ir::FunctionPtr& func);
+  [[nodiscard]] bool IsProvenNonEmptyAccess(const ir::CallPtr& call) const;
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }

@@ -327,8 +327,9 @@ std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, cod
   return codes;
 }
 
-bool BeginNonEmptyRegion(const std::vector<ir::ExprPtr>& extents, codegen::PTOCodegen& codegen,
-                         const std::vector<std::string>& index_values) {
+bool BeginNonEmptyRegion(const ir::CallPtr& access, const std::vector<ir::ExprPtr>& extents,
+                         codegen::PTOCodegen& codegen, const std::vector<std::string>& index_values) {
+  if (codegen.IsProvenNonEmptyAccess(access)) return false;
   std::string condition;
   const size_t rank = extents.empty() ? index_values.size() : extents.size();
   for (size_t i = 0; i < rank; ++i) {
