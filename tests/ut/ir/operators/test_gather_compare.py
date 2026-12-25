@@ -337,3 +337,59 @@ class TestTensorGatherCompareTypes:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _compare_call(op_name, **kwargs):
+    """Exercise type inference directly, before DSL defaults or validation."""
+    span = _ir.Span.unknown()
+    is_tile = op_name == "tile.gather_compare"
+    source_type = _ir.TileType if is_tile else _ir.TensorType
+    source = _ir.Var("source", source_type([8, 64], pl.FP32), span)
+    args = [source, _ir.ConstFloat(0.5, pl.FP32, span)]
+    if is_tile:
+        args.append(_ir.Var("workspace", _ir.TileType([1, 512], pl.UINT8), span))
+    return _ir.create_op_call(op_name, args, kwargs, span)
+
+
+@pytest.mark.parametrize("op_name", ["tensor.gather_compare", "tile.gather_compare"])
+@pytest.mark.parametrize("mode", [0, 5])
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        (None, pl.INT32),
+        (pl.INT32, pl.INT32),
+        (pl.UINT32, pl.UINT32),
+        (pl.INT32.code(), pl.INT32),
+        (pl.UINT32.code(), pl.UINT32),
+    ],
+)
+def test_compare_options(op_name, mode, dtype, expected):
+    kwargs = {} if dtype is None else {"count_dtype": dtype}
+    dst, counts = _tuple_elements(_compare_call(op_name, cmp_mode=mode, out_cols=16, offset=2, **kwargs))
+    assert _static_shape(dst) == [8, 16]
+    assert dst.dtype == pl.INT32
+    assert counts.dtype == expected
+
+
+@pytest.mark.parametrize("op_name", ["tensor.gather_compare", "tile.gather_compare"])
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"out_cols": 8}, "a 'cmp_mode' keyword argument"),
+        ({"cmp_mode": 0}, "an 'out_cols' keyword argument"),
+        ({"cmp_mode": -1, "out_cols": 8}, "cmp_mode in [0, 5]"),
+        ({"out_cols": 0, "cmp_mode": 6}, "cmp_mode in [0, 5]"),
+        ({"cmp_mode": 5, "out_cols": 0}, "out_cols > 0"),
+        ({"cmp_mode": 0, "out_cols": 8, "count_dtype": pl.FP32}, "count_dtype to be INT32 or UINT32"),
+    ],
+)
+def test_invalid_compare_options(op_name, kwargs, message):
+    with pytest.raises(ValueError) as exc:
+        _compare_call(op_name, **kwargs)
+    assert f"The operator {op_name} requires {message}" in str(exc.value)
+
+
+@pytest.mark.parametrize("op_name", ["tensor.gather_compare", "tile.gather_compare"])
+def test_compare_count_dtype_rejects_string(op_name):
+    with pytest.raises(TypeError, match="count_dtype"):
+        _compare_call(op_name, cmp_mode=0, out_cols=8, count_dtype="int32")
