@@ -331,11 +331,6 @@ inline TileLayoutSpec GetImplicitTileLayout(const std::vector<ExprPtr>& shape,
                                                                           : TileLayoutSpec::ND();
 }
 
-/// Box size depends only on the memory space, regardless of shape.
-inline uint64_t GetImplicitFractal(const std::optional<MemorySpace>& memory_space) {
-  return GetImplicitTileLayout({}, memory_space).fractal;
-}
-
 /// Overwrite only @p view's layout fields, leaving valid_shape / stride /
 /// start_offset / pad (which describe the data, not the memory) untouched.
 inline void SetTileLayout(TileView& view, const TileLayoutSpec& layout) {
@@ -370,71 +365,14 @@ inline const char* ValidateFixpipeControlRow(const std::vector<ExprPtr>& shape, 
   return "requires packed row-major stride [N, 1]";
 }
 
-/// Return whether TileView matches the printer's raw TileView() defaults.
-inline bool IsDefaultPrintedTileView(const TileView& tile_view, const std::vector<ExprPtr>& shape) {
-  if (!tile_view.stride.empty() || tile_view.start_offset || tile_view.pad != PadValue::null ||
-      tile_view.compact != CompactMode::null) {
-    return false;
-  }
-
-  const std::vector<ExprPtr>& normalized_valid_shape =
-      tile_view.valid_shape.empty() ? shape : tile_view.valid_shape;
-  if (!ShapeExprListsEquivalent(normalized_valid_shape, shape)) {
-    return false;
-  }
-
-  return TileLayoutSpec::From(tile_view) == TileLayoutSpec::ND();
-}
-
-/// Return whether TileView matches the semantics of omitted Python syntax.
-inline bool IsImplicitPrintedTileView(const TileView& tile_view, const std::vector<ExprPtr>& shape,
-                                      const std::optional<MemorySpace>& memory_space = std::nullopt) {
-  // Empty valid_shape is semantically equivalent to shape (per the convention
-  // in NormalizeImplicitTileView). Treat both forms as the same encoding so a
-  // default-constructed TileView also collapses to nullopt and the canonical
-  // encoding is unique.
-  if (!tile_view.valid_shape.empty() && !ShapeExprListsEquivalent(tile_view.valid_shape, shape)) {
-    return false;
-  }
-  if (!tile_view.stride.empty() || tile_view.start_offset || tile_view.pad != PadValue::null ||
-      tile_view.compact != CompactMode::null) {
-    return false;
-  }
-
-  return TileLayoutSpec::From(tile_view) == GetImplicitTileLayout(shape, memory_space);
-}
-
-/// Normalize sparse/default TileView syntax to a comparable semantic form.
-inline TileView NormalizeImplicitTileView(const std::optional<TileView>& tile_view,
-                                          const std::vector<ExprPtr>& shape,
-                                          const std::optional<MemorySpace>& memory_space = std::nullopt,
-                                          bool fill_start_offset = false) {
-  TileView normalized = tile_view.value_or(TileView{});
-  if (normalized.valid_shape.empty()) {
-    normalized.valid_shape = shape;
-  }
-  if (!tile_view.has_value() || IsDefaultPrintedTileView(normalized, shape)) {
-    SetTileLayout(normalized, GetImplicitTileLayout(shape, memory_space));
-  }
-  if (fill_start_offset && !normalized.start_offset) {
-    normalized.start_offset = std::make_shared<ConstInt>(0, DataType::INDEX, Span::unknown());
-  }
-  return normalized;
-}
-
-/// Return whether explicit TileView() can be safely omitted in printed syntax.
-inline bool CanOmitExplicitEmptyTileView(const std::vector<ExprPtr>& shape,
-                                         const std::optional<MemorySpace>& memory_space = std::nullopt) {
-  return GetImplicitTileLayout(shape, memory_space) == TileLayoutSpec::ND();
-}
-
-/// Return the valid_shape the printer should materialize for tile operations.
-inline std::vector<ExprPtr> GetPrintedValidShape(const std::optional<TileView>& tile_view,
-                                                 const std::vector<ExprPtr>& shape) {
-  if (tile_view.has_value() && !tile_view->valid_shape.empty()) {
-    return tile_view->valid_shape;
-  }
-  return shape;
+/// A view can be stored as nullopt only when the enclosing tile recovers
+/// every field. Both empty and full valid_shape describe the entire tile.
+inline bool IsImplicitTileView(const TileView& view, const std::vector<ExprPtr>& shape,
+                               const std::optional<MemorySpace>& memory_space = std::nullopt) {
+  return view.stride.empty() && !view.start_offset && view.pad == PadValue::null &&
+         view.compact == CompactMode::null &&
+         (view.valid_shape.empty() || ShapeExprListsEquivalent(view.valid_shape, shape)) &&
+         TileLayoutSpec::From(view) == GetImplicitTileLayout(shape, memory_space);
 }
 
 /// Read just the layout without copying expression vectors from the view.

@@ -77,8 +77,8 @@ class TileTypeCoherenceVisitor : public IRVisitor {
  private:
   void CheckTileType(const TileTypePtr& tile_type, const Span& span) {
     if (!tile_type || !tile_type->tile_view_.has_value()) return;
-    if (tile_view_semantics::IsImplicitPrintedTileView(*tile_type->tile_view_, tile_type->shape_,
-                                                       tile_type->memory_space_)) {
+    if (tile_view_semantics::IsImplicitTileView(*tile_type->tile_view_, tile_type->shape_,
+                                                tile_type->memory_space_)) {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "TileTypeCoherence", /*error_code=*/1,
           "TileType has implicit-but-present tile_view (canonical encoding requires nullopt) in "

@@ -100,14 +100,6 @@ inline TileLayoutSpec InferSliceLayout(const TileType& source, const std::vector
   return GetImplicitTileLayout(shape);
 }
 
-inline TileLayoutSpec InferCreateLayout(const std::vector<ExprPtr>& shape, std::optional<MemorySpace> target,
-                                        bool flat, bool transpose) {
-  if (flat) return TileLayoutSpec::ND();
-  if (transpose) return TileLayoutSpec::ZN();
-  if (target == MemorySpace::Acc) return GetImplicitTileLayout(shape, target);
-  return GetImplicitTileLayout(shape);
-}
-
 }  // namespace pypto::ir::tile_layout_inference
 
 #endif  // SRC_IR_OP_TILE_LAYOUT_INFERENCE_H_

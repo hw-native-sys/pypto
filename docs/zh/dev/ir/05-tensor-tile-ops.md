@@ -307,11 +307,10 @@ volume。因此 `[4, 2, 8]` valid `[v, 1, 8]` 即便切分为 `4 | 16` 两段，
 每段自由轴以下的各维 extent、符号化路径上自由轴本身（其维度必须可证明足够宽），
 以及区域切分为多段时每一段的容量。达不到这些条件时一律拒绝而不做猜测。
 
-**恒等** `tile.reshape`（目标形状与源形状相同）还会保留源的 layout 三元组
-（`blayout` / `slayout` / `fractal`）及其已解析的内存空间，而不是按形状重新推导 layout。
-重新推导得到的是与空间无关的扁平 layout；`NormalizeImplicitTileView` 只会为可折叠的
-view 兜底，而被收窄、带 pad 或声明了 `compact` 的 Acc 盒永远不可折叠——扁平 layout 于是
-被固化下来，其读者会把 L0C 当作普通 row-major 缓冲区来遍历（issue #2470）。
+**恒等** `tile.reshape`（目标形状与源形状相同）保留源视图和内存空间。视图包括
+布局三元组（`blayout`、`slayout`、`fractal`）、步长和起始偏移。仅按形状推导布局
+可能导致读取方将有效范围缩小、带填充或启用 `compact` 的 Acc tile 当作普通的
+行优先缓冲区（issue #2470）。
 
 **数据流：** `TensorType (DDR) → tile.load → TileType (Unified Buffer) → tile.{ops} → TileType → tile.store → TensorType (DDR)`
 
