@@ -1172,7 +1172,8 @@ def test_host_allreduce_builtin_codegen_submits_with_callable_key():
     generated, cg = _lower_host_collectives(Prog)
 
     assert (
-        'orch.submit_next_level(callables["builtin.tensor.allreduce__sum__fp32"], _ta_1, config,' in generated
+        'orch.submit_next_level_group(callables["builtin.tensor.allreduce__sum__fp32"], _ta_1, config,'
+        in generated
     )
     assert 'orch.submit_next_level(callables["chip_orch"], _ta_0, config,' in generated
     assert "outer_calendar_hash" not in generated
@@ -1498,16 +1499,123 @@ def test_implicit_host_allreduce_builtin_codegen_materializes_signal():
     generated, cg = _lower_host_collectives(Prog)
 
     assert 'callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
-    assert 'buffers["__allreduce_signal_buf_0"]' in generated, generated
+    assert 'window_members(__comm_d0, _ta_1_workers, "__allreduce_signal_buf_0"' in generated, generated
     assert 'buffers["data_buf"]' in generated, generated
     assert 'buffers["signal_buf"]' not in generated, generated
-    assert 'orch.submit_next_level(callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
+    assert 'orch.submit_next_level_group(callables["builtin.tensor.allreduce__sum__fp32"]' in generated, (
+        generated
+    )
     assert ".add_scalar(__comm_d0[" in generated and "].domain_size)" in generated, generated
     assert "data = data" not in generated, generated
 
     specs = cg.get_builtin_next_level_specs()
     assert len(specs) == 1
     assert specs[0].variant == "builtin.tensor.allreduce__sum__fp32"
+
+
+def test_independent_blocking_collectives_submit_one_group_each():
+    """One late producer of a must not let just one worker enter b first."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def produce(self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            a_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            b_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            a = pld.window(a_buf, [SIZE], dtype=pl.FP32)
+            b = pld.window(b_buf, [SIZE], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                a_rank = pld.window(a_buf, [SIZE], dtype=pl.FP32)
+                b_rank = pld.window(b_buf, [SIZE], dtype=pl.FP32)
+                self.produce(a_rank, worker=r)
+                self.produce(b_rank, worker=r)
+            pld.tensor.allreduce(a, op=pld.ReduceOp.Sum)
+            pld.tensor.allreduce(b, op=pld.ReduceOp.Sum)
+            return 0
+
+    code, _ = _lower_host_collectives(Prog)
+    assert code.count('orch.submit_next_level_group(callables["builtin.tensor.allreduce__sum__fp32"]') == 2, (
+        code
+    )
+    assert 'orch.submit_next_level(callables["builtin.' not in code
+    assert "add_dep_wait(" not in code
+
+
+def test_builtin_group_expands_sparse_workers_and_real_operands(monkeypatch):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.callable_identity import CallableHandle  # noqa: PLC0415
+    from simpler.orchestrator import Orchestrator  # noqa: PLC0415
+
+    # Both names are valid shape bindings even when the Group needs the helpers.
+    rows, cols = pl.dynamic("window_members"), pl.dynamic("GroupTaskArgs")
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def init(self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[rows, cols], pl.FP32]):
+            buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            data = pld.window(buf, [SIZE], dtype=pl.FP32)
+            rank_one = pld.window(buf, [SIZE], dtype=pl.FP32)
+            rank_three = pld.window(buf, [SIZE], dtype=pl.FP32)
+            self.init(rank_one, worker=1)
+            self.init(rank_three, worker=3)
+            pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)
+
+    source, _ = _lower_host_collectives(Prog)
+    namespace = {}
+    exec(source, namespace)
+    sink = Mock()
+    orch = Orchestrator(sink)
+    owner = mint_owner_instance_id()
+    workers = (1, 3)
+    contexts = {}
+    for rank, worker in enumerate(workers):
+        buffers = {
+            name: wrap_device_malloc(0x1000 * ident, 256, owner, ident, owner_worker_id=worker)
+            for ident, name in enumerate(("buf", "__allreduce_signal_buf_0"), 2 * rank + 1)
+        }
+        contexts[worker] = interface.ChipDomainContext("d", rank, 2, 100 + worker, 0, 512, buffers)
+    domain = interface.CommDomainHandle(
+        name="d",
+        workers=workers,
+        contexts=contexts,
+        ref=interface.CommDomainRef(owner, 1, 1),
+        _release_fn=None,
+    )
+    acquire = Mock(return_value=domain)
+    monkeypatch.setattr(orch, "get_or_allocate_domain", acquire)
+    monkeypatch.setattr(orch, "_lookup_domain", lambda *_: domain)
+    chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
+    namespace["host"](
+        orch,
+        None,
+        None,
+        tensors={"x": Mock(shapes=(7, 3))},
+        callables={"init": chip, "builtin.tensor.allreduce__sum__fp32": chip},
+        sub_ids={},
+        _keep=[],
+        world_size=4,
+    )
+    assert acquire.call_args.kwargs["members"] == list(workers)
+    sink.submit_next_level_group.assert_called_once()
+    _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
+    assert targets == list(workers)
+    for worker, member in zip(workers, members, strict=True):
+        # The data and its synthesized signal share a domain but need both context slots.
+        assert [member.tag(i) for i in range(member.tensor_count())] == [interface.TensorArgType.INOUT] * 2
+        assert member.tensor(0) == contexts[worker].buffers["buf"].tensor((SIZE,), interface.DataType.FLOAT32)
+        assert [member.scalar(i) for i in range(member.scalar_count())] == [2, 100 + worker, 100 + worker, 1]
 
 
 def test_host_allreduce_builtin_variant_is_recorded_once():
@@ -1716,9 +1824,9 @@ def test_host_allreduce_ring_builtin_codegen_uses_ring_next_level_callable_key()
     generated, cg = _lower_host_collectives(Prog)
 
     assert 'callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated, generated
-    assert 'orch.submit_next_level(callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated, (
-        generated
-    )
+    assert (
+        'orch.submit_next_level_group(callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated
+    ), generated
     assert "distributed_collectives" not in generated, generated
 
     specs = cg.get_builtin_next_level_specs()
@@ -1880,7 +1988,7 @@ def test_barrier_preserves_real_signal_dependencies():
 
     code, _ = _lower_host_collectives(Prog)
     assert code.count(".add_tensor(") == 5
-    assert re.findall(r'\.buffers\["signal_buf"\].*TensorArgType\.(\w+)', code) == [
+    assert re.findall(r'\.add_tensor\(.*"signal_buf".*TensorArgType\.(\w+)', code) == [
         "INOUT",
         "INOUT",
         "INPUT",

@@ -1392,15 +1392,18 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     data, signal = domains["data_buf"][0], domains["signal_buf"][0]
     assert data != signal
     assert not any(urma for _, urma in domains.values())
-    dispatch = source.split(f'orch.submit_next_level(callables["builtin.tensor.{kind}', 1)[0]
-    dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
-    assert f".add_scalar({signal}.device_context(" in dispatch
-    if kind != "barrier":
-        assert f".add_scalar({data}[" in dispatch and "].device_ctx)" in dispatch
+    dispatch, submit, _ = source.partition(f'orch.submit_next_level_group(callables["builtin.tensor.{kind}')
+    assert submit and 'orch.submit_next_level(callables["builtin.' not in source
+    dispatch = dispatch[dispatch.rindex("= GroupTaskArgs()") :]
+    contexts = re.findall(r"\.add_domain_context\((\w+)\)", dispatch)
+    expected = [signal] if kind == "barrier" else [data, signal]
+    if kind == "all_to_all_v":
+        expected.append(domains["counts_buf"][0])
+    assert contexts == expected
     # The builtin accepts only its window operands and declared scalars, even across domains.
     tensors = {"barrier": 1, "allgather": 3, "all_to_all": 3, "all_to_all_v": 5}.get(kind, 2)
     assert dispatch.count(".add_tensor(") == tensors, dispatch
-    scalars = dispatch.count(".add_scalar(")
+    scalars = dispatch.count(".add_scalar(") + len(contexts)
     if kind == "all_to_all_v":
         assert scalars == 5, dispatch
     level = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*"))
@@ -1427,12 +1430,13 @@ def test_host_allgather_accepts_urma_local_input(tmp_path):
     domains = _buffer_domains(source)
     assert domains["input_buf"][1]
     assert not domains["data_buf"][1] and not domains["signal_buf"][1]
-    dispatch = source.split('orch.submit_next_level(callables["builtin.tensor.allgather', 1)[0]
-    dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
+    dispatch, submit, _ = source.partition('orch.submit_next_level_group(callables["builtin.tensor.allgather')
+    assert submit
+    dispatch = dispatch[dispatch.rindex("= GroupTaskArgs()") :]
     assert dispatch.count(".add_tensor(") == 3
     for name in ("input_buf", "data_buf", "signal_buf"):
-        assert f".add_tensor({domains[name][0]}[" in dispatch
-        assert f'.buffers["{name}' in dispatch
+        assert f".add_tensor(window_members({domains[name][0]}, " in dispatch
+        assert f'"{name}' in dispatch
 
 
 @pytest.mark.parametrize("kind", ["barrier", "allreduce", "allgather", "all_to_all_v"])

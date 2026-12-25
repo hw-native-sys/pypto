@@ -657,7 +657,7 @@ the surrounding compute by ordinary TensorMap dependencies. See
 [`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md).
 
 **HOST builtin** (`LowerHostTensorCollectives`): the same 5-arg call, made
-from a `host_orch` function, lowers per-device to `builtin.tensor.all_to_all_v`
+from a `host_orch` function, lowers to one `builtin.tensor.all_to_all_v` Group
 — an in-kernel-TPUT AIV builtin following the same pattern as
 `builtin.tensor.all_to_all`. `input` and `send_counts` must both be
 window-bound `DistributedTensor`s at this layer (narrower than the composite's
@@ -748,8 +748,8 @@ HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
 
 #### HOST and CHIP multi-core AllReduce (`core_num`)
 
-`core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
-a builtin orchestration task per rank. In CHIP orchestration,
+`core_num` sets the exact number of AIV blocks **on each rank**. HOST submits
+one Group with a builtin orchestration task for each rank. In CHIP orchestration,
 [`LowerL2TensorCollectives`](passes/39-lower_l2_tensor_collectives.md#mesh-allreduce)
 submits a mesh or [ring](passes/39-lower_l2_tensor_collectives.md#ring-allreduce)
 kernel as one task inside the existing pipeline. CHIP requires separate,
@@ -947,8 +947,8 @@ slots on separate A2/A3 D-cache lines: a scalar store followed by DCCI writes
 back a whole 64-byte line and must not overwrite an adjacent signal slot's
 credits. The padding also covers 32-byte remote-transfer alignment and tails.
 Host-level tensor collectives are then lowered by
-[`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) into internal builtin chip
-dispatches before the final `Simplify`.
+[`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) into one builtin call per
+collective before the final `Simplify`. HOST codegen submits each call as a Group.
 
 ## Testing
 

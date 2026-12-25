@@ -56,13 +56,16 @@ data = pld.tensor.all_to_all_v(input, target, signal, send_counts, recv_counts)
 两两互不相同（任意一对发生别名都是跨进程竞争，无论是 data 与 data、
 data 与 control，还是 control 与 control 之间）。
 
-本 pass 会为每个参与设备生成对应的 `builtin.tensor.*` 调用（如
-`builtin.tensor.allreduce`、`builtin.tensor.allreduce_ring`、
-`builtin.tensor.barrier`、`builtin.tensor.broadcast`、
-`builtin.tensor.reduce_scatter`、`builtin.tensor.allgather`、
-`builtin.tensor.all_to_all`、`builtin.tensor.all_to_all_v`）。若外层
-comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生成顺序
-`for r in pld.system.world_size()` 循环。
+无论通信域指定了设备子集，还是要到运行时才能确定设备数量，本 pass 都为每次
+集合通信生成**一个** `builtin.tensor.*` 调用。HOST 代码生成器从 data 或 target
+所在的通信域取得 worker 列表，barrier 则使用 signal 所在的域。它按 worker 顺序
+收集各窗口的成员，按远端操作数顺序传入通信上下文，组装一份 `GroupTaskArgs`，
+再调用一次 `orch.submit_next_level_group`。
+
+Simpler 将整个 Group 作为一个依赖节点调度。例如 rank 0 还在等待集合通信 A
+的输入，而独立的集合通信 B 已经就绪。如果 B 先下发，所有参与的 rank 都先执行 B，
+避免一张卡先进入 A、另一张卡先进入 B 而互相等待。阻塞式 builtin 因此具有一致的
+派发顺序，无需各卡同时进入 kernel。
 
 每个生成的 builtin call 携带来源 `pld.tensor.*` 调用中 collective 特定的
 参数和 kwarg 属性。窗口绑定的 INOUT tensor 原样传递；标量 kwarg 值
@@ -103,21 +106,16 @@ printer 仍然需要打印它们，因此把它们放在 `pl.builtin` 命名空�
 非 `pld` 注册算子加 `pl.` 前缀的规则一致：
 
 ```python
-for r_1 in pl.range(pl.const(0, pl.INT64), pld.system.world_size(), pl.const(1, pl.INT64)):
-    pl.builtin.tensor.allreduce(
-        data, signal, op=0, dtype=pl.FP32, core_num=1,
-        attrs={"op": 0, "dtype": pl.FP32, "core_num": 1, "device": r_1,
-               "arg_directions": [pl.adir.inout, pl.adir.inout]},
-    )
+pl.builtin.tensor.allreduce(
+    data, signal, op=0, dtype=pl.FP32, core_num=1,
+    attrs={"op": 0, "dtype": pl.FP32, "core_num": 1,
+           "arg_directions": [pl.adir.inout, pl.adir.inout]},
+)
 ```
 
-Parser 能读回这种拼写（`ast_parser._parse_builtin_op`），因此 lowering 产生的
-dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine-only）的表面，
-限定在真正注册于 `builtin.` 下的名字，并且只接受 printer 能写出的形式：
-`device` 与 `arg_directions` 两个 attr 是必需的，因为 orchestration codegen 会在
-内部检查（internal check）后读回它们。手写调用若省略这些 attr，会在 parse 阶段
-按用户错误拒绝，而不是在 codegen 阶段表现为编译器 bug 诊断。用户代码请改写复合
-形式 `pld.tensor.*`。
+`parse_builtin_op` 只接受已注册 builtin 的内部打印形式。每个操作数都必须在
+`arg_directions` 中有一个对应项。通信域决定 Group 成员，解析器会拒绝
+`device`、`worker` 和 `workers` 属性。用户代码请使用 `pld.tensor.*`。
 
 完整程序的 print/parse round-trip 通过
 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 中的私有 dump 语法
@@ -126,8 +124,7 @@ dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine
 ## 检查
 
 该 pass 要求已经 materialize 的 `DistributedTensorType` view。每个远端操作数使用
-自己的通信上下文（context），包括 signal 和 send counts。data/target 的域决定启动 rank；
-纯 barrier 使用 signal 的域。调用方保证域兼容性和通信协议要求的执行顺序。
+自己的通信上下文（context），包括 signal 和 send counts。调用方保证域兼容性和通信协议要求的执行顺序。
 派发时传入集合通信实际使用的张量及其读写方式。共享通信域不会在派发之间增加依赖。
 
 HOST mesh AllReduce 内置算子支持 FP16、FP32 上的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`，

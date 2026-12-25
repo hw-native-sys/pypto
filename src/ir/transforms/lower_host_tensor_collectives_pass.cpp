@@ -21,7 +21,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -90,8 +89,8 @@ void CheckBroadcastRootInRange(const CallPtr& call, size_t participating_devices
       << participating_devices << ") for this explicit device subset";
 }
 
-// HOST knows the participant count for explicit subsets. For a world-size
-// loop the entry checks the actual domain before submitting the AIV task.
+// HOST knows the participant count for explicit subsets. For a dynamic
+// domain the entry checks the actual domain before submitting the AIV task.
 void CheckAllReduceSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size,
                                   bool world_size_known) {
   const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num"));
@@ -134,17 +133,15 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
 [[nodiscard]] CallPtr MakeBuiltinCallWithAttrs(const std::string& builtin_name, const CallPtr& call,
                                                const std::vector<ExprPtr>& args,
                                                const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                               const ExprPtr& device,
                                                std::vector<std::pair<std::string, std::any>> attrs,
                                                std::vector<ArgDirection> arg_directions) {
   auto builtin = OpRegistry::GetInstance().CreateInternal(builtin_name, args, kwargs, call->span_);
-  attrs.emplace_back(kAttrWorker, device);
   attrs = WithArgDirectionsAttr(std::move(attrs), std::move(arg_directions));
   return std::make_shared<Call>(builtin->op_, builtin->args_, builtin->kwargs_, std::move(attrs),
                                 builtin->GetType(), builtin->span_);
 }
 
-[[nodiscard]] CallPtr MakeBuiltinAllReduce(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinAllReduce(const CallPtr& call) {
   auto src_type = As<DistributedTensorType>(call->args_[0]->GetType());
   INTERNAL_CHECK_SPAN(src_type, call->span_)
       << "LowerHostTensorCollectives: pld.tensor.allreduce src must be DistributedTensorType";
@@ -169,16 +166,15 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       << "LowerHostTensorCollectives: expected pld.tensor.allreduce to have an explicit signal by the time "
          "this pass runs";
   const char* builtin_name = as_ring ? "builtin.tensor.allreduce_ring" : "builtin.tensor.allreduce";
-  return MakeBuiltinCallWithAttrs(builtin_name, call, call->args_, kwargs, device, std::move(attrs),
+  return MakeBuiltinCallWithAttrs(builtin_name, call, call->args_, kwargs, std::move(attrs),
                                   {ArgDirection::InOut, ArgDirection::InOut});
 }
 
-[[nodiscard]] CallPtr MakeBuiltinBarrier(const CallPtr& call, const ExprPtr& device) {
-  return MakeBuiltinCallWithAttrs("builtin.tensor.barrier", call, call->args_, {}, device, {},
-                                  {ArgDirection::InOut});
+[[nodiscard]] CallPtr MakeBuiltinBarrier(const CallPtr& call) {
+  return MakeBuiltinCallWithAttrs("builtin.tensor.barrier", call, call->args_, {}, {}, {ArgDirection::InOut});
 }
 
-[[nodiscard]] CallPtr MakeBuiltinBroadcast(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinBroadcast(const CallPtr& call) {
   auto target_type = As<DistributedTensorType>(call->args_[0]->GetType());
   INTERNAL_CHECK_SPAN(target_type, call->span_)
       << "LowerHostTensorCollectives: pld.tensor.broadcast target must be DistributedTensorType";
@@ -190,11 +186,11 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"dtype", target_type->dtype_},
   };
   AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
-  return MakeBuiltinCallWithAttrs("builtin.tensor.broadcast", call, call->args_, kwargs, device,
-                                  std::move(attrs), {ArgDirection::InOut, ArgDirection::InOut});
+  return MakeBuiltinCallWithAttrs("builtin.tensor.broadcast", call, call->args_, kwargs, std::move(attrs),
+                                  {ArgDirection::InOut, ArgDirection::InOut});
 }
 
-[[nodiscard]] CallPtr MakeBuiltinReduceScatter(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinReduceScatter(const CallPtr& call) {
   auto target_type = As<DistributedTensorType>(call->args_[0]->GetType());
   INTERNAL_CHECK_SPAN(target_type, call->span_)
       << "LowerHostTensorCollectives: pld.tensor.reduce_scatter target must be DistributedTensorType";
@@ -208,7 +204,7 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"dtype", target_type->dtype_},
   };
   AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
-  return MakeBuiltinCallWithAttrs("builtin.tensor.reduce_scatter", call, call->args_, kwargs, device,
+  return MakeBuiltinCallWithAttrs("builtin.tensor.reduce_scatter", call, call->args_, kwargs,
                                   std::move(attrs), {ArgDirection::InOut, ArgDirection::InOut});
 }
 
@@ -230,7 +226,7 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
          "called from a HOST orchestrator; a plain Tensor or an unbound DistributedTensor "
          "parameter is only supported on the InCore composite path";
 }
-[[nodiscard]] CallPtr MakeBuiltinAllGather(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinAllGather(const CallPtr& call) {
   // Emit namesake builtin: in-kernel TPUT push (this rank's chunk from the
   // `input` staging window into every peer's `target` window) + barrier
   // (TNOTIFY / TWAIT), all in a single AIV kernel. All window operands must
@@ -241,11 +237,11 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.allgather", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      {{"dtype", target_type->dtype_}}, device, {{"dtype", target_type->dtype_}},
+      {{"dtype", target_type->dtype_}}, {{"dtype", target_type->dtype_}},
       {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
-[[nodiscard]] CallPtr MakeBuiltinAllToAll(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinAllToAll(const CallPtr& call) {
   // Emit namesake builtin: in-kernel TPUT push (this rank's chunks from the
   // `input` staging window into every peer's `target` window) + barrier
   // (TNOTIFY / TWAIT), all in a single AIV kernel. All window operands must
@@ -256,11 +252,11 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.all_to_all", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      {{"dtype", target_type->dtype_}}, device, {{"dtype", target_type->dtype_}},
+      {{"dtype", target_type->dtype_}}, {{"dtype", target_type->dtype_}},
       {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
-[[nodiscard]] CallPtr MakeBuiltinAllToAllV(const CallPtr& call, const ExprPtr& device) {
+[[nodiscard]] CallPtr MakeBuiltinAllToAllV(const CallPtr& call) {
   // Emit namesake builtin: in-kernel TPUT push of the full per-destination
   // MAX_RECV block (this rank's chunks from `input` into every peer's
   // `target` window) + an inline cross-rank publish of the runtime-clamped
@@ -285,14 +281,14 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.all_to_all_v", call,
       {call->args_[0], call->args_[1], call->args_[2], call->args_[3], call->args_[4], call->args_[5]},
-      {{"dtype", target_type->dtype_}}, device, {{"dtype", target_type->dtype_}},
+      {{"dtype", target_type->dtype_}}, {{"dtype", target_type->dtype_}},
       {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut, ArgDirection::Input,
        ArgDirection::InOut, ArgDirection::Input});
 }
 
 struct HostCollectiveRule {
   const char* pld_name;
-  using MakeBuiltinFn = std::function<CallPtr(const CallPtr&, const ExprPtr&)>;
+  using MakeBuiltinFn = std::function<CallPtr(const CallPtr&)>;
   using ScopeBuffersFn = std::function<std::vector<NamedWindowBuffer>(const CallPtr&)>;
   using SignalExprFn = std::function<ExprPtr(const CallPtr&)>;
   using AliasSourceFn = std::function<std::optional<ExprPtr>(const CallPtr&)>;
@@ -314,15 +310,8 @@ struct HostCollectiveRule {
   // collective whose validation can't be expressed as "required_lanes=1,
   // exact match" (allreduce: ring/mesh mode split + core_num; all_to_all_v:
   // accepts any S and lets the runtime entry reject an insufficient one;
-  // broadcast/reduce_scatter since plan 85/B6b: core_num-wide lanes). Null
-  // for every rule that's happy with the plain CheckStaticSignalCapacity(call,
-  // signal, world_size) call EmitPerDeviceBuiltinCalls falls back to
-  // (barrier, allgather, all_to_all). Generalizes what used to be two
-  // IsOp(call, "pld.tensor.allreduce") / IsOp(call, "pld.tensor.all_to_all_v")
-  // branches hardcoded into EmitPerDeviceBuiltinCalls itself (plan 85/B6a).
-  // Deliberately last: every existing rule's brace-init lists fields only up
-  // to the last one it needs, so appending here (rather than inserting
-  // earlier) leaves every current positional initializer valid.
+  // broadcast/reduce_scatter: core_num-wide lanes). Other collectives use
+  // the default signal-capacity check.
   std::function<void(const CallPtr&, const ExprPtr& signal_expr, size_t world_size, bool world_size_known)>
       validate;
 };
@@ -459,48 +448,6 @@ struct HostCollectiveRule {
   return call && call->op_ && LookupHostCollectiveRule(call->op_->name_) != nullptr;
 }
 
-StmtPtr EmitPerDeviceBuiltinCalls(const CallPtr& call, const HostCollectiveRule& rule,
-                                  const CommDomainScopeStmtPtr& scope, const Span& span,
-                                  const std::vector<std::string>& leading_comments) {
-  if (!scope->devices_.empty()) {
-    if (rule.validate) {
-      rule.validate(call, rule.signal_expr(call), scope->devices_.size(), /*world_size_known=*/true);
-    } else {
-      CheckStaticSignalCapacity(call, rule.signal_expr(call), scope->devices_.size());
-    }
-    if (rule.extra_static_check) rule.extra_static_check(call, scope->devices_.size());
-    std::vector<StmtPtr> stmts;
-    stmts.reserve(scope->devices_.size());
-    for (auto device : scope->devices_) {
-      auto device_expr = std::make_shared<ConstInt>(device, DataType::INT64, call->span_);
-      stmts.push_back(std::make_shared<EvalStmt>(rule.make_builtin(call, device_expr), call->span_));
-    }
-    return std::make_shared<SeqStmts>(std::move(stmts), span, leading_comments);
-  }
-
-  // NOTE: for the fully-dynamic all-device domain (devices_ empty), signal's
-  // compile-time shape[0] is trusted to equal the runtime world_size — PyPTO
-  // has no runtime-assert IR primitive today to check this at compile time
-  // (see KNOWN_ISSUES.md).
-  auto loop_var = std::make_shared<Var>("r", std::make_shared<ScalarType>(DataType::INT64), call->span_);
-  auto zero = std::make_shared<ConstInt>(0, DataType::INT64, call->span_);
-  auto one = std::make_shared<ConstInt>(1, DataType::INT64, call->span_);
-  auto stop = OpRegistry::GetInstance().Create("pld.system.world_size", {}, call->span_);
-  // The device set is dynamic here, so world-size-dependent capacity cannot be
-  // checked; pass 0 so only the world-size-independent constraints apply.
-  if (rule.validate) {
-    rule.validate(call, rule.signal_expr(call), 0, /*world_size_known=*/false);
-  } else {
-    CheckStaticSignalCapacity(call, rule.signal_expr(call), 0);
-  }
-  auto body = std::make_shared<EvalStmt>(rule.make_builtin(call, loop_var), call->span_);
-  return std::make_shared<ForStmt>(
-      loop_var, zero, stop, one, std::vector<IterArgPtr>{},
-      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{body}, std::vector<ExprPtr>{}, span),
-      std::vector<VarPtr>{}, span, ForKind::Sequential, std::vector<std::pair<std::string, std::any>>{},
-      leading_comments);
-}
-
 class LowerHostTensorCollectivesMutator : public IRMutator {
  public:
   StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override {
@@ -567,7 +514,19 @@ class LowerHostTensorCollectivesMutator : public IRMutator {
     const auto scope = buffer_scopes_.find(launch_buffer.get());
     INTERNAL_CHECK_SPAN(scope != buffer_scopes_.end(), call->span_)
         << "LowerHostTensorCollectives: launch operand must resolve to a comm-domain scope";
-    return EmitPerDeviceBuiltinCalls(call, *rule, scope->second, span, leading_comments);
+    // Empty devices means all workers. Only world-size-independent checks
+    // apply until the launch domain is bound.
+    const auto count = scope->second->devices_.size();
+    if (rule->validate) {
+      rule->validate(call, rule->signal_expr(call), count, /*world_size_known=*/count != 0);
+    } else {
+      CheckStaticSignalCapacity(call, rule->signal_expr(call), count);
+    }
+    if (count && rule->extra_static_check) rule->extra_static_check(call, count);
+
+    // Keep the call intact so all ranks share one readiness decision. Separate
+    // worker dispatches could strand peers in different blocking collectives.
+    return std::make_shared<EvalStmt>(rule->make_builtin(call), span, leading_comments);
   }
 
   // Index enclosing slots once, avoiding a scan of all scopes per collective.

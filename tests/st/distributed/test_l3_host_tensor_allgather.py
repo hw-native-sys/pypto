@@ -273,8 +273,7 @@ class TestL3HostTensorAllGather:
         case_run.assert_passed()
         assert case_run.work_dir is not None
 
-        # pld.tensor.allgather on HOST lowers to builtin.tensor.allgather
-        # per chip (concurrent cross-chip TPUT + barrier).
+        # All members of the blocking TPUT and barrier launch as one Group.
         variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allgather__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
@@ -282,10 +281,10 @@ class TestL3HostTensorAllGather:
         orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
         # Only the real operands participate in dependency tracking.
         assert '_ord"' not in orch_src
-        submits = [line for line in orch_src.splitlines() if "orch.submit_next_level(" in line]
-        assert any("builtin.tensor.allgather" in line for line in submits), submits
+        submits = [line for line in orch_src.splitlines() if "orch.submit_next_level" in line]
+        assert sum('submit_next_level_group(callables["builtin.tensor.allgather' in s for s in submits) == 1
         for submit in submits:
-            dispatch = re.search(r"(_ta_\d+), config, worker=(\w+)", submit)
+            dispatch = re.search(r"(_ta_\d+), config, workers?=(\w+)", submit)
             assert dispatch is not None, submit
             args = dispatch.group(1)
             expected = 3 if "builtin.tensor.allgather" in submit else 2

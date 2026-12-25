@@ -215,15 +215,19 @@ caller can allocate it before Worker startup. Every dimension of a HOST
 `pl.create_tensor` must be a compile-time constant. For a shape that depends
 on the current call, pass the tensor as a HOST argument instead.
 
-The entry passes descriptors to `TaskArgs.add_tensor` and calls
-`orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
+For a CHIP task targeting one explicit logical worker, the entry passes
+descriptors to `TaskArgs.add_tensor` and calls `orch.submit_next_level`.
+The compiler emits `transfer=TensorTransfer.NONE`
 for HOST control slots using the same tensor indices as the CHIP manifest.
 The compiler infers which slots need HOST access from the CHIP orchestration.
 The entry checks their actual Buffer address space at runtime. Ordinary slots
 use Simpler's default transfer for the supplied Buffer, H2D for HOST and NONE
-for DEVICE. HOST-to-CHIP calls and submits require an explicit logical worker.
-The generated entry forwards that worker directly to Simpler. Same-level
-SubWorker calls use `orch.submit_sub` without a chip selector.
+for DEVICE.
+
+For a HOST builtin collective, the entry takes the workers
+from the communication domain and submits one `GroupTaskArgs` through
+`orch.submit_next_level_group`. Same-level SubWorker calls use
+`orch.submit_sub` without a chip selector.
 
 On A5 `host_build_graph`, including simulation, the top-level CHIP entry
 selects the outer Calendar bucket with `rt_set_outer_calendar_hash(uint64_t)`

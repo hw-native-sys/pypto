@@ -90,7 +90,7 @@ std::string ArgDirectionToTensorArgType(ir::ArgDirection dir) {
   }
 }
 
-/// Emit the per-device chip dispatch for a builtin tensor collective.
+/// Submit all members of a blocking builtin as one SPMD group.
 ///
 /// The scalar tail is, in order: the comm-domain rank count (unless
 /// ``emit_rank_count`` is false), one CommContext pointer per remote operand, and — only
@@ -111,10 +111,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   INTERNAL_CHECK(call && call->op_)
       << "Internal error: builtin tensor collective dispatch needs a valid Call";
 
-  const std::string rank_expr = codegen.ResolveRankExpr(call);
-  INTERNAL_CHECK_SPAN(!rank_expr.empty(), call->span_)
-      << "Internal error: builtin tensor collective dispatch must carry device= attr";
-
   const auto arg_directions = call->GetArgDirections();
   INTERNAL_CHECK_SPAN(arg_directions.size() == call->args_.size(), call->span_)
       << "Internal error: builtin tensor collective dispatch arg_directions length mismatch";
@@ -122,24 +118,20 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   const auto roles = ir::GetCollectiveOperandRoles(call->op_);
   INTERNAL_CHECK_SPAN(roles.has_value(), call->span_) << "Missing builtin collective operand roles";
   std::vector<std::string> context_handles;
-  std::vector<std::string> context_exprs;
   for (size_t index : roles->context_args) {
     auto type = ir::As<ir::DistributedTensorType>(call->args_[index]->GetType());
     INTERNAL_CHECK_SPAN(type, call->span_) << "Builtin collective remote operand must be distributed";
     CHECK_SPAN(type->window_buffer_.has_value(), call->span_)
         << "HOST builtin collectives do not support external windows";
-    const auto& buffer = type->window_buffer_.value();
-    const auto handle = codegen.GetCommDomainHandleVar(buffer);
-    context_handles.push_back(handle);
-    // Host mappings need the accessor to keep the context alive through dispatch.
-    context_exprs.push_back(buffer->memory_source_ == "host" ? handle + ".device_context(" + rank_expr + ")"
-                                                             : handle + "[" + rank_expr + "].device_ctx");
+    context_handles.push_back(codegen.GetCommDomainHandleVar(*type->window_buffer_));
   }
-  const auto& handle_var = context_handles.front();
-
-  const std::string ta_var = codegen.NextTaskArgsVar();
-
-  codegen.Emit(ta_var + " = TaskArgs()");
+  // The first remote operand selects the participants. Use their actual IDs,
+  // including non-contiguous subgroups, for every operand and context.
+  const auto& domain = context_handles.front();
+  const auto ta_var = codegen.NextTaskArgsVar();
+  const auto workers = ta_var + "_workers";
+  codegen.Emit(workers + " = " + domain + ".workers");
+  codegen.Emit(ta_var + " = " + codegen.LocalImportName("GroupTaskArgs") + "()");
   // Entry templates read scalar slots positionally. Dynamic arguments follow
   // the rank count and contexts, before any static core count attribute.
   std::vector<std::string> deferred_scalar_args;
@@ -154,8 +146,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
       const std::string shape = codegen.FormatShapeTuple(dist_type->shape_);
       const std::string dtype_enum =
           "DataType." + DistributedCodegen::DataTypeToSimplerEnum(dist_type->dtype_);
-      codegen.Emit(ta_var + ".add_tensor(" + arg_handle + "[" + rank_expr + "].buffers[\"" + name +
-                   "\"].tensor(shapes=" + shape + ", dtype=" + dtype_enum + "), " + tag + ")");
+      codegen.Emit(ta_var + ".add_tensor(" + codegen.LocalImportName("window_members") + "(" + arg_handle +
+                   ", " + workers + ", \"" + name + "\", " + shape + ", " + dtype_enum + "), " + tag + ")");
       continue;
     }
     if (ir::As<ir::TileType>(call->args_[i]->GetType())) {
@@ -174,11 +166,11 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   }
 
   if (emit_rank_count) {
-    codegen.Emit(ta_var + ".add_scalar(" + handle_var + "[" + rank_expr + "].domain_size)");
+    codegen.Emit(ta_var + ".add_scalar(" + domain + "[" + workers + "[0]].domain_size)");
   }
   // Contexts follow remote-operand order, even when several share a domain.
   // Entry templates and the managed CHIP kernel signatures use this same ABI.
-  for (const auto& context : context_exprs) codegen.Emit(ta_var + ".add_scalar(" + context + ")");
+  for (const auto& context : context_handles) codegen.Emit(ta_var + ".add_domain_context(" + context + ")");
   // A genuine dynamic scalar argument (e.g. all_to_all_v's core_num) — a
   // reference to its actual runtime value, unlike the `core_num` out-of-band
   // *attr* parameter just below, which is always baked as a literal.
@@ -189,7 +181,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
     codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
   }
   codegen.Emit("_keep.append(" + ta_var + ")");
-  codegen.Emit(codegen.ChipSubmitExpr(variant, ta_var, rank_expr));
+  codegen.Emit("orch.submit_next_level_group(callables[\"" + variant + "\"], " + ta_var +
+               ", config, workers=" + workers + ")");
 }
 
 /// Match the iteration space of each HOST template. Striped kernels divide

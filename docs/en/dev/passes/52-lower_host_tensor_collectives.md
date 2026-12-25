@@ -59,15 +59,18 @@ and must be pairwise-distinct window allocations
 (aliasing any pair is a cross-process race, whether data-vs-data,
 data-vs-control, or control-vs-control).
 
-The pass emits the corresponding `builtin.tensor.*` dispatch per participating
-device (including `builtin.tensor.allreduce` /
-`builtin.tensor.allreduce_ring`, `builtin.tensor.barrier`,
-`builtin.tensor.broadcast`, `builtin.tensor.reduce_scatter`,
-`builtin.tensor.allgather`, `builtin.tensor.all_to_all`, and
-`builtin.tensor.all_to_all_v`). When the surrounding comm-domain scope has an
-explicit device list, the pass emits a `SeqStmts`; otherwise it emits a
-sequential `for r in
-pld.system.world_size()` loop.
+The pass emits **one** `builtin.tensor.*` call per collective, both for an
+explicit device subset and for a domain whose size is known only at runtime.
+HOST codegen takes the worker list from the data or target domain (the signal
+domain for a barrier). It builds one `GroupTaskArgs` with the window members
+in worker order and the communication contexts in remote-operand order, then
+calls `orch.submit_next_level_group` once.
+
+Simpler schedules the Group as one dependency node. Suppose rank 0 is still
+waiting for an input of collective A and independent collective B is ready.
+If B goes first, all participating ranks enter B first. No rank can enter A
+while a peer enters B in the opposite order. This gives blocking builtins a
+consistent dispatch order without requiring simultaneous kernel entry.
 
 Each generated builtin call carries the collective-specific args and kwarg
 attributes from the source `pld.tensor.*` call.  Window-bound INOUT tensors
@@ -80,7 +83,7 @@ per-`MAX_RECV` codegen variant mangling is needed and the block layout stays
 consistent with the devices actually running.
 
 Assignments preserve the user-facing rebind idiom by appending
-`<result> = <original expr>` after the generated builtin calls.
+`<result> = <original expr>` after the generated builtin call.
 
 ### HOST kernel tile selection
 
@@ -115,22 +118,17 @@ The python printer still has to render them, and does so under the `pl.builtin`
 namespace — the same `pl.` prefix it puts on any non-`pld` registered operator:
 
 ```python
-for r_1 in pl.range(pl.const(0, pl.INT64), pld.system.world_size(), pl.const(1, pl.INT64)):
-    pl.builtin.tensor.allreduce(
-        data, signal, op=0, dtype=pl.FP32, core_num=1,
-        attrs={"op": 0, "dtype": pl.FP32, "core_num": 1, "device": r_1,
-               "arg_directions": [pl.adir.inout, pl.adir.inout]},
-    )
+pl.builtin.tensor.allreduce(
+    data, signal, op=0, dtype=pl.FP32, core_num=1,
+    attrs={"op": 0, "dtype": pl.FP32, "core_num": 1,
+           "arg_directions": [pl.adir.inout, pl.adir.inout]},
+)
 ```
 
-The parser reads that spelling back (`ast_parser._parse_builtin_op`), so the
-lowered dispatch survives print -> parse. It is a machine-only surface, scoped
-to names actually registered under `builtin.`, and it accepts only what the
-printer can write: the `device` and `arg_directions` attrs are required, since
-orchestration codegen reads both back behind internal checks. A hand-written
-call omitting them is rejected as a user error at parse time rather than
-surfacing as a compiler-bug diagnostic during codegen. Write the composite
-`pld.tensor.*` form instead.
+`parse_builtin_op` reads this machine-only spelling for registered builtins.
+It requires one `arg_directions` entry per operand and rejects the placement
+attributes `device`, `worker`, and `workers`. The communication domain selects
+the Group members. Use `pld.tensor.*` in user code.
 
 Whole-program print/parse round-trip preserves the enclosing communication
 scopes and window back-references through the private dump syntax documented in
@@ -141,7 +139,6 @@ The parser restores this metadata directly, without rerunning materialization.
 
 The pass requires materialized `DistributedTensorType` views. Each remote
 operand uses its own communication context, including signals and send counts.
-The data/target domain selects the launch ranks (the signal domain for a barrier).
 The caller ensures domain compatibility and any required protocol ordering.
 Dispatch passes the collective's actual tensor operands with their access
 modes. Sharing a domain adds no dependency between dispatches.

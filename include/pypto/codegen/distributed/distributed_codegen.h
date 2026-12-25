@@ -103,6 +103,9 @@ class DistributedCodegen : public CodegenBase {
   /// codegen functions that emit their own submit path.
   [[nodiscard]] std::string NextTaskArgsVar();
 
+  /// Keep runtime helpers distinct from names bound in the HOST program.
+  [[nodiscard]] std::string LocalImportName(std::string name) const;
+
   /// Format the call shared by regular and builtin CHIP submissions.
   [[nodiscard]] std::string ChipSubmitExpr(const std::string& name, const std::string& args,
                                            const std::string& rank, const std::string& options = "") const;
@@ -292,7 +295,6 @@ class DistributedCodegen : public CodegenBase {
 
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string LocalImportName(std::string name) const;
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;

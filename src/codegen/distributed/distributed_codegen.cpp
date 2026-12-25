@@ -44,6 +44,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
@@ -602,9 +603,8 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
       emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
-      emitter_.EmitLine(
-          "from simpler.group import array_element, view_fields, "
-          "window_members, require_host");
+      emitter_.EmitLine("from simpler.group import array_element, view_fields, " + ImportAs("window_members") +
+                        ", require_host");
     }
 
     // Recover pl.dynamic() shape dims into local bindings before the body walk
@@ -684,7 +684,9 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
  private:
   template <typename T>
   void CollectDispatch(const T& op) {
-    if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
+    if (!has_spmd && (op->HasAttr(ir::kAttrWorkers) || ir::GetCollectiveOperandRoles(op->op_))) {
+      has_spmd = true;
+    }
     if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
     }

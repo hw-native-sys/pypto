@@ -472,9 +472,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
         slot = QuotePythonString(SanitizeName(buffer->name_hint_));
       }
       contexts.push_back(domain);
-      body.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
-                    FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
-                    "), " + tag + ", name=" + name + ")");
+      body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
+                    workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", DataType." +
+                    DataTypeToSimplerEnum(dist->dtype_) + "), " + tag + ", name=" + name + ")");
       continue;
     }
     const auto& binding = tensors.Get(arg);

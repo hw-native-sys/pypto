@@ -186,12 +186,15 @@ schema 13，带张量数组的签名使用 schema 14。
 HOST 中 `pl.create_tensor` 的每一维都必须在编译期确定。如果形状取决于本次调用，
 请将该张量作为 HOST 参数传入。
 
-入口直接调用 `TaskArgs.add_tensor` 和 `orch.submit_next_level`。
+向显式指定的单个逻辑 worker 派发 CHIP 任务时，入口直接调用 `TaskArgs.add_tensor`
+和 `orch.submit_next_level`。
 编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
 `transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
 入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
-HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必须显式指定逻辑
-worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
+HOST 为 H2D，DEVICE 为 NONE。
+
+对于 HOST 内置集合通信，入口从通信域获取 worker 列表，通过
+`orch.submit_next_level_group` 提交一份 `GroupTaskArgs`。同层 SubWorker 调用使用
 `orch.submit_sub`，无需指定芯片编号。
 
 在 A5 和 A5 仿真的 `host_build_graph` 模式下，顶层 CHIP 编排在每次绑定时调用
