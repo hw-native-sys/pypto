@@ -1545,14 +1545,84 @@ class TestEscapingVariables:
     The DSL parser prevents this pattern, so tests build IR directly.
     """
 
+    @pytest.mark.parametrize("kind", ["for", "while"])
+    @pytest.mark.parametrize(
+        ("explicit", "escaping"),
+        [(True, False), (False, True), (True, True)],
+        ids=["explicit", "escaping", "combined"],
+    )
+    def test_mixed_loop_results(self, kind, explicit, escaping):
+        """Implicit carries follow explicit results and precede escaping definitions."""
+        span = ir.Span.unknown()
+        dtype = DataType.INT64
+        ty = ir.ScalarType(dtype)
+        x = ir.Var("x", ty, span)
+        # Fallback follows source identity, even when parameter order differs.
+        other = ir.Var("other", ir.ScalarType(dtype), span)
+        one = ir.ConstInt(1, dtype, span)
+
+        def program(args, condition_var, body, results, outputs):
+            if kind == "for":
+                index = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
+                zero = ir.ConstInt(0, DataType.INDEX, span)
+                step = ir.ConstInt(1, DataType.INDEX, span)
+                loop = ir.ForStmt(index, zero, zero, step, args, body, results, span)
+            else:
+                cond = ir.Lt(condition_var, one, DataType.BOOL, span)
+                loop = ir.WhileStmt(cond, args, body, results, span)
+            ret = ir.ReturnStmt(outputs, span)
+            fn = ir.Function("main", [other, x], [ty] * len(outputs), ir.SeqStmts([loop, ret], span), span)
+            return ir.Program([fn], "test", span)
+
+        carried = ir.IterArg("carried", ty, x, span)
+        updated = ir.Var("updated", ty, span)
+        final = ir.Var("final", ty, span)
+        update = ir.AssignStmt(x, ir.Add(x, one, dtype, span), span)
+        new_update = ir.AssignStmt(updated, ir.Add(carried, one, dtype, span), span)
+        # The explicit argument shadows x by name but has a distinct identity.
+        arg = ir.IterArg("x", ty, one, span)
+        args = [arg] if explicit else []
+        results = [ir.Var("result", ty, span)] if explicit else []
+        yields: list[ir.Expr] = [ir.Add(arg, one, dtype, span)] if explicit else []
+        outputs = [*results, x]
+        expected_args = [*args, carried]
+        expected_results = [*results, final]
+        expected_yields: list[ir.Expr] = [*yields, updated]
+        before_stmts: list[ir.Stmt] = [update]
+        after_stmts: list[ir.Stmt] = [new_update]
+        if escaping:
+            escaped = ir.Var("escaped", ir.ScalarType(dtype), span)
+            before_stmts.append(ir.AssignStmt(escaped, x, span))
+            after_stmts.append(ir.AssignStmt(escaped, updated, span))
+            outputs.append(escaped)
+            expected_args.append(ir.IterArg("escape_arg", ty, x, span))
+            expected_results.append(ir.Var("final_escape", ty, span))
+            expected_yields.append(escaped)
+
+        before = ir.ControlFlowBody(before_stmts, yields, span)
+        original = program(args, x, before, results, outputs)
+        if explicit and escaping:
+            # UseAfterDefCheck scopes body locals when explicit results exist. This mixed
+            # pre-SSA input needs conversion before it can be verified and round-tripped.
+            verify = passes.VerificationInstrument(passes.VerificationMode.AFTER)
+            with passes.PassContext([verify, ir.make_roundtrip_instrument()]):
+                after = passes.convert_to_ssa()(original)
+        else:
+            after = passes.convert_to_ssa()(original)
+        expected = ir.ControlFlowBody(after_stmts, expected_yields, span)
+        ir.assert_structural_equal(
+            after, program(expected_args, carried, expected, expected_results, expected_results)
+        )
+
     @staticmethod
     def _build_for_loop_escaping_program():
         """Build IR: for loop with `out` assigned inside, used in return after."""
         span = ir.Span.unknown()
         tensor_type = ir.TensorType([64], DataType.FP32)
 
-        # Function params: a (In), c (Out)
+        # The first matching output wins even when another was allocated earlier.
         a = ir.Var("a", tensor_type, span)
+        d = ir.Var("d", tensor_type, span)
         c = ir.Var("c", tensor_type, span)
 
         # Loop variable and range
@@ -1576,7 +1646,7 @@ class TestEscapingVariables:
         func_body = ir.SeqStmts([for_stmt, ret], span)
         func = ir.Function(
             "main",
-            [(a, ir.ParamDirection.In), (c, ir.ParamDirection.Out)],
+            [(a, ir.ParamDirection.In), (c, ir.ParamDirection.Out), (d, ir.ParamDirection.Out)],
             [tensor_type],
             func_body,
             span,
@@ -1599,6 +1669,7 @@ class TestEscapingVariables:
                 self,
                 a: pl.Tensor[[64], pl.FP32],
                 c: pl.Out[pl.Tensor[[64], pl.FP32]],
+                d: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i_0, (out_iter_0,) in pl.range(0, 4, 1, init_values=(c,)):
                     out_2 = pl.add(a, c)
