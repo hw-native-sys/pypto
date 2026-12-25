@@ -2749,6 +2749,198 @@ def test_mx_gemv_bias_window_carries_dynamic_validity():
     assert "v_col=?" in window.split("->")[1]
 
 
+def _assert_n80_panel_extracts(
+    mlir: str, *, scale_rows: int, k_offsets: tuple[int, ...], columns: tuple[int, ...]
+) -> None:
+    """Check the physical source and destination on each extract, including the second N half."""
+    payloads = re.findall(
+        r"pto\.textract ins\((%\w+), %c(\d+)_index, %c(\d+)_index : "
+        r"!pto\.tile_buf<loc=mat, dtype=f8E4M3FN, rows=256, cols=160,.*?outs\(.*?"
+        r"loc=right, dtype=f8E4M3FN, rows=128, cols=80,",
+        mlir,
+    )
+    scales = re.findall(
+        r"pto\.textract ins\((%\w+), (%\w+), %c(\d+)_index : "
+        rf"!pto\.tile_buf<loc=mat, dtype=!pto\.f8E8M0, rows={scale_rows}, cols=160,.*?outs\(.*?"
+        r"loc=scaling, dtype=!pto\.f8E8M0, rows=4, cols=80,",
+        mlir,
+    )
+    assert len({src for src, _, _ in payloads}) == 1
+    assert len({src for src, _, _ in scales}) == 1
+    assert {(int(k), int(n)) for _, k, n in payloads} == {(k, n) for k in k_offsets for n in columns}
+    # Scale rows vary with the K block, but both N halves must use the same rows.
+    scale_offsets = {row for _, row, _ in scales}
+    assert len(scale_offsets) == len(k_offsets)
+    assert {(row, int(n)) for _, row, n in scales} == {(row, n) for row in scale_offsets for n in columns}
+    assert "loc=acc, dtype=f32, rows=256, cols=80," in mlir
+    _assert_fixed_mx_scale_addresses(mlir)
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("assemble", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)])
+def test_mx_fp8_shared_n160_panel_extracts_dual_n80_halves(tmp_path, planner, assemble):
+    """Keep both dspark-proj MADs at physical N=80 so their shared panels fit in L1."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            payload: pl.Tensor[[256, 15360], pl.FP8E4M3FN],
+            scales: pl.Tensor[[16, 16 * 480], pl.FP8E8M0],
+            weight: pl.Tensor[[5120, 15360], pl.FP8E4M3FN],
+            weight_scale_raw: pl.Tensor[[480, 5120], pl.FP8E8M0],
+            projected: pl.Out[pl.Tensor[[256, 5120], pl.BF16]],
+        ):
+            weight_scale = pl.tensor.view(weight_scale_raw, [480, 5120], layout=pl.MX_B_NN)
+            activation_scale = pl.tensor.view(
+                pl.tensor.view(scales, [16, 16 * 480], offsets=[0, 0]), [256, 480], layout=pl.MX_A_ZZ
+            )
+            col = pl.tile.get_block_idx() * 160
+            acc0 = pl.tile.create([256, 80], pl.FP32, target_memory=pl.Mem.Acc)
+            acc1 = pl.tile.create([256, 80], pl.FP32, target_memory=pl.Mem.Acc)
+
+            # Events 0..3 guard the four payload slots, 4..5 the two scale slots.
+            # These panels occupy (256 + 160) * (4 * 256 + 2 * 112) = 507 KiB.
+            for event in pl.unroll(6):
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event)
+            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            for sg in pl.range(0, 480, 112):
+                # Each K=256 block consumes eight scale groups. The last chunk has four blocks.
+                live = pl.min(112, 480 - sg)
+                sfslot = (sg // 112) % 2
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 4 + sfslot)
+                sa_mat: pl.Tile[[256, 112], pl.FP8E8M0, pl.MemRef("a_s", slots=2)[sfslot], pl.Mem.Mat] = (
+                    pl.load(
+                        activation_scale,
+                        [0, sg],
+                        [256, 112],
+                        valid_shape=[256, live],
+                        target_memory=pl.Mem.Mat,
+                    )
+                )
+                sb_mat: pl.Tile[[112, 160], pl.FP8E8M0, pl.MemRef("b_s", slots=2)[sfslot], pl.Mem.Mat] = (
+                    pl.load(
+                        weight_scale, [sg, col], [112, 160], valid_shape=[live, 160], target_memory=pl.Mem.Mat
+                    )
+                )
+                for block in pl.range(live // 8):
+                    k = sg * 32 + block * 256
+                    slot = (k // 256) % 4
+                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot)
+                    a_mat: pl.Tile[[256, 256], pl.FP8E4M3FN, pl.MemRef("a_l1", slots=4)[slot], pl.Mem.Mat] = (
+                        pl.load(payload, [0, k], [256, 256], target_memory=pl.Mem.Mat)
+                    )
+                    b_mat: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("b_l1", slots=4)[slot], pl.Mem.Mat] = (
+                        pl.load(weight, [col, k], [160, 256], target_memory=pl.Mem.Mat)
+                    )
+                    b_src = pl.tile.transpose_view(b_mat)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot)
+                    for half in pl.unroll(2):
+                        # Reuse the same Left tile for both N halves before recycling the Right slots.
+                        sk = block * 8 + half * 4
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+                        a = pl.tile.extract(a_mat, 0, half * 128, [256, 128], target_memory=pl.Mem.Left)
+                        sa = pl.tile.extract(sa_mat, 0, sk, [256, 4], target_memory=pl.Mem.LeftScale)
+                        b0: pl.Tile[[128, 80], pl.FP8E4M3FN, pl.MemRef("b", slots=2)[0], pl.Mem.Right] = (
+                            pl.tile.extract(b_src, half * 128, 0, [128, 80], target_memory=pl.Mem.Right)
+                        )
+                        sb0: pl.Tile[[4, 80], pl.FP8E8M0, pl.MemRef("sb", slots=2)[0], pl.Mem.RightScale] = (
+                            pl.tile.extract(sb_mat, sk, 0, [4, 80], target_memory=pl.Mem.RightScale)
+                        )
+                        b1: pl.Tile[[128, 80], pl.FP8E4M3FN, pl.MemRef("b", slots=2)[1], pl.Mem.Right] = (
+                            pl.tile.extract(b_src, half * 128, 80, [128, 80], target_memory=pl.Mem.Right)
+                        )
+                        sb1: pl.Tile[[4, 80], pl.FP8E8M0, pl.MemRef("sb", slots=2)[1], pl.Mem.RightScale] = (
+                            pl.tile.extract(sb_mat, sk, 80, [4, 80], target_memory=pl.Mem.RightScale)
+                        )
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
+                        if half == 0 and k == 0:
+                            acc0 = pl.matmul_mx(a, sa, b0, sb0, acc_phase=pl.AccPhase.Partial)
+                            acc1 = pl.matmul_mx(a, sa, b1, sb1, acc_phase=pl.AccPhase.Partial)
+                        elif half == 1 and k == 15360 - 256:
+                            acc0 = pl.matmul_mx_acc(acc0, a, sa, b0, sb0, acc_phase=pl.AccPhase.Final)
+                            acc1 = pl.matmul_mx_acc(acc1, a, sa, b1, sb1, acc_phase=pl.AccPhase.Final)
+                            pl.store(
+                                acc0,
+                                [0, col],
+                                projected,
+                                st_phase=pl.STPhase.Final,
+                                cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
+                            )
+                            pl.store(
+                                acc1,
+                                [0, col + 80],
+                                projected,
+                                st_phase=pl.STPhase.Final,
+                                cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
+                            )
+                        else:
+                            acc0 = pl.matmul_mx_acc(acc0, a, sa, b0, sb0, acc_phase=pl.AccPhase.Partial)
+                            acc1 = pl.matmul_mx_acc(acc1, a, sa, b1, sb1, acc_phase=pl.AccPhase.Partial)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot)
+                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 4 + sfslot)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+            for event in pl.unroll(6):
+                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, event)
+
+    mlir = _emit_incore_mlir(Program, planner=planner)
+    _assert_n80_panel_extracts(mlir, scale_rows=112, k_offsets=(0, 128), columns=(0, 80))
+    stores = [line for line in mlir.splitlines() if "pto.tstore " in line]
+    assert len(stores) == 2
+    for store in stores:
+        assert "loc=acc, dtype=f32, rows=256, cols=80," in store
+        assert "256x80xbf16" in store
+        assert "stPhase = #pto<st_phase final>" in store
+    if assemble:
+        cpp = _assemble_mx(mlir, tmp_path, planner)
+        assert "TEXTRACT(" in cpp
+        assert "TMATMUL_MX" in cpp
+        assert cpp.count("TSTORE<pto::TStoreL2Hint::NotAllocClean, STPhase::Final>") == 2
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("assemble", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)])
+def test_mx_fp8_extract_into_n80_from_n160_panel(tmp_path, planner, assemble):
+    """A preallocated Right slot must accept the second 80 columns without padding to 96."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            payload: pl.Tensor[[256, 128], pl.FP8E4M3FN],
+            scales: pl.Tensor[[256, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            weight: pl.Tensor[[160, 256], pl.FP8E4M3FN],
+            weight_scale: pl.Tensor[[8, 160], pl.FP8E8M0, pl.MX_B_NN],
+            projected: pl.Out[pl.Tensor[[256, 80], pl.BF16]],
+        ) -> pl.Tensor[[256, 80], pl.BF16]:
+            a_mat = pl.load(payload, [0, 0], [256, 128], target_memory=pl.Mem.Mat)
+            sa_mat = pl.load(scales, [0, 0], [256, 4], target_memory=pl.Mem.Mat)
+            b_mat = pl.load(weight, [0, 0], [160, 256], target_memory=pl.Mem.Mat)
+            b_src = pl.tile.transpose_view(b_mat)
+            sb_mat = pl.load(weight_scale, [0, 0], [8, 160], target_memory=pl.Mem.Mat)
+            a = pl.move(a_mat, pl.Mem.Left)
+            sa = pl.move(sa_mat, pl.Mem.LeftScale)
+            b_slot = pl.tile.create([128, 80], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Right)
+            b0 = pl.tile.extract_into(b_slot, b_src, 0, 80)
+            sb0 = pl.tile.extract(sb_mat, 0, 80, [4, 80], target_memory=pl.Mem.RightScale)
+            acc = pl.matmul_mx(a, sa, b0, sb0)
+            return pl.store(acc, [0, 0], projected)
+
+    mlir = _emit_incore_mlir(Program, planner=planner)
+    _assert_n80_panel_extracts(mlir, scale_rows=8, k_offsets=(0,), columns=(80,))
+    assert any("pto.tstore " in line and "256x80xbf16" in line for line in mlir.splitlines())
+    if assemble:
+        cpp = _assemble_mx(mlir, tmp_path, planner)
+        assert "TEXTRACT(" in cpp
+        assert "TMATMUL_MX(" in cpp
+        assert "TSTORE(" in cpp
+
+
 def test_mx_fp8_alignment_depends_on_the_consumer():
     reset_for_testing()
     set_backend_type(BackendType.Ascend950)
