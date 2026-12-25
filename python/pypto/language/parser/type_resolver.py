@@ -21,6 +21,7 @@ from pypto.language.scalar_conversion import (
 )
 from pypto.language.typing.dynamic import DynVar
 from pypto.language.typing.scalar import Scalar
+from pypto.language.typing.type_utils import implicit_tile_view_defaults
 from pypto.pypto_core import DataType, ir
 
 from .diagnostics import ParserError, ParserTypeError
@@ -68,22 +69,6 @@ class _LocalDynamicSymbolRemapper(ir.IRMutator):
 
     def remap(self, expr: ir.Expr) -> ir.Expr:
         return self.visit_expr(expr) if self.bindings else expr
-
-
-def _implicit_tile_view_defaults(
-    shape: "Sequence[ir.Expr | int]",
-    memory_space: "ir.MemorySpace | None" = None,
-) -> "tuple[ir.TileLayout, ir.TileLayout, int]":
-    """Return (blayout, slayout, fractal) implicit defaults for a given shape + memory space.
-
-    Thin alias over the shared table
-    (``pypto.language.typing.type_utils.implicit_tile_view_defaults``) — the
-    tracing frontend's annotation funnel materializes the same defaults, so
-    the table must have exactly one definition.
-    """
-    from pypto.language.typing.type_utils import implicit_tile_view_defaults  # noqa: PLC0415
-
-    return implicit_tile_view_defaults(shape, memory_space)
 
 
 if TYPE_CHECKING:
@@ -2322,7 +2307,7 @@ class TypeResolver:
         # col_major, so the print->parse roundtrip failed with "TileView blayout
         # mismatch" (#1498). Prefer tile_shape, falling back to valid_shape only when
         # the physical shape is unavailable.
-        impl_blayout, impl_slayout, impl_fractal = _implicit_tile_view_defaults(
+        impl_blayout, impl_slayout, impl_fractal = implicit_tile_view_defaults(
             tile_shape if tile_shape else (valid_shape or []), memory_space
         )
         return ir.TileView(

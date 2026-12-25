@@ -512,6 +512,10 @@ matmul 累加器（其 L0C pitch 由 `mad` 按 L0A 操作数的有效行数推�
 若先针对 `nullopt` 推导、再由 `OpRegistry::Create` 补盖 space，就会按两套不同的
 隐式 layout 规范化两次，结果取决于 view 是否恰好折叠（即 `valid_shape` 与 `pad`）。
 
+Python 解析器和追踪器通过 `implicit_tile_view_defaults` 补齐省略的布局字段。
+它调用 C++ 的 `tile_view_semantics::GetImplicitTileLayout`，根据 tile 的物理形状和
+内存空间推导默认值。显式指定的字段始终优先，即使它与 `TileView()` 的默认值相同。
+
 在 C++ 中，只需要布局时使用 `tile_view_semantics::GetEffectiveTileLayout(tile)`，
 它会解析隐式默认值，无需复制 view 的形状信息。对于已有的 view，
 `TileLayoutSpec::From(view)` 和 `SetTileLayout(view, layout)` 分别读取和写入同样的

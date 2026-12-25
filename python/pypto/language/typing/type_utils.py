@@ -297,63 +297,19 @@ def _annotation_tile_view(view: object) -> _ir.TileView | None:
     raise TypeError(f"invalid TileView annotation payload: {view!r}")
 
 
-def _implicit_tile_layout_from_shape(shape: Sequence[_ir.Expr | int]) -> _ir.TileLayout:
-    """Infer the implicit block layout represented by omitted TileView syntax.
-
-    Mirrors C++ ``InferImplicitTileLayoutFromShape`` (tile_view_semantics.h):
-    a 2-D tile whose column extent is 1 (and rows > 1) implicitly carries
-    ``col_major``; everything else is ``row_major``.
-    """
-    if len(shape) != 2:
-        return _ir.TileLayout.row_major
-
-    rows_value = _const_int_value(shape[0])
-    cols_value = _const_int_value(shape[1])
-    if rows_value is None or cols_value is None:
-        return _ir.TileLayout.row_major
-    return _ir.TileLayout.col_major if cols_value == 1 and rows_value > 1 else _ir.TileLayout.row_major
+def _fold_negated_extent(dim: _ir.Expr | int) -> _ir.Expr | int:
+    """Treat a negated integer literal as a constant in Python shape annotations."""
+    if isinstance(dim, _ir.Neg) and isinstance(dim.operand, _ir.ConstInt):
+        return -dim.operand.value
+    return dim
 
 
 def implicit_tile_view_defaults(
     shape: Sequence[_ir.Expr | int],
     memory_space: _ir.MemorySpace | None = None,
 ) -> tuple[_ir.TileLayout, _ir.TileLayout, int]:
-    """Return the ``(blayout, slayout, fractal)`` implicit defaults for a tile
-    of ``shape`` living in ``memory_space``.
-
-    The single Python mirror of C++ ``GetImplicitTileLayout``
-    (tile_view_semantics.h) — the space→layout table both frontends share.
-    The parser materializes these when TileView syntax omits a field; the
-    tracer's annotation funnel (``annotation_to_type``) uses the Python
-    constructor's explicit-field metadata to distinguish omitted fields
-    from deliberate overrides equal to a bare ``TileView()`` default.
-    """
-    default_blayout = _implicit_tile_layout_from_shape(shape)
-    default_slayout = _ir.TileLayout.none_box
-    default_fractal = _ir.TileView().fractal
-    if memory_space in (_ir.MemorySpace.Mat, _ir.MemorySpace.Left):
-        default_blayout = _ir.TileLayout.col_major
-        default_slayout = _ir.TileLayout.row_major
-    elif memory_space == _ir.MemorySpace.Right:
-        default_slayout = _ir.TileLayout.col_major
-    elif memory_space == _ir.MemorySpace.Acc:
-        default_blayout = _ir.TileLayout.col_major
-        default_slayout = _ir.TileLayout.row_major
-        default_fractal = 1024
-    elif memory_space == _ir.MemorySpace.LeftScale:
-        # ISA TileLeftScale: RowMajor / RowMajor, MX scale fractal size 32.
-        default_blayout = _ir.TileLayout.row_major
-        default_slayout = _ir.TileLayout.row_major
-        default_fractal = 32
-    elif memory_space == _ir.MemorySpace.Scaling:
-        default_blayout = _ir.TileLayout.row_major
-        default_slayout = _ir.TileLayout.none_box
-    elif memory_space == _ir.MemorySpace.RightScale:
-        # ISA TileRightScale: ColMajor / ColMajor, MX scale fractal size 32.
-        default_blayout = _ir.TileLayout.col_major
-        default_slayout = _ir.TileLayout.col_major
-        default_fractal = 32
-    return default_blayout, default_slayout, default_fractal
+    """Resolve omitted TileView fields using the same layout rules as the IR printer."""
+    return _ir._get_implicit_tile_layout([_fold_negated_extent(dim) for dim in shape], memory_space)
 
 
 def _materialized_tile_view(
@@ -678,15 +634,9 @@ def from_int(value: int | float, dtype: DataType) -> "Scalar":
 # not import each other — the parser imports the stdlib, never the reverse).
 
 
-def _const_int_value(value: object) -> int | None:
+def _const_int_value(value: _ir.Expr | int) -> int | None:
     """Extract integer value from a compile-time constant, or None."""
-    if isinstance(value, int):
-        return value
-    if isinstance(value, _ir.ConstInt):
-        return value.value
-    if isinstance(value, _ir.Neg) and isinstance(value.operand, _ir.ConstInt):
-        return -value.operand.value
-    return None
+    return as_int(_fold_negated_extent(value))
 
 
 def _shape_exprs_match(lhs: Sequence[_ir.Expr], rhs: Sequence[_ir.Expr]) -> bool:
@@ -717,18 +667,10 @@ def _has_printable_tile_view(
         return True
     if tile_view.start_offset is not None:
         return True
-    default_blayout, default_slayout, default_fractal = implicit_tile_view_defaults(shape, memory_space)
-    if tile_view.blayout != default_blayout:
+    if tile_view.pad != _ir.PadValue.null or tile_view.compact != _ir.CompactMode.null:
         return True
-    if tile_view.slayout != default_slayout:
-        return True
-    if tile_view.fractal != default_fractal:
-        return True
-    if tile_view.pad != _ir.PadValue.null:
-        return True
-    if tile_view.compact != _ir.CompactMode.null:
-        return True
-    return False
+    layout = (tile_view.blayout, tile_view.slayout, tile_view.fractal)
+    return layout != implicit_tile_view_defaults(shape, memory_space)
 
 
 def _normalize_type_for_syntax_match(type_: _ir.Type | None) -> _ir.Type | None:

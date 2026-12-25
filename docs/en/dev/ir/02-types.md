@@ -590,6 +590,11 @@ producing a tile in a known space **must pass that space** — deducing against
 twice, against two different implicit layouts, making the result depend on
 whether the view happened to collapse (i.e. on `valid_shape` and `pad`).
 
+The Python parser and tracer call `implicit_tile_view_defaults` to fill omitted
+layout fields. It delegates to C++ `tile_view_semantics::GetImplicitTileLayout`,
+using the physical tile shape and memory space. An explicit field still takes
+precedence, even when it equals the bare `TileView()` default.
+
 In C++, use `tile_view_semantics::GetEffectiveTileLayout(tile)` when only the
 layout matters. It resolves implicit defaults without copying view extents.
 For an existing view, `TileLayoutSpec::From(view)` reads the same three fields
