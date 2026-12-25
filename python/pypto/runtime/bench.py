@@ -46,6 +46,7 @@ import os
 import statistics
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -364,6 +365,7 @@ def _span_names() -> dict[str, str]:
 
 # Runtime log level that makes the ``LOG_TIMING`` ``[STRACE]`` markers visible.
 _STRACE_LOG_LEVEL = "timing"
+_DEVICE_STRACE_ENV = "SIMPLER_DEVICE_STRACE_ENABLE"
 
 # Metric name → the per-dispatch :class:`TraceInvocation` attribute it reads
 # (used by ``BenchmarkStats.per_dispatch`` / ``per_rank`` / ``per_round``).
@@ -1297,22 +1299,35 @@ def _dispatch_loop(
         handle(*args, config=dispatch_config)
 
 
+# Log level, environment and fd 2 are process-wide. Nested measurements must
+# restore them in reverse order, including on worker setup failures.
+_benchmark_lock = threading.RLock()
+
+
+def _reset_benchmark_lock() -> None:
+    global _benchmark_lock  # noqa: PLW0603
+    _benchmark_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_benchmark_lock)
+
+
 @contextmanager
 def _benchmark_timing() -> Iterator[None]:
     """Enable host and device spans before worker startup and restore both after teardown."""
     prior_level = current_level()
     # Device spans require a separate opt-in before prepare() forks L3 workers.
-    device_flag = "SIMPLER_DEVICE_STRACE_ENABLE"
-    prior_device_flag = os.environ.get(device_flag)
+    prior_device_flag = os.environ.get(_DEVICE_STRACE_ENV)
     configure_log(_STRACE_LOG_LEVEL)
     try:
-        os.environ[device_flag] = "1"
+        os.environ[_DEVICE_STRACE_ENV] = "1"
         yield
     finally:
         if prior_device_flag is None:
-            os.environ.pop(device_flag, None)
+            os.environ.pop(_DEVICE_STRACE_ENV, None)
         else:
-            os.environ[device_flag] = prior_device_flag
+            os.environ[_DEVICE_STRACE_ENV] = prior_device_flag
         configure_log(prior_level)
 
 
@@ -1457,7 +1472,7 @@ def benchmark(
     elif config is not None and (platform is not None or device_id is not None):
         raise ValueError("benchmark(): pass either config=... or platform=/device_id=, not both")
 
-    with _benchmark_timing():
+    with _benchmark_lock, _benchmark_timing():
         with tempfile.TemporaryDirectory(prefix="pypto-bench-") as tmp:
             log_path = Path(tmp) / "strace.log"
             try:

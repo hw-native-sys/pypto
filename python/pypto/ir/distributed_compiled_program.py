@@ -98,7 +98,10 @@ class SimplerHostCallable:
         """Resolve abstract SubWorkers and optional overrides before registration.
 
         Each callback receives one Simpler MappedArgs argument. Register the
-        returned functions and pass their handles to `bind` as `sub_ids`.
+        returned functions with ``kind="sub"`` and pass their handles to `bind`
+        as `sub_ids`. Simpler serializes the callback and copies captured
+        tensors. Write results to task arguments or reopen a shared mapping
+        in the callback so the parent can observe the writes.
         """
         from pypto.runtime.distributed_runner import _bind_sub_workers  # noqa: PLC0415
 
@@ -831,7 +834,9 @@ class DistributedCompiledProgram:
                 also replace a concrete SubWorker's generated body. Each name
                 must be a sub-worker the program declares; an unknown name
                 raises ``ValueError``. In multi-program mode the callbacks apply
-                to every prepared program.
+                to every prepared program. Serialization copies tensors in
+                the closure even after ``share_memory_()``. Return results via
+                task arguments or a shared mapping reopened in the callback.
             sub_worker_overrides: Deprecated alias for ``callbacks``.
             inherited_host_tensors: Host ranges that predate the fork and that
                 the caller **guarantees** are visible across processes — a

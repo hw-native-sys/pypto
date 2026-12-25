@@ -633,8 +633,10 @@ are present.
 
 A HOST-level `SubWorker` runs a Python callback in a child process. The parser
 captures its body verbatim as an `InlineStmt`. Simpler serializes callbacks for
-dispatch, so pass live data through task arguments. Declaring the body as `...`
-marks the SubWorker as an **abstract, runtime-bound callback point**.
+dispatch, which copies captured tensors even after `share_memory_()`. Pass live
+data through task arguments or reopen a shared file mapping in the callback.
+Declaring the body as `...` marks the SubWorker as an **abstract, runtime-bound
+callback point**.
 
 ```python
 @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
