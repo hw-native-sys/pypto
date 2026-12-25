@@ -348,13 +348,11 @@ std::string DistributedCodegen::MappedHostView(const std::string& descriptor, co
                                                bool write) {
   if (host_view_var_.empty()) {
     host_view_var_ = "__host_view";
-    while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports") ||
-           local_names_.count(host_view_var_ + "_stack")) {
+    while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports")) {
       host_view_var_ += "_";
     }
     local_names_.insert(host_view_var_);
     local_names_.insert(host_view_var_ + "_imports");
-    local_names_.insert(host_view_var_ + "_stack");
   }
   return host_view_var_ + "(" + descriptor + ", " + LocalImportName("torch") + "." +
          DataTypeToPythonDType(dtype) + (write ? ", write=True)" : ")");
@@ -400,48 +398,26 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
 
   // The registry caches the backing by identity. Apply the current descriptor's
   // offset and strides on every access, including aliases in nested loops.
-  const auto local_imports = host_view_var_ + "_imports";
+  const auto registry = host_view_var_ + "_imports";
   const auto builtins = LocalImportName("builtins");
-  const auto stack = host_view_var_ + "_stack";
-  emitter_.EmitLine("from contextlib import " + import_as("ExitStack"));
+  emitter_.EmitLine("from contextlib import " + import_as("closing"));
   emitter_.EmitLine("import " + import_as("torch"));
   emitter_.EmitLine("from simpler.buffer import " + import_as("AddressSpace") + ", " +
-                    import_as("BackendKind") + ", " + import_as("BufferCapability") + ", " +
-                    import_as("ImportContext") + ", " + import_as("ImportRegistry") + ", " +
-                    import_as("MappedArg"));
+                    import_as("BufferCapability") + ", " + import_as("ImportContext") + ", " +
+                    import_as("ImportRegistry") + ", " + import_as("MappedArg"));
   emitter_.EmitLine("from simpler.comm_endpoints import " + import_as("HOST_CPU"));
-  emitter_.EmitLine("from simpler.orchestrator import " + import_as("Orchestrator"));
-  emitter_.EmitLine("with " + LocalImportName("ExitStack") + "() as " + stack + ":");
-  emitter_.EmitLine("    " + local_imports + " = None");
+  emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
+                    LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
+                    "))) as " + registry + ":");
   emitter_.EmitLine("    def " + host_view_var_ + "(t, dtype, *, write=False):");
-  emitter_.EmitLine("        nonlocal " + local_imports);
-  emitter_.EmitLine("        desc = t.buffer");
-  emitter_.EmitLine("        if desc.address_space != " + LocalImportName("AddressSpace") + ".HOST:");
+  emitter_.EmitLine("        if t.buffer.address_space != " + LocalImportName("AddressSpace") + ".HOST:");
   emitter_.EmitLine("            raise " + builtins +
                     ".ValueError('CPU data access requires a HOST tensor')");
-  // Fork imports hold only inherited addresses. Simpler owns their identity
-  // checks and reuse. Named and fd-backed mappings must close on each return.
-  const auto kind = LocalImportName("BackendKind");
-  emitter_.EmitLine("        inherited = " + builtins + ".isinstance(orch, " +
-                    LocalImportName("Orchestrator") + ") and desc.backend_kind in (" + kind + ".FORK_SHM, " +
-                    kind + ".FORK_COW)");
-  emitter_.EmitLine("        imports = " + builtins +
-                    ".getattr(orch, '_pypto_fork_imports', None)"
-                    " if inherited else " +
-                    local_imports);
-  emitter_.EmitLine("        if imports is None:");
-  emitter_.EmitLine("            imports = " + LocalImportName("ImportRegistry") + "(" +
-                    LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") + "))");
-  emitter_.EmitLine("            if inherited:");
-  emitter_.EmitLine("                orch._pypto_fork_imports = imports");
-  emitter_.EmitLine("            else:");
-  emitter_.EmitLine("                " + local_imports + " = imports");
-  emitter_.EmitLine("                " + stack + ".callback(imports.close)");
-  emitter_.EmitLine("        backing = imports.materialize(desc)");
+  emitter_.EmitLine("        backing = " + registry + ".materialize(t.buffer)");
   const auto capability = LocalImportName("BufferCapability");
   emitter_.EmitLine("        access = " + capability + ".DIRECT_STORE if write else " + capability +
                     ".DIRECT_LOAD");
-  emitter_.EmitLine("        imports.require(backing.identity, access)");
+  emitter_.EmitLine("        " + registry + ".require(backing.identity, access)");
   emitter_.EmitLine("        mapped = " + LocalImportName("MappedArg") +
                     "(backing, t.byte_offset, t.shapes, t.strides, t.dtype)");
   emitter_.EmitLine("        span = 1 + " + builtins + ".sum((n - 1) * s for n, s in " + builtins +

@@ -3172,15 +3172,6 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
     assert source.count(" = __host_view(") == 1
     assert source.count(".tolist()") == 1
     assert ".host_imports" not in source
-    mapped = []
-    materialize = buffer.ImportRegistry.materialize
-
-    def record_import(registry, descriptor):
-        backing = materialize(registry, descriptor)
-        mapped.append(backing)
-        return backing
-
-    monkeypatch.setattr(buffer.ImportRegistry, "materialize", record_import)
     monkeypatch.setitem(sys.modules, "pypto.runtime", None)
     namespace = {}
     exec(source, namespace)
@@ -3227,9 +3218,6 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
                 [v, (v + 127) // 128, (r + 1) % 3, base + 8 * r, values[0], values[2 - r]]
                 for r, v in enumerate(values)
             ]
-        assert len(mapped) == 3
-        assert mapped[0] is mapped[1]
-        assert mapped[2] is not mapped[0]
     finally:
         backing.close()
 

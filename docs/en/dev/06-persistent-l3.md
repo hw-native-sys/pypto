@@ -29,15 +29,14 @@ records each use against the current Run, including cache hits.
 
 ## HOST buffer reuse
 
-The generated HOST entry uses Simpler's `ImportRegistry` directly. Calls on
-the same Simpler `Orchestrator` reuse the registry for fork-inherited HOST
-buffers. This also works with direct `Worker.run()` calls, independently of
-`prepare()` and `persistent`. The entry needs no `pypto.runtime` module.
+When a generated HOST entry accesses tensor data on the CPU, it uses one
+Simpler `ImportRegistry` per invocation. The entry and its SPMD helpers share
+the mapping for each buffer. Each access checks permissions and uses the
+current view's offset, shape and strides.
 
-Simpler checks the buffer identity and access rights on each use. The entry
-applies the current offset, shape and strides and reads the current values.
-Named and file-backed attachments are released on return so that their
-owners can release them independently.
+The entry closes the registry on return or exception. The next call starts
+with a fresh registry, even for fork-inherited buffers and workers prepared
+with `persistent=True`.
 
 ## Window contents
 

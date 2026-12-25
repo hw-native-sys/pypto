@@ -29,14 +29,12 @@ with decode.prepare(persistent=True) as worker:
 
 ## HOST 缓冲区复用
 
-生成的 HOST 入口直接使用 Simpler 的 `ImportRegistry`。同一个 Simpler
-`Orchestrator` 上的多次调用会复用 fork 继承的 HOST 缓冲区映射。直接调用
-`Worker.run()` 也能复用，与 `prepare()` 和 `persistent` 无关。
-执行该入口无需导入 `pypto.runtime`。
+生成的 HOST 入口在 CPU 上访问张量数据时，每次调用使用一个 Simpler
+`ImportRegistry`。同一次调用中，入口和 SPMD 辅助函数复用同一缓冲区的映射。
+每次访问都会校验权限，并使用当前视图的偏移、形状和步长。
 
-Simpler 在每次访问时校验缓冲区身份和权限。入口使用当前视图的偏移、形状和步长，
-读取最新的值。具名共享内存和文件描述符对应的映射在调用结束时释放，方便所有者
-独立管理这些资源。
+入口在正常返回或异常退出时关闭注册表。即使缓冲区通过 fork 继承，或 Worker
+以 `persistent=True` 创建，下一次调用仍会使用新的注册表。
 
 ## Window 内容
 
