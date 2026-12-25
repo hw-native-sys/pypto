@@ -3753,10 +3753,8 @@ class TestTileSliceReshapeOps:
     def test_tile_reshape_identity_keeps_the_whole_source_view(self):
         """An identity reshape is a view onto the same bytes, so it keeps the source view.
 
-        Re-deriving the view from the shape gives the space-agnostic flat default, which
-        ``NormalizeImplicitTileView`` rescues only for a view that collapses — and a
-        narrowed, padded or compact Acc box never does, so the flat layout would stick
-        (issue #2470). ``stride`` and ``start_offset`` are the same story one level down:
+        A shape-only default loses the physical layout of a narrowed, padded or
+        compact Acc box (issue #2470). The same applies to stride and start_offset:
         they *are* the address arithmetic, and dropping them relocates a strided sub-view.
         """
         span = ir.Span.unknown()
@@ -6813,6 +6811,42 @@ class TestTileLoadStoreShapeElements:
 
 class TestTileCreateOp:
     """Tests for tile.create layout inference."""
+
+    @pytest.mark.parametrize(
+        "space",
+        [
+            None,
+            ir.MemorySpace.Vec,
+            ir.MemorySpace.Mat,
+            ir.MemorySpace.Left,
+            ir.MemorySpace.Right,
+            ir.MemorySpace.Acc,
+        ],
+    )
+    @pytest.mark.parametrize("shape", [[16, 32], [32, 1]])
+    def test_create_uses_target_type_defaults(self, space, shape):
+        """A column has different implicit orders in Vec, Mat and Right."""
+        result = tile.create(shape, DataType.FP32, target_memory=space).type
+        assert isinstance(result, ir.TileType)
+        assert result.tile_view is None
+        assert result == ir.TileType(shape, DataType.FP32, memory_space=space)
+
+    def test_create_transposed_mat_and_compact_acc(self):
+        """Only the requested fields differ from the space defaults."""
+        mat = tile.create([32, 32], DataType.FP16, ir.MemorySpace.Mat, transpose=True).type
+        assert isinstance(mat, ir.TileType)
+        assert mat.memory_space == ir.MemorySpace.Mat
+        assert mat.tile_view == ir.TileView(slayout=ir.TileLayout.col_major)
+
+        acc = tile.create([32, 32], DataType.FP32, ir.MemorySpace.Acc, compact=True).type
+        assert isinstance(acc, ir.TileType)
+        assert acc.memory_space == ir.MemorySpace.Acc
+        assert acc.tile_view == ir.TileView(
+            blayout=ir.TileLayout.col_major,
+            slayout=ir.TileLayout.row_major,
+            fractal=1024,
+            compact=ir.CompactMode.normal,
+        )
 
     def test_create_flat_mat_column(self):
         """A staging buffer stays unboxed even when its shape is a column."""

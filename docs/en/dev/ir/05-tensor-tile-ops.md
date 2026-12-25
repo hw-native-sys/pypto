@@ -355,13 +355,13 @@ free axis, the free axis itself on the symbolic path (its dimension must be
 provably wide enough), and — once the region cuts into more than one run — each
 run's volume. Anything less is rejected rather than guessed.
 
-An **identity** `tile.reshape` — one whose target shape equals the source's —
-additionally keeps the source's layout triple (`blayout` / `slayout` / `fractal`) and its
-resolved memory space, instead of re-deriving the layout from the shape. Re-deriving
-yields the space-agnostic flat layout, which `NormalizeImplicitTileView` rescues only for
-a view that collapses; an Acc box that is narrowed, padded, or declared `compact` never
-collapses, so the flat layout would stick and its reader would walk L0C as a plain
-row-major buffer (issue #2470).
+An **identity** `tile.reshape` (same source and target shape) preserves the
+memory space, layout (`blayout`, `slayout`, `fractal`), padding, compact mode,
+stride and start offset. It still recomputes `valid_shape` using the rules
+above. For example, an empty region with `valid_shape=[0, 5]` becomes
+`[0, 0]` even when the tile shape is unchanged. Inferring layout from shape
+alone can make a reader treat a narrowed, padded or compact Acc tile as a
+flat row-major buffer (issue #2470).
 
 **Data Flow:** `TensorType (DDR) → tile.load → TileType (Unified Buffer) → tile.{ops} → TileType → tile.store → TensorType (DDR)`
 

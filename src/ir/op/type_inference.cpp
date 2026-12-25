@@ -2266,8 +2266,9 @@ void CollectScalarTileViewExprs(const TypePtr& pattern, const TypePtr& value, co
   auto actual = As<TileType>(value);
   std::optional<TileView> actual_view;
   if (actual) {
-    actual_view = tile_view_semantics::NormalizeImplicitTileView(
-        actual->tile_view_, actual->shape_, actual->GetMemorySpace(), /*fill_start_offset=*/true);
+    actual_view = tile_view_semantics::GetEffectiveTileView(*actual);
+    // An omitted offset denotes zero for scalar argument matching only.
+    if (!actual_view->start_offset) actual_view->start_offset = IndexZero();
   }
   auto collect = [&](const ExprPtr& declared, const ExprPtr& observed, const std::string& field) {
     if (!declared) return;
