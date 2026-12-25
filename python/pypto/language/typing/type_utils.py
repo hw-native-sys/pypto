@@ -299,8 +299,10 @@ def _annotation_tile_view(view: object) -> _ir.TileView | None:
 
 def _fold_negated_extent(dim: _ir.Expr | int) -> _ir.Expr | int:
     """Treat a negated integer literal as a constant in Python shape annotations."""
-    if isinstance(dim, _ir.Neg) and isinstance(dim.operand, _ir.ConstInt):
-        return -dim.operand.value
+    if isinstance(dim, _ir.Neg):
+        value = _const_int_value(dim)
+        if value is not None:
+            return value
     return dim
 
 
@@ -634,9 +636,15 @@ def from_int(value: int | float, dtype: DataType) -> "Scalar":
 # not import each other — the parser imports the stdlib, never the reverse).
 
 
-def _const_int_value(value: _ir.Expr | int) -> int | None:
+def _const_int_value(value: object) -> int | None:
     """Extract integer value from a compile-time constant, or None."""
-    return as_int(_fold_negated_extent(value))
+    if isinstance(value, int):
+        return value
+    if isinstance(value, _ir.ConstInt):
+        return value.value
+    if isinstance(value, _ir.Neg) and isinstance(value.operand, _ir.ConstInt):
+        return -value.operand.value
+    return None
 
 
 def _shape_exprs_match(lhs: Sequence[_ir.Expr], rhs: Sequence[_ir.Expr]) -> bool:

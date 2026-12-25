@@ -198,7 +198,7 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(target_memory_opt != MemorySpace::Scaling, args[0]->span_)
       << "tile.load cannot target Scaling. Load into Mat, then use tile.move to Scaling.";
   const auto source_layout = tensor_view_semantics::GetTensorLayout(*tensor_type);
-  if (IsMxTensorLayout(source_layout)) {
+  if (tensor_type->tensor_view_ && IsMxTensorLayout(source_layout)) {
     CHECK(tensor_type->dtype_ == DataType::FP8E8M0 || tensor_type->dtype_ == DataType::UINT8)
         << "The operator " << op_name << " of an MX-layout tensor requires FP8E8M0 or UINT8 dtype, but got "
         << tensor_type->dtype_.ToString();
