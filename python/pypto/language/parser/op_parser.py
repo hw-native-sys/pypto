@@ -54,6 +54,12 @@ from .type_resolver import (
     _is_dump_call,  # noqa: PLC2701
 )
 
+# Position and keyword of the operand whose wrapper selects the dtype of Python constants.
+_INFERRED_OPERANDS = {
+    (_dsl_system, "set_outer_calendar_hash"): (0, "bucket"),
+    (_dsl_tensor, "gather_compare"): (1, "kvalue"),
+}
+
 
 class OpParser:
     """DSL operator dispatch, argument conversion and buffer metadata."""
@@ -831,23 +837,18 @@ class OpParser:
         # Mixed signatures such as ftof(value, dtype) need typed value operands
         # while retaining dtype/enum resolution in their other positional slots.
         args: list[object] = []
-        is_tensor_gather_compare = module is _dsl_tensor and op_name == "gather_compare"
+        inferred_index, inferred_operand = _INFERRED_OPERANDS.get((module, op_name), (None, None))
         for index, arg in enumerate(call.args):
             if expression_args or index in expression_arg_indices:
                 args.append(self.callbacks.expression(arg))
-            elif module is _dsl_system and op_name == "set_outer_calendar_hash":
-                # Keep unsigned bucket literals in Python until the wrapper selects their IR dtype.
-                args.append(self.parse_op_value(arg, infer_dtype=True))
-            elif is_tensor_gather_compare and index == 1:
-                # The source sets the dtype for Python thresholds, including captured integers.
-                # Use the same rules as kvalue= so explicitly typed IR values retain their dtype.
+            elif index == inferred_index:
                 args.append(self.parse_op_value(arg, infer_dtype=True))
             else:
                 args.append(self.parse_op_positional_arg(arg))
         kwargs = self.parse_op_kwargs(
             call,
             expression_keywords=expression_keywords,
-            inferred_operand="kvalue" if is_tensor_gather_compare else None,
+            inferred_operand=inferred_operand,
         )
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)

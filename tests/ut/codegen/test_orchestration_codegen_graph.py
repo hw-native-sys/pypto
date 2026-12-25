@@ -1871,19 +1871,22 @@ def test_tmr_graph_expansion_preserves_control_flow(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "literal, emitted",
+    "argument, emitted",
     [
         ("0", "0"),
         ("0x8000000000000000", "9223372036854775808ULL"),
         ("0xffffffffffffffff", "18446744073709551615ULL"),
+        ("1 << 63", "9223372036854775808ULL"),
+        ("bucket=1 << 63", "9223372036854775808ULL"),
+        ("bucket=(1 << 64) - 1", "18446744073709551615ULL"),
     ],
 )
-def test_outer_calendar_hash_uint64_roundtrip(tmp_path, literal, emitted):
+def test_outer_calendar_hash_uint64_roundtrip(tmp_path, argument, emitted):
     program = pl.parse(f"""@pl.program
 class Program:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
-        pl.system.set_outer_calendar_hash({literal})
+        pl.system.set_outer_calendar_hash({argument})
         with pl.at(level=pl.Level.CORE_GROUP):
             t = pl.load(x, [0, 0], [16, 16])
             pl.store(t, [0, 0], x)
@@ -1897,7 +1900,7 @@ class Program:
     _assert_orchestration_compiles(cpp, arch="a5")
 
 
-@pytest.mark.parametrize("bad", ["True", "0.5", "x", "-1", "0x10000000000000000"])
+@pytest.mark.parametrize("bad", ["True", "0.5", "x", "-1", "0x10000000000000000", "bucket=1 << 64"])
 def test_outer_calendar_hash_rejects_invalid_operands(bad):
     with pytest.raises(InvalidOperationError, match="integer scalar|fit uint64"):
         pl.parse(f"""@pl.program
