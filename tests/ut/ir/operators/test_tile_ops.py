@@ -365,6 +365,20 @@ class TestTileElementwiseOps:
         ir_str = str(Program)
         assert "tile.cmps" in ir_str
 
+    def test_tile_maximum_rejects_mismatched_valid_shape(self):
+        """`tile.maximum` rejects [1, 8] (valid=[1, 8]) vs [1, 8] (valid=[1, 2])."""
+        lhs = _partial_tile([1, 8], [1, 8], name="row_amax")
+        rhs = _partial_tile([1, 8], [1, 2], name="chunk_amax")
+        with pytest.raises(ValueError, match="matching valid_shape on identically shaped operands"):
+            tile.maximum(lhs, rhs)
+
+    def test_tile_part_add_allows_mismatched_valid_shape(self):
+        """Partial-combine `tile.part_add` intentionally allows differing source valid regions."""
+        lhs = _partial_tile([1, 8], [1, 8], name="lhs")
+        rhs = _partial_tile([1, 8], [1, 2], name="rhs")
+        call = tile.part_add(lhs, rhs)
+        assert isinstance(call.type, ir.TileType)
+
 
 class TestTileSelect:
     """Type deduction for ``tile.select``, the scratch-free selection surface."""
@@ -2449,6 +2463,26 @@ class TestTileBroadcastOps:
         valid_shape = result_type.tile_view.valid_shape
         assert isinstance(valid_shape[0], ir.ConstInt) and valid_shape[0].value == 8
         assert isinstance(valid_shape[1], ir.ConstInt) and valid_shape[1].value == 4
+
+    def test_tile_row_expand_mul_rejects_same_physical_mismatched_valid_rows(self):
+        """`tile.row_expand_mul` rejects valid=[2, 64] vs valid=[8, 1] when both have physical rows=8."""
+        src = _partial_tile([8, 64], [2, 64], name="h_fp32")
+        row_vec = _partial_tile([8, 1], [8, 1], name="row_scale")
+        with pytest.raises(ValueError, match="matching valid row extents"):
+            tile.row_expand_mul(src, row_vec)
+
+    def test_tile_row_expand_div_valid_row_contract(self):
+        """`tile.row_expand_div` allows tile_valid_row <= row_valid_row and rejects larger tile_valid_row."""
+        narrow_src = _partial_tile([8, 64], [2, 64], name="h_narrow")
+        full_row = _partial_tile([8, 1], [8, 1], name="row_full")
+        call = tile.row_expand_div(narrow_src, full_row)
+        assert isinstance(call.type, ir.TileType)
+        assert _valid_of(call.type) == [2, 64]
+
+        full_src = _partial_tile([8, 64], [8, 64], name="h_full")
+        narrow_row = _partial_tile([8, 1], [2, 1], name="row_narrow")
+        with pytest.raises(ValueError, match="requires divisor valid rows to cover dividend valid rows"):
+            tile.row_expand_div(full_src, narrow_row)
 
 
 class TestTileMatMulOps:
