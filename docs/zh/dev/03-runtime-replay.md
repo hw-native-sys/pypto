@@ -183,6 +183,9 @@ schema 13，带张量数组的签名使用 schema 14。
 
 生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs()` 为每个共享临时张量
 列出一组 `(name, shape, dtype_name)`，由调用方在 Worker 启动前分配。
+HOST 中 `pl.create_tensor` 的每一维都必须在编译期确定。如果形状取决于本次调用，
+请将该张量作为 HOST 参数传入。
+
 入口直接调用 `TaskArgs.add_tensor` 和 `orch.submit_next_level`。
 编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
 `transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。

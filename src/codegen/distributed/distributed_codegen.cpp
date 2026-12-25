@@ -35,6 +35,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1914,17 +1915,13 @@ void DistributedCodegen::EmitTensorCreateSpec(const ir::AssignStmtPtr& assign) {
   std::string shape = "(";
   for (size_t i = 0; i < result_type->shape_.size(); ++i) {
     if (i > 0) shape += ", ";
-    const auto& dim = result_type->shape_[i];
-    if (auto const_int = std::dynamic_pointer_cast<const ir::ConstInt>(dim)) {
-      shape += std::to_string(const_int->value_);
-    } else if (auto var = std::dynamic_pointer_cast<const ir::Var>(dim)) {
-      // Dynamic shape: reference the parameter name in the generated Python.
-      shape += SanitizeName(var->name_hint_);
-    } else {
-      CHECK(false) << "tensor.create shape dim " << i
-                   << " must be a ConstInt or Var (dynamic shape variable), "
-                   << "got expression of unsupported kind";
-    }
+    // The pre-fork allocator has no access to the entry's tensor or scalar bindings.
+    const auto extent = ir::arith::TryEvaluateIntConstant(result_type->shape_[i]);
+    CHECK_SPAN(extent.has_value(), assign->span_)
+        << "HOST scratch '" << assign->var_->name_hint_ << "' dimension " << i
+        << " must be known before Worker startup. Use a static pl.create_tensor shape or pass "
+           "the tensor as a HOST argument.";
+    shape += std::to_string(*extent);
   }
   if (result_type->shape_.size() == 1) shape += ",";  // trailing comma for 1-tuple
   shape += ")";

@@ -211,7 +211,10 @@ schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays
 
 The generated `host_orch.py` uses Simpler directly. Its `_intermediate_specs()`
 lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
-caller can allocate it before Worker startup.
+caller can allocate it before Worker startup. Every dimension of a HOST
+`pl.create_tensor` must be a compile-time constant. For a shape that depends
+on the current call, pass the tensor as a HOST argument instead.
+
 The entry passes descriptors to `TaskArgs.add_tensor` and calls
 `orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
 for HOST control slots using the same tensor indices as the CHIP manifest.
