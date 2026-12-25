@@ -127,8 +127,8 @@ dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine
 
 该 pass 要求已经 materialize 的 `DistributedTensorType` view。每个远端操作数使用
 自己的通信上下文（context），包括 signal 和 send counts。data/target 的域决定启动 rank；
-纯 barrier 使用 signal 的域。域兼容性由调用者保证。dispatch 为访问到的每个域追加
-ordering token，包括只在本地访问的输入/输出域。
+纯 barrier 使用 signal 的域。调用方保证域兼容性和通信协议要求的执行顺序。
+派发时传入集合通信实际使用的张量及其读写方式。共享通信域不会在派发之间增加依赖。
 
 HOST mesh AllReduce 内置算子支持 FP16、FP32 上的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`，
 元素数量可以是任意正整数。无论采用哪种分块宽度，内核都将尾块读取长度

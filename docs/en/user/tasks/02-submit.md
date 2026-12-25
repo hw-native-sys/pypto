@@ -191,16 +191,24 @@ Inside a distributed program's HOST-level orchestrator (`@pl.function(level=pl.L
 role=pl.Role.Orchestrator)`), `pl.submit` names a chip dispatch the same way — but the
 TaskId is backed by the L3 runtime's opaque `TaskHandle`, and each `deps=[producer]` entry
 lowers to `TaskArgs.add_dep_wait(producer)`: an ordering-only edge that does not extend the
-producer's resource lifetime. Explicit edges add to the automatically maintained per-rank
-communication ordering; declare one when a rank's dispatches interact through a comm window
-in an order you want pinned explicitly — e.g. a WAIT living in a different dispatch from the
-same rank's SEND:
+producer's resource lifetime. Simpler infers dependencies from the tensors you
+pass and their access modes. Sharing a communication domain adds no edge.
+Use `deps=` when a protocol requires an order that the tensor arguments do
+not express. For example, both ranks send on one window and wait on another.
+If the send still needs a compute result, a ready wait can enter the queue
+first and block the send on both ranks. Make each rank wait for its own send.
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
-                         deps=[send_task])
+_sent, send_task = pl.submit(
+    self.send_orch, x, send_dst, send_signal, echo, peer, worker=rank
+)
+_received, recv_task = pl.submit(
+    self.recv_orch, recv_dst, recv_signal, out, worker=rank, deps=[send_task]
+)
 ```
+
+The edge orders the two local dispatches. The peer still has to send the
+notification that satisfies the wait.
 
 HOST-to-CHIP submissions require an explicit logical worker, even on a
 single chip (`worker=0`). Pass every argument, including writable tensors.

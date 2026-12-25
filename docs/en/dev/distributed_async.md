@@ -258,8 +258,8 @@ CQ wraparound, concurrent tasks sharing a CQ and A5
 hardware are not established by these cases.
 
 A rejected request can poison its native run lane. Domain release and worker
-close can then report unconfirmed reclamation; native handles and ordering
-leases remain retained. Failure recovery is tracked in
+close can then report unconfirmed reclamation. The worker retains unreleased
+native handles. Failure recovery is tracked in
 [simpler #2823](https://github.com/hw-native-sys/simpler/issues/2823).
 The isolated negative case verifies the propagated error, blocked consumer and
 retained ownership. It does not claim that failed-run resources were reclaimed.

@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -432,8 +431,6 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   const auto outer_dirs = call->GetArgDirections();
   const auto inner_dirs = plan.dispatch->GetArgDirections();
   std::vector<std::string> scalar_lines, contexts;
-  std::set<std::string> seen;
-  std::string tokens;
   size_t tensor_index = 0;
   size_t ctx_index = 0;
   for (size_t i = 0; i < plan.dispatch->args_.size(); ++i) {
@@ -462,22 +459,19 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     if (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep) tag = "TensorArgType.NO_DEP";
     const auto index = tensor_index++;
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
-      std::string domain, slot, order;
+      std::string domain, slot;
       const auto external = external_windows_.find(ir::AsVarLike(actual).get());
       if (external != external_windows_.end()) {
         auto suffix = std::to_string(external->second);
         domain = "__domain_" + suffix;
         slot = "__slot_" + suffix;
-        order = "tensors['.domain_tokens'][__ref_" + suffix + "]";
       } else {
         CHECK_SPAN(dist->window_buffer_, arg->span_) << "pld.spmd requires a live window";
         auto buffer = *dist->window_buffer_;
         domain = GetCommDomainHandleVar(buffer);
         slot = QuotePythonString(SanitizeName(buffer->name_hint_));
-        order = "tensors[" + QuotePythonString(domain + "_ord") + "]";
       }
       contexts.push_back(domain);
-      if (seen.insert(domain).second) tokens += "(" + domain + ", " + order + "),";
       body.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
                     FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
                     "), " + tag + ", name=" + name + ")");
@@ -517,7 +511,6 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     }
     body.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields + ")");
   }
-  if (!tokens.empty()) body.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
   scalars.EmitRankValues();
   for (const auto& line : scalar_lines) body.EmitLine(line);
   body.EmitLine("return " + args);

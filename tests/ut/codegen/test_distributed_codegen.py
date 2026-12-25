@@ -574,7 +574,7 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert '", (64,), "float32", None' in code
+        assert any(line.endswith('", (64,), "float32"') for line in code.splitlines())
         assert "torch" not in code
 
     @pytest.mark.parametrize(
@@ -632,8 +632,8 @@ class TestDistributedCodegen:
         namespace = {}
         exec(code[code.index("def _intermediate_specs") : code.index("def host_orch(")], namespace)
         specs = namespace["_intermediate_specs"]
-        [(name, shape, dtype_name, count)] = list(specs())
-        assert (shape, dtype_name, count) == ((size,), torch_name, None)
+        [(name, shape, dtype_name)] = list(specs())
+        assert (shape, dtype_name) == ((size,), torch_name)
 
         expected_dtype = getattr(torch, torch_name, None)
         if expected_dtype is None:
@@ -765,7 +765,7 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        alloc_idx = code.find("def _intermediate_specs(world_size=1):")
+        alloc_idx = code.find("def _intermediate_specs():")
         host_idx = code.find("def host_orch(")
         assert alloc_idx >= 0, f"Missing _intermediate_specs in:\n{code}"
         assert host_idx >= 0, f"Missing host_orch in:\n{code}"
@@ -776,7 +776,7 @@ class TestDistributedCodegen:
 
         # Allocation lives in _intermediate_specs only. SSA renames the local
         # so match by structure rather than the literal source name.
-        match = re.search(r'yield "([^"]+)", \(64,\), "float32", None', alloc_block)
+        match = re.search(r'yield "([^"]+)", \(64,\), "float32"$', alloc_block, re.MULTILINE)
         assert match is not None, alloc_block
         hoisted_name = match.group(1)
 
@@ -819,9 +819,9 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert "def _intermediate_specs(world_size=1):" in code
+        assert "def _intermediate_specs():" in code
         # Body returns an empty iterable since there are no allocations to hoist.
-        alloc_idx = code.find("def _intermediate_specs(world_size=1):")
+        alloc_idx = code.find("def _intermediate_specs():")
         host_idx = code.find("def host_orch(")
         alloc_block = code[alloc_idx:host_idx]
         assert "    return ()" in alloc_block

@@ -49,7 +49,6 @@ from .comm_domain import (
 )
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import (
-    bind_domain_tokens,
     bind_tensor_array,
     entry_window_requirements,
     pack_window_args,
@@ -504,8 +503,8 @@ def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
 def bind_host_tensors(worker: Any, allocations: Mapping[str, Any]) -> dict[str, Any]:
     """Bind pre-fork inputs and scratch for a generated HOST entry.
 
-    Call after initializing the owning Simpler Worker. Each ordering token
-    has its own storage identity. Scalars and pre-bound descriptors pass through.
+    Call after initializing the owning Simpler Worker. Scalars and pre-bound
+    descriptors pass through.
     """
     # A descriptor does not own its pre-fork storage. Retain the original
     # allocations even when the caller passes a temporary mapping.
@@ -514,8 +513,8 @@ def bind_host_tensors(worker: Any, allocations: Mapping[str, Any]) -> dict[str, 
         if isinstance(value, torch.Tensor):
             bound[name] = _bind_host_tensor(worker, value)
         elif isinstance(value, list):
-            tokens = cast(list[torch.Tensor], value)
-            bound[name] = tuple(_bind_host_tensor(worker, token) for token in tokens)
+            views = cast(list[torch.Tensor], value)
+            bound[name] = tuple(_bind_host_tensor(worker, view) for view in views)
         else:
             bound[name] = value
     return bound
@@ -675,22 +674,15 @@ def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
     return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
 
 
-def _allocate_host_scratch(specs: Any, tensors: dict[str, Any], world_size: int = 1) -> None:
+def _allocate_host_scratch(specs: Any, tensors: dict[str, Any]) -> None:
     """Materialize generated scratch specs before the Worker forks its children."""
 
-    def allocate(shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
+    for name, shape, dtype_name in specs():
         dtype = getattr(torch, dtype_name)
         if dtype_name == "float4_e2m1fn_x2":
-            return torch.zeros(shape, dtype=torch.uint8).view(dtype).share_memory_()
-        return torch.zeros(shape, dtype=dtype).share_memory_()
-
-    for name, shape, dtype_name, count in specs(world_size):
-        # An independent storage identity per rank keeps ordering local to each rank.
-        tensors[name] = (
-            allocate(shape, dtype_name)
-            if count is None
-            else [allocate(shape, dtype_name) for _ in range(count)]
-        )
+            tensors[name] = torch.zeros(shape, dtype=torch.uint8).view(dtype).share_memory_()
+        else:
+            tensors[name] = torch.zeros(shape, dtype=dtype).share_memory_()
 
 
 def _load_sub_worker_fns(output_dir: Path) -> dict[str, Any]:
@@ -1795,10 +1787,8 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
 
     # Pre-fork: allocate HOST-level intermediate tensors so the POSIX
     # shared-memory mappings exist before w.init() forks child processes.
-    # ``world_size`` sizes the per-rank comm ordering tokens, which must exist
-    # pre-fork like every other host-side intermediate.
     if alloc_fn is not None:
-        alloc_fn(tensors, world_size=len(dc.device_ids))
+        alloc_fn(tensors)
 
     sub_worker_fns = _load_sub_worker_fns(output_dir)
     # The one-shot path cannot supply callbacks; if the program declares any
@@ -2180,7 +2170,7 @@ class DistributedWorker(Worker):
                 for _frame in self._dispatch_frames:
                     base_tensors: dict[str, Any] = {}
                     if alloc_fn is not None:
-                        alloc_fn(base_tensors, world_size=len(prog._distributed_config.device_ids))
+                        alloc_fn(base_tensors)
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
                 self._states[prog] = {
@@ -3499,8 +3489,6 @@ class DistributedWorker(Worker):
                         param_infos, args, self, state["window_requirements"]
                     )
                     frame.external_domains = domains
-                    # Simpler scopes dependencies on these shared per-rank tokens to each run.
-                    tensors[".domain_tokens"] = bind_domain_tokens(domains)
                     pass_state = {**state, "entry_args": entry_args}
                 for info, arg in zip(param_infos, args, strict=True):
                     if isinstance(arg, DomainTensor):
@@ -3766,28 +3754,9 @@ class DistributedWorker(Worker):
 
     @staticmethod
     def _match_base_tensors(probe: dict[str, Any], candidate: dict[str, Any]) -> bool:
-        if set(probe.keys()) != set(candidate.keys()):
-            return False
-        for key, value in probe.items():
-            other = candidate[key]
-            if isinstance(value, list):
-                if not isinstance(other, list):
-                    return False
-                lhs_list = cast("list[Any]", value)
-                rhs_list = cast("list[Any]", other)
-                if len(lhs_list) != len(rhs_list):
-                    return False
-                if not all(
-                    DistributedWorker._match_tensor_meta(lhs, rhs)
-                    for lhs, rhs in zip(lhs_list, rhs_list, strict=True)
-                ):
-                    return False
-            elif isinstance(value, torch.Tensor):
-                if not DistributedWorker._match_tensor_meta(value, other):
-                    return False
-            elif value != other:
-                return False
-        return True
+        return probe.keys() == candidate.keys() and all(
+            DistributedWorker._match_tensor_meta(value, candidate[key]) for key, value in probe.items()
+        )
 
     def _sync_dispatch_selection(self) -> None:
         """Keep single/multi-program dispatch mode and primary target aligned with ``_states``."""
@@ -3820,13 +3789,12 @@ class DistributedWorker(Worker):
     def _prepare_dynamic_base_tensors(
         self,
         alloc_fn: Any,
-        world_size: int,
         reuse_base_tensors_from: DistributedCompiledProgram | None,
     ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
         """Validate pre-fork FORK_SHM intermediate layout and inherit donor dispatch frames."""
         probe_tensors: dict[str, Any] = {}
         if alloc_fn is not None:
-            alloc_fn(probe_tensors, world_size=world_size)
+            alloc_fn(probe_tensors)
         if not probe_tensors:
             return tuple({} for _ in self._dispatch_frames), {}
         if reuse_base_tensors_from is not None:
@@ -3954,7 +3922,7 @@ class DistributedWorker(Worker):
 
         world_size = len(compiled._distributed_config.device_ids)
         base_tensor_frames, base_tensor_layout = self._prepare_dynamic_base_tensors(
-            alloc_fn, world_size, reuse_base_tensors_from
+            alloc_fn, reuse_base_tensors_from
         )
         sub_ids, chip_cids = self._register_program_callables(sub_worker_fns, chip_callables)
 
@@ -4192,8 +4160,8 @@ class DistributedWorker(Worker):
                 first_error = self._remember_close_error(first_error, error)
 
         with self._dispatch_submit_mu:
-            # A concurrent release or close may already have reclaimed the tokens.
-            # A frame with unconfirmed native completion still owns them.
+            # A concurrent release or close may have reclaimed the domain.
+            # An unsettled frame still holds its windows.
             if self._external_domains.get(domain.ref) is domain and not self._domain_handles(domain):
                 try:
                     domain._free()

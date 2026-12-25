@@ -182,7 +182,7 @@ loudly. Artifact trees are never deleted — only these markers.
 
 ## Replaying an L3 / distributed build
 
-The worker binds inputs, outputs, scratch and ordering tokens to Simpler
+The worker binds inputs, outputs and scratch tensors to Simpler
 descriptors before calling the entry. Dynamic extents come from `x.shapes`.
 A whole leading-axis selection uses `x[r]`, including when the loop also
 acquires communication windows. General slices preserve the source Buffer
@@ -204,10 +204,12 @@ view metadata triggers rebinding. After dispatch completes, updating values
 in place with `copy_()` preserves the binding. Unregistering a program drops
 its cached HOST descriptors.
 
-Regenerate builds whose HOST entry expects PyTorch tensors before replaying them.
+Rebuild older HOST entries before replay if they expect PyTorch tensors,
+per-domain tensor arguments, or a rank count for scratch allocation.
 
-The generated `host_orch.py` uses Simpler directly. It describes shared scratch
-in `_intermediate_specs` so the caller can allocate it before Worker startup.
+The generated `host_orch.py` uses Simpler directly. Its `_intermediate_specs()`
+lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
+caller can allocate it before Worker startup.
 The entry passes descriptors to `TaskArgs.add_tensor` and calls
 `orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
 for HOST control slots using the same tensor indices as the CHIP manifest.

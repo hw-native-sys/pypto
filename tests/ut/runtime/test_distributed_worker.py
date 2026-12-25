@@ -624,7 +624,7 @@ class TestAsyncDispatchHandle:
         m = patched_setup
         allocated: list[object] = []
 
-        def alloc_intermediates(tensors, *, world_size):
+        def alloc_intermediates(tensors):
             scratch = object()
             allocated.append(scratch)
             tensors["scratch"] = scratch
@@ -2625,7 +2625,7 @@ class TestLoadOrchEntry:
                 assert entry(None, None, None) == "ok"
             assert check.call_count == 1
 
-    def test_allocates_shared_tokens_from_intermediate_specs(self, tmp_path):
+    def test_allocates_shared_scratch_from_intermediate_specs(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
 
         root = self._write_orch(
@@ -2633,17 +2633,18 @@ class TestLoadOrchEntry:
             "def host_orch(orch, _args, config, **kw):\n"
             "    return 'ok'\n\n\n"
             "host_orch._pypto_distributed_entry = True\n\n\n"
-            "def _intermediate_specs(world_size):\n"
-            "    yield 'tokens', (1,), 'int32', world_size\n",
+            "def _intermediate_specs():\n"
+            "    yield 'scratch', (4,), 'int32'\n",
         )
         entry_fn, alloc_fn = _load_orch_entry(root)
         assert entry_fn.__name__ == "host_orch"
         assert alloc_fn is not None
         tensors = {}
-        alloc_fn(tensors, world_size=4)
-        assert len(tensors["tokens"]) == 4
-        assert len({t.data_ptr() for t in tensors["tokens"]}) == 4
-        assert all(t.is_shared() and t.item() == 0 for t in tensors["tokens"])
+        alloc_fn(tensors)
+        assert set(tensors) == {"scratch"}
+        scratch = tensors["scratch"]
+        assert scratch.is_shared()
+        torch.testing.assert_close(scratch, torch.zeros(4, dtype=torch.int32))
 
     def test_no_marker_raises(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
@@ -5131,7 +5132,6 @@ def _external_window_domain(worker, domain_id):
     domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
     domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=domain_id, generation=1)
     domain._state = DomainState.LIVE
-    domain._tokens[0] = MagicMock()
     worker._external_domains[domain.ref] = domain
     return domain
 
@@ -5170,10 +5170,8 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             assert submit.call_args_list[1].kwargs == {}
             for handle in (first, second):
                 assert handle._frame is not None
-                assert (
-                    handle._frame.tensors[".domain_tokens"][domain.ref][0]
-                    is domain._tokens[0].tensor.return_value
-                )
+                assert handle._frame.external_domains == (domain,)
+                assert not handle._frame.tensors
         finally:
             native.complete()
     domain.release()
@@ -5298,12 +5296,12 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
             other_submit.result(timeout=2).result()
             assert patched_setup["submit_dispatch"].call_args.kwargs.get("success_predecessor") is None
             assert not release.done()
-            patched_setup["worker"].release_buffer.assert_not_called()
+            domain._native.release.assert_not_called()
         finally:
             native.complete()
         release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
 
 
 def test_failed_internal_domain_creation_prevents_reuse(patched_setup):
@@ -5430,12 +5428,12 @@ def test_external_release_drains_other_users_after_a_failed_run(patched_setup, e
         release = pool.submit(domain.release)
         try:
             assert pending.result_started.wait(timeout=2)
-            patched_setup["worker"].release_buffer.assert_not_called()
+            domain._native.release.assert_not_called()
         finally:
             pending.complete()
         with pytest.raises(RuntimeError, match="first run failed"):
             release.result(timeout=2)
-    patched_setup["worker"].release_buffer.assert_called_once()
+    domain._native.release.assert_called_once()
 
 
 @pytest.mark.parametrize("scope", ["worker", "domain"])
@@ -5508,10 +5506,10 @@ def test_terminal_interrupt_precedes_retryable_release_failure(patched_setup, ex
     assert raised.value is error
     assert "release has not completed" in str(error.__context__)
     assert worker._external_domains[domain.ref] is domain
-    patched_setup["worker"].release_buffer.assert_not_called()
+    domain._native.release.assert_not_called()
     domain.release()
     assert domain.ref not in worker._external_domains
-    patched_setup["worker"].release_buffer.assert_called_once()
+    domain._native.release.assert_called_once()
 
 
 @pytest.mark.parametrize("stage", ["building", "accepted", "published"])
@@ -5588,12 +5586,11 @@ def test_external_release_fences_interrupted_submission(patched_setup, external_
         try:
             assert native.result_started.wait(timeout=2)
             domain._native.release.assert_not_called()
-            patched_setup["worker"].release_buffer.assert_not_called()
         finally:
             native.complete()
         release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
     with pytest.raises(RuntimeError, match="released"):
         worker.submit(compiled, table)
 
@@ -5693,7 +5690,7 @@ def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup,
             with pytest.raises(RuntimeError, match="run failed"):
                 release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
 
 
 @pytest.mark.parametrize(

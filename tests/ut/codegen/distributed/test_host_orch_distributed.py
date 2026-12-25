@@ -971,6 +971,31 @@ def test_two_groups_handle_routing_is_per_dispatch_not_state_bleed():
     assert scalars == ["__comm_d0", "__comm_d1"], (scalars, code)
 
 
+def test_shared_domain_does_not_serialize_independent_windows():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def read(self, data: pld.DistributedTensor[[SIZE], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            buf_a = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            buf_b = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            a = pld.window(buf_a, [SIZE], dtype=pl.FP32)
+            b = pld.window(buf_b, [SIZE], dtype=pl.FP32)
+            self.read(a, worker=0)
+            self.read(b, worker=0)
+            return 0
+
+    code = _lower(Prog)
+    assert code.count("orch.get_or_allocate_domain(") == 1
+    assert code.count("orch.submit_next_level(") == 2
+    assert code.count(".add_tensor(") == 2
+    assert "TensorArgType.INOUT" not in code
+    assert ".add_dep_wait(" not in code
+
+
 def test_host_submit_deps_lower_to_l3_add_dep_wait():
     """Only a user-declared Submit dependency emits an L3 ordering edge."""
 
@@ -1000,6 +1025,8 @@ def test_host_submit_deps_lower_to_l3_add_dep_wait():
     assert "_ta_0_handle = orch.submit_next_level(" in generated, generated
     assert "producer_task = _ta_0_handle" in generated, generated
     assert "_ta_1.add_dep_wait(producer_task)" in generated, generated
+    assert generated.count(".add_dep_wait(") == 1
+    assert generated.count(".add_tensor(") == 2
     assert "_ta_1_handle = orch.submit_next_level(" in generated, generated
     assert "_consumer_task = _ta_1_handle" in generated, generated
     assert "_last_task" not in generated, generated
@@ -1816,6 +1843,48 @@ def test_host_orch_binds_composite_dynamic_dim_from_shape():
     assert re.search(r'^\s*NR = \(tensors\["outputs"\]\.shapes\[2\] // 64\)\s*$', code, re.M), code
     assert 'tensors["outputs"][r]' in code
     assert code.index("NR = (tensors") < code.index('tensors["outputs"][r]')
+
+
+def test_barrier_preserves_real_signal_dependencies():
+    """The signal orders publish, barrier and consume even when a CHIP body ignores it."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def publish(
+            self,
+            data: pld.DistributedTensor[[SIZE], pl.FP32],
+            sig: pl.InOut[pld.DistributedTensor[[SIZE], pl.INT32]],
+        ):
+            return data
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def consume(
+            self, data: pld.DistributedTensor[[SIZE], pl.FP32], sig: pld.DistributedTensor[[SIZE], pl.INT32]
+        ):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            signal_buf = pld.alloc_window_buffer(SIZE * pl.INT32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [SIZE], dtype=pl.INT32)
+            for r in pl.range(pld.world_size()):
+                sig = pld.window(signal_buf, [SIZE], dtype=pl.INT32)
+                self.publish(data, sig, worker=r)
+            signal = pld.tensor.barrier(signal)
+            for r in pl.range(pld.world_size()):
+                self.consume(data, signal, worker=r)
+            return 0
+
+    code, _ = _lower_host_collectives(Prog)
+    assert code.count(".add_tensor(") == 5
+    assert re.findall(r'\.buffers\["signal_buf"\].*TensorArgType\.(\w+)', code) == [
+        "INOUT",
+        "INOUT",
+        "INPUT",
+    ], code
 
 
 def test_backend_materializes_barrier_next_level_files(tmp_path):

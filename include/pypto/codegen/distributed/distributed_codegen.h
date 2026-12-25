@@ -120,9 +120,8 @@ class DistributedCodegen : public CodegenBase {
 
   /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
   /// the runtime device_ctx expression for the current dispatch rank.
-  /// External HOST contexts contribute their domain to the ordering-token list.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                              const ir::Span& span, std::vector<size_t>& external_args) const;
+                                              const ir::Span& span) const;
 
   /// Return the emitted Python handle variable for the comm domain that owns
   /// ``wb``.

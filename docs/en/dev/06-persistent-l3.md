@@ -82,7 +82,7 @@ resident `DeviceTensor` buffers or external `CommDomain` windows:
   registration fails, previously registered handles are rolled back.
 - **Pre-fork `FORK_SHM` reuse (`reuse_base_tensors_from`):** child processes
   cannot see host shared-memory allocations created after `init()`. Programs
-  with empty `_alloc_intermediates` register directly; otherwise callers must
+  without HOST scratch tensors register directly. Otherwise callers must
   supply a live `reuse_base_tensors_from` program whose probed intermediate
   tensors match in keys, shapes, and dtypes. The new program aliases the
   donor's two worker-global `_DispatchFrame` slots, which stay valid even if
@@ -121,8 +121,7 @@ occupies one scalar slot holding its buffer index. The paired hidden context at
 the end occupies three uint64 slots for the eight-byte little-endian owner ID,
 domain ID and generation. The runner passes these scalars through the native HOST callback’s `TaskArgs`. Ordinary tensors and typed Python scalars remain available by name for HOST slicing and control flow. At each
 invocation the HOST entry resolves each distinct ref through the active
-orchestrator, materializes each member's named buffer and device context, and
-attaches one ordering buffer per distinct domain to a CHIP dispatch.
+orchestrator and materializes each member's named buffer and device context.
 HOST orchestration passes distributed windows from the start of their named buffer.
 Two frames can reference the same window. PyPTO validates external domain
 references at submission. For each persistent program, the first dispatch
@@ -130,7 +129,11 @@ that creates internal domains must succeed before another dispatch can reuse
 them. Once ready, the program keeps its original domain prefix. Each dispatch
 rebuilds its HOST graph and submits it directly to Simpler.
 
-The ordering buffer in a CHIP dispatch does not impose a cross-run barrier.
+Sharing a communication domain adds no dependency between CHIP dispatches
+and no cross-run barrier. Within a HOST graph, Simpler infers dependencies
+from the submitted tensors and their access modes. Use `pl.submit(..., deps=[...])`
+for any additional local ordering required by the communication protocol.
+
 On A5 a chip can start its next run while a peer still reads the previous
 window. The caller must ensure the protocol supports overlap or wait for the
 earlier result before preparing the next request. Each handle reports its own
@@ -138,7 +141,7 @@ result. A failed dispatch may invalidate a domain, but all accepted users must
 still finish before their resources can be released.
 
 Domain release rejects new uses and drains accepted users in submission order
-before freeing the ordering buffers. Worker close drains all accepted
+before releasing the native domain. Worker close drains all accepted
 dispatches. Cold reload requires callers to create the runtime resources and
 supply the windows again.
 
@@ -186,7 +189,7 @@ Use `compiled.prepare(l2_transport="mailbox")` to select local mailbox
 explicitly. For either transport, each `pld.spmd` lowers to one
 `orch.submit_next_level_group` call with a `GroupTaskArgs` template.
 
-The worker binds CPU views, device shards and ordering tokens before entering
+The worker binds CPU views and device shards before entering
 the HOST callback. A `StackedDeviceTensor` requires a parameter declared as
 `pl.Array[N, pl.Tensor[...]]` in both ordinary HOST loops and `pld.spmd`.
 `run` and `submit` reject a stack bound to a plain `pl.Tensor` before reserving

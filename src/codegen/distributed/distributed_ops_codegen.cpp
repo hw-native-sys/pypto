@@ -136,19 +136,12 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
                                                              : handle + "[" + rank_expr + "].device_ctx");
   }
   const auto& handle_var = context_handles.front();
-  std::vector<std::string> ordering_handles;
-  std::set<std::string> seen_handles;
 
   const std::string ta_var = codegen.NextTaskArgsVar();
 
   codegen.Emit(ta_var + " = TaskArgs()");
-  // Scalar-typed args (e.g. all_to_all_v's core_num, a genuine argument since
-  // dynamic core_num support was added) can't be emitted inline here — TaskArgs
-  // requires every tensor added before any scalar, and the ordering-token
-  // tensor below still has to follow every window/tile arg. Collect their code
-  // in arg order and emit them after that token AND after the fixed
-  // domain-size/context scalars, but ahead of the out-of-band core_num
-  // attribute scalar below. Entry templates read these slots positionally.
+  // Entry templates read scalar slots positionally. Dynamic arguments follow
+  // the rank count and contexts, before any static core count attribute.
   std::vector<std::string> deferred_scalar_args;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     const std::string tag = ArgDirectionToTensorArgType(arg_directions[i]);
@@ -157,7 +150,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
           << "HOST builtin collectives do not support external windows";
       const auto& window_buffer = dist_type->window_buffer_.value();
       const std::string arg_handle = codegen.GetCommDomainHandleVar(window_buffer);
-      if (seen_handles.insert(arg_handle).second) ordering_handles.push_back(arg_handle);
       const std::string name = codegen.SanitizeName(window_buffer->name_hint_);
       const std::string shape = codegen.FormatShapeTuple(dist_type->shape_);
       const std::string dtype_enum =
@@ -181,12 +173,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
         << "Internal error: unsupported builtin tensor collective arg type at index " << i;
   }
 
-  // Order this task against every domain it touches, including local-only
-  // operands. Tokens stay after the real tensors and are not forwarded to AIV.
-  for (const auto& handle : ordering_handles) {
-    codegen.Emit(ta_var + ".add_tensor(tensors[\"" + handle + "_ord\"][" + rank_expr +
-                 "], TensorArgType.INOUT)");
-  }
   if (emit_rank_count) {
     codegen.Emit(ta_var + ".add_scalar(" + handle_var + "[" + rank_expr + "].domain_size)");
   }

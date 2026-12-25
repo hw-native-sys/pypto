@@ -119,11 +119,12 @@ def test_native_specs_and_rank_order_initialization():
     sources["c"][1] = PartialReader(b"short")
     with pytest.raises(EOFError):
         allocate_external_domain(worker, [2, 0], specs, "host", (), sources)
-    assert worker._w.release_buffer.call_count == 2
+    worker._w.create_buffer.assert_not_called()
+    worker._w.release_buffer.assert_not_called()
     assert worker._external_domains == {native.ref: domain}
 
 
-def test_cleanup_debt_keeps_tokens_until_native_free_is_confirmed():
+def test_cleanup_debt_keeps_domain_until_native_free_is_confirmed():
     from pypto.runtime.comm_domain import CommDomain  # noqa: PLC0415
 
     worker = MagicMock()
@@ -131,16 +132,15 @@ def test_cleanup_debt_keeps_tokens_until_native_free_is_confirmed():
     domain = CommDomain(worker, (0,), slots, "device", ())
     native = MagicMock(freed=False)
     domain._native = native
-    domain._tokens[0] = token = object()
     with pytest.raises(RuntimeError, match="has not completed"):
         domain._free()
     assert domain._state is DomainState.CLEANUP_FAILED
-    assert domain._tokens[0] is token
-    worker._w.release_buffer.assert_not_called()
+    assert domain._native is native
+    native.release.assert_called_once()
     native.freed = True
     domain._free()
     assert domain._state is DomainState.RELEASED
-    worker._w.release_buffer.assert_called_once_with(token)
+    native.release.assert_called_once()
 
 
 if __name__ == "__main__":

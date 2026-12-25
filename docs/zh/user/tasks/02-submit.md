@@ -156,13 +156,23 @@ out, _ = pl.spmd_submit(self.stage_b, mid, w, core_num=N, deps=[barrier_tid], ti
 在分布式程序的 HOST 级编排函数（`@pl.function(level=pl.Level.HOST,
 role=pl.Role.Orchestrator)`）里，`pl.submit` 以同样的方式命名一次 chip 派发 —— 但 TaskId 由
 L3 运行时的不透明任务句柄（`TaskHandle`）背书，每个 `deps=[producer]` 条目下译为
-`TaskArgs.add_dep_wait(producer)`：一条只约束执行顺序、不延长 producer 资源生命期的边。显式边叠加在自动维护的 per-rank 通信排序之上；当同一 rank 的派发通过通信 window 交互、而你想显式钉住顺序时使用它 —— 例如 WAIT 与同 rank 的 SEND 分属不同派发：
+`TaskArgs.add_dep_wait(producer)`，只约束执行顺序，不延长 producer 资源的生命周期。
+Simpler 根据提交的张量及其读写方式推导依赖。仅共享通信域不会产生依赖。
+如果张量实参没有表达通信协议要求的顺序，请用 `deps=` 显式声明。
+例如，两个 rank 各自用一个窗口发送，用另一个窗口等待对端通知。
+如果发送还要等计算结果，等待任务可能先入队，导致双方都无法发送。
+此时应让每个 rank 的等待任务依赖本地发送任务。
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
-                         deps=[send_task])
+_sent, send_task = pl.submit(
+    self.send_orch, x, send_dst, send_signal, echo, peer, worker=rank
+)
+_received, recv_task = pl.submit(
+    self.recv_orch, recv_dst, recv_signal, out, worker=rank, deps=[send_task]
+)
 ```
+
+这条边只约束本地两次派发的先后顺序。对端仍须发出通知，等待才能结束。
 
 HOST 向 CHIP 提交任务时必须显式指定逻辑 worker，单卡也要写 `worker=0`。
 提交时还要传入全部实参，包括可写张量。

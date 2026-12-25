@@ -23,7 +23,6 @@ from pypto.pypto_core import codegen, passes
 from pypto.runtime import DomainBufferSpec
 from pypto.runtime.comm_domain import CommDomain, DomainState, build_domain_layout
 from pypto.runtime.distributed_args import (
-    bind_domain_tokens,
     decode_domain_ref,
     encode_domain_ref,
     pack_window_args,
@@ -223,22 +222,21 @@ def test_actual_dispatch_values_follow_runtime_slots():
         native[2].buffers = {k: MagicMock() for k in ("p", "q")}
         for k in ("p", "q"):
             native[2].buffers[k].tensor.return_value = f"{id_}/{k}"
-        owner._tokens[2] = MagicMock()
-        owner._tokens[2].tensor.return_value = f"order/{id_}"
         domains.append((owner, native))
     orch.get_domain.side_effect = dict((o.ref, n) for o, n in domains).__getitem__
     module["TaskArgs"] = MagicMock
     submit = orch.submit_next_level
     (d, _), (e, _) = domains
-    # One ordering token per domain, but one context per window parameter, even for the same buffer twice.
+    # Each formal keeps its own window and context, even when both refer to the same buffer.
     for a, b, expected in [
-        (d.tensor("q"), d.tensor("p"), ["1/q", "1/p", "order/1", -7, 102, 102]),
-        (e.tensor("p"), d.tensor("q"), ["2/p", "1/q", "order/2", "order/1", -7, 202, 102]),
-        (e.tensor("p"), e.tensor("p"), ["2/p", "2/p", "order/2", -7, 202, 202]),
+        (d.tensor("q"), d.tensor("p"), ["1/q", "1/p", -7, 102, 102]),
+        (e.tensor("p"), d.tensor("q"), ["2/p", "1/q", -7, 202, 102]),
+        (e.tensor("p"), e.tensor("p"), ["2/p", "2/p", -7, 202, 202]),
     ]:
         entry_args, owners = pack_window_args(
             params, [a, -7, b, object()], worker, module["_PYPTO_WINDOW_REQUIREMENTS"]
         )
+        assert tuple(owner.ref for owner in owners) == tuple(dict.fromkeys((a.domain_ref, b.domain_ref)))
         scalars = tuple(entry_args.scalar(i) for i in range(entry_args.scalar_count()))
         assert scalars == (
             a.buffer_index,
@@ -248,7 +246,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             *encode_domain_ref(b.domain_ref),
         )
         assert entry_args.tensor_count() == 0
-        tensors = {"n": -7, "x": object(), ".domain_tokens": bind_domain_tokens(owners)}
+        tensors = {"n": -7, "x": object()}
         orch.get_domain.reset_mock()
         module["host"](
             orch,

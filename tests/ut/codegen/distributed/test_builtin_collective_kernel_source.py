@@ -1032,16 +1032,14 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     )
     host_orch = (result.output_dir / "orchestration" / "host_orch.py").read_text()
 
-    # The dispatch really is shared: one TaskArgs carries the sibling domain's
-    # ``plain`` window alongside the indexed domain's operands, plus one
-    # ordering token per domain. Only the indexed buffers receive the URMA requirement.
+    # The seven window arguments span two domains. Only the indexed buffers require URMA.
     mixed = host_orch.split('orch.submit_next_level(callables["chip_mixed"]', 1)[0]
     mixed = mixed[mixed.rindex("= TaskArgs()") :]
     domains = _buffer_domains(host_orch)
     for name in ("plain_buf", "input_buf", "data_buf"):
         handle = domains[name][0]
         assert f'{handle}[0].buffers["{name}' in mixed, host_orch
-        assert f"{handle}_ord" in mixed, host_orch
+    assert mixed.count(".add_tensor(") == 7, mixed
 
     assert host_orch.count('workspace_engines=("urma",)') == 1, host_orch
     domains = _buffer_domains(host_orch)
@@ -1399,8 +1397,16 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     assert f".add_scalar({signal}.device_context(" in dispatch
     if kind != "barrier":
         assert f".add_scalar({data}[" in dispatch and "].device_ctx)" in dispatch
-        assert f"{data}_ord" in dispatch and f"{signal}_ord" in dispatch
-    kernel = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*/kernels/aiv/*.cpp"))
+    # The builtin accepts only its window operands and declared scalars, even across domains.
+    tensors = {"barrier": 1, "allgather": 3, "all_to_all": 3, "all_to_all_v": 5}.get(kind, 2)
+    assert dispatch.count(".add_tensor(") == tensors, dispatch
+    scalars = dispatch.count(".add_scalar(")
+    if kind == "all_to_all_v":
+        assert scalars == 5, dispatch
+    level = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*"))
+    entry = _sole_file(level / "orchestration", "*.cpp").read_text()
+    assert f".expected_arg_count = {tensors + scalars}," in entry
+    kernel = _sole_file(level / "kernels/aiv", "*.cpp")
     kernel_source = kernel.read_text()
     if kind != "barrier":
         assert "signal_ctx" in kernel_source
@@ -1423,9 +1429,10 @@ def test_host_allgather_accepts_urma_local_input(tmp_path):
     assert not domains["data_buf"][1] and not domains["signal_buf"][1]
     dispatch = source.split('orch.submit_next_level(callables["builtin.tensor.allgather', 1)[0]
     dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
-    for handle, _ in domains.values():
-        if handle in {domains[name][0] for name in ("input_buf", "data_buf", "signal_buf")}:
-            assert f"{handle}_ord" in dispatch
+    assert dispatch.count(".add_tensor(") == 3
+    for name in ("input_buf", "data_buf", "signal_buf"):
+        assert f".add_tensor({domains[name][0]}[" in dispatch
+        assert f'.buffers["{name}' in dispatch
 
 
 @pytest.mark.parametrize("kind", ["barrier", "allreduce", "allgather", "all_to_all_v"])

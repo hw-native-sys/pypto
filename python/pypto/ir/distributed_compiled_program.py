@@ -85,7 +85,7 @@ class SimplerHostCallable:
     """Generated HOST entry and the dependencies needed by a Simpler caller."""
 
     entry: Callable[..., None]
-    alloc_intermediates: Callable[..., None] | None
+    alloc_intermediates: Callable[[dict[str, Any]], None] | None
     parameter_names: tuple[str, ...]
     chip_callables: Mapping[str, "ChipCallable"]
     sub_workers: Mapping[str, Callable[..., None]]

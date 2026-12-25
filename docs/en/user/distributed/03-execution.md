@@ -26,8 +26,9 @@ requirements. Simpler manages the SDMA workspace per device. Register the CHIP
 and SubWorker callables (use `kind="sub"` for SubWorkers), then initialize the Worker. Bind the caller's tensors and
 registration handles with `callback = exported.bind(...)`. Register the root
 with `entry = worker.register(callback, kind="orch")` and call `worker.run(entry)`.
-Keep the entry registered until its runs finish. Run the optional intermediate allocator
-before initialization when using fork-inherited shared host tensors.
+Keep the entry registered until its runs finish. For fork-inherited shared host tensors,
+call `exported.alloc_intermediates(tensors)` before initialization if the
+allocator is present. It adds the scratch tensors to the supplied dictionary.
 The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
@@ -196,6 +197,12 @@ with compiled.prepare() as rt:
     first.result()
     second.result()
 ```
+
+Within one HOST graph, Simpler infers dependencies from the tensors and their
+access modes. Sharing a communication domain adds no dependency. If the
+protocol requires additional local ordering, declare it with
+[`pl.submit(..., deps=[...])`](../tasks/02-submit.md). The caller must also
+provide any required cross-rank synchronization.
 
 Reusing an external `DomainTensor` window or a persistent internal domain does
 not make the next dispatch wait for all ranks of the previous one to succeed.
@@ -432,9 +439,9 @@ and `rt.unregister_program(compiled_a)`:
   require internal domains or window sources.
 - **`reuse_base_tensors_from` restriction:** `DistributedWorker` forks child
   processes during `prepare()`/`__init__()`, so post-`init()` registration
-  cannot create new pre-fork `FORK_SHM` host intermediate tensors (including
-  per-rank comm ordering tokens). A program with no host intermediates can be
-  registered directly; a program with host intermediates must pass
+  cannot create new pre-fork `FORK_SHM` host intermediate tensors.
+  A program with no host intermediates can be registered directly.
+  A program with host intermediates must pass
   `reuse_base_tensors_from=donor` (or use `replace_program`) where `donor` is a
   currently registered program with matching intermediate tensor keys, shapes,
   and dtypes. Otherwise registration raises `RuntimeError`.

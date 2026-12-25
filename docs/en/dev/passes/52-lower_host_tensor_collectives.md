@@ -142,8 +142,9 @@ The parser restores this metadata directly, without rerunning materialization.
 The pass requires materialized `DistributedTensorType` views. Each remote
 operand uses its own communication context, including signals and send counts.
 The data/target domain selects the launch ranks (the signal domain for a barrier).
-Domain compatibility is the caller's responsibility. Dispatch includes ordering
-tokens for every domain touched, including local-only input/output domains.
+The caller ensures domain compatibility and any required protocol ordering.
+Dispatch passes the collective's actual tensor operands with their access
+modes. Sharing a domain adds no dependency between dispatches.
 
 The HOST mesh AllReduce builtin supports
 `ReduceOp.Sum`, `Max`, `Min`, and `Prod` over FP16 or FP32 data and arbitrary

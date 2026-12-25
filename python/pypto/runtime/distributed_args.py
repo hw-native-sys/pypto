@@ -75,16 +75,6 @@ def validate_window_use(
         raise ValueError(f"window {name!r} requires an RDMA-only DEVICE domain")
 
 
-def bind_domain_tokens(domains: Sequence[CommDomain]) -> dict["CommDomainRef", dict[int, Any]]:
-    """Bind each ordering token once, preserving sparse logical worker IDs."""
-    from simpler.task_interface import DataType  # noqa: PLC0415
-
-    return {
-        domain.ref: {rank: token.tensor((1,), DataType.INT32) for rank, token in domain._tokens.items()}
-        for domain in domains
-    }
-
-
 def pack_window_args(
     params: Sequence["ParamInfo"],
     args: Sequence[Any],

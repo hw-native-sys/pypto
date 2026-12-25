@@ -280,18 +280,16 @@ class TestL3HostTensorAllGather:
         assert (variant_dir / "kernel_config.py").is_file()
 
         orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
-        # The runtime tracks dependencies by storage base. Rows of one tensor would
-        # serialize all ranks, so each rank needs its own allocation to make progress.
-        token = re.search(r'yield "([^"]+_ord)", .*, max\(world_size, 1\)', orch_src)
-        assert token is not None, "expected a separate ordering token per rank"
+        # Only the real operands participate in dependency tracking.
+        assert '_ord"' not in orch_src
         submits = [line for line in orch_src.splitlines() if "orch.submit_next_level(" in line]
         assert any("builtin.tensor.allgather" in line for line in submits), submits
         for submit in submits:
             dispatch = re.search(r"(_ta_\d+), config, worker=(\w+)", submit)
             assert dispatch is not None, submit
-            args, rank = dispatch.groups()
-            expected_token = f'{args}.add_tensor(tensors["{token.group(1)}"][{rank}], TensorArgType.INOUT)'
-            assert expected_token in orch_src, f"dispatch without its per-rank token: {submit.strip()}"
+            args = dispatch.group(1)
+            expected = 3 if "builtin.tensor.allgather" in submit else 2
+            assert orch_src.count(f"{args}.add_tensor(") == expected, submit
 
     @st.cases(_make_allgather_reuse_param(2), _make_allgather_reuse_param(4))
     def test_host_tensor_allgather_signal_reuse(self, case_run):
