@@ -512,12 +512,21 @@ matmul 累加器（其 L0C pitch 由 `mad` 按 L0A 操作数的有效行数推�
 若先针对 `nullopt` 推导、再由 `OpRegistry::Create` 补盖 space，就会按两套不同的
 隐式 layout 规范化两次，结果取决于 view 是否恰好折叠（即 `valid_shape` 与 `pad`）。
 
+Python 解析器和追踪器通过 `implicit_tile_view_defaults` 补齐省略的布局字段。
+它调用 C++ 的 `tile_view_semantics::GetImplicitTileLayout`，根据 tile 的物理形状和
+内存空间推导默认值。显式指定的字段始终优先，即使它与 `TileView()` 的默认值相同。
+
 在 C++ 中，只需要布局时使用 `tile_view_semantics::GetEffectiveTileLayout(tile)`，
 它会解析隐式默认值，无需复制 view 的形状信息。对于已有的 view，
 `TileLayoutSpec::From(view)` 和 `SetTileLayout(view, layout)` 分别读取和写入同样的
 三个字段。`SameOrder()` 和 `IsNZ()` 等判断只比较 `blayout` 和 `slayout`。
 若还要求累加器使用 1024 字节的 box，使用 `layout == TileLayoutSpec::NZ(kAccFractal)`。
 `Transpose()` 分别在 ND/DN、NZ/ZN 和 ZZ/NN 之间互换，并保留 `fractal`。
+
+算子特有的布局规则集中在 `src/ir/op/tile_layout_inference.h`。例如，目标为 Right
+列向量时，`tile.move` 和 `tile.extract` 都默认使用 ZN。目标为 Left 时，
+`tile.move` 默认使用 NZ，`tile.extract` 对打包的 FP4 使用 NZ，其他情况使用 ZZ。
+各算子分别校验操作数，并设置结果的有效形状、填充和紧凑模式。
 
 ### ArrayType
 

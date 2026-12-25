@@ -3534,6 +3534,23 @@ class TestTileSliceReshapeOps:
         assert result_type.dtype == DataType.FP16
         assert len(result_type.shape) == 2
 
+    @pytest.mark.parametrize(
+        ("space", "block", "scatter"),
+        [
+            (ir.MemorySpace.Vec, ir.TileLayout.col_major, ir.TileLayout.none_box),
+            (ir.MemorySpace.Left, ir.TileLayout.col_major, ir.TileLayout.row_major),
+            (ir.MemorySpace.Right, ir.TileLayout.row_major, ir.TileLayout.col_major),
+        ],
+    )
+    def test_column_slice_of_implicit_layout(self, space, block, scatter):
+        """A Vec column follows the window shape. L0 operands keep their physical order."""
+        src_type = ir.TileType([64, 16], DataType.FP16, memory_space=space)
+        src = ir.Var("src", src_type, ir.Span.unknown())
+        result = tile.slice(src, [64, 1], [0, 0]).type
+        assert isinstance(result, ir.TileType)
+        view = result.get_effective_tile_view()
+        assert (view.blayout, view.slayout) == (block, scatter)
+
     def test_tile_slice_with_dynamic_valid_shape(self):
         """tile.slice keeps static allocation shape and stores dynamic valid_shape in TileView."""
         span = ir.Span.unknown()
@@ -6487,6 +6504,24 @@ class TestTileScalarOperandDtype:
 class TestTileLoadOp:
     """Tests for tile.load operation with valid_shape and TileView."""
 
+    @pytest.mark.parametrize(
+        ("layout", "shape", "block", "scatter"),
+        [
+            (ir.TensorLayout.ND, [1, 64], ir.TileLayout.row_major, ir.TileLayout.none_box),
+            (ir.TensorLayout.DN, [64, 1], ir.TileLayout.row_major, ir.TileLayout.none_box),
+            (ir.TensorLayout.DN, [1, 64], ir.TileLayout.row_major, ir.TileLayout.col_major),
+            (ir.TensorLayout.ND, [1, 16, 64], ir.TileLayout.col_major, ir.TileLayout.row_major),
+        ],
+    )
+    def test_mat_load_row_axis(self, layout, shape, block, scatter):
+        """Only a single logical row of a matrix selects the unboxed Mat vector path."""
+        src_type = ir.TensorType(shape, DataType.FP16, tensor_view=ir.TensorView(layout=layout))
+        src = ir.Var("src", src_type, ir.Span.unknown())
+        result = tile.load(src, [0] * len(shape), shape, target_memory=ir.MemorySpace.Mat).type
+        assert isinstance(result, ir.TileType)
+        view = result.get_effective_tile_view()
+        assert (view.blayout, view.slayout) == (block, scatter)
+
     def test_load_uses_singular_valid_shape_keyword(self):
         params = inspect.signature(tile.load).parameters
         removed_plural = "valid_" + "shapes"
@@ -6779,6 +6814,14 @@ class TestTileLoadStoreShapeElements:
 class TestTileCreateOp:
     """Tests for tile.create layout inference."""
 
+    def test_create_flat_mat_column(self):
+        """A staging buffer stays unboxed even when its shape is a column."""
+        result = tile.create([64, 1], DataType.FP16, ir.MemorySpace.Mat, flat_layout=True).type
+        assert isinstance(result, ir.TileType)
+        assert result.memory_space == ir.MemorySpace.Mat
+        view = result.get_effective_tile_view()
+        assert (view.blayout, view.slayout) == (ir.TileLayout.row_major, ir.TileLayout.none_box)
+
     def test_create_column_vector_uses_col_major_layout(self):
         """Static `[N, 1]` Vec tiles should infer col-major block layout."""
         call = tile.create([32, 1], DataType.FP32, ir.MemorySpace.Vec)
@@ -6855,6 +6898,20 @@ class TestTileMoveOp:
             ir.TileLayout.row_major,
             1024,
         )
+
+    @pytest.mark.parametrize(
+        ("block", "scatter"),
+        [(ir.TileLayout.row_major, None), (None, ir.TileLayout.none_box)],
+    )
+    def test_move_partial_layout_override(self, block, scatter):
+        """An omitted order comes from the source, while Vec sets the box size."""
+        src = self._tile_var(ir.MemorySpace.Acc)
+        result = tile.move(src, target_memory=ir.MemorySpace.Vec, blayout=block, slayout=scatter).type
+        assert isinstance(result, ir.TileType)
+        view = result.get_effective_tile_view()
+        assert view.blayout == (ir.TileLayout.col_major if block is None else block)
+        assert view.slayout == (ir.TileLayout.row_major if scatter is None else scatter)
+        assert view.fractal == 512
 
     def test_acc_to_vec_move_keeps_vec_fractal(self):
         """Moving out of Acc must adopt Vec's granularity, not carry 1024 along:
@@ -7034,6 +7091,24 @@ class TestTileExtractOp:
         c = ir.ConstInt(cols, DataType.INT32, span)
         tile_type = ir.TileType([r, c], dtype, memory_space=memory_space)
         return ir.Var("src", tile_type, span)
+
+    @pytest.mark.parametrize(
+        ("target", "cols", "move_block", "scatter"),
+        [
+            (ir.MemorySpace.Left, 64, ir.TileLayout.col_major, ir.TileLayout.row_major),
+            (ir.MemorySpace.Right, 1, ir.TileLayout.row_major, ir.TileLayout.col_major),
+        ],
+    )
+    def test_move_and_extract_l0_layouts(self, target, cols, move_block, scatter):
+        """Left distinguishes TMOV and TEXTRACT. Both produce ZN for a Right column."""
+        src = self._make_src_var(cols=cols, memory_space=ir.MemorySpace.Mat)
+        moved = tile.move(src, target_memory=target).type
+        extracted = tile.extract(src, 0, 0, [64, cols], target_memory=target).type
+        assert isinstance(moved, ir.TileType) and isinstance(extracted, ir.TileType)
+        move_view = moved.get_effective_tile_view()
+        extract_view = extracted.get_effective_tile_view()
+        assert (move_view.blayout, move_view.slayout) == (move_block, scatter)
+        assert (extract_view.blayout, extract_view.slayout) == (ir.TileLayout.row_major, scatter)
 
     def test_extract_channel_scale_uses_original_column(self):
         src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)

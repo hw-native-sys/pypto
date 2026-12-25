@@ -29,6 +29,7 @@ from pypto.language.typing.type_utils import (
     as_int,
     facade_class_for_type,
     from_int,
+    implicit_tile_view_defaults,
     to_expr,
     to_int,
     wrap_expr,
@@ -141,12 +142,31 @@ class Program:
         assert to_expr(wrap_expr(param, converted)) is param
 
 
+@pytest.mark.parametrize("memory", [None, *ir.MemorySpace])
+def test_implicit_tile_layout_matches_native_view(memory):
+    """Check physical shapes with literal, symbolic and mixed extents."""
+    span = ir.Span.unknown()
+    rows = ir.Var("rows", ir.ScalarType(pl.INDEX), span)
+    one = ir.ConstInt(1, pl.INDEX, span)
+    for shape in ([32, 16], [1, 1], [32, one], [rows, 1], [2, 32, 1]):
+        view = ir.TileType(shape, pl.FP32, memory_space=memory).get_effective_tile_view()
+        assert implicit_tile_view_defaults(shape, memory) == (view.blayout, view.slayout, view.fractal)
+
+
+def test_implicit_tile_layout_folds_negated_literal_extent():
+    span = ir.Span.unknown()
+    one = ir.Neg(ir.ConstInt(-1, pl.INDEX, span), pl.INDEX, span)
+    assert implicit_tile_view_defaults([32, one]) == (pl.TileLayout.col_major, pl.TileLayout.none_box, 512)
+
+
 @pytest.mark.parametrize(
     ("shape", "memory", "kwargs"),
     [
         ([16, 32], pl.Mem.Acc, {"fractal": 512}),
         ([16, 1], pl.Mem.Vec, {"blayout": pl.TileLayout.row_major}),
         ([16, 32], pl.Mem.Acc, {"slayout": pl.TileLayout.none_box}),
+        ([16, 1], pl.Mem.Right, {"blayout": pl.TileLayout.row_major}),
+        ([16, 32], pl.Mem.RightScale, {"fractal": 512}),
         ([16, 32], pl.Mem.Acc, {}),
     ],
 )
@@ -168,7 +188,12 @@ class Program:
     func = program.get_function("main")
     assert func is not None
     annotation = pl.Tile[shape, pl.FP32, memory, pl.TileView(**kwargs)]
-    assert annotation_to_type(annotation) == func.params[0].type
+    converted = annotation_to_type(annotation)
+    assert converted == func.params[0].type
+    assert isinstance(converted, ir.TileType)
+    view = converted.get_effective_tile_view()
+    for field, expected in kwargs.items():
+        assert getattr(view, field) == expected
 
 
 def test_tuple_annotation_and_value_round_trip_preserves_producer():
