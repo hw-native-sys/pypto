@@ -24,9 +24,9 @@ loading the entire source into UB. Both GM sources and indices may be local
 both direct loads and slices, dropping any storage-only rows before gather.
 Computed sources such as `pl.abs(pl.slice(x_dn, shape, offsets))` also use
 row-major order for flat indexing. The source tensor in GM must still be contiguous ND.
-Explicit tile indices must be in Vec with an unboxed row-major
-layout; non-Vec indices must be moved first, and transposed/boxed index layouts
-are rejected before codegen. Physical index columns
+Explicit tile indices must be unboxed Vec tiles. Flat DN matrices, including
+`tile.transpose_view` results, are converted to ND in logical index order.
+Boxed indices and indices in other memory spaces are rejected. Physical index columns
 must be a positive static multiple of 16 for FP16/INT16 sources, or 8 for
 FP32/INT32, so both index and output rows are 32-byte aligned. This restriction
 applies even to a single row and is checked at the flat-gather boundary, not
@@ -40,10 +40,11 @@ values = pl.gather(src, index=indices)  # Physical [1, 16], valid [1, 8].
 ```
 
 An on-chip source lowers to `tile.gather`
-with compiler-managed scratch; it must be static 2D row-major Vec with 32-byte-aligned
-rows (or one row). Strided on-chip windows are packed first: `tile.extract` for
-floating point, exact integer `tile.adds(..., 0)` for INT16/INT32. Proven packed
-computed sources are reused without a copy; unknown storage still gets packed.
+with compiler-managed scratch. It requires a static 2D unboxed Vec tile with
+32-byte-aligned rows (or one row). A DN matrix is packed by the physical
+transpose to ND. Other strided windows use `tile.extract` for floating point
+or exact integer `tile.adds(..., 0)` for INT16/INT32. Proven packed
+computed sources are reused without a copy.
 Specifying `dim` retains axis indexing (rank 2/3, any axis), and mask/compare
 forms are unchanged. See [gather lowering](../passes/13-convert_tensor_to_tile_ops.md#flat-gather-lowering).
 

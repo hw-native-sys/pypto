@@ -530,12 +530,13 @@ flat_idx[k, c] = index.flat[k] * d + c          # d = 特征宽度（= src 列�
 | GM `TensorType` / 本地 `DistributedTensorType` 窗口 | 源保留在 GM，仅在必要时加载索引；生成 `tile.mgather(..., coalesce="elem")`，结果位于 Vec |
 | 片上 `TileType` | 复用已证明紧凑的源，否则先紧凑物化；分配索引同形状的 INT32 scratch；生成 `tile.gather` |
 
-扁平 gather 自行加载操作数：通用桥接逻辑不能把整个 GM 源加载到片上。
-Vec 索引直接复用；生产者下降后，重新检查其内存空间及无分形行主序布局。
+扁平 gather 自行加载索引，GM 源保留在 GM。生产者下降后检查 tile 索引是否位于 Vec 且不带分形。
+非分形 DN 矩阵可以直接交给 `ResolveBackendOpLayouts`。物理转置为 ND 时已得到紧凑存储，
+带跨度的 DN 源无需额外提取。仅在裁剪对齐补行或按轴 gather 计算行偏移前提前转换。
 `tile.gather` 路径显式恢复 scratch 和结果的 valid shape。dtype、shape、对齐和
 索引边界要求见[算子契约](../ir/05-tensor-tile-ops.md)。
 
-带 stride 的源通过 `tile.extract`（浮点）或保持数值不变的整数 `tile.adds(..., 0)`
+其他带 stride 的源通过 `tile.extract`（浮点）或保持数值不变的整数 `tile.adds(..., 0)`
 （INT16/INT32）物化为紧凑 tile；A2/A3 TEXTRACT 无法复制这两种整数类型。
 转换器通过只读 `ConversionContext` 获取前序生产者的紧凑存储证明，信息在一次
 SSA 遍历中收集。已注册的 functional tile 算子若生成独立存储，可证明结果紧凑；

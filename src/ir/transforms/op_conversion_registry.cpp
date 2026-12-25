@@ -45,6 +45,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -171,15 +172,15 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
     prologue.push_back(std::make_shared<AssignStmt>(var, call, span));
     return var;
   };
-  // The tensor-to-tile bridge normalizes tensor operands before this check.
-  // Explicit tile indices still have to be unboxed and row-major.
+  // Flat gather does not compute any row offsets here. Defer layout changes
+  // until memory inference has selected the actual Vec producer.
   const auto& index = args[1];
   auto index_type = As<TileType>(index->GetType());
   INTERNAL_CHECK_SPAN(index_type, span) << "flat gather conversion requires a tile index after loading";
   CHECK_SPAN(!index_type->memory_space_ || *index_type->memory_space_ == MemorySpace::Vec, span)
       << "flat gather requires indices in Vec; move the index tile to Vec first";
   const auto index_view = tile_view_semantics::GetEffectiveTileView(*index_type);
-  CHECK_SPAN(TileLayoutSpec::From(index_view).IsND(), span)
+  CHECK_SPAN(CanResolveToND(*index_type), span)
       << "flat gather requires indices with an unboxed row-major layout";
   if (AsTensorTypeLike(args[0]->GetType())) {
     return ConversionResult{std::move(prologue),
@@ -191,7 +192,7 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
   CHECK_SPAN(source->shape_.size() == 2, span) << "flat gather on-chip source must be a 2D Vec tile";
   CHECK_SPAN(!source->memory_space_ || *source->memory_space_ == MemorySpace::Vec, span)
       << "flat gather on-chip source must be in Vec; move it to Vec or gather from GM";
-  CHECK_SPAN(tile_view_semantics::GetEffectiveTileLayout(*source).IsND(), span)
+  CHECK_SPAN(CanResolveToND(*source), span)
       << "flat gather on-chip source must have an unboxed row-major layout";
   auto rows = As<ConstInt>(source->shape_[0]);
   auto cols = As<ConstInt>(source->shape_[1]);
@@ -201,9 +202,10 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
          "for unaligned rows";
 
   // Type metadata alone cannot prove packing: tile.slice retains the parent's
-  // pitch without encoding it in TileView. Only reuse a proven packed producer.
+  // pitch without encoding it in TileView. A pending DN -> ND transpose
+  // already writes a compact tile, even when its input is a strided view.
   ExprPtr packed = args[0];
-  if (context.packed_tiles.count(packed) == 0) {
+  if (!IsFlatDnVecMatrix(*source) && context.packed_tiles.count(packed) == 0) {
     auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
     // A2/A3 TEXTRACT cannot copy INT16/INT32. Integer addition of zero is an
     // exact identity and packs the result without a lossy float conversion.

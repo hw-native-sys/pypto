@@ -5286,6 +5286,91 @@ class Program:
         pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
 
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("op", "dtype", "args", "a5_accepts_dn"),
+    [
+        ("gather", "INT32", "x, y, tmp", True),
+        ("xor", "INT16", "x, y, tmp", True),
+        ("xors", "INT16", "x, 3, tmp", True),
+        ("sels", "FP32", "mask, x, tmp, 1.0", True),
+        ("sel", "FP32", "mask, x, y, tmp", False),
+        ("rem", "FP32", "x, y, tmp", False),
+        ("rems", "FP32", "x, 3.0, tmp", False),
+        ("prelu", "FP32", "x, y, tmp", False),
+    ],
+)
+def test_dn_workspace_layout(tmp_path, target, op, dtype, args, a5_accepts_dn):
+    """PTOAS can require an ND workspace even if the hardware ignores its contents."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    other = "y = pl.load(b, [0, 0], [16, 32], target_memory=pl.Mem.Vec)" if "y" in args else ""
+    mask = "mask = pl.tile.cmps(x, 0.0)" if "mask" in args else ""
+    shape = [96, 16] if op in ("rem", "rems") else [32, 16]
+    scratch_dtype = dtype
+    if op == "prelu":
+        shape, scratch_dtype = [32, 32], "UINT8"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[16, 32], pl.{dtype}],
+        b: pl.Tensor[[16, 32], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[16, 32], pl.{dtype}]],
+    ):
+        x = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        {other}
+        scratch = pl.tile.create({shape}, pl.{scratch_dtype}, target_memory=pl.Mem.Vec)
+        tmp = pl.tile.transpose_view(scratch)
+        {mask}
+        result = pl.tile.{op}({args})
+        pl.store(result, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    keep_dn = target == BackendType.Ascend950 and a5_accepts_dn
+    line = _single_line(_get_mlir_lines(mlir), f"pto.t{op} ")
+    assert ("blayout=col_major" in line) == keep_dn
+    if keep_dn:
+        assert "pto.ttrans " not in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("op", ["concat", "mgather"])
+def test_custom_vec_operand_layout(tmp_path, backend_type, op):
+    """A shared DN operand is materialized once. The GM operand stays in GM."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    concat = op == "concat"
+    expr = "pl.concat(v, v)" if concat else "pl.gather(x, index=v)"
+    width = 32 if concat else 16
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[1024], pl.INT32],
+        idx: pl.Tensor[[16, 32], pl.INT32],
+        out: pl.Out[pl.Tensor[[32, {width}], pl.INT32]],
+    ):
+        t = pl.load(idx, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        v = pl.tile.transpose_view(t)
+        a = {expr}
+        {"pl.store(a, [0, 0], out)" if concat else "out[0:32, 0:16] = a"}
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    line = _single_line(_get_mlir_lines(mlir), "pto.tconcat " if concat else "pto.mgather ")
+    assert "blayout=col_major" not in line
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
 @pytest.mark.parametrize("rows", [8, 10])
 @pytest.mark.parametrize("sliced", [False, True])
 def test_flat_gather_dn_tensor_indices(tmp_path, rows, sliced):
@@ -5314,8 +5399,11 @@ class Program:
 
 
 @pytest.mark.parametrize("source", ["x", "pl.slice(x, [16, 32], [0, 0])", "pl.slice(x, [10, 32], [2, 0])"])
-def test_flat_gather_computed_from_dn_matrix(source):
-    """Flat indices address the logical row-major order of the on-chip result."""
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+def test_flat_gather_computed_from_dn_matrix(source, backend_type):
+    """A read-only gather can reuse the ND result across index and scratch setup."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
     program = pl.parse_program(f"""
 import pypto.language as pl
 @pl.program
@@ -5332,6 +5420,7 @@ class Program:
     mlir = _generate_default_mlir(program)
     gather = _single_line(_get_mlir_lines(mlir), "pto.tgather ")
     assert "rows=16, cols=32" in gather and "blayout=col_major" not in gather
+    assert mlir.count("pto.ttrans ") == 1
     assert "pto.textract " not in mlir
 
 

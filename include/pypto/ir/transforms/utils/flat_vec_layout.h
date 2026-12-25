@@ -31,23 +31,36 @@ inline bool IsMatrixTransferShape(const std::vector<ExprPtr>& shape) {
 
 inline bool IsFlatVecMatrix(const TileType& tile) {
   return tile.GetMemorySpace() == MemorySpace::Vec && IsMatrixTransferShape(tile.shape_) &&
-         tile_view_semantics::GetEffectiveTileView(tile).slayout == TileLayout::none_box;
+         tile_view_semantics::GetEffectiveTileLayout(tile).slayout == TileLayout::none_box;
+}
+
+// Type deduction can accept a DN matrix when the backend pass can
+// materialize ND without changing its logical axes. Boxed and vector
+// operands keep their instruction-specific contracts.
+inline bool IsFlatDnVecMatrix(const TileType& tile) {
+  return IsFlatVecMatrix(tile) && tile_view_semantics::GetEffectiveTileLayout(tile).IsDN();
+}
+
+inline bool CanResolveToND(const TileType& tile) {
+  return tile_view_semantics::GetEffectiveTileLayout(tile).IsND() || IsFlatDnVecMatrix(tile);
 }
 
 // A flat DN load advances one column at a time in 32-byte units. The
 // row count here is physical. The GM window can have fewer valid rows.
-inline int64_t DnVecLoadRowAlignment(const TensorType& src, const std::vector<ExprPtr>& shape) {
-  if (tensor_view_semantics::GetTensorLayout(src) != TensorLayout::DN || !IsMatrixTransferShape(shape) ||
-      src.dtype_.IsPackedFp4()) {
+inline int64_t DnVecLoadRowAlignment(const TensorType& src, const std::vector<ExprPtr>& shape,
+                                     bool preserve_column_pitch = false) {
+  // A row taken from a DN matrix still has its parent's GM column pitch.
+  const bool row_window = preserve_column_pitch && shape.size() == 2 && !IsConstValue(shape[1], 1);
+  if (tensor_view_semantics::GetTensorLayout(src) != TensorLayout::DN ||
+      (!row_window && !IsMatrixTransferShape(shape)) || src.dtype_.IsPackedFp4()) {
     return 1;
   }
   const auto bytes = static_cast<int64_t>(src.dtype_.GetByte());
   return bytes > 0 && 32 % bytes == 0 ? 32 / bytes : 1;
 }
 
-// Return the layout needed by a direct store, only when a conversion is
-// required. Boxed tiles, Mat DMA and accumulator writeback have separate rules.
-inline std::optional<TileLayout> FlatVecStoreRepair(const TileType& src, const TensorType& dst) {
+// Boxed tiles, Mat DMA and accumulator writeback have separate rules.
+inline std::optional<TileLayout> FlatVecStoreLayout(const TileType& src, const TensorType& dst) {
   if (src.GetMemorySpace() != MemorySpace::Vec || src.shape_.size() != 2) return std::nullopt;
   const auto layout = tensor_view_semantics::UsesImplicitColumnTensorLayout(dst)
                           ? TensorLayout::DN
@@ -55,13 +68,19 @@ inline std::optional<TileLayout> FlatVecStoreRepair(const TileType& src, const T
   if (layout != TensorLayout::ND && layout != TensorLayout::DN) return std::nullopt;
   const auto view = tile_view_semantics::GetEffectiveTileView(src);
   const auto required = layout == TensorLayout::ND ? TileLayout::row_major : TileLayout::col_major;
-  if (view.slayout != TileLayout::none_box || view.blayout == required) return std::nullopt;
+  if (view.slayout != TileLayout::none_box) return std::nullopt;
   // TSTORE's vector exception excludes 64-bit elements. A singleton
   // can still use a transfer-only alias in either layout.
   if (!IsMatrixTransferShape(src.shape_) &&
       (src.dtype_.GetBit() != 64 || (IsConstValue(src.shape_[0], 1) && IsConstValue(src.shape_[1], 1)))) {
     return std::nullopt;
   }
+  return required;
+}
+
+inline std::optional<TileLayout> FlatVecStoreRepair(const TileType& src, const TensorType& dst) {
+  auto required = FlatVecStoreLayout(src, dst);
+  if (tile_view_semantics::GetEffectiveTileLayout(src).blayout == required) return std::nullopt;
   return required;
 }
 

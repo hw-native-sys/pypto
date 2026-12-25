@@ -4,7 +4,7 @@ This pass repairs elementwise operands, explicit Vec layout changes and flat Vec
 
 ## Overview
 
-Elementwise operations declare input and output layouts through `Backend::GetTileLayoutSpec`. For `tile.store`, the destination tensor determines the required layout. A contiguous ND matrix requires a row-major Vec tile. A DN matrix requires a column-major Vec tile. Both use `slayout=none_box`.
+The active backend declares input and result layouts through `Backend::GetLayoutContract(call, assigned_result)`. For `tile.store`, the destination tensor determines the required layout. A contiguous ND matrix requires a row-major Vec tile. A DN matrix requires a column-major Vec tile. Both use `slayout=none_box`.
 
 A `tile.transpose_view` swaps axes and layout while retaining the source bytes. For an ND input of shape `[16, 32]` containing consecutive values, the first row of the DN view of shape `[32, 16]` is `[0, 32, 64, ...]`. Copying the same bytes to a row-major buffer with `TMOV` would give `[0, 1, 2, ...]`.
 
@@ -12,7 +12,7 @@ A `tile.transpose_view` swaps axes and layout while retaining the source bytes. 
 
 - Run after `FlattenTileNdTo2D` (assumes 2-D tile ops).
 - Function must be `InCore` — Orchestration / Group functions are skipped.
-- A backend must be configured via `BackendConfig::Set(...)`. Otherwise the pass is a no-op.
+- The pass uses `PassContext::TryGetBackend()`. Outside a pass context it consults `BackendConfig`. If no backend is available, the pass leaves the function unchanged.
 
 **When to use**: As part of the `Default` tile-PTO pipeline, after layout-altering passes (`FlattenTileNdTo2D`, `InferTileMemorySpace`) and before `ExpandMixedKernel`. The pass manager already places it in the correct slot.
 
@@ -52,7 +52,7 @@ The result is viewed again as the original FP8 type. Both views alias storage, s
 
 Repeated operands in one call share a conversion. When a repaired result has no explicit allocation and all its users are stores, ND stores read the row-major result directly. A DN store still gets the original layout.
 
-Adjacent `tile.exp`, `tile.sqrt` and `tile.abs` assignments in the same block can also share ND results. Both operations must require row-major input and output. The intermediate must be a flat Vec matrix with one use and no explicit allocation. Its ND replacement must preserve the dtype, shape and valid extents. For example, `transpose_view → exp → sqrt → abs` on an ND matrix needs one physical transpose before `exp` and a second only for a DN destination. An adjacent `tile.move` that requests an unbound ND matrix of the same shape and valid extent can also take this result directly. This saves a round trip through DN for `gather(abs(x), dim=-1, index=idx)`. An additional use, an intervening statement or a control-flow boundary prevents forwarding across that edge.
+An unbound result of `tile.exp`, `tile.sqrt` or `tile.abs` can feed a single read-only ND operand in the same block. The replacement must preserve the dtype, physical shape and valid extents. An independent load, tile creation or valid-shape update may intervene. Another use, an explicit allocation, a write, a workspace operand or a control-flow boundary prevents this reuse. A matching unbound ND move can also reuse the result. On an ND matrix, `transpose_view → exp → sqrt → abs` needs one physical transpose before `exp` and a second only for a DN destination.
 
 In a FIFO consumer the views stay connected to the popped slot until the physical transpose reads them. `SplitVectorKernel` keeps the handshakes and skips the transpose on the empty replay lane.
 
@@ -117,7 +117,7 @@ class After:
         return stored
 ```
 
-`tile.muls`, `tile.add`, and similar elementwise PTO ops require `row_major` inputs and output. Each constrained call is wrapped: the `[16, 1]` operand is reshaped to `[1, 16]` immediately before the call, the call runs in row-major form, and the result is reshaped back to `[16, 1]` so downstream code (`tile.store`, return type) keeps the user-visible shape. `tile.row_sum` is unconstrained, so its inputs and output are left as-is.
+`tile.muls`, `tile.add`, and similar elementwise PTO ops require `row_major` inputs and output. Each constrained call is wrapped: the `[16, 1]` operand is reshaped to `[1, 16]` immediately before the call, the call runs in row-major form, and the result is reshaped back to `[16, 1]` so downstream code (`tile.store`, return type) keeps the user-visible shape. The ND input of `tile.row_sum` already satisfies its matrix requirement. The column result can remain DN.
 
 ## Implementation
 
@@ -130,9 +130,24 @@ class After:
 | `python/pypto/pypto_core/passes.pyi` (`resolve_backend_op_layouts`) | Type stub |
 | `tests/ut/ir/transforms/test_resolve_backend_op_layouts_pass.py` | Layout repair tests for vectors and matrices |
 
-Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` in `src/backend/ascend/pto_ops_elementwise.cpp` (e.g. row-major elementwise ops listed in `RowMajorOps()`, `tile.cast`, `tile.rsqrt`, `tile.cmps`, `tile.sort32`, `tile.mscatter`, ...).
+### Operator layout contracts
 
-`CheckSimpleOpLayoutClassified` requires exactly one layout rule for each entry in `kSimpleOps`. The `set_row_major_matrix()` rule applies only to flat Vec matrices and preserves the axes of broadcast coefficients and reduction results.
+`BackendOpRegistryEntry::set_layout_contract` accepts either a fixed contract or a function of `LayoutContext`. Both forms produce a list of alternative signatures. Every constraint in one signature applies together. Slots identify a positional argument or tuple result and a memory space. Scalar arguments and absent optional operands do not need repair.
+
+| Operator | Vec inputs | Vec results |
+| -------- | ---------- | ----------- |
+| `tile.exp` | ND | ND |
+| `tile.addsc` | ND source and carry at positions 0 and 2. Position 1 is a scalar. | ND |
+| `tile.prelu` | ND source, slope and workspace on both targets | ND |
+| `tile.sels` | ND mask and source. The workspace must be ND on A2/A3 and is unused on A5. | ND |
+| `tile.gather` | ND matrix, ND indices, ND workspace on A2/A3 or unused workspace on A5 | ND |
+| `tile.dequant` | ND source, ND or DN scale, offset in the scale layout | ND |
+| `tile.transpose_view` | Any layout supported by the view | Transposed layout of the source |
+| `tile.store` | Layout selected by the GM destination for flat matrices | No Vec result |
+
+`OneOf` checks both order axes. An exact pattern also checks the fractal size, such as the 32-byte ZZ result of `tile.tmov_x2zz`. `SameAs` and `TransposeOf` relate slots without implying storage sharing. `Any` requires a reason. The registry validates fixed signatures at registration and generated signatures at query time. The Ascend inventory audit covers both table entries and custom emitters.
+
+The resolver checks physical dimensions. A physical `[16, 32]` matrix with one valid row retains its matrix pitch. A physical `[1, 32]` vector can use either flat order where the instruction permits it.
 
 `tile.quant` and `tile.dequant` require ND source matrices and keep the scale and offset columns in their original layouts. `tile.gather` requires ND indices independently of the source matrix. Its fresh result follows the index shape. Mask gather keeps the source valid row count when it compacts columns. Compare gather writes indices and counts into separate row-major tiles.
 
@@ -140,19 +155,13 @@ The compiler prepares DN matrices for a two-dimensional `tensor.gather` on the l
 
 Both scatter forms update their ND destination in place. When another use or an explicit allocation can observe the original DN destination, the pass writes the converted result back to that destination. An unbound, single-use load needs no writeback.
 
-The simple operator table uses the following classifications.
+An unused workspace may still have a layout requirement. PTOAS 0.85 requires an ND workspace for `tile.prelu`, `tile.rem`, `tile.rems` and `tile.sel` on A5. It accepts a DN workspace for `tile.gather`, `tile.xor`, `tile.xors` and `tile.sels` on A5.
 
-| Set | Meaning | Examples |
-| --- | ------- | -------- |
-| `RowMajorOps()` | The PTOAS lowering walks every operand and the result as one flat run of elements, so a `col_major` operand must be repaired first | `tile.add`, `tile.minimums`, `tile.neg`, `tile.xors` |
-| `RowMajorMatrixOps()` | The first operand and result require row-major order when they are flat Vec matrices | `tile.row_expand_sub`, `tile.row_sum`, `tile.gather` |
-| `LayoutAwareOps()` | The lowering reads the operand layout itself | `tile.matmul`, `tile.fillpad` |
+The fixed input query `get_input_tile_layout(name, index)` returns an order only when every signature requires the same flat order (ND or DN) independently of the call. It returns `None` for scalars, boxed layouts and call-dependent orders. For example, the gather source depends on the physical shape, while the indices always require ND. Use `backend.get_layout_contract(call)` on a backend instance to inspect all alternatives, including result slots.
 
-The classification is per operator **family**: an operator and its scalar / carry variants address memory identically, so `tile.maximum`, `tile.maximums`, `tile.minimum` and `tile.minimums` all belong to the same set. Splitting a family is how a `col_major` carrier reached `pto.tmins` unrepaired and silently computed wrong numbers for every row but the first.
+The following functions implement layout repair.
 
-Key helpers in the pass source:
-
-- `NeedsInputRepair` / `NeedsOutputRepair` — detect constrained `row_major` slots whose current tile layout is not row-major.
+- `PlanRepairs` identifies Vec inputs and results for which every alternative requires ND.
 - `ConvertFlatVec` — pairs a view with a physical transpose.
 - `RepairStore` — selects an existing ND result or converts the source to match the destination.
 - `RewriteFunction` — bypasses non-`InCore` functions and the unconfigured-backend case before invoking the mutator.
@@ -171,7 +180,7 @@ Each repair sequence temporarily wraps a previously single-statement op with ext
 
 | Decision | Rationale |
 | -------- | --------- |
-| Drive layout requirements from `Backend::GetTileLayoutSpec` rather than hard-coded op lists in the pass | Each backend declares its own constraints next to its codegen registration. The pass stays backend-agnostic per `pass-context-config.md`; new constrained ops cost one `set_input_layout` call, not a pass edit. |
+| Query the backend through `GetLayoutContract` | Simple and custom emitters declare their constraints at registration. The pass can query both targets with the same API. |
 | Prefer `tile.reshape` for `[N, 1]` vectors | `[N, 1]` col-major and `[1, N]` row-major share the same flat memory, so reshape is cheaper and preserves the existing vector repair behavior. |
 | Convert flat Vec matrices before splitting vector lanes | Memory planning sees the transpose scratch, and the empty lane can suppress the physical transpose. |
 | Bypass when no backend is configured | Many tests build IR without selecting a backend. A no-op fast path keeps those green and avoids spurious mutations. |

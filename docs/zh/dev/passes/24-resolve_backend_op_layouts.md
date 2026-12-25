@@ -4,7 +4,7 @@
 
 ## 概述
 
-逐元素运算通过 `Backend::GetTileLayoutSpec` 声明输入和输出布局。`tile.store` 根据目标张量确定所需的布局。连续 ND 矩阵要求 Vec tile 按行存放，DN 矩阵要求按列存放，两者均使用 `slayout=none_box`。
+当前后端通过 `Backend::GetLayoutContract(call, assigned_result)` 声明输入和结果的布局。`tile.store` 根据目标张量确定所需的布局。连续 ND 矩阵要求 Vec tile 按行存放，DN 矩阵要求按列存放，两者均使用 `slayout=none_box`。
 
 `tile.transpose_view` 交换轴和布局，保留原始字节顺序。以按序填入连续整数的 `[16, 32]` ND 输入为例，转置后的 `[32, 16]` DN 视图首行为 `[0, 32, 64, ...]`。用 `TMOV` 将相同字节复制到行优先缓冲区会得到 `[0, 1, 2, ...]`。
 
@@ -12,7 +12,7 @@
 
 - 在 `FlattenTileNdTo2D` 之后运行（假定 tile op 已为 2-D）。
 - 函数必须是 `InCore`；Orchestration / Group 函数被跳过。
-- 必须通过 `BackendConfig::Set(...)` 配置后端，否则本 Pass 为 no-op。
+- Pass 通过 `PassContext::TryGetBackend()` 获取后端。没有 Pass 上下文时，改为查询 `BackendConfig`。若没有可用的后端，函数保持不变。
 
 **何时使用**：作为 `Default` tile-PTO pipeline 的一部分，在改变 layout 的若干 Pass（`FlattenTileNdTo2D`、`InferTileMemorySpace`）之后、`ExpandMixedKernel` 之前运行。Pass manager 已经把它放在了正确的位置。
 
@@ -48,7 +48,7 @@ program = repair(program)
 
 同一次调用中的重复操作数共享一次转换。若修复后的结果没有显式分配存储，且只用于写回，则 ND 写回直接读取行优先的结果，DN 写回仍使用原布局。
 
-同一基本块内相邻的 `tile.exp`、`tile.sqrt` 和 `tile.abs` 赋值语句也可以复用 ND 结果。前后两个算子的输入和输出都必须要求行优先。中间结果必须是仅使用一次且未显式分配存储的非分形 Vec 矩阵。复用的 ND 结果必须保持相同的数据类型、形状和有效范围。例如，对 ND 矩阵执行 `transpose_view → exp → sqrt → abs` 时，只需在 `exp` 前物理转置一次，写回 DN 时才需要第二次转置。若相邻的 `tile.move` 请求形状和有效范围相同且未绑定存储的 ND 矩阵，也可以直接复用这一结果。这样 `gather(abs(x), dim=-1, index=idx)` 就可以省去转回 DN 再转为 ND 的两次转换。中间结果有其他用途、两条赋值之间有其他语句或跨越控制流边界时，保留该处的布局转换。
+在同一基本块中，若 `tile.exp`、`tile.sqrt` 或 `tile.abs` 的结果未显式绑定存储且只被一个要求 ND 的只读操作数使用，就可以复用 ND 中间结果。复用时必须保持数据类型、物理形状和有效范围不变。中间允许有独立的加载、创建 tile 或设置有效形状的操作。额外的使用、显式分配、写入、工作区操作数或控制流边界都会阻止复用。未绑定存储且形状匹配的 ND 搬移也可以复用该结果。对 ND 矩阵执行 `transpose_view → exp → sqrt → abs` 时，只需在 `exp` 前物理转置一次，写回 DN 时才需要第二次转置。
 
 对于 FIFO 消费者，视图在物理转置读取前始终引用弹出的槽位。`SplitVectorKernel` 在空回放分支中保留握手并跳过物理转置。
 
@@ -116,7 +116,7 @@ class After:
         return stored
 ```
 
-`tile.muls`、`tile.add` 等 elementwise PTO op 要求输入和输出均为 `row_major`。每一个被约束的 call 都会被包裹：`[16, 1]` 操作数在 call 之前 reshape 为 `[1, 16]`，call 在 row-major 形式下执行，结果再 reshape 回 `[16, 1]`，使下游代码（`tile.store`、返回类型）继续看到用户可见的形状。`tile.row_sum` 不带约束，其输入和输出保持原样。
+`tile.muls`、`tile.add` 等 elementwise PTO op 要求输入和输出均为 `row_major`。每一个被约束的 call 都会被包裹：`[16, 1]` 操作数在 call 之前 reshape 为 `[1, 16]`，call 在 row-major 形式下执行，结果再 reshape 回 `[16, 1]`，使下游代码（`tile.store`、返回类型）继续看到用户可见的形状。`tile.row_sum` 的 ND 输入已满足矩阵约束，列向量结果可以保留 DN。
 
 ## 实现
 
@@ -129,9 +129,24 @@ class After:
 | `python/pypto/pypto_core/passes.pyi`（`resolve_backend_op_layouts`） | 类型存根 |
 | `tests/ut/ir/transforms/test_resolve_backend_op_layouts_pass.py` | 向量和矩阵布局修复测试 |
 
-Layout 约束通过 `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` 在 `src/backend/ascend/pto_ops_elementwise.cpp` 中按 op 注册（如 `RowMajorOps()` 列表中的 row-major elementwise op、`tile.cast`、`tile.rsqrt`、`tile.cmps`、`tile.sort32`、`tile.mscatter` 等）。
+### 算子布局契约
 
-`CheckSimpleOpLayoutClassified` 要求 `kSimpleOps` 中的每个条目恰好对应一种布局规则。`set_row_major_matrix()` 只约束非分形 Vec 矩阵，保留广播系数和归约结果的轴方向。
+`BackendOpRegistryEntry::set_layout_contract` 接受固定契约或根据 `LayoutContext` 生成契约的函数。两种方式都提供一组候选签名。满足其中一个完整签名即可，同一签名内的约束必须全部成立。槽位用位置参数或元组结果的序号及内存空间标识。标量和未传入的可选操作数无需转换。
+
+| 算子 | Vec 输入 | Vec 结果 |
+| ---- | -------- | -------- |
+| `tile.exp` | ND | ND |
+| `tile.addsc` | 位置 0 的源和位置 2 的进位输入要求 ND，位置 1 是标量 | ND |
+| `tile.prelu` | 两种后端均要求源、斜率和工作区为 ND | ND |
+| `tile.sels` | ND 掩码和源。A2/A3 要求 ND 工作区，A5 不使用工作区 | ND |
+| `tile.gather` | ND 矩阵、ND 索引。A2/A3 要求 ND 工作区，A5 不使用工作区 | ND |
+| `tile.dequant` | ND 源，ND 或 DN 的缩放系数，偏移量与缩放系数布局相同 | ND |
+| `tile.transpose_view` | 视图支持的任意布局 | 输入布局的转置 |
+| `tile.store` | 非分形矩阵的布局由 GM 目标确定 | 无 Vec 结果 |
+
+`OneOf` 比较两个布局轴。精确匹配还检查分形大小，例如 `tile.tmov_x2zz` 要求结果使用 32 字节分形的 ZZ 布局。`SameAs` 和 `TransposeOf` 只描述槽位之间的布局关系，存储是否共享由 IR 决定。`Any` 必须给出原因。注册表在注册时校验固定签名，在查询时校验动态生成的签名。Ascend 的注册检查同时覆盖表驱动算子与自定义算子。
+
+解析函数依据物理形状判断。物理形状为 `[16, 32]` 的矩阵即使只有一行有效，仍保留矩阵跨度。物理形状为 `[1, 32]` 的向量可在指令允许时使用任一非分形布局。
 
 `tile.quant` 和 `tile.dequant` 要求源矩阵为 ND，缩放和偏移系数列保留原布局。`tile.gather` 独立检查索引的 ND 布局，新分配的结果采用索引的形状。掩码 gather 压缩列时保留源矩阵的有效行数。比较形式将索引和计数分别写入两个行优先的 tile。
 
@@ -139,19 +154,13 @@ Layout 约束通过 `BackendOpRegistryEntry::set_input_layout` / `set_output_lay
 
 两种 scatter 都会原地更新 ND 目标。如果其他使用处或显式分配的存储能观察到原 DN 目标，Pass 会将结果转回 DN 并写入原目标。仅使用一次且未绑定存储的加载结果可以省去这次写回。
 
-简单算子表使用以下分类。
+即使硬件不使用工作区，汇编器也可能要求特定的布局。对 A5 而言，PTOAS 0.85 要求 `tile.prelu`、`tile.rem`、`tile.rems` 和 `tile.sel` 的工作区为 ND，允许 `tile.gather`、`tile.xor`、`tile.xors` 和 `tile.sels` 使用 DN 工作区。
 
-| 集合 | 含义 | 示例 |
-| ---- | ---- | ---- |
-| `RowMajorOps()` | PTOAS 下降时把所有操作数与结果当作一段连续元素线性遍历，因此 `col_major` 操作数必须先被修复 | `tile.add`、`tile.minimums`、`tile.neg`、`tile.xors` |
-| `RowMajorMatrixOps()` | 当第一个操作数或结果是非分形 Vec 矩阵时，要求该矩阵按行存放 | `tile.row_expand_sub`、`tile.row_sum`、`tile.gather` |
-| `LayoutAwareOps()` | 下降过程自身读取操作数布局 | `tile.matmul`、`tile.fillpad` |
+仅当所有签名都要求同一种非分形布局（ND 或 DN），且该要求与调用参数无关时，固定输入查询 `get_input_tile_layout(name, index)` 才返回布局顺序。对于标量、分形布局及依赖具体调用的布局，该查询返回 `None`。例如，gather 源布局取决于物理形状，索引则始终要求 ND。可在后端实例上调用 `backend.get_layout_contract(call)` 查看包含结果槽位的所有候选签名。
 
-归类以算子**族**为单位：一个算子与它的标量 / 进位变体寻址方式相同，所以 `tile.maximum`、`tile.maximums`、`tile.minimum`、`tile.minimums` 同属一个集合。正是因为把一个族拆开，`col_major` 载体才会未经修复直达 `pto.tmins`，并在除首行外的每一行静默算出错误结果。
+布局修复由以下函数实现。
 
-Pass 源文件中的关键 helper：
-
-- `NeedsInputRepair` / `NeedsOutputRepair` —— 检测受约束的 `row_major` 槽位中当前 tile layout 不是 row-major 的情况。
+- `PlanRepairs` 找出所有候选签名都要求 ND 的 Vec 输入和结果。
 - `ConvertFlatVec` —— 组合一次视图变换和一次物理转置。
 - `RepairStore` —— 使用已有的 ND 结果，或将源 tile 转换为目标布局。
 - `RewriteFunction` —— 跳过非 `InCore` 函数和未配置后端的情况，再调用 mutator。
@@ -170,7 +179,7 @@ Pass 源文件中的关键 helper：
 
 | 决策 | 理由 |
 | ---- | ---- |
-| 通过 `Backend::GetTileLayoutSpec` 获取 layout 要求，而不是在 Pass 中硬编码 op 列表 | 各后端在自己的 codegen 注册旁边声明约束。Pass 保持后端无关（参见 `pass-context-config.md`）；新增被约束的 op 只需要一次 `set_input_layout` 调用，不必改 Pass。 |
+| 通过 `GetLayoutContract` 查询后端 | 简单算子和自定义算子都在注册时声明约束，Pass 使用同一个接口查询两种后端。 |
 | 对 `[N, 1]` 向量优先使用 `tile.reshape` | `[N, 1]` col-major 与 `[1, N]` row-major 的扁平内存布局相同；reshape 成本更低，也保留了既有的向量修复行为。 |
 | 在拆分向量分支前转换非分形 Vec 矩阵 | 内存规划器能为转置分配临时缓冲区，空回放分支可以跳过物理转置。 |
 | 未配置后端时直接 bypass | 大量测试在未选择后端的情况下构造 IR；no-op fast path 让这些测试仍然通过，避免无意义的改写。 |

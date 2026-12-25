@@ -27,6 +27,7 @@
 
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/capability.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/common.h"
@@ -90,14 +91,6 @@ using BackendCodegenFunc = std::function<std::string(const ir::CallPtr& op, code
 // Backend per-call pipe inference function type
 using BackendPipeInferFunc = std::function<ir::PipeType(const ir::CallPtr& call)>;
 
-struct BackendTileLayoutSpec {
-  std::vector<std::optional<ir::TileLayout>> input_layouts;
-  std::optional<ir::TileLayout> output_layout;
-  // Axis operations constrain the primary matrix and any matrix result.
-  // Their coefficient, scratch and vector layouts remain op-specific.
-  bool row_major_matrix = false;
-};
-
 /**
  * @brief Backend op registration entry for fluent interface
  *
@@ -141,25 +134,9 @@ class BackendOpRegistryEntry {
   /// Register a pure query for compiler-created scratch, independent of codegen.
   BackendOpRegistryEntry& f_plan_scratch(BackendScratchPlanFunc func);
 
-  /**
-   * @brief Constrain a specific input tile layout for this backend op
-   *
-   * @param input_index Positional argument index in the op call
-   * @param layout Required tile block layout
-   * @return Reference to this entry for method chaining
-   */
-  BackendOpRegistryEntry& set_input_layout(size_t input_index, ir::TileLayout layout);
-
-  /**
-   * @brief Constrain the output tile layout for this backend op
-   *
-   * @param layout Required output tile block layout
-   * @return Reference to this entry for method chaining
-   */
-  BackendOpRegistryEntry& set_output_layout(ir::TileLayout layout);
-
-  /// Require ND for flat Vec matrices at argument zero and the result only.
-  BackendOpRegistryEntry& set_row_major_matrix();
+  /// Register one complete set of alternatives, fixed or resolved per call.
+  BackendOpRegistryEntry& set_layout_contract(LayoutContract contract);
+  BackendOpRegistryEntry& set_layout_contract(LayoutContractFunc resolve);
 
   /**
    * @brief Finalize registration in destructor
@@ -180,7 +157,7 @@ class BackendOpRegistryEntry {
   std::string op_name_;
   std::optional<BackendCodegenFunc> codegen_func_;
   std::optional<BackendPipeInferFunc> infer_pipe_func_;
-  std::optional<BackendTileLayoutSpec> tile_layout_spec_;
+  std::optional<LayoutContractRule> layout_contract_;
   std::optional<BackendOpValidateFunc> validate_func_;
   std::optional<BackendScratchPlanFunc> scratch_plan_func_;
   std::optional<BackendOpSupportFunc> check_support_func_;
@@ -210,7 +187,7 @@ class Backend {
   struct BackendOpInfo {
     BackendCodegenFunc codegen_func;
     std::optional<BackendPipeInferFunc> infer_pipe_func;
-    std::optional<BackendTileLayoutSpec> tile_layout_spec;
+    std::optional<LayoutContractRule> layout_contract;
     std::optional<BackendOpValidateFunc> validate_func;
     std::optional<BackendScratchPlanFunc> scratch_plan_func;
     std::optional<BackendOpSupportFunc> check_support_func;
@@ -243,7 +220,7 @@ class Backend {
    * @param op_name Operator name
    * @param func Code generation function
    * @param infer_pipe_func Optional per-call pipe inference function
-   * @param tile_layout_spec Optional input/output layout constraints
+   * @param layout_contract Optional input/output layout constraints
    * @param validate_func Optional final target validator
    * @param scratch_plan_func Optional compiler scratch synthesis query
    * @param check_support_func Optional call-specific support query
@@ -251,7 +228,7 @@ class Backend {
    */
   void FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                               std::optional<BackendPipeInferFunc> infer_pipe_func = std::nullopt,
-                              std::optional<BackendTileLayoutSpec> tile_layout_spec = std::nullopt,
+                              std::optional<LayoutContractRule> layout_contract = std::nullopt,
                               std::optional<BackendOpValidateFunc> validate_func = std::nullopt,
                               std::optional<BackendScratchPlanFunc> scratch_plan_func = std::nullopt,
                               std::optional<BackendOpSupportFunc> check_support_func = std::nullopt,
@@ -326,13 +303,12 @@ class Backend {
    */
   [[nodiscard]] std::vector<std::string> GetRegisteredOpNames() const;
 
-  /**
-   * @brief Get backend-specific tile layout constraints for an operator
-   *
-   * @param op_name Operator name
-   * @return Pointer to tile layout spec, or nullptr if none is registered
-   */
-  [[nodiscard]] const BackendTileLayoutSpec* GetTileLayoutSpec(const std::string& op_name) const;
+  /// Empty for unregistered operations or for operators with no layout contract.
+  [[nodiscard]] LayoutContract GetLayoutContract(const ir::CallPtr& call,
+                                                 const ir::TypePtr& assigned_result = nullptr) const;
+  [[nodiscard]] bool HasLayoutContract(const std::string& op_name) const;
+  [[nodiscard]] std::optional<ir::TileLayout> GetInputTileLayout(const std::string& op_name,
+                                                                 size_t input_index) const;
 
   /**
    * @brief Export backend to msgpack file

@@ -584,7 +584,7 @@ struct ConsumerSpaceReq {
 std::vector<ExprPtr> LoadStorageShape(const TensorType& source, const std::vector<ExprPtr>& shape,
                                       const ConsumerSpaceReq& req, const Span& span) {
   if (req.space == MemorySpace::Vec) {
-    return BoxCubeMAxis(shape, DnVecLoadRowAlignment(source, shape), 0, span);
+    return tile_conversion_utils::VecLoadStorageShape(source, shape, span);
   }
   return BoxCubeMAxis(shape, req.cube_m_align, req.cube_m_axis, span);
 }
@@ -1457,32 +1457,26 @@ class TensorToTileMutator : public TypePropagatingMutator {
           shape[0] = index->shape_[0];
           valid[0] = shape[0];
         }
-        auto physical = LoadStorageShape(*tensor, shape, {MemorySpace::Vec}, span);
-        // A single requested row still has the full DN column pitch in GM.
-        // Give TLOAD a DN matrix descriptor even for this short window.
-        if (has_dim && IsConstValue(shape[0], 1) && !IsConstValue(shape[1], 1)) {
-          const auto bytes = static_cast<int64_t>(tensor->dtype_.GetByte());
-          physical = BoxCubeMAxis(shape, 32 / bytes, 0, span);
-        }
+        const auto physical = tile_conversion_utils::VecLoadStorageShape(*tensor, shape, span,
+                                                                         /*preserve_column_pitch=*/has_dim);
         arg = emit(op_registry_.Create("tile.load",
                                        {arg, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
                                         MakeShapeTuple(valid, span)},
                                        {{"target_memory", MemorySpace::Vec}}, span),
                    name);
       }
+      const auto tile = As<TileType>(arg->GetType());
+      const bool trim = !(gather && i == 0) && tile && IsFlatVecMatrix(*tile) &&
+                        !AreExprVectorsEqual(tile->shape_, logical->shape_);
+      // A direct TGATHER/MGATHER can consume the eventual repair. Only
+      // row-wise expansion and removing physical padding need ND now.
+      if (gather && !has_dim && !trim) continue;
+
       auto nd = tile_conversion_utils::EnsureRowMajorMatrix(arg, name + "_nd", stmts, span);
-      if (gather && i == 0) {
-        // TTRANS writes a contiguous matrix even when its input was a view.
-        if (nd != arg) conversion_context_.packed_tiles.insert(nd);
-        arg = nd;
-        continue;
-      }
-      // A prefix of ND rows is contiguous. A previous mask gather can
-      // already be ND and still carry the source's storage-only rows.
+      if (gather && i == 0 && nd != arg) conversion_context_.packed_tiles.insert(nd);
       arg = nd;
-      const auto tile = As<TileType>(nd->GetType());
-      if (tile && IsFlatVecMatrix(*tile) && !AreExprVectorsEqual(tile->shape_, logical->shape_) &&
-          tile_view_semantics::GetEffectiveTileView(*tile).blayout == TileLayout::row_major) {
+      if (trim) {
+        // Trim after normalization: a prefix of ND rows is contiguous.
         arg = emit(op_registry_.Create("tile.slice",
                                        {nd, MakeShapeTuple(logical->shape_, span), MakeZeroOffsets(2, span),
                                         MakeShapeTuple(GetValidShape(tile), span)},

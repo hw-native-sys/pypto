@@ -1219,9 +1219,6 @@ class TileMemorySpaceMutator : public IRMutator {
     const auto* constraints = GetInputConstraints(call->op_->name_);
     if (!constraints) return;
 
-    // Satisfy the consumer during placement when the transfer allows it.
-    const auto* layout_spec = tile_layout::GetConsumerSpec(backend_, call);
-
     for (size_t i = 0; i < constraints->size() && i < call->args_.size(); ++i) {
       if ((*constraints)[i].empty()) continue;
       // AsVarLike: must match the key Phase 2 recorded for an IterArg operand,
@@ -1237,8 +1234,10 @@ class TileMemorySpaceMutator : public IRMutator {
       // MoveCollector only records producers with resolved placement.
       const auto source = var_memory_.at(var);
       const auto target = key.second;
-      const auto order =
-          tile_layout::MoveOrder::ForTransfer(source, target, tile_layout::InputOrder(layout_spec, i));
+      // Query unconditional orders before the transfer. The input still
+      // carries its producer's space, so a call-specific Vec slot may be absent.
+      const auto order = tile_layout::MoveOrder::ForTransfer(
+          source, target, tile_layout::InputOrder(backend_, call, i, target));
       if (source == MemorySpace::Vec &&
           (target == MemorySpace::LeftScale || target == MemorySpace::RightScale)) {
         // MX scales must pass through Mat in their final scale order. Cache the

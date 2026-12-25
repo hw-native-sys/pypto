@@ -33,7 +33,6 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -133,14 +132,19 @@ inline std::vector<ExprPtr> AlignTileAxis(const std::vector<ExprPtr>& shape, int
   return boxed;
 }
 
-/// Request ND before a join or op whose type deduction already needs it.
+/// Align the physical storage, leaving the caller's logical transfer extent intact.
+inline std::vector<ExprPtr> VecLoadStorageShape(const TensorType& src, const std::vector<ExprPtr>& shape,
+                                                const Span& span, bool preserve_column_pitch = false) {
+  return AlignTileAxis(shape, DnVecLoadRowAlignment(src, shape, preserve_column_pitch), 0, span);
+}
+
+/// Request ND only before a layout join or a lowering that builds row coordinates.
 /// ResolveBackendOpLayouts lowers this layout-changing move to a physical
 /// transpose. Never reinterpret a packed carrier or reshape a column vector.
 inline ExprPtr EnsureRowMajorMatrix(const ExprPtr& value, const std::string& name,
                                     std::vector<StmtPtr>& stmts, const Span& span) {
   const auto tile = As<TileType>(value->GetType());
-  if (!tile || !IsFlatVecMatrix(*tile) ||
-      tile_view_semantics::GetEffectiveTileView(*tile).blayout != TileLayout::col_major) {
+  if (!tile || !IsFlatDnVecMatrix(*tile)) {
     return value;
   }
   auto move = OpRegistry::GetInstance().Create("tile.move", {value},

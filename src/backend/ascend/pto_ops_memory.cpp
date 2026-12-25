@@ -30,6 +30,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -1454,10 +1455,12 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg_spmd_identity_op("tile.get_block_num", &codegen::PTOCodegen::GetSpmdBlockNumArgSSA);
   reg_spmd_identity_op("tile.get_subblock_idx", &codegen::PTOCodegen::GetSpmdSubblockIdxArgSSA);
 
-  reg("tile.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_scalar_access = RegisterWithContract(
+      backend, exclude_ops, VecSlots(1, Any{"Scalar offsets use the effective row or column pitch"}));
+  reg_scalar_access("tile.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileReadCodegenPTO(op, codegen);
   });
-  reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_scalar_access("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileWriteCodegenPTO(op, codegen);
   });
   auto register_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
@@ -1570,6 +1573,8 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.load")) {
     backend.RegisterOp("tile.load")
+        .set_layout_contract(
+            VecSlots(0, Any{"TLOAD selects the tile order from the GM descriptor and target memory"}))
         .f_check_support([&backend](const CallPtr& call) {
           return CheckAscendCachePolicySupport(
               backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
@@ -1580,6 +1585,16 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   }
   if (ShouldRegister(exclude_ops, "tile.store")) {
     backend.RegisterOp("tile.store")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          auto src = ctx.GetTile(VecIn(0));
+          if (src && ctx.call->args_.size() >= 3) {
+            if (auto dst = ir::AsTensorTypeLike(ctx.call->args_[2]->GetType())) {
+              auto layout = ir::FlatVecStoreLayout(*src, *dst);
+              if (layout) return {{{VecIn(0), *layout == ir::TileLayout::row_major ? ND() : DN()}}};
+            }
+          }
+          return {{{VecIn(0), Any{"TSTORE validates vector and boxed transfers against the GM descriptor"}}}};
+        })
         .f_check_support([&backend, pto_target](const CallPtr& call) {
           return CheckStoreSupport(backend, pto_target, call);
         })
@@ -1594,22 +1609,25 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileMscatterCodegenPTO(op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(2, ND(), 0));
   }
 
   if (ShouldRegister(exclude_ops, "tile.mgather")) {
     backend.RegisterOp("tile.mgather")
+        .set_layout_contract(LayoutContract{{{VecIn(1), ND()}, {VecOut(), ND()}}})
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileMgatherCodegenPTO(pto_target, op, codegen);
         });
   }
 
-  reg("tile.alloc", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_allocate = RegisterWithContract(
+      backend, exclude_ops,
+      VecSlots(0, Any{"Allocation creates the requested descriptor without accessing data"}));
+  reg_allocate("tile.alloc", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileAllocCodegenPTO(op, codegen);
   });
 
-  reg("tile.create", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg_allocate("tile.create", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     (void)op;
     (void)codegen_base;
     return std::string("");  // No MLIR emission - tile allocation handled by pto.alloc_tile

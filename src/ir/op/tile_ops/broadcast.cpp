@@ -132,11 +132,10 @@ TypePtr DeduceTileRowExpandAddType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name << " requires second argument to have at least 2 dimensions, but got "
       << row_type->shape_.size() << " dimensions";
 
-  const TileView tile_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
   // A flat Vec matrix can still be materialized as ND by ResolveBackendOpLayouts.
   // The coefficient below keeps its own packed-lane or DN interpretation.
-  CHECK(tile_view.blayout == TileLayout::row_major || IsFlatVecMatrix(*tile_type))
-      << "The operator " << op_name << " requires src0 effective blayout to be row_major";
+  CHECK(CanResolveToND(*tile_type)) << "The operator " << op_name
+                                    << " requires src0 effective blayout to be row_major";
   CHECK(tile_type->dtype_ == row_type->dtype_)
       << "The operator " << op_name << " requires src0 and src1 to have the same dtype, but got "
       << tile_type->dtype_.ToString() << " and " << row_type->dtype_.ToString();

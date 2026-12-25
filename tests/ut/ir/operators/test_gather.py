@@ -150,7 +150,10 @@ class TestTensorGatherFlat:
     @pytest.mark.parametrize("wrapper", [tensor.gather, pl.gather])
     @pytest.mark.parametrize(
         "view",
-        [ir.TileView(blayout=ir.TileLayout.col_major), ir.TileView(slayout=ir.TileLayout.row_major)],
+        [
+            ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major),
+            ir.TileView(slayout=ir.TileLayout.row_major),
+        ],
     )
     def test_flat_rejects_unsupported_index_layout(self, source_type, wrapper, view):
         span = ir.Span.unknown()
@@ -166,12 +169,12 @@ class TestTensorGatherFlat:
         with pytest.raises(ValueError, match="indices with an unboxed row-major layout"):
             wrapper(src, index=idx)
 
-    def test_flat_rejects_transpose_view_index(self):
+    def test_flat_accepts_repairable_transpose_view_index(self):
         span = ir.Span.unknown()
         src = ir.Var("src", ir.TensorType([1024], DataType.FP32), span)
         idx = ir.Var("idx", ir.TileType([16, 16], DataType.INT32, memory_space=ir.MemorySpace.Vec), span)
-        with pytest.raises(ValueError, match="indices with an unboxed row-major layout"):
-            tensor.gather(src, tile.transpose_view(idx))
+        result = tensor.gather(src, tile.transpose_view(idx))
+        ir.assert_structural_equal(result.type, ir.TensorType([16, 16], DataType.FP32))
 
     @pytest.mark.parametrize("wrapper", [tensor.gather, pl.gather])
     @pytest.mark.parametrize("options", [{"offset": 4}, {"count_dtype": DataType.INT32}])

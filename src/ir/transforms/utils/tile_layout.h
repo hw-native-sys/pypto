@@ -27,7 +27,6 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
-#include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::tile_layout {
@@ -38,18 +37,10 @@ inline const backend::Backend* TryGetBackend() {
   return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
 }
 
-// Placement and repair must agree on which consumers impose a layout.
-// A dense DN FP4 cast operates directly on its input order.
-inline const backend::BackendTileLayoutSpec* GetConsumerSpec(const backend::Backend* target,
-                                                             const CallPtr& call) {
-  if (!target) return nullptr;
-  const auto* spec = target->GetTileLayoutSpec(call->op_->name_);
-  return spec && !IsDensePackedFp4DnCast(call) ? spec : nullptr;
-}
-
-inline std::optional<TileLayout> InputOrder(const backend::BackendTileLayoutSpec* spec, size_t index) {
-  if (!spec || index >= spec->input_layouts.size()) return std::nullopt;
-  return spec->input_layouts[index];
+inline std::optional<TileLayout> InputOrder(const backend::Backend* target, const CallPtr& call, size_t index,
+                                            MemorySpace destination) {
+  if (!target || destination != MemorySpace::Vec) return std::nullopt;
+  return target->GetInputTileLayout(call->op_->name_, index);
 }
 
 // A move can constrain either order independently. Only tile.move's deducer

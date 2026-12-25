@@ -32,6 +32,7 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -988,16 +989,19 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   reg("system.talloc_to_aiv", [](const CallPtr& op, codegen::CodegenBase& cg) {
     return EmitGlobalEntry(op, AsPto(cg), "aiv", true);
   });
-  reg("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_pipe = RegisterWithContract(
+      backend, exclude_ops,
+      VecSlots(1, Any{"The FIFO entry descriptor fixes the transported layout on both cores"}));
+  reg_pipe("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpushCodegenPTO("aiv", op, codegen);
   });
-  reg("tile.tpop_from_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_pipe("tile.tpop_from_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpopCodegenPTO("aiv", op, codegen);
   });
-  reg("tile.tpush_to_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_pipe("tile.tpush_to_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpushCodegenPTO("aic", op, codegen);
   });
-  reg("tile.tpop_from_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_pipe("tile.tpop_from_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpopCodegenPTO("aic", op, codegen);
   });
   reg("system.tfree_to_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {

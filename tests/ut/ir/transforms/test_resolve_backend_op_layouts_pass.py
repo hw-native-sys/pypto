@@ -846,6 +846,36 @@ class Program:
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_assigned_mscatter_repairs_vec_inputs_and_preserves_gm_result(self):
+        """An assigned scatter to GM returns a tensor, so only its two inputs need conversion."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[16, 32], pl.FP32],
+                idx: pl.Tensor[[16, 32], pl.INT32],
+                out: pl.Out[pl.Tensor[[512], pl.FP32]],
+            ) -> pl.Tensor[[512], pl.FP32]:
+                a = pl.load(src, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                b = pl.load(idx, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                values = pl.tile.transpose_view(a)
+                indices = pl.tile.transpose_view(b)
+                stored = pl.tile.mscatter(values, indices, out)
+                return stored
+
+        after = _run_pass(Before)
+        assert str(after).count("pl.tile.transpose(") == 2
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        result = next(
+            s for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "stored"
+        )
+        assert isinstance(result.var.type, ir.TensorType)
+        ir.assert_structural_equal(result.var.type, result.value.type)
+        ir.assert_structural_equal(_run_pass(after), after)
+
     def test_repairs_eval_stmt_mscatter_inputs_through_row_major_reshape(self):
         """`tile.mscatter` as a bare statement repairs its col-major tile inputs.
 

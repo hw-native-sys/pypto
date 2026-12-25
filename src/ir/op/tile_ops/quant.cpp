@@ -55,9 +55,7 @@ TypePtr DeduceQuantType(const std::vector<ExprPtr>& args) {
   CHECK(args.size() == 2 || args.size() == 3) << "tile.quant requires src, scale, and an optional offset";
   auto src = CheckQuantInput(args[0], "source");
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src);
-  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND() || IsFlatVecMatrix(*src),
-             args[0]->span_)
-      << "tile.quant requires a row-major unboxed source tile";
+  CHECK_SPAN(CanResolveToND(*src), args[0]->span_) << "tile.quant requires a row-major unboxed source tile";
   const auto physical_cols = As<ConstInt>(src->shape_[1]);
   constexpr int kDestinationRowAlignment = 32;
   CHECK_SPAN(

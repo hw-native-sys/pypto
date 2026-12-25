@@ -618,13 +618,16 @@ producers have been lowered:
 | GM `TensorType` / local `DistributedTensorType` window | Keep the source in GM; load only the indices if necessary; emit `tile.mgather(..., coalesce="elem")` into Vec |
 | On-chip `TileType` | Reuse a proven packed source, otherwise pack it; allocate index-shaped INT32 scratch; emit `tile.gather` |
 
-Flat gather is self-loading: generic operand bridging must not load the whole GM
-source. Vec indices are reused; their memory space and unboxed row-major layout
-are rechecked after producer lowering. Scratch/result valid shapes are restored
+Flat gather loads its own indices and keeps a GM source in GM. After producer
+lowering it checks that tile indices are unboxed and in Vec. Flat DN matrices
+can reach `ResolveBackendOpLayouts` directly. A physical transpose to ND also
+packs a strided source, so it needs no extra extraction. Normalize earlier
+when trimming storage-only rows or computing row offsets for axis gather.
+Scratch/result valid shapes are restored
 explicitly for `tile.gather`. See the [operator contract](../ir/05-tensor-tile-ops.md)
 for dtype, shape, alignment, and bounds requirements.
 
-Strided sources are packed using `tile.extract` for floating point or exact integer
+Other strided sources are packed using `tile.extract` for floating point or exact integer
 `tile.adds(..., 0)` for INT16/INT32, which A2/A3 TEXTRACT cannot copy.
 The converter receives a read-only `ConversionContext` containing packed-storage
 facts collected from earlier lowered producers in one SSA traversal. Registered

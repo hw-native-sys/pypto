@@ -66,8 +66,7 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
       source_span)
       << "tile.dequant requires a rank-2 signed INT8 or INT16 source tile";
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src);
-  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND() || IsFlatVecMatrix(*src), source_span)
-      << "tile.dequant requires a row-major unboxed source tile";
+  CHECK_SPAN(CanResolveToND(*src), source_span) << "tile.dequant requires a row-major unboxed source tile";
 
   CHECK_SPAN(src_view.valid_shape.size() == 2, source_span)
       << "tile.dequant requires a 2D source valid shape";

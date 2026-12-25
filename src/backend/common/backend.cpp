@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <ios>
 #include <iterator>
@@ -27,10 +28,12 @@
 #include <typeindex>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/sync/isa_macro_resources.h"
@@ -442,15 +445,23 @@ BackendOpRegistryEntry Backend::RegisterOp(const std::string& op_name) {
 
 void Backend::FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                                      std::optional<BackendPipeInferFunc> infer_pipe_func,
-                                     std::optional<BackendTileLayoutSpec> tile_layout_spec,
+                                     std::optional<LayoutContractRule> layout_contract,
                                      std::optional<BackendOpValidateFunc> validate_func,
                                      std::optional<BackendScratchPlanFunc> scratch_plan_func,
                                      std::optional<BackendOpSupportFunc> check_support_func,
                                      std::optional<BackendOpAliasRuleFunc> alias_rule_func) {
   CHECK(backend_op_registry_.find(op_name) == backend_op_registry_.end())
       << "Operator '" << op_name << "' is already registered in this backend";
+  if (layout_contract) {
+    if (const auto* fixed = std::get_if<LayoutContract>(&*layout_contract)) {
+      ValidateLayoutContract(op_name, *fixed);
+    } else {
+      CHECK(std::get<LayoutContractFunc>(*layout_contract))
+          << "Missing layout resolver for '" << op_name << "'";
+    }
+  }
   backend_op_registry_[op_name] =
-      BackendOpInfo{std::move(func),           std::move(infer_pipe_func),   std::move(tile_layout_spec),
+      BackendOpInfo{std::move(func),           std::move(infer_pipe_func),   std::move(layout_contract),
                     std::move(validate_func),  std::move(scratch_plan_func), std::move(check_support_func),
                     std::move(alias_rule_func)};
 }
@@ -522,12 +533,63 @@ std::vector<std::string> Backend::GetRegisteredOpNames() const {
   return names;
 }
 
-const BackendTileLayoutSpec* Backend::GetTileLayoutSpec(const std::string& op_name) const {
+bool Backend::HasLayoutContract(const std::string& op_name) const {
   const auto* info = GetOpInfo(op_name);
-  if (!info || !info->tile_layout_spec.has_value()) {
-    return nullptr;
+  return info && info->layout_contract.has_value();
+}
+
+namespace {
+
+LayoutContract ResolveContract(const std::string& name, const LayoutContractRule& rule,
+                               const LayoutContext& context) {
+  if (const auto* fixed = std::get_if<LayoutContract>(&rule)) return *fixed;
+  auto contract = std::get<LayoutContractFunc>(rule)(context);
+  ValidateLayoutContract(name, contract);
+  return contract;
+}
+
+}  // namespace
+
+LayoutContract Backend::GetLayoutContract(const ir::CallPtr& call, const ir::TypePtr& assigned_result) const {
+  CHECK(call && call->op_) << "A layout query requires a call with an operator";
+  const auto& name = call->op_->name_;
+  const auto* info = GetOpInfo(name);
+  if (!info || !info->layout_contract) return {};
+  const LayoutContext context{call, assigned_result};
+  auto contract = ResolveContract(name, *info->layout_contract, context);
+  for (const auto slot : context.GetSlots(ir::MemorySpace::Vec)) {
+    for (const auto& signature : contract) {
+      CHECK(FindLayoutExpr(signature, slot))
+          << "Incomplete layout contract for '" << name << "' at Vec "
+          << (slot.kind == LayoutSlot::Kind::Input ? "input " : "result ") << slot.index;
+    }
   }
-  return &*info->tile_layout_spec;
+  // A registration may cover several overloads, optional scratch, or both
+  // Vec and cube routes. Expose only the tile slots on the selected route.
+  bool filtered = false;
+  for (auto& signature : contract) {
+    const auto end = std::remove_if(signature.begin(), signature.end(),
+                                    [&](const auto& item) { return !context.GetTile(item.first); });
+    if (end == signature.end()) continue;
+    signature.erase(end, signature.end());
+    filtered = true;
+  }
+  // Fixed signatures were validated at registration and generated ones at
+  // resolution. Only dropping a slot can leave a dangling relation here.
+  if (!filtered) return contract;
+  contract.erase(std::remove_if(contract.begin(), contract.end(),
+                                [](const auto& signature) { return signature.empty(); }),
+                 contract.end());
+  if (!contract.empty()) ValidateLayoutContract(name, contract);
+  return contract;
+}
+
+std::optional<ir::TileLayout> Backend::GetInputTileLayout(const std::string& op_name,
+                                                          size_t input_index) const {
+  const auto* info = GetOpInfo(op_name);
+  if (!info || !info->layout_contract) return std::nullopt;
+  return RequiredFlatOrder(ResolveContract(op_name, *info->layout_contract, {}),
+                           {LayoutSlot::Kind::Input, input_index, ir::MemorySpace::Vec});
 }
 
 namespace {
@@ -752,35 +814,24 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::f_plan_scratch(BackendScratchPla
   return *this;
 }
 
-BackendOpRegistryEntry& BackendOpRegistryEntry::set_input_layout(size_t input_index, ir::TileLayout layout) {
-  if (!tile_layout_spec_.has_value()) {
-    tile_layout_spec_.emplace();
-  }
-  if (tile_layout_spec_->input_layouts.size() <= input_index) {
-    tile_layout_spec_->input_layouts.resize(input_index + 1);
-  }
-  tile_layout_spec_->input_layouts[input_index] = layout;
+BackendOpRegistryEntry& BackendOpRegistryEntry::set_layout_contract(LayoutContract contract) {
+  CHECK(!layout_contract_) << "Duplicate layout contract for '" << op_name_ << "'";
+  ValidateLayoutContract(op_name_, contract);
+  layout_contract_.emplace(std::move(contract));
   return *this;
 }
 
-BackendOpRegistryEntry& BackendOpRegistryEntry::set_output_layout(ir::TileLayout layout) {
-  if (!tile_layout_spec_.has_value()) {
-    tile_layout_spec_.emplace();
-  }
-  tile_layout_spec_->output_layout = layout;
-  return *this;
-}
-
-BackendOpRegistryEntry& BackendOpRegistryEntry::set_row_major_matrix() {
-  if (!tile_layout_spec_) tile_layout_spec_.emplace();
-  tile_layout_spec_->row_major_matrix = true;
+BackendOpRegistryEntry& BackendOpRegistryEntry::set_layout_contract(LayoutContractFunc resolve) {
+  CHECK(!layout_contract_) << "Duplicate layout contract for '" << op_name_ << "'";
+  CHECK(resolve) << "Missing layout resolver for '" << op_name_ << "'";
+  layout_contract_.emplace(std::move(resolve));
   return *this;
 }
 
 BackendOpRegistryEntry::~BackendOpRegistryEntry() {
-  if (backend_ && codegen_func_.has_value()) {
+  if (backend_ && codegen_func_.has_value() && std::uncaught_exceptions() == 0) {
     backend_->FinalizeOpRegistration(op_name_, std::move(*codegen_func_), std::move(infer_pipe_func_),
-                                     std::move(tile_layout_spec_), std::move(validate_func_),
+                                     std::move(layout_contract_), std::move(validate_func_),
                                      std::move(scratch_plan_func_), std::move(check_support_func_),
                                      std::move(alias_rule_func_));
   }

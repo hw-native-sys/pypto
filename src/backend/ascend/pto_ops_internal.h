@@ -33,6 +33,7 @@
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -54,6 +55,28 @@ namespace backend {
 [[nodiscard]] inline bool ShouldRegister(const std::unordered_set<std::string>& exclude_ops,
                                          std::string_view op_name) {
   return exclude_ops.find(std::string(op_name)) == exclude_ops.end();
+}
+
+// Slot indices follow the IR call, including scalar and optional arguments.
+// A slot only applies when the actual operand is a tile in that memory space.
+inline LayoutSlot VecIn(size_t index) { return {LayoutSlot::Kind::Input, index, ir::MemorySpace::Vec}; }
+inline LayoutSlot VecOut(size_t index = 0) { return {LayoutSlot::Kind::Output, index, ir::MemorySpace::Vec}; }
+inline OneOf ND() { return {{LayoutPattern::Order(TileLayoutSpec::ND())}}; }
+inline OneOf DN() { return {{LayoutPattern::Order(TileLayoutSpec::DN())}}; }
+inline OneOf FlatOrders() {
+  return {{LayoutPattern::Order(TileLayoutSpec::ND()), LayoutPattern::Order(TileLayoutSpec::DN())}};
+}
+
+LayoutContract VecSlots(size_t inputs, const LayoutExpr& expr, size_t outputs = 1);
+LayoutExpr MatrixOrder(const LayoutContext& ctx, LayoutSlot slot);
+
+inline auto RegisterWithContract(Backend& backend, const std::unordered_set<std::string>& exclude_ops,
+                                 LayoutContract contract) {
+  return [&backend, &exclude_ops, contract = std::move(contract)](const char* name, BackendCodegenFunc fn) {
+    if (ShouldRegister(exclude_ops, name)) {
+      backend.RegisterOp(name).set_layout_contract(contract).f_codegen(std::move(fn));
+    }
+  };
 }
 
 // Per-category registration entry points. Each mirrors the RegisterPTOOps

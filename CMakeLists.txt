@@ -482,6 +482,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/isa_macro_resources_comm.cpp
     src/backend/ascend/isa_macro_resources_protocol.cpp
     src/backend/common/backend.cpp
+    src/backend/common/layout_contract.cpp
     src/backend/common/backend_config.cpp
     src/backend/common/backend_registry.cpp
     src/backend/common/buffer_conversion_recipes.cpp

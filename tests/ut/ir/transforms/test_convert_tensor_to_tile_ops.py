@@ -5843,7 +5843,7 @@ class TestConvertFlatGatherOp:
         with pytest.raises(ValueError, match="indices in Vec"):
             passes.convert_tensor_to_tile_ops()(before)
 
-    def test_converter_rechecks_index_layout(self):
+    def test_converter_defers_flat_dn_index_to_backend(self):
         def body(ib, ins):
             idx = ib.let("idx", tile_ops.load(ins[1], [0, 0], [16, 16], target_memory=MemorySpace.Vec))
             idx = ib.let("transposed", tile_ops.transpose_view(idx))
@@ -5863,8 +5863,18 @@ class TestConvertFlatGatherOp:
             out_dtype=DataType.FP32,
             body=body,
         )
-        with pytest.raises(ValueError, match="indices with an unboxed row-major layout"):
-            passes.convert_tensor_to_tile_ops()(before)
+        lowered = passes.convert_tensor_to_tile_ops()(before)
+        assert "pl.tile.mgather(" in str(lowered)
+        assert "pl.tile.move(" not in str(lowered)
+        assert "pl.tile.transpose(" not in str(lowered)
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        try:
+            repaired = passes.resolve_backend_op_layouts()(lowered)
+            assert str(repaired).count("pl.tile.transpose(") == 1
+            ir.assert_structural_equal(passes.resolve_backend_op_layouts()(repaired), repaired)
+        finally:
+            backend.reset_for_testing()
 
     def test_gm_source_is_not_loaded(self):
         specs = [("src", [65536], DataType.FP32), ("idx", [1, 16], DataType.INT32)]

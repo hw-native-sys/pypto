@@ -35,7 +35,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
-#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -72,7 +72,7 @@ TypePtr DeduceFlatGatherType(const std::vector<ExprPtr>& args, const std::string
   if (auto tile = As<TileType>(args[1]->GetType())) {
     CHECK_SPAN(!tile->memory_space_ || *tile->memory_space_ == MemorySpace::Vec, args[1]->span_)
         << op_name << " flat form requires indices in Vec; move the index tile to Vec first";
-    CHECK_SPAN(tile_view_semantics::GetEffectiveTileLayout(*tile).IsND(), args[1]->span_)
+    CHECK_SPAN(CanResolveToND(*tile), args[1]->span_)
         << op_name << " flat form requires indices with an unboxed row-major layout";
   }
   if (auto tensor = AsTensorTypeLike(args[0]->GetType()); tensor && tensor->tensor_view_) {

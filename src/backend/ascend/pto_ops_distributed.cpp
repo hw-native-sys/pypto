@@ -29,6 +29,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/distributed/comm_layout.h"
@@ -1761,6 +1762,7 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   // (PyPTO compile-time static_asserts catch any CommContext ABI drift).
   if (ShouldRegister(exclude_ops, "pld.tile.remote_load")) {
     backend.RegisterOp("pld.tile.remote_load")
+        .set_layout_contract(VecSlots(0, Any{"The peer tensor layout determines the loaded tile descriptor"}))
         .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
           const auto policy = static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0));
           // A2/A3 implements local BYPASS with a no-cache alias offset. The peer
@@ -1777,6 +1779,8 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   }
   if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
     backend.RegisterOp("pld.tile.remote_store")
+        .set_layout_contract(
+            VecSlots(1, Any{"The peer tensor view controls the destination transfer layout"}))
         .f_check_support(
             [&backend](const CallPtr& call) { return CheckAscendAtomicSupport(backend, call, 1); })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
@@ -1855,10 +1859,14 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
     cg.SetCurrentExprValue(rn);
     return "";
   });
-  reg("pld.tile.get",
-      [](const ir::CallPtr& op, codegen::CodegenBase& codegen) { return MakeGetCodegenPTO(op, codegen); });
+  const auto reg_stage = RegisterWithContract(
+      backend, exclude_ops, VecSlots(5, Any{"The transfer uses Vec storage only as a byte staging buffer"}));
+  reg_stage("pld.tile.get", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakeGetCodegenPTO(op, codegen);
+  });
   if (ShouldRegister(exclude_ops, "pld.tile.put")) {
     backend.RegisterOp("pld.tile.put")
+        .set_layout_contract(VecSlots(5, Any{"TPUT uses Vec storage only as a staging buffer"}))
         .f_check_support(
             [&backend](const CallPtr& call) { return CheckAscendAtomicSupport(backend, call, 0); })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
@@ -1867,6 +1875,7 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   }
   if (ShouldRegister(exclude_ops, "pld.system.make_session")) {
     backend.RegisterOp("pld.system.make_session")
+        .set_layout_contract(LayoutContract{{{VecIn(1), Any{"RDMA validates its flat byte buffer"}}}})
         .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
           const bool rdma = backend.HasCapability(ascend_capabilities::kRdmaAsync);
           const bool urma = backend.GetExtension<AscendUrmaSpec>() != nullptr;
@@ -1890,8 +1899,8 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   }
   reg("pld.system.session_view", MakeUrmaSessionViewCodegenPTO);
   reg("pld.system.set_session_config", MakeSetSessionConfigCodegenPTO);
-  reg("pld.tile.put_async", MakeEventTransferCodegenPTO);
-  reg("pld.tile.get_async", MakeEventTransferCodegenPTO);
+  reg_stage("pld.tile.put_async", MakeEventTransferCodegenPTO);
+  reg_stage("pld.tile.get_async", MakeEventTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);
   // Deferred transfers register their completion when submitted.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });
