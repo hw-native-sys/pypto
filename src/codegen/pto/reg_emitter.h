@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -30,6 +31,21 @@ class PTOCodegen;
 /// enclosing scope, since a VMI operation cannot consume a physical value.
 bool IsBlockBroadcastLoad(const ir::CallPtr& call);
 
+/// Shared alias tracking for inline and separately compiled register scopes.
+struct RegTileAliases {
+  // Store/control-flow result -> source view. Stores change bytes, not Tile
+  // ownership; branch aliases additionally require both sources to agree.
+  std::map<const ir::Var*, ir::VarPtr> aliases;
+  // Both arms must resolve to the same external view before an if result can
+  // use one pointer hoisted outside vecscope. Keep both sources for validation.
+  std::vector<std::pair<ir::VarPtr, ir::VarPtr>> branch_sources;
+  // Bind these results to the proven external handle before branch emission;
+  // a fresh phi buffer would require an unsupported Tile copy inside vecscope.
+  std::vector<ir::VarPtr> tile_branch_results;
+
+  void RecordTileBranch(const ir::IfStmtPtr& stmt);
+};
+
 class RegScopeEmitter {
  public:
   explicit RegScopeEmitter(PTOCodegen& cg);
@@ -38,6 +54,7 @@ class RegScopeEmitter {
   [[nodiscard]] bool InsideRegScope() const { return inside_reg_scope_; }
   void EnterHelperScope(bool micro);
   void BindAddress(const ir::Var* target, std::string address);
+  void EnsureSqueezeCounter();
 
   void EmitScope(const ir::RegScopeStmtPtr& scope);
   /// Emit a RegOp or a scalar read of a squeeze status result in its owning RegScope.
@@ -49,7 +66,10 @@ class RegScopeEmitter {
                                                const ir::Span& span) const;
 
  private:
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  std::string EmitRegPointer(const ir::ExprPtr& target, std::string index);
+  void EmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  void EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& result, const std::string& emitter);
+  void EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result);
 
   bool TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result);
 
@@ -64,11 +84,11 @@ class RegScopeEmitter {
   std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;
   /// Lexical emission guard for RegOps and nested scopes.
   bool inside_reg_scope_ = false;
-  /// A streaming scope uses physical VPTO registers for its entire producer chain.
+  /// Only BRC_BLK loads require physical registers throughout their scope.
   bool micro_reg_scope_ = false;
+  /// One linear UReg carries the next UB pointer for the open append stream.
   ir::ExprPtr squeeze_destination_;
-  std::string squeeze_cursor_;
-  std::string squeeze_pointer_type_;
+  bool squeeze_counter_initialized_ = false;
 };
 
 }  // namespace pypto::codegen

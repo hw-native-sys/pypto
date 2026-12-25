@@ -678,6 +678,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   stmt_codegen.SetGraphConfigs(std::move(graph_configs));
   stmt_codegen.VisitStmt(func->body_);
 
+  if (!stmt_codegen.EmptyLaunchIdsName().empty()) oss << "#include <unordered_set>\n";
   oss << GenerateIncludes(false, stmt_codegen.NeedsVectorInclude(), !graph_functions.empty());
   // Bridge guards are template definitions, so emit outside the C linkage block.
   // Keep the owned source in generated orchestration, not in a temporary header.
@@ -714,6 +715,9 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
 
   oss << "    // External tensors\n";
   oss << external_tensors.str();
+  if (!stmt_codegen.EmptyLaunchIdsName().empty()) {
+    oss << "    std::unordered_set<TaskId> " << stmt_codegen.EmptyLaunchIdsName() << ";\n";
+  }
 
   if (!scalar_params.empty()) {
     oss << "\n    // Scalar params\n";

@@ -73,7 +73,7 @@ class ScopedDispatchCollector : public IRVisitor {
 
  protected:
   void VisitStmt_(const SpmdScopeStmtPtr& op) override {
-    if (!op) return;
+    if (!op || op->HasAttr(kAttrWorkers)) return;
     // Everything outside the body evaluates at the caller's level: a launch
     // shape query inside `core_num_` is not itself a dispatch in this launch.
     VisitExpr(op->core_num_);
@@ -188,9 +188,12 @@ void ForEachSpmdLaunch(const ProgramPtr& program, const std::function<void(const
     collector.VisitStmt(fn->body_);
     for (const auto& dispatch : collector.dispatches) {
       if (dispatch.call) {
-        visit_dispatch(fn, dispatch.call->op_, dispatch.call->GetAttr<ExprPtr>(kAttrCoreNum, nullptr),
-                       dispatch.call->GetAttr<bool>(kAttrSyncStart, false), dispatch.scope_core_num,
-                       dispatch.scope_sync_start, dispatch.in_incore, dispatch.call);
+        // A builtin can mirror an integer core_num kwarg in its attributes.
+        // Only a dispatch's launch spec carries a caller-scoped expression.
+        const auto& call = dispatch.call;
+        const auto width = call->HasKwarg(kAttrCoreNum) ? nullptr : call->GetAttr<ExprPtr>(kAttrCoreNum);
+        visit_dispatch(fn, call->op_, width, call->GetAttr<bool>(kAttrSyncStart, false),
+                       dispatch.scope_core_num, dispatch.scope_sync_start, dispatch.in_incore, call);
       } else if (dispatch.submit) {
         visit_dispatch(fn, dispatch.submit->op_, dispatch.submit->core_num_.value_or(nullptr),
                        dispatch.submit->sync_start_, dispatch.scope_core_num, dispatch.scope_sync_start,

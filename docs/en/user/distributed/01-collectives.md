@@ -200,7 +200,33 @@ data = pld.tensor.all_to_all(stage, data, sig)
 # data[src, :] holds the chunk received from rank src.
 ```
 
-`input` and `target` must be **separate** window buffers.
+### Calling from a CHIP pipeline
+
+Call `pld.tensor.all_to_all` directly in `@pl.jit` to keep compute, exchange and
+consumption in one CHIP dispatch per rank. The exchange runs as one AIV task.
+The stage and consume steps below are `@pl.jit.incore` functions.
+
+```python
+@pl.jit
+def chip_pipeline(
+    inp: pl.Tensor[[NR, SIZE], pl.FP32],
+    stage: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+    target: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+    signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+    out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
+) -> None:
+    stage = stage_step(inp, stage)
+    target = pld.tensor.all_to_all(stage, target, signal)
+    consume_step(target, out)
+```
+
+Use distinct input, target and signal buffers. CHIP accepts a local tensor or
+a window as input. HOST requires an input window. Both paths use packed FP32
+rows of shape `[NR, SIZE]`, a target window of the same shape and an INT32
+signal window of shape `[NR]` or `[NR, 1]`. The communication domain must have
+`NR` participants (1–16) with the same rank order for target and signal.
+See `tests/st/distributed/collectives/test_l2_tensor_all_to_all.py` for the
+complete pipeline.
 
 ## Choosing where to call AllReduce
 

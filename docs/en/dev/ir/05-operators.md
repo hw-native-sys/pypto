@@ -389,7 +389,7 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 - MX-layout sources reject `tensor.slice`, `tensor.reshape`, `tensor.transpose`, `tensor.reinterpret_view`, ordinary `tensor.view`, `pld.tile.remote_load`, and tensor/tile `gather_row`. The subview path cannot represent a base offset. GM staging supports product-preserving FP8E8M0 shaped aliases between ND backing and `MX_A_ZZ` / `MX_B_NN`.
 - FP4 Tensor/Tile shapes, `valid_shape`, strides, and offsets count byte carriers. Torch E2M1 x2 and explicitly annotated UINT8 retain these units in JIT and compiled calls. Native tile matmul expands the contiguous axis for logical M/K/N inference, and both native paths retain packed operands.
 - `pl.quant_mx` accepts FP16/BF16/FP32 for MXFP8 and FP16/BF16 for E2M1 MXFP4. `dtype=pl.FP8E5M2` uses OCP scaling on A5 for both A- and B-oriented inputs. Fully valid packed scale returns from tensor `pl.quant_mx` preserve the `MX_A_ZZ` or `MX_B_NN` GM layout. Whole-buffer packed scale stores are legalized to a single-row ND backing view without changing bytes. Partial packed scale stores are not supported; an explicit single-row backing view can also be used for a whole scale tile. FP4 results need supported Mat and Left/Right placement for tile matmul. See [FP4](../fp4.md) for alignment, memory planners, and the native FP4 geometry introduced in PTOAS #1700.
-- `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` supports FP32 source tiles with padded columns. The source must have at least two valid rows and a valid column count divisible by 32. The UINT8 exponent tile has valid shape `[valid_rows, valid_cols/32]` and 32-byte row alignment. Both FP32 workspaces hold a compact prefix, using either a grouped descriptor with full, aligned rows or a single aligned row. Omitting the flag preserves the flat exponent shape `[1, valid_rows*valid_cols/32]`.
+- `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` accepts padded FP16, BF16 and FP32 source rows. The 2D UINT8 exponent tile has valid shape `[valid_rows, valid_cols/32]` and a 32-byte aligned row stride. It requires at least two valid rows and a valid column count divisible by 32. With one physical row or the default `canonical_axis1=False`, the exponent shape is `[1, valid_rows*valid_cols/32]` and the source cannot have column padding. See [MX workspace sizes](../fp4.md#mx-quantization).
 
 For instruction dimensions, storage alignment and reshape validity, see [Ascend950 MX storage requirements](05-tensor-tile-ops.md#ascend950-mx-storage).
 
@@ -710,10 +710,13 @@ ID, the reference restores identity transport for that ID.
 
 | Operation | Args | Description | Kwargs |
 | --------- | ---- | ----------- | ------ |
-| `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`* |
-| `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func` |
+| `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`*, `as_ptr`* |
+| `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func`, `as_ptr`* |
+| `tile.bind_reserved_mat` | 3 | Bind a reserved Ptr, physical shape and byte offset as a borrowed A5 Mat view via `pl.tile.from_buffer`. | `dtype` |
 
-\* `base` defaults to `AUTO (-1)` for compiler-assigned address.
+\* `base` defaults to `AUTO (-1)` for compiler-assigned addresses. The optional internal
+`as_ptr` flag records a direct `pl.Ptr` assignment. Omit it for the default INT32 FIFO handle.
+The two-operand form of `tile.bind_reserved_mat` remains readable for legacy i32 IR at offset zero.
 
 In explicit JIT Groups, symbolic `peer_func` names resolve through inline wrappers
 around Group members and inside nested inline initializers. Each specialization of
@@ -752,16 +755,25 @@ class CrossCoreExample:
 
 See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Buffer Management](../../reference/pto-isa/02-buffer_management.md) for hardware details.
 
+## HOST SPMD operations
+
+| IR operation | DSL | Result and scope |
+| ------------ | --- | ---------------- |
+| `tensor_array.get_element(a, i)` | `a[i]` or `pl.array.get_element(a, i)` | The referenced tensor, without copying. Require an integer in `[0, a.extent)`. Check constants at compile time and dynamic indices before selection. |
+| `dist.rank_idx()` | `pld.rank_idx()` | `INDEX` in the enclosing HOST SPMD launch. Only the worker mapping determines placement. |
+
 ## Distributed PUT and GET completion
 
 | Operator | Result |
 | -------- | ------ |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | A pair containing an alias of the local destination and a completion event |
-| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
+| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
+| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
 | `pld.system.wait_event(event[, session])` | A BOOL success flag after waiting in the issuing kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement registering the event for completion by the issuing task |
+
+A5 URMA accepts the local GM views and submission controls above. A3 RDMA requires two registered windows in one RDMA-only DEVICE domain and `defer_wait_event`. The compiler supplies a 512-byte UB tile per RDMA session unless the caller passes the direct result of `pl.tile.create` to `make_session`. Only URMA sessions support `set_session_config`.
 
 ## PrefetchOp: Asynchronous GM→L2 Prefetch
 
@@ -819,23 +831,13 @@ the vector core. The ops declare `CoreAffinity::VECTOR`, so in a mixed kernel
 `ExpandMixedKernel` keeps them on the vector lane — they are neither placed on
 nor duplicated onto the cube lane.
 
-**Runtime ownership and support**: normal one-shot execution reads the generated
-artifact's SDMA requirement and automatically constructs an enabled worker. No
-workspace appears in the user, orchestration, or runtime tensor signature. For
-an explicitly reused L2 worker, opt in when constructing it:
+### Runtime ownership and support
 
-```python
-with ChipWorker(
-    config=RunConfig(platform="a2a3", device_id=0), enable_sdma=True
-):
-    compiled(a, out, config=cfg)
-```
-
-The current runtime-provisioned execution path is covered only on onboard a2a3.
-An enabled worker on simulator, a5, or another runtime without an SDMA provider
-fails during runtime initialization. PyPTO does not allocate a fallback
-workspace or silently turn a requested prefetch into a no-op. See
-`tests/st/runtime/ops/test_prefetch_async.py` for the a2a3 system test.
+Simpler provisions one SDMA workspace per device for owned A2/A3 and A5
+program workers. Prefetch and ordinary artifacts can share a `ChipWorker`
+in either order. The workspace is absent from the program's tensor signature.
+The simulator provides scratch for address injection only. See
+`tests/st/runtime/ops/test_prefetch_async.py` for the onboard A2/A3 test.
 
 ## File Organization
 
@@ -948,4 +950,4 @@ conversion are documented in the [SIMT math contract](11-simt.md#math-bit-operat
 
 `pld.system.register_ccu(allocation, callee="symbol", chip_callee="chip") -> CcuRegistrationType` is compiler-only. The Ptr must trace to `alloc_window_buffer` in a live `CommDomainScopeStmt`; `callee` resolves to a `FunctionType.CCU` declaration; `chip_callee` names its consuming CHIP callable.
 Registration has resource/failure effects preserved by DCE. Its required `worker` Expr attr selects one domain member and returns that device's local registration without launching a mission.
-Consumers must submit on the same device. See [CCU lowering](../passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
+Consumers must submit on the same device. See [CCU lowering](../passes/39-lower_l2_tensor_collectives.md#ccu-allgather).

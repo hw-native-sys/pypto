@@ -2577,7 +2577,9 @@ class TestAutoTileMatmulL0MNTiling:
     def test_multiple_geometries_reuse_full_l0b_panel_through_default_pypto(self):
         """#2633: address-level reuse keeps A5's chosen 64 KiB dense panel.
 
-        The tail matmul creates two co-live 32 KiB Right panels. PYPTO's
+        The second reduction spans 128 KiB of Right input, so it needs
+        multiple panels regardless of the full-K cost of a 64 KiB input.
+        The two 32 KiB panels are live together. PYPTO's
         overflow fallback places them in the two halves of the expired dense
         panel instead of forcing AutoTile to re-choose the dense schedule.
         """
@@ -2590,8 +2592,8 @@ class TestAutoTileMatmulL0MNTiling:
             def kernel(
                 self,
                 lhs: pl.Tensor[[64, 128], pl.INT8],
-                tail: pl.Tensor[[16, 128], pl.INT8],
-                rhs: pl.Tensor[[128, 512], pl.INT8],
+                tail: pl.Tensor[[16, 256], pl.INT8],
+                rhs: pl.Tensor[[256, 512], pl.INT8],
                 out: pl.Out[pl.Tensor[[64, 512], pl.INT32]],
                 out_tail: pl.Out[pl.Tensor[[16, 512], pl.INT32]],
             ) -> tuple[pl.Tensor[[64, 512], pl.INT32], pl.Tensor[[16, 512], pl.INT32]]:
@@ -2599,8 +2601,9 @@ class TestAutoTileMatmulL0MNTiling:
                 rhs_mat = pl.tile.load(rhs, [0, 0], [128, 512], target_memory=pl.Mem.Mat)
                 c = pl.tile.matmul(lhs_mat, rhs_mat)
                 out = pl.store(c, [0, 0], out)
-                tail_mat = pl.tile.load(tail, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
-                c_tail = pl.tile.matmul(tail_mat, rhs_mat)
+                tail_mat = pl.tile.load(tail, [0, 0], [16, 256], target_memory=pl.Mem.Mat)
+                tail_rhs = pl.tile.load(rhs, [0, 0], [256, 512], target_memory=pl.Mem.Mat)
+                c_tail = pl.tile.matmul(tail_mat, tail_rhs)
                 out_tail = pl.store(c_tail, [0, 0], out_tail)
                 return out, out_tail
 
@@ -2608,14 +2611,17 @@ class TestAutoTileMatmulL0MNTiling:
             tiled = passes.auto_tile_matmul_l0()(Before)
             lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
 
-        # Only the tail uses the k=64 output-stationary loop. The dense call
-        # remains the chooser's full-k B-stationary design point.
-        assert ir.python_print(tiled).count("pl.pipeline(0, 128, 64,") == 1
-        right_allocs = [
-            int(size)
-            for size in re.findall(r"pl\.tile\.alloc\(pl\.Mem\.Right, (\d+)\)", ir.python_print(lowered))
-        ]
-        assert right_allocs == [64 * 1024]
+        assert ir.python_print(tiled).count("pl.pipeline(0, 256, 64,") == 1
+        right_allocs = re.findall(r"pl\.tile\.alloc\(pl\.Mem\.Right, (\d+)\)", ir.python_print(lowered))
+        assert right_allocs == ["65536"]
+        panels = []
+        for stmt in _storage_assignments(lowered):
+            tile = stmt.var.type
+            if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Right:
+                ref = tile.memref
+                assert ref is not None and isinstance(ref.byte_offset_, ir.ConstInt)
+                panels.append((ref.byte_offset_.value, ref.size_))
+        assert panels == [(0, 65536), (0, 32768), (32768, 32768)]
 
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize(

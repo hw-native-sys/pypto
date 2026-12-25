@@ -9,9 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -57,6 +59,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/l0_tile_chooser.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/backend_capabilities.h"
@@ -185,16 +188,84 @@ void TestL0Spec(const pypto::backend::Backend& backend, bool is_910) {
          StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, backend));
   assert(StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, nullptr) == 2048U);
   const auto& model = l0.cost_model;
-  assert(model.bw_l0a == (is_910 ? 129.7 : 206.3));
-  assert(model.bw_l0b == (is_910 ? 85.4 : 223.8));
-  assert(model.bw_drain == (is_910 ? 118.0 : 30.0));
-  assert(model.drain_fixed_cycles == (is_910 ? 164.0 : 343.4));
-  assert(model.drain_row_cycles == (is_910 ? 4.45 : 4.59));
-  assert(model.drain_penalty_cycles == (is_910 ? 2.6 : 0.26));
+  using Costs = pypto::backend::AscendL0CostModel;
+  using Target = Costs::DrainTarget;
+  using pypto::ir::utils::ChooseL0Tile;
+  using pypto::ir::utils::L0TileConfig;
+  using Op = Costs::VectorOp;
+  const auto load = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Mat, 4096, 32);
+  const auto large = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Mat, 65536, 128);
+  assert(load && large && *load > 0 && *load < *large);
+  assert(model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Mat, 0, 0) == 0.0);
+  assert(!model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Left, 0, 0));
+  assert(!model.GmTransferCycles(MemorySpace::Acc, MemorySpace::DDR, 4096, 32));
+  assert(model.GmTransferCycles(MemorySpace::Mat, MemorySpace::DDR, 4096, 32).has_value() == is_910);
+  const auto narrow = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Vec, 4096, 64);
+  const auto wide = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Vec, 4096, 8);
+  assert(narrow && wide && (is_910 ? *narrow > *wide : *narrow == *wide));
+  assert(model.GmTransferCycles(MemorySpace::Vec, MemorySpace::DDR, 4096, 32).value() > 0);
+  assert(model.VectorCycles(Op::Elementwise, 16, 128, DataType::FP16) == (is_910 ? 43 : 81));
+  assert(model.VectorCycles(Op::Special, 16, 128, DataType::FP32) == (is_910 ? 96 : 136));
+  assert(model.VectorCycles(Op::Reduction, 16, 128, DataType::FP16) == (is_910 ? 172 : 205));
+  assert(model.VectorCycles(Op::Special, 0, 64, DataType::FP32) == 0);
+  assert(!model.VectorCycles(Op::Special, 16, 64, DataType::INT8));
+  assert(model.bw_l0a == (is_910 ? 129.7 : 256));
+  assert(model.bw_l0b == (is_910 ? 85.4 : 256));
+  assert(model.bw_drain == (is_910 ? 118.0 : 128.0));
+  assert(model.drain_fixed_cycles == (is_910 ? 164.0 : 200.0));
+  assert(model.drain_row_cycles == (is_910 ? 4.45 : 0.0));
+  assert(model.drain_penalty_cycles == (is_910 ? 2.6 : 0.0));
   assert(model.drain_c0_bytes == 32);
-  assert(model.mad_head_cycles == (is_910 ? 21 : 25));
+  assert(model.mad_head_cycles == (is_910 ? 21 : 97));
   assert(model.mad_k_fractal_bytes == 32);
   assert(model.mad_fp32_passes == (is_910 ? 2 : 8));
+  assert(model.MadCycles(16, 64, 32, 16) == (is_910 ? 29 : 109));
+  assert(model.MadCycles(64, 64, 64, 32) == (is_910 ? 277 : 1121));
+  const double nd = model.DrainCycles(48, 80, 4, Target::Nd);
+  const double nz = model.DrainCycles(48, 80, 4, Target::Nz);
+  assert(nz == model.DrainCycles(80, 48, 4, Target::Nz));
+  assert(nd != model.DrainCycles(80, 48, 4, Target::Nd));
+  assert(std::abs(nz - (is_910 ? 382.2 : 298.0)) < 0.05 * nz);
+  if (is_910) {
+    assert(std::abs(nd - 876.8) < 1e-9);
+    assert(model.DrainCycles(48, 80, 4, Target::Mat) == nd);
+  } else {
+    // Held-out 950DT ND window (599 cycles observed) and on-chip writeback.
+    assert(std::abs(nd - 599.0) < 0.1 * 599.0);
+    assert(model.DrainCycles(48, 80, 4, Target::Mat) == 99);
+    assert(model.MoveCycles(MemorySpace::Right, 8192) == 60);
+  }
+
+  // Force one output window. Only the chooser should account for overlap.
+  // Cover the same K peel when the last MAD is smaller than its predecessors.
+  L0TileConfig cfg;
+  cfg.cost_model = model;
+  cfg.M = cfg.min_m = 48;
+  cfg.N = cfg.min_n = 80;
+  cfg.min_k = 32;
+  cfg.l0a_bytes = 2 * 2 * 48 * 32;
+  cfg.l0b_bytes = 2 * 2 * 80 * 32;
+  cfg.l0c_bytes = 48 * 80 * 4;
+  cfg.allow_k_boundary = true;
+  cfg.price_direct_store_edges = true;
+  for (const auto target : {Target::Nd, Target::Nz, Target::Mat}) {
+    cfg.drain_target = target;
+    for (int k : {32, 80}) {
+      cfg.K = k;
+      const auto result = ChooseL0Tile(cfg);
+      assert(result.m == 48 && result.n == 80 && result.k == 32);
+      double moves = 0;
+      int64_t mad = 0;
+      for (int offset = 0; offset < k; offset += 32) {
+        const int depth = std::min(32, k - offset);
+        moves += model.MoveCycles(MemorySpace::Left, 2 * 48 * depth);
+        moves += model.MoveCycles(MemorySpace::Right, 2 * 80 * depth);
+        mad += model.MadCycles(48, depth, 80, 16);
+      }
+      const double cycles = std::max(moves, static_cast<double>(mad)) + model.DrainCycles(48, 80, 4, target);
+      assert(result.estimated_cost_cycles == std::llround(cycles));
+    }
+  }
 }
 
 void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
@@ -257,7 +328,7 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   assert(reg->SupportsRegType(fp32));
   assert(reg->SupportsRegType(RegType(64, DataType::BOOL, RegKind::MaskReg)));
   assert(reg->SupportsRegType(*RegType::GetUReg()));
-  const RegType i64(32, DataType::INT64, RegKind::VecReg);
+  const RegType i64(64, DataType::INT64, RegKind::VecReg);
   assert(!reg->SupportsRegType(i64));
 }
 
@@ -399,6 +470,9 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   assert(cast_aliases(DataType::FP32, DataType::FP16) ==
          (is_910 ? std::vector<size_t>{0} : std::vector<size_t>{}));
   assert(cast_aliases(DataType::FP16, DataType::FP32) == std::vector<size_t>{0});
+  // The packed FP4 encoder clears its output before loading the BF16 input.
+  assert(cast_aliases(DataType::BF16, DataType::FP4E1M2X2) == std::vector<size_t>{0});
+  assert(cast_aliases(DataType::BF16, DataType::FP4E2M1X2) == std::vector<size_t>{0});
   assert(cast_aliases(DataType::FP32, DataType::INT32).empty());
   const auto incomplete = backend.GetOpAliasRule(Call("tile.cast", {nullptr}));
   assert(incomplete && incomplete->forbidden_output_alias_args &&

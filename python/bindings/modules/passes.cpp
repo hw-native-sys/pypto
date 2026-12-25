@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/core/error.h"
@@ -41,6 +42,16 @@ namespace pypto {
 namespace python {
 
 using namespace pypto::ir;  // NOLINT(build/namespaces)
+
+// Keep the flat Python tuning API backed by the same per-invocation
+// calibration used by the C++ chooser.
+template <typename T>
+static void BindCost(nb::class_<utils::L0TileConfig>& config, const char* name,
+                     T backend::AscendL0CostModel::* field) {
+  config.def_prop_rw(
+      name, [field](const utils::L0TileConfig& cfg) { return cfg.cost_model.*field; },
+      [field](utils::L0TileConfig& cfg, T value) { cfg.cost_model.*field = value; });
+}
 
 void BindPass(nb::module_& m) {
   // Create a new 'passes' submodule (using 'passes' instead of 'pass' to avoid Python keyword)
@@ -192,10 +203,10 @@ void BindPass(nb::module_& m) {
       .value("SignatureContractValid", IRProperty::SignatureContractValid,
              "Tensor parameters, return slots, and submit arguments satisfy the signature contract")
       .value("AsyncSessionsMaterialized", IRProperty::AsyncSessionsMaterialized,
-             "Every submission and completion resolves its session operand to an earlier "
-             "make_session result; every tile submission carries a completion mode agreeing with "
-             "its event's consumer; a tile wait names the session its transfer was submitted on; "
-             "and a transfer's remote endpoint resolves to the same window as its session");
+             "Session operands trace to earlier make_session results. Completion modes match "
+             "event consumers and waits name the submitting session. The verifier checks URMA "
+             "remote endpoint domains and accepts ambiguous external bindings. RDMA checks "
+             "endpoint domains at submission.");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -227,9 +238,11 @@ void BindPass(nb::module_& m) {
       .value("BEFORE_AND_AFTER", VerificationMode::BeforeAndAfter, "Verify both before and after each pass");
 
   // Bind VerificationLevel enum
-  nb::enum_<VerificationLevel>(passes, "VerificationLevel", "Controls automatic verification in PassPipeline")
+  nb::enum_<VerificationLevel>(passes, "VerificationLevel",
+                               "Controls automatic pass and pipeline verification")
       .value("NONE", VerificationLevel::None, "No automatic verification (fastest)")
-      .value("BASIC", VerificationLevel::Basic, "Verify lightweight properties once per pipeline (default)")
+      .value("BASIC", VerificationLevel::Basic,
+             "Verify lightweight properties and preserve signatures across passes (default)")
       .value("ROUNDTRIP", VerificationLevel::Roundtrip,
              "BASIC + print→parse structural-equality check after every pass");
 
@@ -760,15 +773,19 @@ void BindPass(nb::module_& m) {
              "host_orch function, materialise WindowBuffer instances back-referenced from\n"
              "DistributedTensorType.window_buffer_ on view Vars, and wrap the host_orch\n"
              "body in nested CommDomainScopeStmts (one per inferred comm domain). Runs\n"
-             "late in the default pipeline after phase-fence expansion and before\n"
-             "LowerHostTensorCollectives, while the host dispatch chain is still intact.");
+             "after signal synthesis and before MaterializeAsyncSessions and InitMemRef.");
   passes.def("materialize_async_sessions", &pass::MaterializeAsyncSessions,
-             "Collapse redundant pld.system.make_session calls that share an engine and an\n"
-             "originating window onto one anchor, redirecting every dominated duplicate's\n"
-             "result. Never hoists or moves a call across a loop, branch, or ScopeStmt\n"
-             "boundary. Also stamps each tile submission's completion mode and gives an\n"
-             "event-only wait_event the session its transfer was issued on. Runs after\n"
-             "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
+             "Reuse dominating URMA sessions and bind waits to their submitting sessions.\n\n"
+             "L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven\n"
+             "group can share a visible make_session result on the same AIV. Without HOST\n"
+             "bindings, reuse requires the same originating window. Configured URMA\n"
+             "sessions share a queue with a warning and keep their own policies. RDMA sessions\n"
+             "stay separate.\n\n"
+             "Branches and loops may reuse outer sessions. Sessions created inside stay\n"
+             "local. ScopeStmt and SimtScopeStmt boundaries block reuse in both directions.\n"
+             "The pass never hoists a constructor. It stamps each submission's completion\n"
+             "mode and supplies the submitting session to event-only waits. Runs after\n"
+             "MaterializeCommDomainScopes and before InitMemRef.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
              "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,
@@ -781,6 +798,7 @@ void BindPass(nb::module_& m) {
              "Mesh and ring allreduce require an explicit INT32 signal and take a positive\n"
              "constant or runtime Scalar[INT16] width. The kernel checks the bound domain.\n"
              "Ring supports FP32 Sum only.\n"
+             "Fixed-size pld.tensor.all_to_all uses one AIV block for FP32 payloads.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,
@@ -820,17 +838,11 @@ void BindPass(nb::module_& m) {
              "ForStmt, so orchestration codegen reads the carry lowering instead of re-deriving\n"
              "it from an alias fixpoint. Runs last, after materialize_runtime_scopes.");
   passes.def("insert_comm_fence", &pass::InsertCommFence,
-             "Insert the ptoas data-before-signal markers. Local publishing write\n"
-             "(tile.store or tensor.write into a window-bound dst, get into a window-bound\n"
-             "local dst): a region system.cacheinvalid\n"
-             "+ GM system.fence. Remote write (remote_store / put): only system.fence — its\n"
-             "peer-region cacheinvalid is emitted by codegen (peer offset not yet\n"
-             "IR-expressible). Opaque write (Submit / unregistered call): a conservative\n"
-             "whole-GM system.cacheinvalid + system.fence. Signal waits acquire local GM.\n"
-             "Completed GETs share one whole-GM invalidate before the next cached payload access.\n"
-             "A5 HBG also acquires at entry for cached GM accesses.\n"
-             "Notify: nothing. Idempotent. Runs last, after all\n"
-             "statement-reordering passes.");
+             "Publish window writes with a GM fence and any required cache maintenance.\n"
+             "Release pending GM writes before syncall. A5 HOST_BUILD_GRAPH entry, signal waits,\n"
+             "GET completions and syncall share one whole-GM invalidate before the next\n"
+             "potentially cached payload access. DMA-only paths need no consumer invalidate.\n"
+             "Idempotent. Runs after statement reordering.");
   passes.def("normalize_stmt_structure", &pass::NormalizeStmtStructure,
              "Create a pass that normalizes statement structure");
   passes.def("derive_call_directions", &pass::DeriveCallDirections,
@@ -997,13 +1009,13 @@ void BindPass(nb::module_& m) {
       .value("AStationary", utils::Stationarity::kAStationary)
       .value("BStationary", utils::Stationarity::kBStationary);
 
-  nb::class_<utils::L0TileConfig>(
+  nb::class_<utils::L0TileConfig> tile_config(
       l0_tile, "L0TileConfig",
       "Inputs to ChooseL0Tile: problem dims + hardware + schedule knobs. max_n caps the logical chosen "
       "tile-N extent (not the problem N); max_n_pipelined may tighten that bound when N moves through "
       "a full-K output pipeline, and max_n_nested_pipelined handles two nested pipeline levels. Zero "
-      "means unbounded.")
-      .def(nb::init<>())
+      "means unbounded.");
+  tile_config.def(nb::init<>())
       .def_rw("M", &utils::L0TileConfig::M)
       .def_rw("N", &utils::L0TileConfig::N)
       .def_rw("K", &utils::L0TileConfig::K)
@@ -1033,19 +1045,20 @@ void BindPass(nb::module_& m) {
       .def_rw("allow_b_stationary", &utils::L0TileConfig::allow_b_stationary)
       .def_rw("allow_double_buffer_c", &utils::L0TileConfig::allow_double_buffer_c)
       .def_rw("c_read", &utils::L0TileConfig::c_read)
-      .def_rw("bw_a", &utils::L0TileConfig::bw_a)
-      .def_rw("bw_b", &utils::L0TileConfig::bw_b)
       .def_rw("price_direct_store_edges", &utils::L0TileConfig::price_direct_store_edges)
-      .def_rw("bw_drain", &utils::L0TileConfig::bw_drain)
-      .def_rw("drain_fixed_cycles", &utils::L0TileConfig::drain_fixed_cycles)
-      .def_rw("drain_row_cycles", &utils::L0TileConfig::drain_row_cycles)
-      .def_rw("drain_penalty_cycles", &utils::L0TileConfig::drain_penalty_cycles)
-      .def_rw("drain_c0_bytes", &utils::L0TileConfig::drain_c0_bytes)
-      .def_rw("mad_head", &utils::L0TileConfig::mad_head)
-      .def_rw("mad_k_fractal_bytes", &utils::L0TileConfig::mad_k_fractal_bytes)
-      .def_rw("mad_fp32_passes", &utils::L0TileConfig::mad_fp32_passes)
       .def_rw("allow_padding", &utils::L0TileConfig::allow_padding)
       .def_rw("allow_k_boundary", &utils::L0TileConfig::allow_k_boundary);
+
+  BindCost(tile_config, "bw_a", &backend::AscendL0CostModel::bw_l0a);
+  BindCost(tile_config, "bw_b", &backend::AscendL0CostModel::bw_l0b);
+  BindCost(tile_config, "bw_drain", &backend::AscendL0CostModel::bw_drain);
+  BindCost(tile_config, "drain_fixed_cycles", &backend::AscendL0CostModel::drain_fixed_cycles);
+  BindCost(tile_config, "drain_row_cycles", &backend::AscendL0CostModel::drain_row_cycles);
+  BindCost(tile_config, "drain_penalty_cycles", &backend::AscendL0CostModel::drain_penalty_cycles);
+  BindCost(tile_config, "drain_c0_bytes", &backend::AscendL0CostModel::drain_c0_bytes);
+  BindCost(tile_config, "mad_head", &backend::AscendL0CostModel::mad_head_cycles);
+  BindCost(tile_config, "mad_k_fractal_bytes", &backend::AscendL0CostModel::mad_k_fractal_bytes);
+  BindCost(tile_config, "mad_fp32_passes", &backend::AscendL0CostModel::mad_fp32_passes);
 
   nb::class_<utils::L0TileResult>(l0_tile, "L0TileResult",
                                   "Output of ChooseL0Tile: the chosen (m, n, k) plus diagnostics")

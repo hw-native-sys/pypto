@@ -40,11 +40,12 @@ interception still funnels through this wrapper to keep the IR-construction
 site singular.
 """
 
-from collections.abc import Sequence
-from typing import overload
+from collections.abc import Callable, Sequence
+from functools import wraps
+from typing import ParamSpec, TypeVar, overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
-from pypto.language.typing import AsyncEvent, IntLike, Ptr
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
@@ -677,26 +678,100 @@ def put_async(
     return DistributedTensor(expr=call)
 
 
-def get_async_event(
-    dst: TensorT, peer: IntLike, src: DistributedTensor, *, engine: CommEngine = CommEngine.URMA
-) -> tuple[TensorT, AsyncEvent]:
-    """Build a single-peer GET of dense GM views and expose its completion event.
+def put_async_event(
+    dst: DistributedTensor,
+    peer: IntLike,
+    src: Tensor,
+    session: AsyncSession,
+) -> tuple[DistributedTensor, AsyncEvent]:
+    """Build a single-peer PUT from a dense local GM view to a remote window.
 
-    Use ``pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`` to query
-    availability of the event-returning transfer.
+    On A5, use ``pld.system.wait_event(event)`` to wait in the issuing kernel. A successful
+    wait allows reuse of ``src``. With ``pld.system.defer_wait_event(event)``, keep ``src``
+    unchanged until the task retires. Both operations accept the submitting session
+    as an optional second argument.
+
+    With URMA, src may be ordinary device GM or a locally readable window in any
+    communication domain. With RDMA, both endpoints must be registered
+    DistributedTensor windows in the same RDMA-only DEVICE domain.
+    Create the session from the destination window's communication context.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+            Use session.set_config(...) for URMA controls. Only implicit default submissions can
+            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+
+    Returns:
+        The destination alias and its completion event. Complete each waitable event exactly
+        once. RDMA requires defer_wait_event. Synchronize ranks before reading the peer window.
+    """
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async_event", dst=dst)
+    call = _ir_tensor.put_async_event(
+        dst_expr,
+        _unwrap(peer),
+        _unwrap(src),
+        _unwrap(session),
+    )
+    return _wrap_async_transfer_result(dst, call)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _migrate_get_session(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    # Explain the old implicit form without making session optional in the typed API.
+    @wraps(fn)
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if (len(args) < 4 and "session" not in kwargs) or "engine" in kwargs:
+            raise TypeError(
+                "pld.tensor.get_async_event requires session=s. Create "
+                "s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA) "
+                "and call pld.tensor.get_async_event(dst, peer, src, session=s)."
+            )
+        return fn(*args, **kwargs)
+
+    return checked
+
+
+@_migrate_get_session
+def get_async_event(
+    dst: TensorT,
+    peer: IntLike,
+    src: DistributedTensor,
+    session: AsyncSession,
+) -> tuple[TensorT, AsyncEvent]:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    With URMA, dst may be ordinary device memory or a window in any communication
+    domain. With RDMA, both endpoints must be registered DistributedTensor windows
+    in the same RDMA-only DEVICE domain.
+    Create the session from the remote source window. Check wait_event before reading
+    dst in this kernel, or defer completion and let a dependent task read it.
+    The full src range must lie in the peer's registered memory region for this session.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+            Use session.set_config(...) for URMA controls. Only implicit default submissions can
+            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
 
     Returns:
-        A pair containing an alias of dst and the pending AsyncEvent. Wait for the event before
-        reading dst in this kernel, or defer it to the task.
+        The destination alias and event. RDMA requires defer_wait_event; for URMA,
+        wait on a covering Final before using NoCqe results.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async_event", src=src)
-    call = _ir_tensor.get_async_event(_unwrap(dst), _unwrap(peer), src_expr, engine=engine)
+    call = _ir_tensor.get_async_event(
+        _unwrap(dst),
+        _unwrap(peer),
+        src_expr,
+        _unwrap(session),
+    )
     return _wrap_async_transfer_result(dst, call)
 
 
@@ -1139,15 +1214,14 @@ def all_to_all(
     barrier.  Returns ``target`` in-place (window-as-result — same idiom as
     ``reduce_scatter`` / ``broadcast``).
 
-    ``input`` must be a DIFFERENT buffer from ``target`` — never pass the same
-    window for both.  For the HOST-level builtin dispatch, ``input`` is
-    typically a second window (e.g. a :class:`pld.DistributedTensor` staged
-    by an earlier InCore step) rather than the InCore composite's plain
-    :class:`pl.Tensor` — both are accepted.
+    In a CHIP orchestrator (``@pl.jit``), this submits one AIV task in the
+    caller's pipeline. Use packed, full FP32 rows and separate input, target
+    and signal buffers. The input may be a local tensor or a window. HOST
+    orchestration requires a window for the input as well.
 
-    **Signal shape:** host builtins accept rank-1 ``[world_size]`` or rank-2
-    ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
-    rank count may be dynamic.
+    CHIP and HOST use the same single-block kernel for 1–16 ranks and accept
+    an INT32 signal of shape ``[NR]`` or ``[NR, 1]``. NR must match the communication
+    domain size. InCore composites require a rank-2 signal.
 
     Args:
         input: [NR, SIZE] Tensor or DistributedTensor with per-destination
@@ -1376,6 +1450,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

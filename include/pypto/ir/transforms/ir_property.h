@@ -166,9 +166,9 @@ enum class IRProperty : uint64_t {
   RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
   BackendCapabilitiesValid,   ///< All IR entities are supported by the selected backend.
   SignatureContractValid,     ///< Tensor parameter order, writable return slots, and submit argument coverage
-  AsyncSessionsMaterialized,  ///< Session operands resolve to an earlier make_session Var; after the
-                              ///< pass, submissions carry a matching completion mode, tile waits name
-                              ///< their submitting session, and endpoints match their session's window
+  AsyncSessionsMaterialized,  ///< Sessions trace to earlier make_session results. Completion modes
+                              ///< match consumers and waits name the submitting session. URMA checks
+                              ///< remote endpoint domain compatibility. RDMA checks it at submission.
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -284,14 +284,14 @@ struct PassProperties {
 };
 
 /**
- * @brief Controls automatic verification in PassPipeline
+ * @brief Controls automatic pass and pipeline verification
  *
  * When VerificationLevel is Basic, PassPipeline::Run() automatically verifies
- * a small set of lightweight properties exactly once each, throwing on errors.
+ * lightweight properties. Every pass must also preserve a valid signature contract.
  */
 enum class VerificationLevel {
   None,       ///< No automatic verification (fastest)
-  Basic,      ///< Verify lightweight properties once per pipeline (default)
+  Basic,      ///< Verify lightweight properties and preserve signatures across passes (default)
   Roundtrip,  ///< Basic + print→parse structural-equality check after every pass
 };
 

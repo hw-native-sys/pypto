@@ -352,20 +352,20 @@ nav:
           - en/dev/passes/35-materialize_tensor_strides.md
           - en/dev/passes/36-materialize_simt_outputs.md
           - en/dev/passes/37-specialize_simt_helpers.md
-          - en/dev/passes/38-init_memref.md
-          - en/dev/passes/39-materialize_semantic_aliases.md
-          - en/dev/passes/40-memory_reuse.md
-          - en/dev/passes/41-allocate_memory_addr.md
-          - en/dev/passes/42-fold_no_op_reshape.md
-          - en/dev/passes/43-fuse_create_assemble_to_slice.md
-          - en/dev/passes/44-lower_l2_tensor_collectives.md
-          - en/dev/passes/45-legalize_spmd_launches.md
-          - en/dev/passes/46-derive_call_directions.md
-          - en/dev/passes/47-auto_derive_task_dependencies.md
-          - en/dev/passes/48-expand_manual_phase_fence.md
-          - en/dev/passes/49-synthesize_allreduce_signals.md
-          - en/dev/passes/50-materialize_comm_domain_scopes.md
-          - en/dev/passes/51-materialize_async_sessions.md
+          - en/dev/passes/38-fuse_create_assemble_to_slice.md
+          - en/dev/passes/39-lower_l2_tensor_collectives.md
+          - en/dev/passes/40-legalize_spmd_launches.md
+          - en/dev/passes/41-synthesize_allreduce_signals.md
+          - en/dev/passes/42-materialize_comm_domain_scopes.md
+          - en/dev/passes/43-materialize_async_sessions.md
+          - en/dev/passes/44-init_memref.md
+          - en/dev/passes/45-materialize_semantic_aliases.md
+          - en/dev/passes/46-memory_reuse.md
+          - en/dev/passes/47-allocate_memory_addr.md
+          - en/dev/passes/48-fold_no_op_reshape.md
+          - en/dev/passes/49-derive_call_directions.md
+          - en/dev/passes/50-auto_derive_task_dependencies.md
+          - en/dev/passes/51-expand_manual_phase_fence.md
           - en/dev/passes/52-lower_host_tensor_collectives.md
           - en/dev/passes/53-materialize_dist_tensor_ctx.md
           - en/dev/passes/54-legalize_graph_boundary.md

@@ -11,7 +11,6 @@
 
 # DSL function bodies are parsed as AST, not executed — suppress pyright errors
 # from type-checking annotations that reference module-level DynVar names.
-# pyright: reportUndefinedVariable=false, reportInvalidTypeForm=false
 
 import pypto.language as pl
 import pytest
@@ -99,6 +98,94 @@ def test_symbol_becomes_leading_scalar_param_and_call_arg():
     assert len(args) == 3, f"expected valid_len + 2 original args, got {len(args)}"
     valid_len_param = next(p for p in main.params if p.name_hint == "valid_len")
     assert args[0].same_as(valid_len_param), "the extent must be the caller's scalar, first"
+
+
+@pytest.mark.parametrize("derive_first", [False, True])
+def test_extent_moves_no_dep_with_call_and_submit_arguments(derive_first):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self,
+            src: pl.Tensor[[16], pl.FP32, pl.TensorView(valid_shape=[VALID], layout=pl.TensorLayout.ND)],
+            dst: pl.Out[pl.Tensor[[16], pl.FP32]],
+        ) -> pl.Tensor[[16], pl.FP32]:
+            return pl.store(pl.load(src, [0], [16]), [0], dst)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, n: pl.Scalar[pl.INDEX], x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            view = pl.slice(x, [16], [0], valid_shape=[n])
+            first = self.copy(pl.no_dep(view), dst)
+            with pl.manual_scope():
+                second, tid = pl.submit(self.copy, view, pl.no_dep(first))
+                result, _tid = pl.submit(self.copy, pl.no_dep(view), second, deps=[tid])
+            return result
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self,
+            VALID: pl.Scalar[pl.INDEX],
+            src: pl.Tensor[[16], pl.FP32, pl.TensorView(valid_shape=[VALID], layout=pl.TensorLayout.ND)],
+            dst: pl.Out[pl.Tensor[[16], pl.FP32]],
+        ) -> pl.Tensor[[16], pl.FP32]:
+            return pl.store(pl.load(src, [0], [16]), [0], dst)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, n: pl.Scalar[pl.INDEX], x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            view = pl.slice(x, [16], [0], valid_shape=[n])
+            first = self.copy(n, pl.no_dep(view), dst)
+            with pl.manual_scope():
+                second, tid = pl.submit(self.copy, n, view, pl.no_dep(first))
+                result, _tid = pl.submit(self.copy, n, pl.no_dep(view), second, deps=[tid])
+            return result
+
+    if derive_first:
+        Before = passes.derive_call_directions()(Before)
+        Expected = passes.derive_call_directions()(Expected)
+    After = passes.materialize_valid_shape_symbols()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
+@pytest.mark.parametrize(
+    ("key", "entries", "expected_input", "expected_last"),
+    [
+        ("arg_direction_overrides", [[], [1]], pl.adir.input, [2]),
+        ("arg_direction_overrides", [[0], [1]], pl.adir.no_dep, [2]),
+        (
+            "arg_directions",
+            [[], [pl.adir.no_dep, pl.adir.inout]],
+            pl.adir.no_dep,
+            [pl.adir.scalar, pl.adir.no_dep, pl.adir.inout],
+        ),
+    ],
+)
+def test_extent_remaps_repeated_direction_entries(key, entries, expected_input, expected_last):
+    # The public IR constructor accepts ordered entries with repeated keys.
+    # The text format cannot round-trip them. Check the effective direction
+    # and the last entry exposed by the Python attrs mapping independently.
+    class RepeatedEntries(ir.IRMutator):
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                attrs = [(key, entry) for entry in entries]
+                return ir.Call(op.op, op.args, op.kwargs, attrs, op.type, op.span)
+            return super().visit_call(op)
+
+    before = RepeatedEntries().visit_program(_kernel_and_caller())
+    verifier = passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)
+    with passes.PassContext([verifier]):
+        after = passes.materialize_valid_shape_symbols()(before)
+        main = passes.derive_call_directions()(after).get_function("main")
+    assert main is not None
+    (call,) = _kernel_calls(main)
+    assert len(call.arg_directions) == len(call.args) == 3
+    assert list(call.arg_directions[:2]) == [pl.adir.scalar, expected_input]
+    assert call.attrs[key] == expected_last
 
 
 def test_pass_is_idempotent():

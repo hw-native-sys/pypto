@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/op/distributed/async_transfer.h"
 
 namespace pypto {
 namespace backend {
@@ -311,13 +312,12 @@ PeerViewInfo EmitCommRemoteView(const DistTensorBinding& target, const ExprPtr& 
 
 }  // namespace
 
-// pld.tile.remote_load(target, peer, offsets, shape[, valid_shape]) — load a peer's slice of
-// a window-bound DistributedTensor into a local tile. Lowers to:
+// pld.tile.remote_load reads a peer's window into a local tile. Lowers to:
 //   delems = <inline CommContext peer-offset arithmetic> : index
 //   peer_ptr = pto.addptr local_ptr, delems
 //   peer_view = pto.make_tensor_view peer_ptr, shape=..., strides=...
 //   pto.partition_view peer_view, offsets=..., sizes=<valid_shape-or-shape>
-//   pto.tload ins(<pview>) outs(<tile>)
+//   pto.tload ins(<pview>) outs(<tile>) with an optional A5 L2 hint
 static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 4 || op->args_.size() == 5, op->span_)
@@ -325,6 +325,8 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
          "(target, peer, offsets, shape[, valid_shape]), got "
       << op->args_.size();
 
+  const auto support = codegen.GetBackend().CheckOpSupport(op);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
   auto binding = ResolveDistTensorBinding(op->args_[0], codegen, "pld.tile.remote_load");
   auto offsets_tuple = As<ir::MakeTuple>(op->args_[2]);
   INTERNAL_CHECK_SPAN(offsets_tuple, op->span_) << "pld.tile.remote_load offsets must be MakeTuple";
@@ -360,6 +362,9 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::ostringstream tload;
   tload << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(" << tile_buf << " : "
         << tile_buf_type << ")";
+  if (auto hint = pto_ops_detail::GetPtoL2Hint(op, codegen.GetBackend(), false)) {
+    tload << " {l2_hint = #pto.load_l2_hint<" << *hint << ">}";
+  }
   codegen.Emit(tload.str());
   return "";
 }
@@ -560,7 +565,7 @@ static std::string MakeWaitCodegenPTO(const CallPtr& op, codegen::CodegenBase& c
   // uses (tile.load, etc.) reference the same view. Mirrors tile.load at
   // line 1192 above.
   std::string local_view = codegen.GetOrCreateTensorView(signal_var);
-  std::string local_view_type = codegen.GetTensorViewTypeString(dist_type.get());
+  std::string local_view_type = codegen.GetTensorViewTypeString(dist_type.get(), local_view);
   const std::string dtype_str = codegen.GetTypeString(dist_type->dtype_);
   const size_t rank = dist_type->shape_.size();
 
@@ -789,6 +794,12 @@ static std::string MakeDeferWaitCodegenPTO(const CallPtr& op, codegen::CodegenBa
   return "";
 }
 
+static void EmitTransferBarrier(codegen::PTOCodegen& codegen) {
+  // BUFID forbids manual pipe barriers. A GM fence still drains the transfer pipes.
+  codegen.Emit(codegen.UsesBufferIdSync() ? "pto.fence.barrier_all #pto.fence_scope<gm>"
+                                          : "pto.barrier <PIPE_ALL>");
+}
+
 // pld.tile.put(dst, peer, src, stage[, dst_offsets, src_offsets, shape],
 //              *, atomic) - synchronous cross-rank bulk write of the local
 // slice `src` into the peer rank's slice of `dst`. `stage` is a VEC scratch
@@ -899,7 +910,7 @@ static std::string MakePutCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // and every other tensor-view op in this file); a hand-rolled static-shape
   // string would mismatch that SSA's type.
   std::string src_local_view = codegen.GetOrCreateTensorView(src_var);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tt.get());
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tt.get(), src_local_view);
   std::string src_pview = EmitPartitionViewPTO(src_var->name_hint_ + "_local", src_local_view, src_view_type,
                                                partition_type, src_offsets, size_ssa, codegen);
 
@@ -927,7 +938,7 @@ static std::string MakePutCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // source via an immediately preceding TSTORE, order the store before TPUT's
   // source read; otherwise one rank can observe stale zeros while another wins
   // the timing race.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
 
   std::ostringstream tput;
   tput << "pto.comm.tput(" << dst_pview << ", " << src_pview << ", buf(" << stage;
@@ -1006,7 +1017,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
 
   // dst: local tensor_view + full-slice partition_view.
   std::string dst_local_view = codegen.GetOrCreateTensorView(dst_var);
-  std::string dst_view_type = codegen.GetTensorViewTypeString(dst_tt.get());
+  std::string dst_view_type = codegen.GetTensorViewTypeString(dst_tt.get(), dst_local_view);
   std::string dst_pview = EmitPartitionViewPTO(dst_var->name_hint_ + "_local", dst_local_view, dst_view_type,
                                                partition_type, dst_offsets, size_ssa, codegen);
 
@@ -1035,7 +1046,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // Mirror TPUT's ordering guard. TGET may read a peer source that was just
   // populated from a local TSTORE before the cross-rank handshake; keep the
   // local store visible before the peer-side TGET source read.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
 
   std::ostringstream tget;
   tget << "pto.comm.tget(" << dst_pview << ", " << src_pview << ", buf(" << stage;
@@ -1052,7 +1063,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   //
   // WORKAROUND for PTOAS#872 (TGET counterpart): remove once PTOAS drains a
   // chunked tget itself.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
   return "";
 }
 
@@ -1409,6 +1420,102 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   return "";
 }
 
+constexpr char kRdmaSession[] = R"(!emitc.opaque<"pto::comm::AsyncSession">)";
+constexpr char kRdmaSessionRef[] = R"(!emitc.opaque<"const pto::comm::AsyncSession&">)";
+
+// The native RDMA session borrows the planned UB allocation for its lifetime.
+// Completion belongs to the task; the existing verifier makes defer a marker.
+static std::string MakeRdmaSessionCodegenPTO(const CallPtr& op, codegen::PTOCodegen& cg) {
+  CHECK_SPAN(cg.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3",
+             op->span_)
+      << "RDMA sessions require the A3 backend";
+  INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_) << "RDMA session requires planned UB scratch";
+  const auto scratch = cg.GetExprAsCode(op->args_[1]);
+  const auto type = cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[1]->GetType()));
+  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + type + ") -> " + kRdmaSession;
+  cg.RegisterUrmaAdapter("pypto_rdma_make_session", signature);
+  const auto session = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
+  const auto initial = cg.NewTemp();
+  cg.Emit(session + R"( = "emitc.variable"() {value = #emitc.opaque<"">} : () -> )" + kRdmaSession);
+  cg.Emit("pto.barrier <PIPE_ALL>");
+  cg.Emit(initial + " = func.call @pypto_rdma_make_session(" + cg.GetDeferredCompletionRawArgsSSA() + ", " +
+          cg.GetExprAsCode(op->args_[0]) + ", " + scratch + ") : " + signature);
+  cg.Emit("\"emitc.assign\"(" + session + ", " + initial + ") : (" + kRdmaSession + ", " + kRdmaSession +
+          ") -> ()");
+  cg.SetCurrentExprValue(session);
+  return "";
+}
+
+static std::string MakeRdmaTransferCodegenPTO(const CallPtr& op, codegen::PTOCodegen& cg) {
+  INTERNAL_CHECK_SPAN(op->args_.size() == 5, op->span_) << "RDMA requires a materialized session and scratch";
+  const auto dst = ir::AsVarLike(op->args_[0]), src = ir::AsVarLike(op->args_[2]);
+  INTERNAL_CHECK_SPAN(dst && src, op->span_)
+      << "Internal error: RDMA endpoints must be materialized GM views";
+  const auto type = ir::AsTensorTypeLike(dst->GetType());
+  CHECK_SPAN(
+      ir::As<ir::DistributedTensorType>(dst->GetType()) && ir::As<ir::DistributedTensorType>(src->GetType()),
+      op->span_)
+      << "RDMA requires two registered DistributedTensor endpoints";
+  CHECK_SPAN(type->dtype_.GetBit() >= 8 && type->dtype_.GetBit() % 8 == 0, op->span_)
+      << "RDMA requires byte-addressable elements";
+  int64_t static_bytes = static_cast<int64_t>(type->dtype_.GetByte());
+  bool fully_static = true;
+  for (const auto& dim : type->shape_) {
+    const auto extent = ir::As<ir::ConstInt>(dim);
+    if (!extent) {
+      fully_static = false;
+      continue;
+    }
+    CHECK_SPAN(extent->value_ > 0 && extent->value_ <= INT32_MAX / static_bytes, op->span_)
+        << "RDMA request must have a positive byte count no greater than INT32_MAX";
+    static_bytes *= extent->value_;
+  }
+  CHECK_SPAN(!fully_static || static_bytes % 64 == 0, op->span_)
+      << "RDMA request byte count must be 64-byte aligned";
+  INTERNAL_CHECK_SPAN(!cg.GetCommCtxSSAFor(dst.get()).empty() && !cg.GetCommCtxSSAFor(src.get()).empty(),
+                      op->span_)
+      << "Internal error: RDMA endpoints require materialized communication contexts";
+  auto bytes = cg.GetOrEmitConstant(static_cast<int64_t>(type->dtype_.GetByte()), DataType::INT64);
+  // Bound both factors by 2^31 so each i64 product fits in 2^62. Negative
+  // or oversized extents saturate to an invalid sentinel; the helper rejects
+  // zero and all byte counts above INT32_MAX rather than accepting overflow.
+  for (const auto& dim : type->shape_) {
+    const auto extent = cg.EmitCastToI64(dim, cg.GetExprAsCode(dim));
+    const auto limit = cg.GetOrEmitConstant(int64_t{INT32_MAX} + 1, DataType::INT64);
+    const auto bounded = cg.NewTemp(), partial = cg.NewTemp(), product = cg.NewTemp();
+    cg.Emit(bounded + " = arith.minui " + extent + ", " + limit + " : i64");
+    cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+    cg.Emit(product + " = arith.muli " + partial + ", " + bounded + " : i64");
+    bytes = product;
+  }
+  const auto session_ref = cg.NewTemp();
+  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + cg.GetExprAsCode(op->args_[3]) + " : " +
+          kRdmaSession + " to " + kRdmaSessionRef);
+  // PTOAS also plans UB when tile addresses are omitted. Keep the tile live through each
+  // call even though the native submit entry receives only the session's scratch binding.
+  const auto scratch_type =
+      cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[4]->GetType()));
+  const auto element = cg.GetTypeString(type->dtype_);
+  CHECK_SPAN(element.rfind("!pto.", 0) != 0 && element != "i1", op->span_)
+      << "RDMA requires byte-addressable elements";
+  const std::string ptr = "!pto.ptr<" + element + ">";
+  const bool is_put = ir::IsAsyncTransferPut(op);
+  const auto name = std::string("pypto_rdma_") + (is_put ? "put_" : "get_") + element;
+  const auto signature = std::string("(!pto.ptr<i64>, ") + kRdmaSessionRef + ", " + scratch_type +
+                         ", !pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64)";
+  cg.RegisterUrmaAdapter(name, signature);
+  cg.Emit("pto.barrier <PIPE_ALL>");
+  // Both pointers are local window views. The checked helper converts the
+  // remote view's offset using the peer MR and verifies the actual domain.
+  const auto local_ctx = cg.GetCommCtxSSAFor(is_put ? src.get() : dst.get());
+  const auto remote_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
+  cg.Emit("func.call @" + name + "(" + cg.GetDeferredCompletionRawArgsSSA() + ", " + session_ref + ", " +
+          cg.GetExprAsCode(op->args_[4]) + ", " + local_ctx + ", " + remote_ctx + ", " +
+          cg.GetTensorBasePtr(dst) + ", " + cg.GetTensorBasePtr(src) + ", " + bytes + ", " +
+          cg.EmitCastToI64(op->args_[1], cg.GetExprAsCode(op->args_[1])) + ") : " + signature + " -> ()");
+  return "";
+}
+
 static void EmitUrmaStatusCheck(codegen::PTOCodegen& cg, const std::string& ok) {
   cg.RegisterUrmaAdapter("pypto_urma_check_status", "(!pto.ptr<i64>, i1)");
   cg.Emit("func.call @pypto_urma_check_status(" + cg.GetDeferredCompletionRawArgsSSA() + ", " + ok +
@@ -1417,6 +1524,9 @@ static void EmitUrmaStatusCheck(codegen::PTOCodegen& cg, const std::string& ok) 
 
 static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
+  if (op->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kRDMA)) {
+    return MakeRdmaSessionCodegenPTO(op, cg);
+  }
   CHECK_SPAN(cg.GetBackend().GetExtension<AscendUrmaSpec>() != nullptr, op->span_)
       << "pld.system.make_session requires the A5 backend";
   const auto workspace = cg.NewTemp();
@@ -1460,9 +1570,58 @@ static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string
   return session_ref;
 }
 
-static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+constexpr char kPolicyType[] = R"(!emitc.opaque<"PyptoUrmaPolicy">)";
+constexpr char kPolicyRef[] = R"(!emitc.opaque<"PyptoUrmaPolicy&">)";
+
+static std::string MakeUrmaSessionViewCodegenPTO(const CallPtr&, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
-  const bool is_put = ir::IsOp(op, "pld.tile.put_async");
+  const auto result = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
+  cg.Emit(result + R"( = "emitc.variable"() {value = #emitc.opaque<"{}">} : () -> )" + kPolicyType);
+  cg.SetCurrentExprValue(result);
+  return "";
+}
+
+static std::string EmitPolicyRef(codegen::PTOCodegen& cg, const std::string& policy) {
+  const auto ref = cg.NewTemp();
+  cg.Emit(ref + " = builtin.unrealized_conversion_cast " + policy + " : " + kPolicyType + " to " +
+          kPolicyRef);
+  return ref;
+}
+
+static std::string UrmaControlArgs(const CallPtr& op, codegen::PTOCodegen& cg) {
+  const auto policy =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const auto mode_arg =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+  const auto batch =
+      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                      : static_cast<int64_t>(UINT32_MAX),
+                           DataType::UINT32);
+  return policy + ", " + mode_arg + ", " + batch;
+}
+
+static std::string MakeSetSessionConfigCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto& cg = AsPto(codegen_base);
+  const bool view = ir::IsOp(cg.ResolveAsyncSession(op->args_[0]), "pld.system.session_view");
+  const auto handle = cg.GetExprAsCode(op->args_[0]);
+  const auto ref = view ? EmitPolicyRef(cg, handle) : EmitUrmaSessionRef(cg, handle);
+  const auto signature = std::string("(") + (view ? kPolicyRef : kSessionRef) + ", ui32, ui32, ui32)";
+  const std::string name = view ? "pypto_urma_set_view_config" : "pypto_urma_set_session_config";
+  cg.RegisterUrmaAdapter(name, signature);
+  cg.Emit("func.call @" + name + "(" + ref + ", " + UrmaControlArgs(op, cg) + ") : " + signature + " -> ()");
+  return "";
+}
+
+static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto& cg = AsPto(codegen_base);
+  const auto builder = cg.ResolveAsyncSession(op->args_[3]);
+  const bool view = ir::IsOp(builder, "pld.system.session_view");
+  INTERNAL_CHECK_SPAN(view || ir::IsOp(builder, "pld.system.make_session"), op->span_)
+      << "Internal error: Event transfer requires a uniquely defined make_session";
+  if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kRDMA)) {
+    return MakeRdmaTransferCodegenPTO(op, cg);
+  }
+  const bool is_put = ir::IsAsyncTransferPut(op);
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
   const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
@@ -1504,17 +1663,15 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto element = cg.GetTypeString(type->dtype_);
   const std::string ptr = "!pto.ptr<" + element + ">";
   const auto suffix = element.rfind("!pto.", 0) == 0 ? element.substr(5) : element;
-  const auto mode = op->GetAttr<std::string>(ir::kAttrTileTransferCompletionMode);
+  const auto mode = op->GetAttr<std::string>(ir::kAttrAsyncTransferCompletionMode);
   INTERNAL_CHECK_SPAN(mode == ir::kCompletionModeWait || mode == ir::kCompletionModeDefer, op->span_)
-      << "missing tile transfer completion mode";
+      << "missing async transfer completion mode";
   const bool native = mode == ir::kCompletionModeWait;
   const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
   const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
   const auto name = (is_put ? put_adapter : get_adapter) + suffix;
-  // Native PUT and GET submissions carry per-call CQE, submission and batch controls.
-  const bool has_controls = native;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64" + (has_controls ? ", ui32, ui32, ui32)" : ")");
+                         ptr + ", " + ptr + ", i64, i64)";
 
   const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
   INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
@@ -1524,32 +1681,28 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   INTERNAL_CHECK_SPAN(
       extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
       << "URMA descriptor scratch must cover every physical sender";
-  const auto session = cg.GetExprAsCode(op->args_[3]);
+  const auto session = cg.GetExprAsCode(view ? builder->args_[0] : op->args_[3]);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
+  if (view) {
+    const auto policy = EmitPolicyRef(cg, cg.GetExprAsCode(op->args_[3]));
+    const auto select_signature = std::string("(") + kSessionRef + ", " + kPolicyRef + ")";
+    cg.RegisterUrmaAdapter("pypto_urma_select_policy", select_signature);
+    cg.Emit("func.call @pypto_urma_select_policy(" + session_ref + ", " + policy + ") : " + select_signature +
+            " -> ()");
+  }
   // The remote window supplies the peer mapping in both directions.
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
-  auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
-              cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
-              cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
+  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
+                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+                    cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);
     cg.Emit("func.call @" + name + "(" + args + ") : " + signature + " -> ()");
     return "";
   }
 
-  if (has_controls) {
-    const auto policy =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
-    const auto mode_arg =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
-    const auto batch = cg.GetOrEmitConstant(op->HasKwarg("batch_size")
-                                                ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
-                                                : static_cast<int64_t>(UINT32_MAX),
-                                            DataType::UINT32);
-    args += ", " + policy + ", " + mode_arg + ", " + batch;
-  }
   const std::string native_signature = signature + " -> " + kUrmaEvent;
   cg.RegisterUrmaAdapter(name, native_signature);
   EmitUrmaCallResult(cg, "func.call @" + name + "(" + args + ") : " + native_signature, kUrmaEvent,
@@ -1562,11 +1715,16 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << "Native wait_event requires an event and its submitting session after lowering";
   const auto event = cg.GetExprAsCode(op->args_[0]);
-  const auto session = cg.GetExprAsCode(op->args_[1]);
+  const auto builder = cg.ResolveAsyncSession(op->args_[1]);
+  const auto session =
+      cg.GetExprAsCode(ir::IsOp(builder, "pld.system.session_view") ? builder->args_[0] : op->args_[1]);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
-  const auto signature = std::string("(") + kUrmaEvent + ", " + kSessionRef + ") -> i1";
+  const auto raw_args = cg.GetDeferredCompletionRawArgsSSA();
+  INTERNAL_CHECK_SPAN(!raw_args.empty(), op->span_) << "Native URMA wait requires raw dispatch arguments";
+  const auto signature = std::string("(!pto.ptr<i64>, ") + kUrmaEvent + ", " + kSessionRef + ") -> i1";
   cg.RegisterUrmaAdapter("pypto_urma_wait_event", signature);
-  const auto call = "func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature;
+  const auto call =
+      "func.call @pypto_urma_wait_event(" + raw_args + ", " + event + ", " + session_ref + ") : " + signature;
   cg.SetCurrentExprValue(EmitUrmaCallResult(cg, call, "i1", "false"));
   return "";
 }
@@ -1601,9 +1759,22 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   // in the caller satisfies PTOAS memory-consistency and addptr-consumer
   // checks. Byte-offset literals are pinned to ``comm_layout::k*`` constants
   // (PyPTO compile-time static_asserts catch any CommContext ABI drift).
-  reg("pld.tile.remote_load", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeRemoteLoadCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "pld.tile.remote_load")) {
+    backend.RegisterOp("pld.tile.remote_load")
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          const auto policy = static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0));
+          // A2/A3 implements local BYPASS with a no-cache alias offset. The peer
+          // window path has no such offset and requires native L2 hints instead.
+          if (policy != ir::CachePolicy::kDefault &&
+              !backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
+            return {OpSupportStatus::Unsupported,
+                    "pld.tile.remote_load with a non-default cache policy is only supported on A5. "
+                    "A2/A3 supports only DEFAULT for peer loads. Omit the cache argument."};
+          }
+          return CheckAscendCachePolicySupport(backend, policy, false);
+        })
+        .f_codegen(MakeRemoteLoadCodegenPTO);
+  }
   if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
     backend.RegisterOp("pld.tile.remote_store")
         .f_check_support(
@@ -1694,9 +1865,33 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
           return MakePutCodegenPTO(op, codegen);
         });
   }
-  reg("pld.system.make_session", MakeUrmaSessionCodegenPTO);
-  reg("pld.tile.put_async", MakeUrmaTileTransferCodegenPTO);
-  reg("pld.tile.get_async", MakeUrmaTileTransferCodegenPTO);
+  if (ShouldRegister(exclude_ops, "pld.system.make_session")) {
+    backend.RegisterOp("pld.system.make_session")
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          const bool rdma = backend.HasCapability(ascend_capabilities::kRdmaAsync);
+          const bool urma = backend.GetExtension<AscendUrmaSpec>() != nullptr;
+          // A name-only query asks whether any session engine is implemented.
+          // Actual calls must be checked before the registered emitter can
+          // bypass frontend fallback rules and reach late codegen diagnostics.
+          if (!call) {
+            return {rdma || urma ? OpSupportStatus::Supported : OpSupportStatus::Unsupported, ""};
+          }
+          const auto engine = static_cast<ir::CommEngine>(
+              call->GetKwarg<int>("engine", static_cast<int>(ir::CommEngine::kURMA)));
+          if ((engine == ir::CommEngine::kRDMA && rdma) || (engine == ir::CommEngine::kURMA && urma)) {
+            return {OpSupportStatus::Supported, ""};
+          }
+          return {OpSupportStatus::Unsupported,
+                  engine == ir::CommEngine::kRDMA
+                      ? "pld.system.make_session engine RDMA requires the A3 backend"
+                      : "pld.system.make_session engine URMA requires the A5 backend"};
+        })
+        .f_codegen(MakeUrmaSessionCodegenPTO);
+  }
+  reg("pld.system.session_view", MakeUrmaSessionViewCodegenPTO);
+  reg("pld.system.set_session_config", MakeSetSessionConfigCodegenPTO);
+  reg("pld.tile.put_async", MakeEventTransferCodegenPTO);
+  reg("pld.tile.get_async", MakeEventTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);
   // Deferred transfers register their completion when submitted.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });

@@ -2011,12 +2011,11 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0, *, l0c
     passes.verify_properties(properties, program, "NZ automatic column tiling")
 
 
-@pytest.mark.parametrize(("layout", "tile_n"), [(pl.ND, 128), (pl.NZ, 256)], ids=["nd", "nz"])
+@pytest.mark.parametrize(("layout", "tile_n"), [(pl.ND, 128), (pl.NZ, 336)], ids=["nd", "nz"])
 @pytest.mark.usefixtures("ascend_backend")
-def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
-    # At M=96, N=672, K=16 the per-row issue floor dominates a 128-column
-    # store, whereas throughput dominates a 256-column store. The generic
-    # drain estimate picks 128; the A2/A3 direct NZ estimate picks 256.
+def test_direct_store_uses_layout_specific_drain_cost(layout, tile_n):
+    # ND pays for serialized row bursts. NZ can write two equal windows
+    # of 96 x 336 FP32 values, each just below the 128 KiB L0C limit.
     program = _wide_acc_nz_program(rows=96, cols=672, layout=layout)
     text = _emit_pto(program)
     assert f"loc=acc, dtype=f32, rows=96, cols={tile_n}," in text
@@ -2055,15 +2054,23 @@ def test_direct_nz_store_keeps_measured_irregular_width(rows, cols, reduction, d
     assert ("pto.tmatmul.acc " in text) == (tile_k < reduction)
 
 
-@pytest.mark.parametrize("layout", [pl.ND, pl.NZ], ids=["nd", "nz"])
+@pytest.mark.parametrize(
+    ("layout", "tile_n", "tail_n"), [(pl.ND, 256, 16), (pl.NZ, 272, 256)], ids=["nd", "nz"]
+)
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16, pl.FP32], ids=["bf16", "fp16", "fp32"])
-def test_direct_store_prices_the_16_column_tail(layout, dtype):
+def test_direct_store_prices_the_actual_tail(layout, tile_n, tail_n, dtype):
+    # ND favors 256 + 256 + 16. NZ saves one issue with 272 + 256 and
+    # pays only for the valid columns of the second window.
     program = _wide_acc_nz_program(rows=96, cols=528, layout=layout, dtype=dtype)
     text = _emit_pto(program)
     stores = [line for line in text.splitlines() if "pto.tstore " in line]
-    assert any("loc=acc, dtype=f32, rows=96, cols=256," in line for line in stores)
-    assert any("loc=acc, dtype=f32, rows=96, cols=16," in line for line in stores)
+    for width in (tile_n, tail_n):
+        assert any(f"loc=acc, dtype=f32, rows=96, cols={width}," in line for line in stores)
+    if layout == pl.NZ:
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            tiled = passes.auto_tile_matmul_l0()(passes.legalize_tile_cast()(_run(program)))
+        _assert_nz_column_grid(tiled, 96, 528)
 
 
 @pytest.mark.parametrize(

@@ -10,12 +10,13 @@
 """
 Runtime tests for dynamic shape kernels using the PyPTO frontend with PTO backend.
 
-Three scenarios are covered, each parametrized over [(128, 128)]:
+Dynamic shape scenarios:
 - Dynamic M×N tensor shape dims: trailing index args in codegen, resolved at runtime
   from the concrete input tensors passed by the orchestration function.
 - Static R×C tensors with M, N scalar valid_shape: shape baked in via closure
   variables captured by @pl.function; M and N read via pl.tensor.dim.
 - Dynamic M dim with scf.for loop (step=2, tile rows=2): col count from shape param.
+- A runtime row count with a partial final tile or an empty loop, on Tile and Buffer paths.
 
 All tests use OptimizationStrategy.Default and run across all PLATFORMS.
 """
@@ -29,6 +30,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
 from pypto.runtime.runner import RunConfig
 
@@ -287,6 +289,52 @@ class TestDynamicShapeOperations:
         """Test add with dynamic M dim iterated in pairs via scf.for."""
         result = test_runner.run(LoopDynShapeAddTestCase(shape, platform=platform))
         assert result.passed, f"Test failed for shape {shape}: {result.error}"
+
+
+@pl.jit
+def _copy_valid_rows(
+    src: pl.Tensor[[48, 64], pl.FP32],
+    n: pl.Scalar[pl.INDEX],
+    out: pl.InOut[pl.Tensor[[48, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        for row in pl.range(0, n, 16):
+            rows = pl.min(16, n - row)
+            value = pl.load(src, [row, 0], [16, 64], valid_shape=[rows, 64])
+            out = pl.store(pl.add(value, 1.0), [row, 0], out)
+    return out
+
+
+def _valid_rows_case(n: int, buffer: bool) -> st.Case:
+    def golden(tensors):
+        expected = tensors["out"].clone()
+        expected[:n] = tensors["src"][:n] + 1.0
+        return expected
+
+    return st.case(
+        _copy_valid_rows,
+        inputs={
+            "src": st.arange(48 * 64, dtype=pl.FP32, shape=(48, 64)),
+            "n": n,
+            "out": st.full((48, 64), -777.0, pl.FP32),
+        },
+        name=f"valid_rows_{n}_buffer_{int(buffer)}",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
+@st.cases(
+    *[
+        pytest.param(_valid_rows_case(n, buffer), marks=pytest.mark.compile(enable_buffer_ir=buffer))
+        for n in (0, 35)
+        for buffer in (False, True)
+    ]
+)
+def test_dynamic_tail_preserves_unwritten_rows(case_run: st.CaseRun) -> None:
+    """A positive transfer can still be partial, and an empty loop must not write."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

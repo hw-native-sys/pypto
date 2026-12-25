@@ -23,6 +23,7 @@ Nanobind bindings for task_interface (DataType, Buffer/Tensor wire ABI, ChipTens
 
 import enum
 from collections.abc import Sequence
+from types import EllipsisType
 
 __build_commit__: str = "6e383fc57c12a8bd4dce045289b8b4f5d55a15f1"
 
@@ -185,6 +186,9 @@ class Tensor:
     def dtype(self) -> int:
         """The dtype's int wire value (a DataType enumerator's .value)."""
 
+    def __getitem__(
+        self, key: int | slice | EllipsisType | tuple[int | slice | EllipsisType, ...], /
+    ) -> Tensor: ...
     def __eq__(self, arg: Tensor, /) -> bool: ...
     def __repr__(self) -> str: ...
 
@@ -269,6 +273,28 @@ class TensorArgType(enum.Enum):
 class TaskHandle:
     pass
 
+class SpmdTaskArgs:
+    """Snapshot one template for an ordered local CHIP group."""
+
+    def __init__(self) -> None: ...
+    def add_tensor(
+        self,
+        tensor: Tensor | list[Tensor] | tuple[Tensor, ...],
+        tag: TensorArgType = TensorArgType.INPUT,
+        *,
+        shape: Sequence[int] | None = None,
+        strides: Sequence[int] | None = None,
+        offset_bytes: int = 0,
+        rank_stride_bytes: int = 0,
+        transfer: TensorTransfer | None = None,
+        name: str = "",
+    ) -> None: ...
+    def add_scalar(self, value: object) -> None:
+        """Append one shared scalar or one value per member from a list or tuple in worker order."""
+        ...
+    def add_dep(self, *handles: TaskHandle) -> None: ...
+    def add_dep_wait(self, *handles: TaskHandle) -> None: ...
+
 class TaskArgs:
     def __init__(self) -> None: ...
     def add_tensor(
@@ -333,6 +359,7 @@ class ProvenanceTable:
     def clear(self) -> None: ...
     def __len__(self) -> int: ...
     def __contains__(self, arg: CanonicalIdentity, /) -> bool: ...
+    def group_identities(self, members: list[TaskArgs]) -> frozenset[CanonicalIdentity]: ...
     def check_dispatch(self, args: TaskArgs, target_worker_id: int) -> object:
         """
         None when every device arg is live on target_worker_id, else (arg_index, reason).
@@ -383,6 +410,8 @@ class CoreCallable:
     def __repr__(self) -> str: ...
 
 class ChipCallable:
+    def _with_calendar_pgo_disabled(self) -> ChipCallable: ...
+    def calendar_pgo_disabled(self) -> bool: ...
     @staticmethod
     def build(
         signature: Sequence[ArgDirection],
@@ -471,6 +500,10 @@ class CallConfig:
     def calendar_pgo_mode(self) -> int: ...
     @calendar_pgo_mode.setter
     def calendar_pgo_mode(self, arg: int | str, /) -> None: ...
+    @property
+    def outer_calendar_hash(self) -> int | None: ...
+    @outer_calendar_hash.setter
+    def outer_calendar_hash(self, arg: int | None, /) -> None: ...
     @property
     def enable_chip_swimlane(self) -> int: ...
     @enable_chip_swimlane.setter

@@ -43,28 +43,20 @@ def fake_worker_cls():
         yield cls
 
 
-class TestSdmaCapability:
-    def test_constructor_forwards_enabled_sdma(self, fake_worker_cls):
-        ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=True)
-
+@pytest.mark.parametrize("enable_sdma", [False, True])
+def test_constructor_omits_worker_sdma_option(fake_worker_cls, enable_sdma):
+    with ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=enable_sdma):
         fake_worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
+            level=2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer", disable_pgo=False
         )
 
-    def test_constructor_defaults_sdma_off(self, fake_worker_cls):
-        ChipWorker(config=RunConfig(platform="a2a3"))
 
-        fake_worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-            enable_sdma=False,
-        )
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_disable_pgo_survives_worker_reinitialization(fake_worker_cls, platform):
+    worker = ChipWorker(config=RunConfig(platform=platform), runtime="host_build_graph", disable_pgo=True)
+    worker.close()
+    with worker:
+        assert [call.kwargs["disable_pgo"] for call in fake_worker_cls.call_args_list] == [True, True]
 
 
 class TestLevelGuard:
@@ -278,19 +270,18 @@ class TestActiveChipWorkerLookup:
             pass
         fake_simpler_worker.close.assert_called_once()
 
-    def test_sdma_required_rejects_ordinary_active_worker(self, fake_simpler_worker):
-        with ChipWorker(config=RunConfig(platform="a2a3sim")):
-            with pytest.raises(
-                RuntimeError,
-                match="active ChipWorker was created without enable_sdma=True",
-            ):
+    def test_sdma_lookup_finds_default_worker(self, fake_simpler_worker):
+        with ChipWorker(config=RunConfig(platform="a2a3")) as worker:
+            assert (
                 ChipWorker.current(
                     level=2,
-                    platform="a2a3sim",
+                    platform="a2a3",
                     device_id=0,
                     runtime="tensormap_and_ringbuffer",
                     require_sdma=True,
                 )
+                is worker
+            )
 
     def test_sdma_enabled_worker_accepts_ordinary_lookup(self, fake_simpler_worker):
         with ChipWorker(config=RunConfig(platform="a2a3sim"), enable_sdma=True) as worker:
@@ -407,7 +398,6 @@ class TestExecuteOnDeviceReuse:
             device_id=0,
             platform="a2a3sim",
             runtime="host_build_graph",
-            enable_sdma=False,
         )
         assert one_shot.init.call_count == 1
         assert one_shot.run.call_count == 1
@@ -415,7 +405,7 @@ class TestExecuteOnDeviceReuse:
         assert one_shot.run.call_args.args[1] is wire_args
         assert one_shot.close.call_count == 1
 
-    def test_no_active_worker_forwards_enabled_sdma(self, fake_simpler_worker):
+    def test_one_shot_prefetch_omits_worker_sdma_option(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         with (
@@ -436,31 +426,27 @@ class TestExecuteOnDeviceReuse:
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
         )
 
-    def test_sdma_required_dispatch_rejects_ordinary_active_worker(self, fake_simpler_worker):
+    def test_sdma_dispatch_reuses_default_worker(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         with (
-            ChipWorker(config=RunConfig(platform="a2a3sim")),
+            ChipWorker(config=RunConfig(platform="a2a3")),
             patch("pypto.runtime.device_runner.CallConfig", MagicMock),
             patch("pypto.runtime.device_runner.Worker") as worker_cls,
         ):
-            with pytest.raises(
-                RuntimeError,
-                match="active ChipWorker was created without enable_sdma=True",
-            ):
-                _execute_on_device(
-                    MagicMock(),
-                    MagicMock(),
-                    platform="a2a3sim",
-                    runtime_name="tensormap_and_ringbuffer",
-                    device_id=0,
-                    enable_sdma=True,
-                )
+            _execute_on_device(
+                MagicMock(),
+                MagicMock(),
+                platform="a2a3",
+                runtime_name="tensormap_and_ringbuffer",
+                device_id=0,
+                enable_sdma=True,
+            )
 
         worker_cls.assert_not_called()
+        fake_simpler_worker.run.assert_called_once()
 
     def test_sdma_enabled_active_worker_runs_ordinary_dispatch(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415

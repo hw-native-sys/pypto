@@ -388,10 +388,11 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
       }
       TypePtr result_type = tuple ? std::make_shared<TupleType>(types) : types.front();
       if (auto launch_submit = As<Submit>(launch)) {
-        launch = std::make_shared<Submit>(
-            launch_submit->op_, launch_submit->args_, launch_submit->deps_, launch_submit->kwargs_,
-            launch_submit->attrs_, result_type, launch_submit->span_, launch_submit->core_num_,
-            launch_submit->sync_start_, launch_submit->allow_early_resolve_, launch_submit->predicate_);
+        launch = std::make_shared<Submit>(launch_submit->op_, launch_submit->args_, launch_submit->deps_,
+                                          launch_submit->kwargs_, launch_submit->attrs_, result_type,
+                                          launch_submit->span_, launch_submit->core_num_,
+                                          launch_submit->sync_start_, launch_submit->allow_early_resolve_,
+                                          launch_submit->predicate_, launch_submit->resource_deps_);
       } else {
         auto launch_call = As<Call>(launch);
         launch = std::make_shared<Call>(launch_call->op_, launch_call->args_, launch_call->kwargs_,
@@ -436,7 +437,8 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
           } else {
             deps = call->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges, {});
           }
-          std::vector<std::pair<std::string, std::any>> dummy_attrs{{kAttrDummyTask, true}};
+          std::vector<std::pair<std::string, std::any>> dummy_attrs{{kAttrDummyTask, true},
+                                                                    {kAttrEmptySpmdLaunch, true}};
           if (!deps.empty()) dummy_attrs = WithManualDepEdgesAttr(std::move(dummy_attrs), std::move(deps));
           auto dummy = std::make_shared<Call>(
               OpRegistry::GetInstance().GetOp("system.task_dummy"), std::vector<ExprPtr>{},
@@ -481,6 +483,7 @@ std::unordered_map<std::string, CalleeInfo> BuildCalleeInfo(const ProgramPtr& pr
   auto effective = ComputeWrapperEffectiveDirections(program);
   std::unordered_map<std::string, CalleeInfo> callees;
   for (const auto& [_, func] : program->functions_) {
+    if (IsHostSpmd(func)) continue;
     auto type = func->func_type_;
     if (type != FunctionType::InCore && type != FunctionType::AIC && type != FunctionType::AIV &&
         type != FunctionType::Group && type != FunctionType::Spmd) {

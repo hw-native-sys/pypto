@@ -199,10 +199,18 @@ def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
     return env
 
 
-def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str | Path | None = None) -> Any:
+def make_call_config(
+    config: KernelConfig,
+    factory: Any,
+    *,
+    output_prefix: str | Path | None = None,
+    outer_calendar_hash: int = 0,
+) -> Any:
     """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
+    # Simpler requires an explicit bucket even when Calendar training is disabled.
+    cfg.outer_calendar_hash = outer_calendar_hash
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu
@@ -317,6 +325,18 @@ class _BorrowedWorkerSession:
             if self._native.recording_on_stream(stream):
                 raise ValueError("Record PyPTO calls for one graph on a single NPU stream")
 
+    def check_drain_stream(self, bound_stream: int) -> None:
+        """A binding can close on a different stream, even before a graph has any PyPTO nodes."""
+        from pypto.torch.interop import _load_torch_npu  # noqa: PLC0415
+
+        current = _load_torch_npu().npu.current_stream(self._device_id)
+        if self._native.check_call(current.stream_id, self._device_id) or self._native.recording_on_stream(
+            bound_stream
+        ):
+            raise RuntimeError(
+                "Cannot drain bound eager work during graph capture; retry close after capture"
+            )
+
     def init(self, config: KernelConfig) -> None:
         self._owner.call(lambda: self._init(config))
 
@@ -331,7 +351,6 @@ class _BorrowedWorkerSession:
             platform=config.platform,
             runtime=config.runtime,
             device_id=config.device_id,
-            enable_sdma=False,
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )

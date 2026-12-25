@@ -6530,7 +6530,7 @@ class TestTileStoreAttrsCodegen:
         assert "stPhase = #pto<st_phase final>" in stores[1]
 
     @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
-    def test_per_column_stores_preserve_partial_and_final(self, target):
+    def test_per_column_stores_preserve_partial_and_final(self, target, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -6554,6 +6554,9 @@ class TestTileStoreAttrsCodegen:
         assert len(stores) == 2
         for store, phase in zip(stores, ("partial", "final"), strict=True):
             assert " fp %" in store and f"stPhase = #pto<st_phase {phase}>" in store
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert re.findall(r"TSTORE_FP<STPhase::(\w+)>", cpp) == ["Partial", "Final"]
 
     def test_final_store_phase_emits_st_phase(self):
         """The supported final store phase maps to the exact PTO attribute."""
@@ -7242,11 +7245,33 @@ class TestCacheInvalidCodegen:
                 return updated
 
         mlir = self._generate_mlir(Prog)
-        # The dynamic row index feeds the partition view's offsets operand.
-        assert "pto.partition_view" in mlir, f"pto.partition_view not found in MLIR:\n{mlir}"
+        # Trace the SSA chain: the loop induction variable feeds the partition view's
+        # offsets operand, and that exact partition view feeds pto.cmo.cacheinvalid.
         cmo_line = _cmo_cacheinvalid_line(mlir)
         assert "single_cache_line" in cmo_line
         assert "!pto.partition_tensor_view<1x1xf32>" in cmo_line, f"unexpected cmo operand: {cmo_line}"
+        cmo_ssa = re.search(r"pto\.cmo\.cacheinvalid\s+(%\S+)\s+single_cache_line", cmo_line)
+        assert cmo_ssa is not None, f"could not extract cmo operand from: {cmo_line}"
+        pv_lines = [
+            line.strip()
+            for line in mlir.splitlines()
+            if line.lstrip().startswith(f"{cmo_ssa.group(1)} = pto.partition_view ")
+        ]
+        assert len(pv_lines) == 1, f"expected defining partition_view for {cmo_ssa.group(1)} in:\n{mlir}"
+        for_match = re.search(r"scf\.for\s+(%\S+)\s*=", mlir)
+        assert for_match is not None, f"expected scf.for induction variable in:\n{mlir}"
+        off_match = re.search(r"offsets = \[([^,]+),\s*([^\]]+)\]", pv_lines[0])
+        assert off_match is not None, f"missing offsets in partition_view: {pv_lines[0]}"
+        row_ssa = off_match.group(1).strip()
+        loop_var = for_match.group(1)
+        if row_ssa != loop_var:
+            def_lines = [
+                line.strip() for line in mlir.splitlines() if line.lstrip().startswith(f"{row_ssa} = ")
+            ]
+            assert any(loop_var in line for line in def_lines), (
+                f"expected row offset {row_ssa} to derive from {loop_var}, defs={def_lines}, pv={pv_lines[0]}"
+            )
+        assert "sizes = [%c1_index, %c1_index]" in pv_lines[0], f"expected unit sizes, got: {pv_lines[0]}"
 
     def test_cacheinvalid_whole_gm_no_args_emits_all(self):
         """The no-argument form invalidates the whole GM address space."""

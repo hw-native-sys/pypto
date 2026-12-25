@@ -24,8 +24,8 @@ float_type = ir.ScalarType(DataType.FP32)
 ### 寄存器 IR 描述符
 
 `RegType` 直接继承 `Type`，有 `VecReg`、`MaskReg` 和 `UReg` 三种。
-构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 是逻辑 lane 数的
-单个正整数，与物理向量宽度无关。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
+构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 表示逻辑 lane 数。
+与 VMI 类型一致，允许的值为 1、2、4、8、64、128、256。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
 `BOOL`，`RegKind.MaskReg` 必须使用 `BOOL`。非法 shape、未知 dtype 和未知 kind 在构造或
 反序列化时立即失败。
 
@@ -59,8 +59,9 @@ VF 代码生成仍由 PR3 实现。
 和元素 offset，并初始化 UReg 状态。Tile 存储最早在 `step` 或 `flush` 时写入。
 每个操作都显式关联目标 Tile，以便内存效果与别名分析识别写入；前端不暴露指针。
 step 消费当前循环携带的 UReg
-值并返回后继值；`pl.range(..., init_values=...)` 在顺序循环中携带它。该类型下沉为
-`!pto.align`，不能跨 RegScope 或函数边界、不能重复消费，必须恰好收尾一次，即使没有执行
+值并返回后继值；`pl.range(..., init_values=...)` 在顺序循环中携带它。在 VMI 中，
+`pto.vmi.compress_store` 返回下一次追加所用的带类型 UB 指针，PTOAS 管理物理对齐状态。
+UReg 不能跨 RegScope 或函数边界，不能重复消费，必须恰好收尾一次，即使没有执行
 step 或循环为空。当前基于 AR 的 lowering 同时支持一条活动链，关闭后可在同一区域开启
 下一条；这个实现限制与硬件非对齐寄存器数量不同。编译器
 消除零次循环等场景产生的线性 SSA 转发会消费旧名称，后续复用旧名称仍会报错。
@@ -511,6 +512,22 @@ matmul 累加器（其 L0C pitch 由 `mad` 按 L0A 操作数的有效行数推�
 若先针对 `nullopt` 推导、再由 `OpRegistry::Create` 补盖 space，就会按两套不同的
 隐式 layout 规范化两次，结果取决于 view 是否恰好折叠（即 `valid_shape` 与 `pad`）。
 
+Python 解析器和追踪器通过 `implicit_tile_view_defaults` 补齐省略的布局字段。
+它调用 C++ 的 `tile_view_semantics::GetImplicitTileLayout`，根据 tile 的物理形状和
+内存空间推导默认值。显式指定的字段始终优先，即使它与 `TileView()` 的默认值相同。
+
+在 C++ 中，只需要布局时使用 `tile_view_semantics::GetEffectiveTileLayout(tile)`，
+它会解析隐式默认值，无需复制 view 的形状信息。对于已有的 view，
+`TileLayoutSpec::From(view)` 和 `SetTileLayout(view, layout)` 分别读取和写入同样的
+三个字段。`SameOrder()` 和 `IsNZ()` 等判断只比较 `blayout` 和 `slayout`。
+若还要求累加器使用 1024 字节的 box，使用 `layout == TileLayoutSpec::NZ(kAccFractal)`。
+`Transpose()` 分别在 ND/DN、NZ/ZN 和 ZZ/NN 之间互换，并保留 `fractal`。
+
+算子特有的布局规则集中在 `src/ir/op/tile_layout_inference.h`。例如，目标为 Right
+列向量时，`tile.move` 和 `tile.extract` 都默认使用 ZN。目标为 Left 时，
+`tile.move` 默认使用 NZ，`tile.extract` 对打包的 FP4 使用 NZ，其他情况使用 ZZ。
+各算子分别校验操作数，并设置结果的有效形状、填充和紧凑模式。
+
 ### ArrayType
 
 片上定长同构 1-D 数组,存放于标量寄存器堆 / C 栈(memory space `ScalarLocal`)。
@@ -556,6 +573,21 @@ x = arr[i]          # desugar 成: x = pl.array.get_element(arr, i)
 
 `arr[i] = v` 时 parser 把左边变量重绑定,后续读取看到更新后的数组 —— 与
 Tensor/Tile 下标写入糖一致。
+
+### TensorArrayType
+
+`pl.Array[N, pl.Tensor[shape, dtype]]` 声明定长的 Tensor 引用序列，各元素独立绑定。
+C++ 构造函数为 `TensorArrayType(extent, element_type)`。正整数长度和完整元素类型都参与
+结构相等、哈希与序列化。元素保留自己的 Buffer 身份和视图，容器没有统一的 MemRef。
+取元素得到的 Tensor 与元素类型具有相同的维数。
+
+HOST 条件分支和循环携带值可以按引用选择整个数组。生成的 HOST 代码将这些别名和形参
+保存在同一个 Tensor 字典中。对于 NZ 元素，分块和步长具体化同时作用于元素类型及取出的
+Tensor，数组长度独立于分块后的批次维度。
+
+仅 HOST 编排函数及提取出的 HOST SPMD 包装函数可以接收该数组。
+`pl.Out` 和 `pl.InOut` 指向已有元素的存储。不支持替换元素引用、窗口元素、嵌套数组或
+返回整个数组。逻辑 Rank 的选取规则见 [HOST 下发](../passes/11-outline_cluster_scopes.md)。
 
 ### TupleType
 

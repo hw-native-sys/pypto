@@ -55,8 +55,11 @@ tensor_type = annotation_to_type(pl.Tensor[[16, 32], pl.FP32])
 ```
 
 `annotation_to_return_types` preserves `pl.Tuple[T1, T2]` as one `TupleType`
-return, while builtin `tuple[T1, T2]` describes two return slots. Tuple wrapping
-provides expression storage only; it does not perform projection or trace emission.
+return, while builtin `tuple[T1, T2]` describes two return slots. Runtime
+`pl.Tuple(a, b)` constructs a staged tuple from facade values or IR expressions.
+Indexing and unpacking yield typed projections. For a detached producer, the
+projections share a bind hook that names the producer once; projections of a
+bound IR variable need no new temporary. Structural `wrap_expr` remains inert.
 `DynVar` conversion preserves object identity and the parser's program-local cache.
 Async handles (`PrefetchAsyncContext`, `AsyncEvent`, and `AsyncSession`) also
 round-trip through annotation conversion and expression wrapping without replacing
@@ -69,6 +72,21 @@ text. It evaluates postponed facade annotations on Python 3.10 and later.
 `unwrap_direction` recovers the original annotation for the AST JIT's shared
 annotation resolver, preserving existing tensor recognition and specialization.
 These conversion helpers do not themselves implement a tracing frontend.
+
+Executed tensor and tile subscripts build scalar reads at full scalar rank,
+or slice views otherwise. Tile views intersect valid extents and retain the
+two-dimensional minimum. Slice steps and dynamic tile lower bounds are rejected.
+Tensor `.shape` folds static extents and constructs `tensor.dim` for dynamic ones;
+`bind_dynamic` accepts already-dynamic dimensions and rejects static overrides.
+Tensor ordering comparisons use the existing comparison operations.
+
+Tensor and tile slice assignment requires an active tracing frame and rebinds
+the target local through that frame. It rejects scalar-index writes and source
+shapes that disagree with the window. Array element assignment uses the same
+frame contract, while direct host use continues updating the wrapper expression.
+These value-side hooks are prerequisites for a later tracing driver; they do
+not enable a complete traced frontend. Static `pl.Tuple[T1, T2]` annotations
+retain the heterogeneous builtin tuple view used by the AST frontend.
 
 ### Scalar Types
 
@@ -268,8 +286,8 @@ for stack, (out_outer,) in pl.pipeline(STACKS, stage=2, init_values=(out,)):
         pong: pl.Tile[[K, STEP], pl.BF16, l0b_pong, pl.Mem.Right] = ...
 ```
 
-See [InitMemRef](../passes/38-init_memref.md#declared-allocations) and
-[MemoryReuse](../passes/40-memory_reuse.md#declared-allocations).
+See [InitMemRef](../passes/44-init_memref.md#declared-allocations) and
+[MemoryReuse](../passes/46-memory_reuse.md#declared-allocations).
 
 ### Tile Views (TileView)
 

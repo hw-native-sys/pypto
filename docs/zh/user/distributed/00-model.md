@@ -169,6 +169,38 @@ HOST 从不直接派发 `InCore` 函数。它通过设置 `device=r` 派发一�
 每个 rank 通过 `CommContext` 看到
 自己的对称 window buffer 视图。
 
+### HOST 整组下发
+
+一组本地 Worker 各执行一次相同的 CHIP 函数时，可使用 `pld.spmd`。
+在编译期提供非负、互异的 Worker ID 有序列表或一个正整数。`pld.spmd(2)` 指定 `[0, 1]`。
+作用域内可以构造参数并调用一次 CHIP 函数。由外层作用域指定放置，内层调用省略
+`worker=` 和 `device=`。
+
+```python
+@pl.jit
+def chip(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        out[:, :] = state[:, :]
+
+@pl.jit.host
+def host(
+    state: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]],
+    out: pl.Out[pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]],
+):
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip(state[r], out[r])
+```
+
+`pld.rank_idx()`（也可写为 `pld.system.rank_idx()`）返回当前作用域内的逻辑索引。
+上例中 Worker 1 使用 `state[0]` 和 `out[0]`，Worker 0 使用 `state[1]` 和 `out[1]`。
+每个 [Tensor 数组](../language/00-types.md#容器类型) 都要按逻辑顺序为各成员提供一个可访问的元素。
+对于单个堆叠的 Tensor，`x[r]` 选择其首维上的视图。通信域内的 Rank 用 `pld.rank(ctx)` 读取。
+
+所有成员都完成后，整组才完成。即使下游只读取 `out[0]`，也需等到整组完成。
+可用 `as done` 捕获整组任务 ID，将 `deps=[done]` 传给另一个组以显式建立依赖。
+成员的局部变量仅在域内有效。各成员应独立写入，跨 Rank 同步仍需使用通信原语。
+
 ### Window Buffer 生命周期
 
 `alloc_window_buffer(size)` 创建 per-rank buffer。`window(buf, shape, dtype)`

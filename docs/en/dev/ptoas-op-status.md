@@ -31,7 +31,7 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 
 ## Planner View Compilation Guard
 
-The `system-tests-a5sim` CI job runs the `fillpad_inplace` planner/view regressions
+The `test-sim` CI job runs the `fillpad_inplace` planner/view regressions
 with its pinned PTOAS installation, before installing the device runtime:
 
 ```bash
@@ -102,7 +102,7 @@ maps their shape and static validity from `[N]` to `[1, N]`.
 
 A2/A3 narrowing casts use disjoint source and destination storage, following
 the shared allocation and codegen safety rule described in
-[MemoryReuse](passes/40-memory_reuse.md). Static-valid views preserve each
+[MemoryReuse](passes/46-memory_reuse.md). Static-valid views preserve each
 operand's existing storage; they do not make the cast source and destination alias.
 
 Only scratch-backed casts (or an explicit tmp on A2/A3) require static validity.
@@ -313,16 +313,16 @@ output elements outside the valid rectangle.
 | **Frontend Pipe (15)** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
-| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
+| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aiv` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aic` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). `pl.system.tpush_gm_entry_to_aiv` publishes a filled GM slot. |
+| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpush_gm_entry_to_aic` publishes a filled GM slot |
+| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aic` returns a GM slot view |
+| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aiv` returns a GM slot view |
+| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aic` (Tile), `pl.system.tfree_gm_entry_to_aic` (GM) |
+| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aiv` (Tile), `pl.system.tfree_gm_entry_to_aiv` (GM) |
 | pto.tpush | TPUSH | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tpop | TPOP | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tfree | TFREE | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |

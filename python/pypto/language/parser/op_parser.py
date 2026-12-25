@@ -210,6 +210,18 @@ class OpParser:
         )
         return self.attrs.attach_op_attrs(result, self.attrs.parse_op_attrs(call))
 
+    @staticmethod
+    def _op_path(node: ast.expr) -> list[str]:
+        """Split the qualified name of an operation or handle method."""
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        parts.reverse()
+        return parts
+
     def parse_op_call(self, call: ast.Call) -> ir.Expr:
         """Parse operation call like pl.tensor.create() or pl.add().
 
@@ -221,17 +233,7 @@ class OpParser:
         """
         func = call.func
 
-        # Navigate through attribute chain to find operation
-        # e.g., pl.tensor.create -> ["pl", "tensor", "create"]
-        # e.g., pl.add -> ["pl", "add"]
-        attrs: list[str] = []
-        node = func
-        while isinstance(node, ast.Attribute):
-            attrs.insert(0, node.attr)
-            node = node.value
-
-        if isinstance(node, ast.Name):
-            attrs.insert(0, node.id)
+        attrs = self._op_path(func)
 
         # pl.aiv_shard / pl.aic_gather (also pl.tile.aiv_shard / pl.tile.aic_gather
         # and the printed pl.tensor.aiv_shard / pl.tensor.aic_gather high-level
@@ -248,6 +250,13 @@ class OpParser:
             and (len(attrs) == 2 or (len(attrs) == 3 and attrs[1] in ("tile", "tensor")))
         ):
             return self.parse_split_transfer_op(attrs[-1], call)
+
+        # Both spellings go through the same typed DSL wrapper and source span.
+        if isinstance(func, ast.Attribute) and func.attr == "set_config" and isinstance(func.value, ast.Name):
+            setter = ast.copy_location(
+                ast.Call(func=func, args=[func.value, *call.args], keywords=call.keywords), call
+            )
+            return self.parse_pld_category_op("system", "set_session_config", setter)
 
         # pld.<op> (2-segment unified short form)
         if len(attrs) == 2 and attrs[0] == "pld":
@@ -749,6 +758,34 @@ class OpParser:
             return cast("list[Any]", result)
         return self.callbacks.expression(value)
 
+    def parse_ptr_reservation(self, call: ast.Call) -> ir.Expr | None:
+        """Only a direct annotated reservation chooses a Ptr result."""
+        import pypto.language.op as pl_op  # noqa: PLC0415
+
+        func = call.func
+        if not isinstance(func, ast.Attribute) or func.attr not in ("reserve_buffer", "import_peer_buffer"):
+            return None
+        root = func.value
+        if isinstance(root, ast.Attribute) and root.attr == "system":
+            root = root.value
+        elif getattr(pl_op, func.attr, None) is not getattr(_dsl_system, func.attr):
+            return None
+        if not isinstance(root, ast.Name) or root.id != "pl":
+            return None
+        span = self.services.span_tracker.get_span(call)
+        args = [self.parse_op_positional_arg(arg) for arg in call.args]
+        kwargs = self.parse_op_kwargs(call)
+        attrs = self.attrs.parse_op_attrs(call)
+        try:
+            # Bind the public signature before adding the private IR selector.
+            bound = inspect.signature(getattr(_dsl_system, func.attr)).bind(*args, **kwargs)
+            bound.apply_defaults()
+            bound.arguments.pop("span")
+            result = ir.create_op_call(f"system.{func.attr}", [], {**bound.arguments, "as_ptr": True}, span)
+        except (TypeError, ValueError) as exc:
+            raise InvalidOperationError(f"pl.system.{func.attr}: {exc}", span=span) from exc
+        return self.attrs.attach_op_attrs(result, attrs)
+
     def dispatch_op(
         self,
         module: Any,
@@ -984,10 +1021,28 @@ class OpParser:
         extent = shape[axis]
         return extent if self.is_param_dim_symbol(extent) else None
 
+    def _check_offset_arithmetic(self, call: ast.Call) -> None:
+        # Ordinary Python constant folding can hide an overflowing intermediate
+        # behind a later subtraction. Check each foldable subtree before parsing.
+        for keyword in call.keywords:
+            if keyword.arg != "byte_offset" or not isinstance(keyword.value, (ast.BinOp, ast.UnaryOp)):
+                continue
+            for node in ast.walk(keyword.value):
+                if not isinstance(node, (ast.BinOp, ast.UnaryOp)) or not self.callbacks.can_fold_expr(node):
+                    continue
+                ok, value = self.services.expr_evaluator.try_eval_expr(node)
+                if ok and isinstance(value, int) and not -(1 << 63) <= value < (1 << 63):
+                    raise ParserTypeError(
+                        "tile.from_buffer byte_offset overflows int64",
+                        span=self.services.span_tracker.get_span(node),
+                    )
+
     def parse_tile_op(self, op_name: str, call: ast.Call) -> ir.Expr:
         """Parse tile operation."""
         if op_name == "alloc":
             return self.parse_printed_alloc_call(call)
+        if op_name == "from_buffer":
+            self._check_offset_arithmetic(call)
         if hasattr(_dsl_tile, op_name):
             return self.dispatch_op(_dsl_tile, "pl.tile", op_name, call)
         return self.dispatch_ir_builder_op(ir_op.tile, "pl.tile", op_name, call)
@@ -1149,7 +1204,10 @@ class OpParser:
                 "(or the short form 'buf = pld.alloc_window_buffer(N)')",
             )
 
-        if op_name in ("world_size", "num_workers"):
+        if op_name == "rank_idx" and not self.regions.in_host_spmd:
+            raise ParserSyntaxError("pld.rank_idx() requires an enclosing pld.spmd() scope", span=span)
+
+        if op_name in ("world_size", "num_workers") and not self.regions.in_host_spmd:
             self.validate_host_or_cluster_scope(f"pld.system.{op_name}", span)
 
     def validate_host_or_cluster_scope(self, op_name: str, span: ir.Span) -> None:
@@ -1183,7 +1241,7 @@ class OpParser:
                 f"Unknown distributed operation 'pld.{op_name}'",
                 span=span,
                 hint="Available short forms: pld.world_size, pld.get_comm_ctx, pld.rank, "
-                "pld.nranks, pld.alloc_window_buffer, pld.window, pld.remote_load, "
+                "pld.rank_idx, pld.nranks, pld.alloc_window_buffer, pld.window, pld.remote_load, "
                 "pld.remote_store",
             )
 
@@ -1204,6 +1262,13 @@ class OpParser:
                 span=span,
                 hint="Available categories: pld.system, pld.tensor, pld.tile",
             )
+
+        # MaterializeAsyncSessions prints this internal policy binding for a shared queue.
+        if category == "system" and op_name == "session_view":
+            if len(call.args) != 1 or call.keywords:
+                raise InvalidOperationError("pld.system.session_view expects one queue", span=span)
+            queue = self.callbacks.expression(call.args[0])
+            return ir._create_internal_op_call("pld.system.session_view", [queue], {}, span)
 
         submodule = getattr(_dsl_pld, category)
         if not hasattr(submodule, op_name):

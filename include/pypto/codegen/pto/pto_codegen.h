@@ -29,7 +29,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
-#include "pypto/ir/memref.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -37,6 +36,10 @@
 #include "pypto/ir/type.h"
 
 namespace pypto {
+
+namespace ir {
+class AsyncHandleDefinitions;
+}
 
 namespace ir::scalar_offset_facts {
 class ScalarOffsetFactStore;
@@ -51,8 +54,9 @@ class SimtEmitter;
 class BufferIREmitter;
 class TileShapeVerifier;
 class MultiBufferEmitter;
+class TileStorageEmitter;
+class CrossCoreEmitter;
 struct TensorParameterView;
-struct TileAllocSpec;
 
 /**
  * @brief Collect Vars referenced by a tensor-shape expression, in first-seen DFS order.
@@ -135,6 +139,9 @@ class PTOCodegen : public CodegenBase {
   [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
   // The complete lowered program supplies caller/launch facts for units emitted separately.
   void SetScalarOffsetProgram(const ir::ProgramPtr& program);
+  /// Analyze the current function's dynamic valid extents for guard elision.
+  void PrepareProvenNonEmptyAccesses(const ir::FunctionPtr& func);
+  [[nodiscard]] bool IsProvenNonEmptyAccess(const ir::CallPtr& call) const;
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }
@@ -190,7 +197,8 @@ class PTOCodegen : public CodegenBase {
   /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
   /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true, bool diagnostic_only = false);
+                                  bool emit_source_loc = true, bool diagnostic_only = false,
+                                  bool buffer_id_sync = false);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -243,6 +251,9 @@ class PTOCodegen : public CodegenBase {
    * @return New SSA variable name (e.g., "%1", "%2")
    */
   std::string NewTemp();
+
+  /// Resolve an async transfer's session through its unique SSA constructor.
+  ir::CallPtr ResolveAsyncSession(const ir::ExprPtr& session);
 
   /**
    * @brief Create a named SSA variable using an IR variable name
@@ -372,8 +383,19 @@ class PTOCodegen : public CodegenBase {
    */
   void RegisterTensorView(const ir::VarPtr& var, const std::string& tensor_view_name);
 
+  // FIFO entries have static shape/stride in PTOAS. Function-parameter views
+  // have dynamic MLIR extents even when their PyPTO TensorType is static.
+  void RegisterFifoEntry(const ir::VarPtr& var, const std::string& ssa, int pipe_id, int split,
+                         bool producer);
+  void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
+  [[nodiscard]] bool IsFifoEntry(const ir::VarPtr& var) const;
+  void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init);
+  [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const;
   /// Record the base pointer SSA for a tensor var (keyed by Var, like tensor_to_view).
   void RegisterBasePtr(const ir::VarPtr& var, const std::string& ptr_name, bool window_origin = false);
+
+  /// Propagate a storage alias. GM FIFO entries carry a view with no raw pointer SSA.
+  void InheritTensorBasePtr(const ir::VarPtr& result, const ir::VarPtr& source);
 
   /// Base pointer SSA for a tensor var; lets element-wise pl.read/pl.write recover
   /// the underlying !pto.ptr even after a slice-assign rebound the var to a view,
@@ -393,7 +415,7 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Get tensor_view type string for a TensorType (e.g., "!pto.tensor_view<?x?xf32>")
    */
-  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
+  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type, const std::string& view = "") const;
 
   /**
    * @brief Get tile_buf type string for a MemRef (e.g., "!pto.tile_buf<loc=vec, dtype=f32, ...>")
@@ -484,8 +506,8 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Emit alloc_tile for a tile variable before its first use
    *
-   * Idempotent: a Var is only allocated once per function (tracked via
-   * `fs_->tile.emitted_tile_alloc_vars`). Multi-output op codegen (e.g. tile.gather_compare)
+   * TileStorageEmitter allocates each Var only once per function.
+   * Multi-output op codegen (e.g. tile.gather_compare)
    * uses this to eagerly allocate DPS dst/cdst tiles bound by downstream
    * `dst = tuple_var[i]` AssignStmts before they are visited.
    */
@@ -632,6 +654,8 @@ class PTOCodegen : public CodegenBase {
   struct SubviewMaterializationInfo {
     std::string source_ssa;
     std::string source_type;
+    /// The parent's layout and allocation determine a boxed window's physical address.
+    ir::TileTypePtr source_tile;
     std::string row_off_ssa;
     std::string col_off_ssa;
     /// Original pure index expressions. Equal expressions can emit different
@@ -903,6 +927,11 @@ class PTOCodegen : public CodegenBase {
    * `pto.reserve_buffer` is emitted as `auto = true` with no `base`.
    */
   [[nodiscard]] bool EmitTileAddr() const { return emit_tile_addr_; }
+
+  [[nodiscard]] bool UsesBufferIdSync() const { return buffer_id_sync_; }
+
+  /// Whether the tile is addressed through a runtime-selected pipeline slot.
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   /// Test MemRef-base ownership, including views derived from Tile parameters.
   /// Caller-backed storage must keep its incoming handle/address instead of
   /// receiving a new local allocation or an unrelated view handle.
@@ -940,6 +969,7 @@ class PTOCodegen : public CodegenBase {
   // Override visitor methods for code generation - Statements
   void VisitStmt_(const ir::AssignStmtPtr& op) override;
   void VisitStmt_(const ir::RegScopeStmtPtr& op) override;
+  void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::WhileStmtPtr& op) override;
@@ -1001,6 +1031,8 @@ class PTOCodegen : public CodegenBase {
   friend class BufferIREmitter;
   friend class TileShapeVerifier;
   friend class MultiBufferEmitter;
+  friend class TileStorageEmitter;
+  friend class CrossCoreEmitter;
 
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
@@ -1014,13 +1046,8 @@ class PTOCodegen : public CodegenBase {
   // Reserve ABI names before allocating tile names, then open the function body.
   std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
                                                          const std::vector<ir::VarPtr>& dyn_vars);
+  static const ir::Span* ParameterPrologueSpan(const ir::Function& function, const ir::Var& parameter);
   void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
-  void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
-
-  /**
-   * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
-   */
-  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program);
 
   /// Emit the external declaration implemented by the generated kernel wrapper.
   void EmitDeferredCompletionAdapterDeclaration();
@@ -1037,64 +1064,16 @@ class PTOCodegen : public CodegenBase {
                           const std::string& context) const;
   void BindVarToMlir(const ir::VarPtr& var, const std::string& mlir_name);
   void BindTensorView(const ir::VarPtr& var, const std::string& tensor_view_name);
-  void BindVarToMemRef(const ir::VarPtr& var, const ir::Var* base_ptr);
 
   /**
    * @brief Emit make_tensor_view from prepared GM parameter views
    */
   void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
 
-  struct AllocTileOperands;
-
-  AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
-  AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
-  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
-  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
-  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
-
-  /**
-   * @brief The tile_buf handle already bound to the buffer `tile_type` denotes.
-   *
-   * Only meaningful under the PTOAS memory planner (`emit_tile_addr_ == false`),
-   * where variables denoting the same buffer must share one handle because
-   * there is no baked `addr` to alias through. Returns "" when addresses are
-   * baked, when `tile_type` has no MemRef, or when no handle is bound yet. Mixed
-   * view types can reuse a declared tile handle only when its declaration
-   * dominates the current region, both branch yields already share it in the
-   * result's known memory space, and its actual SSA type matches `expected_type`.
-   */
-  [[nodiscard]] std::string TryGetSharedTileBufHandle(const std::shared_ptr<const ir::TileType>& tile_type,
-                                                      const std::string& expected_type,
-                                                      const ir::VarPtr& then_value,
-                                                      const ir::VarPtr& else_value) const;
-
-  /// Whether the named allocation or view descriptor dominates the current region.
-  [[nodiscard]] bool HasDominatingTileDescriptor(const std::string& name) const;
-
-  /**
-   * @brief Declare `ssa_name`'s `pto.alloc_tile` in the function head.
-   *
-   * The head prologue is rendered after the body and prepended, so a handle
-   * declared here dominates every use — including uses inside `scf.if` branches
-   * and reads after the region. Reuses the existing declaration when the
-   * handle already has an `alloc_tile` or is a dominating view descriptor.
-   */
-  void DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec, const ir::Span& span);
-
-  /**
-   * @brief Emit alloc_tile for dynamically allocated tile buffers (e.g., reshape outputs)
-   */
-  void EmitExtraAllocTiles();
-
   /**
    * @brief Get indent string for current level
    */
   std::string GetIndent() const;
-
-  /**
-   * @brief Get tile_buf name for a MemRef
-   */
-  std::string GetTileBufForMemRef(const ir::MemRefPtr& memref) const;
 
   struct FunctionState;
 
@@ -1106,11 +1085,12 @@ class PTOCodegen : public CodegenBase {
   std::unique_ptr<BufferIREmitter> buffer_emitter_;
   std::unique_ptr<TileShapeVerifier> tile_shape_verifier_;
   std::unique_ptr<MultiBufferEmitter> multi_buffer_emitter_;
+  std::unique_ptr<TileStorageEmitter> tile_storage_emitter_;
+  std::unique_ptr<CrossCoreEmitter> cross_core_emitter_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;
   int indent_level_ = 0;
-  std::map<std::pair<int, int>, int64_t> gm_slot_buffer_offsets_;
 
   /// True when the module needs the wrapper-defined counter-completion adapter.
   bool needs_deferred_completion_adapter_ = false;
@@ -1127,6 +1107,7 @@ class PTOCodegen : public CodegenBase {
   /// When false, `pto.alloc_tile` omits the physical `addr` operand so the
   /// ptoas PlanMemory pass owns allocation (--pto-level=level2). Set by Generate.
   bool emit_tile_addr_ = true;
+  bool buffer_id_sync_ = false;
 
   /// When false, no operation carries a trailing `loc(...)`. Set by Generate.
   bool emit_source_loc_ = true;
@@ -1195,6 +1176,11 @@ class PTOCodegen : public CodegenBase {
   /// Spell scalar/vector/mask value types carried by SCF iter_args and results.
   /// Tile handles follow the separate mutable-storage control-flow path.
   std::string GetValueCarryTypeString(const ir::TypePtr& type) const;
+
+  /// Bind in-place storage and return the source indices of the SCF value carries.
+  [[nodiscard]] std::vector<size_t> PrepareLoopCarries(const ir::LoopStmt& loop);
+  void EmitLoopValueYields(const ir::LoopStmt& loop, const std::vector<size_t>& ssa_indices,
+                           const std::string& value_types);
   void CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args, const ir::Span& span) const;
   std::string GetScalarIterArgTypeString(const std::shared_ptr<const ir::ScalarType>& scalar_type) const;
 };

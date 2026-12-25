@@ -55,7 +55,13 @@ from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
 from . import _ring_config
 from .runner import RunConfig, _dfx_executions
-from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
+from .runtime_base import (
+    Worker,
+    allocate_simpler_buffer,
+    release_simpler_buffer,
+    uses_calendar,
+    validate_disable_pgo,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -144,10 +150,8 @@ class ChipWorker(Worker):
     Inside a ``with`` block, ``CompiledProgram.__call__`` finds this worker via
     a ``ContextVar`` and reuses its initialized device context instead of
     creating a fresh worker per call.
-    Reuse only happens when all four binding fields match and the worker has
-    every capability required by the artifact — otherwise the caller either
-    falls through to the one-shot path (binding mismatch) or raises (capability
-    mismatch on the same device).
+    Reuse requires an exact binding match. Ordinary and prefetch programs
+    can share the same worker and its device-owned SDMA workspace.
 
     .. note::
        Distinct from ``simpler.worker.ChipWorker`` (the C++ L2 backend handle
@@ -167,8 +171,10 @@ class ChipWorker(Worker):
             program is compiled against; otherwise reuse silently falls
             through to the one-shot path. Defaults to
             ``"tensormap_and_ringbuffer"``.
-        enable_sdma: Whether the underlying runtime worker provisions the SDMA
-            workspace required by prefetch artifacts. Defaults to ``False``.
+        enable_sdma: Accepted for compatibility. Simpler provisions the SDMA
+            workspace for every owned program worker.
+        disable_pgo: Disable online Calendar PGO for every registration on
+            this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
     """
@@ -180,6 +186,7 @@ class ChipWorker(Worker):
         level: int = 2,
         runtime: str = _DEFAULT_RUNTIME,
         enable_sdma: bool = False,
+        disable_pgo: bool = False,
         auto_init: bool | None = None,
     ) -> None:
         if level != 2:
@@ -195,7 +202,8 @@ class ChipWorker(Worker):
         self._config = _ring_config.snapshot(config or RunConfig())
         self._level = level
         self._runtime = runtime
-        self._enable_sdma = bool(enable_sdma)
+        validate_disable_pgo(disable_pgo, self._config.platform, runtime)
+        self._disable_pgo = disable_pgo
         self._token: contextvars.Token[tuple[ChipWorker, ...]] | None = None
         # Simpler's owner-side memory API now returns Buffer objects, while
         # PyPTO intentionally keeps its public raw-pointer surface stable.
@@ -210,14 +218,9 @@ class ChipWorker(Worker):
         self._impl_close_pending = False
         self._impl_needs_rebuild = False
         self._initialized = False
-        # Maps id(chip_callable) -> handle returned by simpler Worker.register()
-        # (an opaque ``CallableHandle`` since runtime #891; typed ``Any`` to
-        # avoid a hard import of the simpler type). Simpler's L2 ABI requires
-        # every ChipCallable to be registered before dispatch (see runtime PR
-        # #710); we cache per-callable handles so repeated runs of the same
-        # compiled program inside one `with ChipWorker:` block re-use the same
-        # registration.
-        self._cid_cache: dict[int, Any] = {}
+        # Simpler registers a copy when PGO is disabled. Keep the original
+        # ChipCallable alive and cache each registration policy separately.
+        self._cid_cache: dict[tuple[Any, bool], Any] = {}
         # Live RegistrationHandles, so close() can mark them closed
         # synchronously. Weak refs so handles GC'd before close() don't
         # keep the dict alive forever.
@@ -245,7 +248,7 @@ class ChipWorker(Worker):
             device_id=self._config.device_id,
             platform=self._config.platform,
             runtime=self._runtime,
-            enable_sdma=self._enable_sdma,
+            disable_pgo=self._disable_pgo,
         )
         from .tensor_arg import bind_tensor_arg_owner  # noqa: PLC0415
 
@@ -531,15 +534,12 @@ class ChipWorker(Worker):
 
         Used by :func:`pypto.runtime.device_runner._execute_on_device` to
         decide whether to reuse a user-published ChipWorker or fall through
-        to constructing a fresh one-shot worker. A matching worker without a
-        required SDMA capability raises instead of opening a second worker on
-        the same device.
+        to constructing a fresh one-shot worker. The ``require_sdma`` argument
+        is retained for compatibility and does not affect binding selection.
         """
         target = (level, platform, device_id, runtime)
         for w in reversed(_ACTIVE_WORKERS.get()):
             if w._binding == target:
-                if require_sdma and not w._enable_sdma:
-                    raise RuntimeError("active ChipWorker was created without enable_sdma=True")
                 return w
         return None
 
@@ -548,7 +548,7 @@ class ChipWorker(Worker):
     # ------------------------------------------------------------------
 
     def _check_binding(self, compiled: CompiledProgram) -> None:
-        """Raise on a binding or worker-capability mismatch.
+        """Raise on a platform or runtime mismatch.
 
         ``compiled.runtime_name`` triggers ``_compile_and_assemble`` lazily,
         which is acceptable because any subsequent dispatch needs it anyway.
@@ -566,9 +566,6 @@ class ChipWorker(Worker):
                 f"ChipWorker was constructed with runtime={self._runtime!r}. "
                 f"Construct ChipWorker(..., runtime={compiled.runtime_name!r})."
             )
-        requires_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
-        if requires_sdma and not self._enable_sdma:
-            raise RuntimeError("ChipWorker was created without enable_sdma=True")
 
     def run(
         self,
@@ -592,11 +589,9 @@ class ChipWorker(Worker):
             ValueError: The program's platform or runtime differs from this
                 worker's binding, or the requested ring capacities differ
                 from those fixed at worker initialization.
-            RuntimeError: ChipWorker not initialized, or the compiled program
-                requires SDMA but this worker was created without it.
+            RuntimeError: ChipWorker not initialized.
         """
-        outputs = self._dispatch(compiled, args, config, op="run")
-        return outputs
+        return self._dispatch(compiled, args, config)
 
     def _dispatch(
         self,
@@ -604,16 +599,15 @@ class ChipWorker(Worker):
         args: tuple[CallArg, ...],
         config: RunConfig | None,
         *,
-        op: str,
+        cid: Any = None,
     ) -> Any:
         """Dispatch core for :meth:`run`.
 
         Returns *outputs* following :meth:`run`'s contract (``None`` for
         in-place calls, a single tensor for one-output return-style calls, or
-        a tuple otherwise). *op* is the calling method name, used so the
-        not-initialized error names the public entry point the caller used.
+        a tuple otherwise). A registration handle supplies its bound *cid*.
         """
-        self._require_initialized(op)
+        self._require_initialized("run")
         self._check_binding(compiled)
         _ring_config.check_compatible(self._config, config)
 
@@ -633,7 +627,13 @@ class ChipWorker(Worker):
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(compiled.chip_callable, orch_args, cfg)
+        self._run_chip(
+            compiled.chip_callable,
+            orch_args,
+            cfg,
+            host_tensor_indices=compiled.runtime_config.get("host_tensor_indices", ()),
+            cid=cid,
+        )
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -648,28 +648,31 @@ class ChipWorker(Worker):
 
         return collect_output_values(coerced, compiled.output_indices, return_style=return_style)
 
-    def register(self, compiled: CompiledProgram) -> RegistrationHandle:
+    def register(self, compiled: CompiledProgram, *, disable_pgo: bool = False) -> RegistrationHandle:
         """Pre-register *compiled* on this ChipWorker. Returns a callable handle.
 
         Eager registration: triggers ``_compile_and_assemble`` on *compiled*
         and ``simpler.Worker.register`` immediately, so configuration errors
         surface here rather than at first dispatch. The handle reuses the
         ChipWorker's existing cid cache (multiple ``register`` calls for the
-        same *compiled* return aliases of the same cid).
+        same *compiled* and *disable_pgo* return aliases of the same cid).
+
+        On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
+        disables online Calendar PGO for this handle. Ordinary calls still use
+        the worker default. A worker-wide opt-out applies to all handles.
 
         Raises:
             ValueError: Binding mismatch (see :meth:`run`).
-            RuntimeError: ChipWorker not initialized, or the compiled program
-                requires SDMA but this worker was created without it.
+            RuntimeError: ChipWorker not initialized.
         """
         self._require_initialized("register")
         self._check_binding(compiled)
-        cc = compiled.chip_callable  # triggers _compile_and_assemble lazily
-        key = id(cc)
-        cid = self._cid_cache.get(key)
-        if cid is None:
-            cid = self._impl.register(cc)
-            self._cid_cache[key] = cid
+        validate_disable_pgo(disable_pgo, self.platform, self._runtime)
+        cid = self._register_chip(
+            compiled.chip_callable,
+            compiled.runtime_config.get("host_tensor_indices", ()),
+            disable_pgo=disable_pgo,
+        )
         handle = RegistrationHandle(self, compiled, cid)
         self._handles.add(handle)
         return handle
@@ -678,7 +681,30 @@ class ChipWorker(Worker):
     # Internal hook for the runner reuse path
     # ------------------------------------------------------------------
 
-    def _run_chip(self, chip_callable: Any, orch_args: Any, cfg: Any) -> None:
+    def _register_chip(
+        self, chip_callable: Any, host_tensor_indices: Sequence[int], *, disable_pgo: bool = False
+    ) -> Any:
+        # A host control tensor can change the schedule within a caller-selected bucket.
+        if host_tensor_indices and uses_calendar(self.platform, self.runtime):
+            disable_pgo = True
+        key = (chip_callable, disable_pgo)
+        if key not in self._cid_cache:
+            self._cid_cache[key] = (
+                self._impl.register(chip_callable, disable_pgo=True)
+                if disable_pgo
+                else self._impl.register(chip_callable)
+            )
+        return self._cid_cache[key]
+
+    def _run_chip(
+        self,
+        chip_callable: Any,
+        orch_args: Any,
+        cfg: Any,
+        *,
+        host_tensor_indices: Sequence[int] = (),
+        cid: Any = None,
+    ) -> None:
         """Dispatch *chip_callable* on the underlying simpler ``Worker``.
 
         Registers the callable (caching its cid) and runs it. The simpler
@@ -688,11 +714,8 @@ class ChipWorker(Worker):
         """
         if not self._initialized:
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
-        key = id(chip_callable)
-        cid = self._cid_cache.get(key)
         if cid is None:
-            cid = self._impl.register(chip_callable)
-            self._cid_cache[key] = cid
+            cid = self._register_chip(chip_callable, host_tensor_indices)
         self._impl.run(cid, orch_args, cfg)
 
     # ------------------------------------------------------------------
@@ -752,7 +775,7 @@ class RegistrationHandle:
     ``Worker.close()`` raises ``RuntimeError``.
 
     **cid reuse semantics (L2):** Multiple :meth:`ChipWorker.register` calls
-    for the same ``compiled.chip_callable`` return aliases of the same
+    for the same ``compiled.chip_callable`` and ``disable_pgo`` return aliases of the same
     underlying cid. :meth:`unregister` only marks the handle closed; it does
     NOT call ``simpler.Worker.unregister``. Real cid release happens once,
     in :meth:`Worker.close`. ``cid`` is informational only.
@@ -794,13 +817,15 @@ class RegistrationHandle:
     def __call__(self, *args: Any, config: RunConfig | None = None) -> Any:
         """Dispatch the bound compiled program on the bound worker.
 
-        Delegates to :meth:`Worker.run`. Same return contract.
+        Uses the bound L2 registration or the prepared L3 worker's orchestrator.
         """
         if self._closed:
             raise RuntimeError(
                 "RegistrationHandle has been unregistered (or its parent Worker was closed). "
                 "Re-register via worker.register(compiled) to get a fresh handle."
             )
+        if isinstance(self._worker, ChipWorker):
+            return self._worker._dispatch(self._compiled, args, config, cid=self._cid)
         return self._worker.run(self._compiled, *args, config=config)
 
     def unregister(self) -> None:

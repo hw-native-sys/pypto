@@ -1,12 +1,9 @@
 name: Setup CI job
 description: >-
-  Shared setup for every self-hosted pypto job — the CPU ones (ci.yml
-  `codegen-tests`) and the on-device ones (ci.yml `system-tests`,
-  `system-tests-direct`, `dist-system-tests`, `pypto-lib-model`; daily_ci.yml
-  `qwen3-perf`). All of them run directly on the host, as the same user, through
-  this one action: resilient submodule checkout into a per-job dir, a ptoas
-  install, a per-job conda venv + activate.sh, and a from-source
-  build/install of pypto (+ simpler). No container: the CPU jobs used to run in
+  Shared setup for self-hosted CPU and NPU jobs in CI Full and Daily CI.
+  The action checks out submodules in a per-job directory, prepares the Python
+  environment and activate.sh, and installs PyPTO and the requested toolchain.
+  All jobs run directly on the host as the same user. The CPU jobs used to run in
   `localhost:5000/ci-py310` as root, which forced a root/ci-runner umask split on
   the shared ccache — running them on the host as ci-runner retires that.
 
@@ -1082,37 +1079,6 @@ runs:
           fi
           simpler_rt="sim-onboard-$cann_id"
         fi
-        # Simpler builds A2/A3 by default on onboard hosts. An explicit
-        # target list overrides detection, including for simulator-only jobs.
-        if [[ "$INSTALL_TOOLCHAIN" == true &&
-              ( ";${RUNTIME_TARGETS:-};" == *";build_package_a2a3;"* ||
-                ( -z "${RUNTIME_TARGETS:-}" && "$simpler_rt" == sim-onboard-* ) ) ]]; then
-          bash runtime/tools/ci/prepare_a2a3_rdma.sh
-          source runtime/build/ci-rdma/env.sh
-          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"
-          # hccp_common.h includes infiniband/verbs.h. Stage the public headers
-          # from rdma-core v44.0 in this checkout, leaving runner packages alone.
-          rdma_revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
-          rdma_sha256=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
-          rdma_dir="$PWD/runtime/build/ci-rdma"
-          curl --fail --location --retry 3 --max-time 120 \
-            "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$rdma_revision" \
-            -o "$rdma_dir/rdma-core.tar.gz"
-          echo "$rdma_sha256  $rdma_dir/rdma-core.tar.gz" | sha256sum -c - >/dev/null
-          mkdir -p "$rdma_dir/include"/{infiniband,rdma}
-          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/infiniband" --strip-components=2 \
-            "rdma-core-$rdma_revision/libibverbs/"{verbs,verbs_api}.h
-          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/rdma" --strip-components=3 \
-            "rdma-core-$rdma_revision/kernel-headers/rdma/"{ib_user_ioctl_verbs,ib_user_verbs}.h
-          mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
-          export CMAKE_INCLUDE_PATH="$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
-          printf 'CMAKE_INCLUDE_PATH=%s\n' "$CMAKE_INCLUDE_PATH" >> "$GITHUB_ENV"
-
-          # Both header sets change independently of the Simpler pin.
-          hcomm_revision="$(git -C runtime/build/ci-rdma/hcomm rev-parse HEAD)"
-          rdma_id="$(printf '%s-%s' "$hcomm_revision" "$rdma_sha256" | sha256sum | cut -c1-12)"
-          simpler_rt="${simpler_rt}-rdma$rdma_id"
-        fi
         if [ -n "${RUNTIME_TARGETS:-}" ]; then
           # The target set changes what the wheel contains, so it is part of its
           # identity: an a2a3-only wheel must never serve an A5 job.
@@ -1297,7 +1263,8 @@ runs:
         fi
 
         if [ "$WITH_TORCH_NPU" = "true" ]; then
-          TORCH_NPU_PIN='torch-npu==2.10.0.post2'
+          # Keep paired with SHMEM v1.6.1 in ci-full.yml. Post2 supplies an out-of-range entity ID.
+          TORCH_NPU_PIN='torch-npu==2.10.0.post8'
           TORCH_VER="$(python -c 'import importlib.metadata as m; print(m.version("torch"))')"
           if [ "${PYPTO_USE_UV:-false}" = "true" ]; then
             uv pip install \
@@ -1413,7 +1380,7 @@ runs:
             *) echo "::warning::wheel cache unusable — building _torch_npu in place"
                build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}" ;;
           esac
-          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post2"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post8"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
         fi
 
 

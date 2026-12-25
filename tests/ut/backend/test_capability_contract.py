@@ -23,11 +23,17 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SPAN = ir.Span("capability_example.py", 12, 4)
 _INTERNAL_LOWERING = frozenset(
     {
-        ir.get_op("tile.bind_reserved_mat").name,
+        ir.get_op("pld.system.session_view").name,
         ir.get_op("tile.bind_scale_addr").name,
         ir.get_op("tile.tget_scale_addr").name,
     }
 )
+
+
+def test_reserved_mat_view_contract():
+    assert caps.get_contract(pl.tile.from_buffer).ir_ops == ("tile.bind_reserved_mat",)
+    assert caps.is_supported(pl.tile.from_buffer, backend.BackendType.Ascend950)
+    assert not caps.is_supported(pl.tile.from_buffer, backend.BackendType.Ascend910)
 
 
 def test_contract_ids_and_public_op_coverage():
@@ -175,6 +181,53 @@ def _check_call(name: str, target: backend.BackendType, args: tuple[ir.Var, ...]
     return caps.check_program(prog, target)
 
 
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+@pytest.mark.parametrize("engine", ["URMA", "RDMA"])
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_async_session_engine_support_is_checked_before_codegen(target, engine, direction, tmp_path):
+    # A registered emitter cannot imply that every engine works on that target.
+    # Exercise normal DSL construction, including URMA's implicit default.
+    constructor = "pld.system.make_session(pld.get_comm_ctx(src))"
+    if engine == "RDMA":
+        constructor = "pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)"
+    program = pl.parse_program(f"""
+@pl.program
+class Transfer:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, dst: pld.DistributedTensor[[1, 64], pl.FP32],
+               src: pld.DistributedTensor[[1, 64], pl.FP32]):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        session = {constructor}
+        pair = pld.tensor.{direction}_async_event(dst, 1, src, session)
+        pld.system.defer_wait_event(pair[1], session)
+""")
+    diagnostics = caps.check_program(program, target)
+    supported = (engine == "RDMA") == (target == backend.BackendType.Ascend910)
+    if supported:
+        assert diagnostics == []
+    else:
+        assert any("make_session" in d.message and engine in d.message for d in diagnostics)
+        # The public compile path must fail in its capability pass, before PTO codegen.
+        with pytest.raises(Error, match="BackendCapabilitiesValid"):
+            ir.compile(program, backend_type=target, output_dir=str(tmp_path), skip_ptoas=True)
+
+
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+@pytest.mark.parametrize(
+    "api",
+    [
+        pld.system.make_session,
+        pld.tensor.put_async_event,
+        pld.tensor.get_async_event,
+        pld.system.defer_wait_event,
+    ],
+)
+def test_shared_async_api_discovery_is_engine_aware(target, api):
+    assert caps.is_supported(api, target)
+    assert caps.is_supported(api, target, param="RDMA") == (target == backend.BackendType.Ascend910)
+    assert caps.is_supported(api, target, param="URMA") == (target == backend.BackendType.Ascend950)
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -209,6 +262,15 @@ def test_scalar_dcache_bypass_is_an_a5_tensor_access_option(op):
         assert len(diagnostics) == (0 if a5 else 1)
         if diagnostics:
             assert "DCache bypass requires an A5" in diagnostics[0].message
+
+
+def test_remote_load_cache_policy_capability():
+    assert caps.get_contract(pld.tile.remote_load) is caps.get_contract("pld.remote_load")
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        assert caps.is_supported(pld.remote_load, target)
+        assert caps.is_supported(pld.tile.remote_load, target, param="extended_cache_policy") == (
+            target == backend.BackendType.Ascend950
+        )
 
 
 def test_target_specific_parameters_and_device_context():

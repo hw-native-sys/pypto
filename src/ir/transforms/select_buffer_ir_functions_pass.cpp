@@ -1098,6 +1098,7 @@ class DeviceHelperCollector : public IRVisitor {
   void VisitExpr_(const SubmitPtr& submit) override {
     Collect(submit);
     for (const auto& dep : submit->deps_) VisitExpr(dep);
+    for (const auto& dep : submit->resource_deps_) VisitExpr(dep);
   }
 
  private:

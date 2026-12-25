@@ -52,11 +52,21 @@ FIFO 的预留区互不重叠。manifest 的 `capture_base_indices` 记录各捕
 指针形参序号（标量为 −1），`capture_byte_offsets` 记录相对该指针的字节偏移。
 VMI 在具体访存指令上再计入一次 Tile view 的元素起点。
 
+PyPTO 在每个 VF 调用点检查局部 UB 共享基址。如果规划的字节地址是 32 的倍数，
+就生成一次 `pto.assume_divisible`，后续的指针类型转换和偏移计算共用其结果。
+如果基址未对齐，则从地址最低且已对齐的局部捕获项开始共享这条证明，更低地址
+的捕获项仍使用原始指针。
+
+局部 C2V FIFO 的槽位索引可以在运行时变化。如果 UB 预留区基址和槽宽都是
+32 字节的倍数，每个槽位的起始地址都满足 32 字节对齐。PyPTO 为每个独立的
+接收指针生成一次对齐假设，所有切片从该指针派生。无法证明对齐的基址不添加假设。
+PTOAS 会结合视图起点和访存偏移，检查每次带掩码 VMI 写入的最终地址。
+
 ## 两层同步边界
 
 | 边界 | PyPTO 提供的信息 | PTOAS 完成的工作 |
 | ---- | ---------------- | ---------------- |
-| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 为搬运和调用插入 MTE2 → V、V → MTE3 事件 |
+| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 通过流水事件或屏障保证搬运和调用的执行顺序 |
 | VF body | 规划的 UB 和 FIFO 指针基址、常量偏移、VMI 内存操作及作用域策略 | 自动模式下为重叠的 WR、RW、WW 访问插入屏障 |
 
 Caller adapter 在依赖分析期间保留 Tile，只有 adapter 函数体才通过
@@ -65,8 +75,9 @@ store 就标记为 `readwrite`；标量标记为 `none`。Effects 覆盖整个�
 Masked store 使用 `readwrite`，表示未激活 lane 的内容需要保留，不表示硬件实际
 读取了这些 lane。
 
-PyPTO 不在调用前后添加固定的 `pipe_barrier(PIPE_ALL)`，正常的 kernel 尾部同步仍
-保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
+PyPTO 将调用方同步交给 PTOAS。在 A5 上，PTOAS v0.85 可能无法分析适配器内部嵌套的
+helper 调用，因而在适配器调用前后各插入一个 `pipe_barrier(PIPE_ALL)`。这可能减少
+流水重叠。正常的 kernel 尾部同步仍保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
 
 默认 `pl.reg_scope(auto_sync=True)` 模式下，PTOAS 负责 VF 依赖分析与屏障
 插入，包括通过 SSA 数据依赖证明的执行顺序。`pl.reg_scope(auto_sync=False)`
@@ -116,7 +127,8 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 
 | 属性 | 当前支持 |
 | ---- | -------- |
-| 目标 | A5、AIV、ONBOARD、PyPTO Tile 内存规划器 |
+| 目标 | A5、AIV、ONBOARD |
+| Tile 存储 | `MemoryPlanner.PYPTO` 和 `MemoryPlanner.DSA_RP` 都在生成 VF 代码前确定物理地址。VF 不支持将地址分配交给 PTOAS。 |
 | 分组 | 独立 AIV，或包含一个 AIC 函数和一个 AIV 函数的 mixed Group；同一个 AIV 函数可以在一个或两个 vector lane 上执行 |
 | 作用域 | 寄存器操作、有符号标量递推、标量分支和最多四层嵌套的硬件循环 |
 | 内存 | 前端与 PTOAS 支持的寄存器读写和索引访存；支持不同 dtype 及 FIFO 与局部 UB 混合捕获 |
@@ -172,7 +184,7 @@ def mixed_reg(a: pl.Tensor[[32, 32], pl.BF16],
 
 标量 BOOL 条件在同一个 `pto.vecscope` 中生成 `scf.if`，也适用于单次迭代折叠后保留的分支。
 各分支可访问已捕获的 UB 存储，并返回标量、VecReg 或 MaskReg。
-分支合流和循环携带值均不支持 Tile 或 Tensor。含有 squeeze-store 的作用域不支持运行时分支。
+两个分支可返回同一已捕获的 Tile 视图。跳过 store 时目标保留原值。分支不能返回 Tensor，循环不能携带 Tile 或 Tensor。含有 squeeze-store 的作用域不支持运行时分支。
 
 ## Required hardware loops
 
@@ -196,7 +208,7 @@ LLVM 计数器、不插入内存屏障，也不增加链接后指令校验。后
 
 ## 运行完整示例
 
-在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.80 或更新版本，
+在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.85 或更新版本，
 配置匹配的 CANN/Bisheng 工具链，保持 runtime pin 检查开启。先预约空闲 A5 设备，
 再运行以下命令：
 
@@ -231,8 +243,8 @@ PYPTO_VPTO_TIMEOUT=900 python -m pytest \
   tests/st/runtime/vpto --platform=a5 -k persistent -v
 ```
 
-`onboard-tests-a5` 一次预约四张 A5 卡，在同一次 pytest 调用中执行算子、常驻 VF 和预编译的扩展寄存器测试。
-四个 pytest worker 共用一份清单，每个用例在独立的 fork 子进程中使用分配给该 worker 的卡。
+`st-a5-onboard` 使用四个设备 worker 执行 VPTO 上板用例、常驻用例和算子测试。
+需要进程隔离的用例单独执行。
 VF 用例继续管理自己的常驻 Worker，诊断文件按卡保存。套件通过有超时限制的子进程
 使用 ACL 核验所选设备型号，不依赖 `torch_npu`。验收 Worker 显式调用
 `check_runtime_pin(checkout_root=...)` 指定源码 checkout，因此通过 wheel 安装的

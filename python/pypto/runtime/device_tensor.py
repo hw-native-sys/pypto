@@ -196,12 +196,12 @@ class StackedDeviceTensor:
     """A leading-dim-stacked ``[B, *tail]`` tensor whose ``B`` shards are each
     resident on a (possibly different) worker.
 
-    Pass it to a distributed program in place of a host ``torch.Tensor`` for a
-    parameter that the orchestrator slices along its leading dimension and
-    dispatches per rank (``for r in range(world_size): child(x[r], device=...)``).
-    Indexing ``obj[i, ...]`` returns shard ``i``'s :class:`DeviceTensor`, so the
-    generated ``host_orch`` derives a wire Tensor from its retained Buffer and
-    skips the per-dispatch H2D upload — the shards are uploaded once (e.g. via
+    Pass it to a prepared HOST parameter declared as ``pl.Array[B, pl.Tensor[...]]``.
+    Each element describes one shard of shape ``tail``. Both a HOST loop and
+    a ``pld.spmd`` group select the shard by logical index.
+    Indexing ``obj[i, ...]`` returns shard ``i``'s :class:`DeviceTensor`, and the
+    runtime binds the retained Buffers to wire descriptors before HOST execution.
+    Shards are uploaded once (e.g. via
     :meth:`~pypto.runtime.distributed_runner.DistributedWorker.alloc_stacked_tensor`)
     and reused across dispatches.
 

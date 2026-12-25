@@ -33,6 +33,22 @@ from pypto.runtime._prebuilt import read_prebuilt
 from pypto.runtime.runtime_base import allocate_simpler_buffer, release_simpler_buffer
 
 
+def _require_cannbotdsl() -> ModuleType:
+    try:
+        cb = pytest.importorskip("cannbotdsl")
+    except RuntimeError as exc:
+        message = str(exc)
+        if (
+            "Binding compilation requires pybind11" in message
+            or "Python development headers are required" in message
+        ):
+            pytest.skip(f"cannbotdsl native bindings are unavailable: {message}")
+        raise
+    if not hasattr(cb, "export_device"):
+        pytest.skip("installed CANNBotDSL lacks public device export")
+    return cb
+
+
 def _runtime_target(prepared):
     return RuntimeTarget(
         "tmr",
@@ -55,9 +71,7 @@ def _runtime_target(prepared):
 @pytest.mark.parametrize("core_type", ["aic", "aiv", "mixed", "chain"])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_cannbotdsl_runtime_chain(tmp_path, test_config, dynamic, core_type):
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
 
     from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
@@ -329,9 +343,7 @@ void cann_compute(const ChipTaskArgs& args) {{
 @pytest.mark.parametrize("kind", ["aic", "aiv", "mixed"])
 def test_cannbotdsl_compute(tmp_path, test_config, kind):
     """Check Cube matmul, SIMD arithmetic, and a consumer of both MIX outputs."""
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
 
     cube, vector, mixed = _compute_kernels(cb)
     matrix_a = TensorSpec((16, 32), DataType.FP16, strides=(32, 1), alignment=64)
@@ -503,9 +515,7 @@ def test_cannbotdsl_jit_compute_chain(tmp_path, test_config, kind, runtime):
 
     import torch  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
     chain = _jit_compute_chain(cb, kind)
     config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
     a = torch.zeros((16, 32), dtype=torch.float16)
@@ -539,9 +549,7 @@ def test_cannbotdsl_graph_rebinds_native_operands(tmp_path, test_config):
 
     import torch  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
     _, native, _ = _compute_kernels(cb)
 
     @pl.jit.graph
@@ -576,9 +584,7 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
 
     import torch  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
     native_cube, _, _ = _compute_kernels(cb)
 
     @pl.jit.graph
@@ -639,9 +645,7 @@ def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config, capfd)
 
     import torch  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
 
     @cb.kernel
     def copy_tile(x, out):
@@ -715,9 +719,7 @@ def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path,
 
     import torch  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
     entry = _bf16_view_graph(cb)
     x = torch.arange(128, dtype=torch.float32).bfloat16()
     out = torch.empty(64, dtype=torch.bfloat16)
@@ -775,7 +777,7 @@ def test_cannbotdsl_jit_persistent_ready_reuse(tmp_path, test_config, runtime, m
         "CANNBOTDSL_EXPORT_CACHE_MAX_BYTES",
     ):
         monkeypatch.delenv(name, raising=False)
-    cb = pytest.importorskip("cannbotdsl")
+    cb = _require_cannbotdsl()
     if not all(callable(getattr(cb, name, None)) for name in ("export_device", "device_export_cache_info")):
         pytest.skip("requires cannbot-dsl 0.8.5 device export and cache statistics")
     config = replace(
@@ -816,9 +818,7 @@ def test_cannbotdsl_jit_persistent_ready_reuse(tmp_path, test_config, runtime, m
 def test_cannbotdsl_jit_constexpr_layout(tmp_path, test_config, postponed, monkeypatch):
     from dataclasses import replace  # noqa: PLC0415
 
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
+    cb = _require_cannbotdsl()
 
     def copy_tile(x, out, width):
         tile = cb.Buffer(cb.MemLoc.UB, cb.dtypes.float32, cb.make_layout((width,)))

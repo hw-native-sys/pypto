@@ -55,7 +55,9 @@ tensor_type = annotation_to_type(pl.Tensor[[16, 32], pl.FP32])
 ```
 
 `annotation_to_return_types` 将 `pl.Tuple[T1, T2]` 保留为单个 `TupleType` 返回值，
-而内置 `tuple[T1, T2]` 描述两个返回槽位。元组包装仅存储表达式，不执行投影或追踪发射。
+而内置 `tuple[T1, T2]` 描述两个返回槽位。运行时 `pl.Tuple(a, b)` 从外观值或 IR 表达式
+构造暂存元组。索引和解包产生具有对应类型的投影。未绑定生产者的投影共享绑定钩子，
+仅为生产者命名一次；已绑定 IR 变量的投影不需要新临时变量。结构转换 `wrap_expr` 不发射 IR。
 `DynVar` 转换保留对象身份，以及解析器的程序内缓存。
 异步句柄（`PrefetchAsyncContext`、`AsyncEvent` 和 `AsyncSession`）也支持通过注解转换
 和表达式包装进行往返转换，不替换其生产者表达式。
@@ -65,6 +67,16 @@ tensor_type = annotation_to_type(pl.Tensor[[16, 32], pl.FP32])
 它支持在 Python 3.10 及更高版本中求值延迟解析的外观类型注解。
 `unwrap_direction` 为 AST JIT 的共享注解解析器恢复原始注解，保留既有张量识别与特化行为。
 这些转换辅助函数本身不实现追踪前端。
+
+执行张量或 Tile 下标时，全秩标量索引构造标量读取，其他索引构造切片视图。
+Tile 视图计算有效范围的交集，并保持至少二维。切片步长和 Tile 动态下界会被拒绝。
+张量 `.shape` 折叠静态维度，对动态维度构造 `tensor.dim`；`bind_dynamic` 接受已有动态维度，
+拒绝覆盖静态维度。张量顺序比较使用已有比较算子。
+
+张量和 Tile 切片赋值需要活动追踪帧（tracing frame），通过该帧重新绑定目标局部变量。
+标量索引写入以及与窗口形状不符的源会被拒绝。数组元素赋值使用相同帧契约，
+直接在宿主 Python 中使用时仍更新包装表达式。这些值侧钩子是后续追踪驱动的前置条件，
+不启用完整追踪前端。静态 `pl.Tuple[T1, T2]` 注解保留 AST 前端使用的异构内置元组视图。
 
 ### 标量类型
 
@@ -240,8 +252,8 @@ for stack, (out_outer,) in pl.pipeline(STACKS, stage=2, init_values=(out,)):
         pong: pl.Tile[[K, STEP], pl.BF16, l0b_pong, pl.Mem.Right] = ...
 ```
 
-参见 [InitMemRef](../passes/38-init_memref.md#声明式分配) 与
-[MemoryReuse](../passes/40-memory_reuse.md#声明式分配)。
+参见 [InitMemRef](../passes/44-init_memref.md#声明式分配) 与
+[MemoryReuse](../passes/46-memory_reuse.md#声明式分配)。
 
 ### Tile 视图 (TileView)
 

@@ -53,8 +53,11 @@
 #include "pypto/ir/simt.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/python_printer.h"
 
 namespace pypto {
@@ -101,6 +104,21 @@ const char* CoreTypeToKernelMember(const std::string& value, bool is_syncall) {
   if (value == "aic") return "AIC";
   if (value == "aiv") return "AIV";
   return nullptr;
+}
+
+// The IR shares transfer ops between tiles and GM descriptors. Recover the
+// explicit GM API when printing so a reparse preserves who moves the data.
+const char* GmEntryDslName(const CallPtr& op) {
+  if (op_predicates::IsTPush(op)) {
+    return IsOp(op, "tile.tpush_to_aic") ? "system.tpush_gm_entry_to_aic" : "system.tpush_gm_entry_to_aiv";
+  }
+  if (op_predicates::IsTPop(op)) {
+    return IsOp(op, "tile.tpop_from_aic") ? "system.tpop_gm_entry_from_aic" : "system.tpop_gm_entry_from_aiv";
+  }
+  if (op_predicates::IsTFree(op)) {
+    return IsOp(op, "system.tfree_to_aic") ? "system.tfree_gm_entry_to_aic" : "system.tfree_gm_entry_to_aiv";
+  }
+  return IsOp(op, "system.talloc_to_aic") ? "system.talloc_gm_entry_to_aic" : "system.talloc_gm_entry_to_aiv";
 }
 
 /// Whether an op's printed DSL spelling needs a trailing underscore.
@@ -480,7 +498,11 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // recorded Call. Type expressions use a separate printer and keep their DSL
   // spelling, as do Inline/InCore functions whose parser does not fold reads.
   const bool dimension_call = orchestration_function_ && IsOp(op, "tensor.dim");
-  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
+  // Only the private dump format can restore a compiler-generated empty launch.
+  const bool empty_launch = IsOp(op, "system.task_dummy") && op->HasAttr(kAttrEmptySpmdLaunch);
+  // Physical async transfers carry compiler-only operands and have no DSL spelling.
+  if (!IsTileEventTransfer(op) && !storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
+      !empty_launch &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;
@@ -513,6 +535,28 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   print_metadata("kwargs", op->kwargs_);
   print_metadata("attrs", op->attrs_);
   stream_ << ")";
+}
+
+std::optional<std::string> IRPythonPrinter::PrintCalendarHashKwarg(
+    const std::vector<std::pair<std::string, std::any>>& attrs, bool need_comma) {
+  for (const auto& [key, value] : attrs) {
+    if (!IsCalendarHashAttr(key)) continue;
+    const auto* expr = std::any_cast<ExprPtr>(&value);
+    // A raw integer in attrs must retain its type through PrintAttrValue.
+    if (!expr || !*expr) continue;
+    stream_ << (need_comma ? ", " : "") << key << "=";
+    // The HOST parser accepts the full uint64 range in this keyword. Restore
+    // the unsigned spelling of high-bit literals stored in ConstInt's int64_t.
+    auto literal = As<ConstInt>(*expr);
+    if (key == kAttrOuterCalendarHash && literal && literal->dtype() == DataType::UINT64 &&
+        literal->value_ < 0) {
+      stream_ << static_cast<uint64_t>(literal->value_);
+    } else {
+      VisitExpr(*expr);
+    }
+    return key;
+  }
+  return std::nullopt;
 }
 
 void IRPythonPrinter::PrintCall(const CallPtr& op) {
@@ -570,19 +614,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         break;
       }
 
-      // Surface ``attrs["calendar_hash"]`` on Graph calls as a
-      // ``calendar_hash=<expr>`` kwarg so it round-trips cleanly.
-      for (const auto& [k, v] : op->attrs_) {
-        if (k != kAttrCalendarHash) continue;
-        if (const auto* p = std::any_cast<ExprPtr>(&v)) {
-          if (*p) {
-            stream_ << (need_kwarg_comma ? ", " : "") << "calendar_hash=";
-            VisitExpr(*p);
-            need_kwarg_comma = true;
-          }
-        }
-        break;
-      }
+      const auto calendar_key = PrintCalendarHashKwarg(op->attrs_, need_kwarg_comma);
+      if (calendar_key) need_kwarg_comma = true;
 
       // Machine-only ``attrs={...}`` dict for IR metadata that has no user-facing
       // call kwarg. Two keys keep a bespoke emitter for clarity / arg-order
@@ -591,7 +624,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       // other attr — ``arg_direction_overrides``, ``dummy_task``, any future
       // key — is rendered generically by ``PrintAttrValue`` into the same dict
       // (the round-trip safety net), so nothing is silently dropped. The sugar
-      // keys already surfaced above (``worker`` / ``calendar_hash``) are skipped
+      // keys already surfaced above (``worker`` and Calendar buckets) are skipped
       // here. The parser recovers the bespoke keys via dedicated extractors
       // and the rest via ``_parse_attr_value``.
       auto call_arg_directions = op->GetArgDirections();
@@ -600,7 +633,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       std::vector<const std::pair<std::string, std::any>*> generic_attrs;
       for (const auto& kv : op->attrs_) {
         const std::string& k = kv.first;
-        if (k == kAttrWorker || k == kAttrCalendarHash) continue;     // emitted as worker=/calendar_hash=
+        if (k == kAttrWorker || k == calendar_key) continue;
         if (k == kAttrDumpVars || k == kAttrArgDirections) continue;  // bespoke emitters below
         generic_attrs.push_back(&kv);
       }
@@ -650,6 +683,10 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
+  const bool gm_entry = op_predicates::IsGmFifoEntryOp(op);
+  if (gm_entry) op_name = GmEntryDslName(op);
+  const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
+                       (IsOp(op, "system.aic_initialize_pipe") || IsOp(op, "system.aiv_initialize_pipe"));
   // Keep the direct mailbox transfer behind the same public tpush entry
   // point as the FIFO form. The extra operands are public keyword arguments;
   // printing the internal spelling would not round-trip through the DSL.
@@ -685,6 +722,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     }
   }
   if (barrier_pipe) op_name = "system.barrier";
+  if (IsOp(op, "dist.rank_idx")) op_name = "pld.rank_idx";
+  if (IsOp(op, "tensor_array.get_element")) op_name = "array.get_element";
   if (IsOp(op, "pld.tensor.alloc_window_buffer")) {
     // SSA renames the bound Var without changing the allocation's logical name.
     op_name = "_dump.alloc_window_buffer";
@@ -987,6 +1026,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (gather_kw_index && i == 1) continue;
     if (i > 0) stream_ << ", ";
 
+    if (gm_init) stream_ << "gm_slot_tensor=";
+
     // Runtime and per-column scales are SSA operands; pre_quant is keyword-only in the DSL.
     // The same store slot can instead hold the positional ND partition shape.
     if (has_fixpipe_operand && i + 1 == op->args_.size()) {
@@ -999,6 +1040,10 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (direct_tpush && i >= 1 && !(has_fixpipe_operand && i + 1 == op->args_.size())) {
       constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};
       stream_ << kDirectPushKeywords[i - 1] << "=";
+    }
+    // Session identity is an SSA operand, exposed as a keyword in the Tensor DSL.
+    if (i == 3 && IsTensorEventTransfer(op)) {
+      stream_ << "session=";
     }
     if (i == 1 && IsOp(op, "reg.convert")) {
       stream_ << "mask=";
@@ -1020,6 +1065,14 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
 
   // Print kwargs as keyword arguments
   bool need_comma = op->args_.size() > (aiv_lane ? 1U : 0U);
+  // Only allocate and pop return a descriptor with an explicit shape and dtype.
+  if (const auto entry_type = gm_entry ? AsTensorTypeLike(op->GetType()) : nullptr) {
+    std::ostringstream shape;
+    PrintShapeDims(shape, entry_type->shape_);
+    stream_ << "shape=[" << shape.str() << "], dtype=" << prefix_ << "."
+            << DataTypeToString(entry_type->dtype_);
+    need_comma = true;
+  }
   if (aiv_lane) {
     stream_ << (need_comma ? ", " : "") << "aiv_subblockid=";
     VisitExpr(op->args_.back());
@@ -1092,6 +1145,9 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     need_comma = true;
   }
   for (const auto& [key, value] : op->kwargs_) {
+    if (key == "as_ptr" && (IsOp(op, "system.reserve_buffer") || IsOp(op, "system.import_peer_buffer"))) {
+      continue;
+    }
     if (has_physical_remote_tail && key == "allow_physical_tail_padding") continue;
     // Inside a live SplitAivScopeStmt region the per-op ``split=`` int on
     // aiv_shard/aic_gather is redundant: the region node's mode is the
@@ -1276,15 +1332,18 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
     VisitExpr(arg);
   }
 
-  if (!op->deps_.empty()) {
-    stream_ << ", deps=[";
-    for (size_t i = 0; i < op->deps_.size(); ++i) {
+  auto print_deps = [&](const char* name, const std::vector<ExprPtr>& deps) {
+    if (deps.empty()) return;
+    stream_ << ", " << name << "=[";
+    for (size_t i = 0; i < deps.size(); ++i) {
       if (i > 0) stream_ << ", ";
-      INTERNAL_CHECK_SPAN(op->deps_[i], op->span_) << "Submit dep at index " << i << " is null";
-      VisitExpr(op->deps_[i]);
+      INTERNAL_CHECK_SPAN(deps[i], op->span_) << "Submit dep at index " << i << " is null";
+      VisitExpr(deps[i]);
     }
     stream_ << "]";
-  }
+  };
+  print_deps("deps", op->deps_);
+  print_deps("resource_deps", op->resource_deps_);
 
   // ``dumps=[...]`` — emitted in arg order so the round-trip recovers the same
   // dump_vars vector (the parser builds it in arg order too). Only emitted when
@@ -1332,29 +1391,19 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
     stream_ << ")";
   }
 
-  for (const auto& [k, v] : op->attrs_) {
-    if (k != kAttrCalendarHash) continue;
-    if (const auto* p = std::any_cast<ExprPtr>(&v)) {
-      if (*p) {
-        stream_ << ", calendar_hash=";
-        VisitExpr(*p);
-      }
-    }
-    break;
-  }
+  const auto calendar_key = PrintCalendarHashKwarg(op->attrs_, true);
 
   // Surface the machine-only ``attrs={...}`` dict the same way Call does:
   // ``arg_directions`` keeps a bespoke emitter; every other attr (e.g.
   // ``arg_direction_overrides``) is rendered generically by ``PrintAttrValue``
-  // so nothing is silently dropped. ``dump_vars`` and ``calendar_hash`` are
-  // skipped here — they are surfaced above as kwargs on the submit surface.
+  // so nothing is silently dropped. Skip only metadata already printed above.
   auto submit_arg_directions = op->GetArgDirections();
   const bool has_dirs = !submit_arg_directions.empty();
   std::vector<const std::pair<std::string, std::any>*> generic_attrs;
   for (const auto& kv : op->attrs_) {
     const std::string& k = kv.first;
-    if (k == kAttrDumpVars || k == kAttrCalendarHash) continue;  // emitted as dumps=/calendar_hash=
-    if (k == kAttrArgDirections) continue;                       // bespoke emitter below
+    if (k == kAttrDumpVars || k == calendar_key) continue;
+    if (k == kAttrArgDirections) continue;  // bespoke emitter below
     generic_attrs.push_back(&kv);
   }
   if (has_dirs || !generic_attrs.empty()) {

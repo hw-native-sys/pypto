@@ -6,6 +6,55 @@
 
 See [Cluster Architecture](00-cluster_architecture.md) for hardware background.
 
+## A5 support and evidence
+
+Updated 2026-12-22 against PyPTO `main` ([PTOAS v0.80](https://github.com/hw-native-sys/PTOAS/tree/v0.80) and [PTO-ISA `0beeffdd`](https://github.com/hw-native-sys/pto-isa/tree/0beeffddf404c17dc7ff26e88c3e90bee1e3413a)) from the 2026-12-02 audit (`524185fea`, [PTOAS v0.79](https://github.com/hw-native-sys/PTOAS/tree/v0.79) and [PTO-ISA `d5008d76`](https://github.com/hw-native-sys/pto-isa/tree/d5008d76c67d180e2a8a184001576b68d81d6c3e)); each linked PR or CI run records its tested toolchain revision. A CPU simulator run and an NPU run are recorded separately. An empty evidence cell (—) means no result is cited for that combination.
+
+| Transport or operation | DSL | IR / lowering | PTOAS compilation | CPU simulator | A5 device |
+| ---------------------- | --- | ------------- | ----------------- | ------------- | --------- |
+| SRAM Tile, L0C → UB and UB → L1, split 1/2 | Push, pop, free, pipe ID | Consumer ring, V2C layout adaptation | Both directions | [Split cases][sim] | [Split cases][device] |
+| SRAM Tile, split 0 | Both directions | No-split protocol | Both directions | [Cases][sim] | [V2C][device]; [generic C2V, bidirectional and SPMD bidirectional][odd-gm] (PTOAS 0.80, PTO-ISA `b226bae3`) |
+| GM-backed **Tile**, C2V odd row/column split 3/4 | C2V split (public A5 Tile init selects SRAM; external `DIR_C2V_GM` kernel) | GM workspace **and** consumer buffer | Requires GM. SRAM odd split and V2C odd split rejected | — | [Six exact split-3/4 implicit, matching and swapped lane cases][odd-gm] |
+| C2V Fixpipe layout, quantization and ReLU | C2V initializer, split 0 | Typed accumulator and payload | Supported combinations in [Fixpipe tests][fix] | — | [54 numerical cases][fix] |
+| FIFO logical lane | AIV push 1/2 and pop 1/2, GM C2V pop 3/4 | Optional i64 lane. A5 SRAM C2V pop reads the executing AIV's own UB | A3 and A5 | Explicit FIFO lane overload unavailable in PTO-ISA `0beeffdd` | [Static and dynamic lanes, 12 frames / 4 slots][lane]; [GM odd-split C2V lanes][odd-gm] |
+| Direct Fixpipe mailbox | AIC push with `dst` | FP32 split 1, or BF16 split 0 to one static lane | A5 | — | [FP32 fragments][fragment], [BF16 lanes][mailbox] |
+| L1 → UB DMA (retired, not planned) | Rejected: `tile.move(Mat, Vec)` and Mat-source `aiv_shard` have no direct lowering | Direct lowering withdrawn after subsequent generations removed this link ([PTO-ISA #472][isa-472]) | Raw `pto.mte_l1_ub` lowers in VPTO; Level-3 EmitC with automatic sync rejects it ([PTOAS #1802][ptoas-1802], closed not planned) | — | — |
+| GM-only Tensor, V2C/C2V | `gm_slot_tensor`, `talloc_gm_entry_to_*`, `tpop_gm_entry_from_*` | Producer stores through the acquired view. Consumer loads before TFREE. No consumer SRAM reservation | [PyPTO row-split kernels on A3 and A5][gm-ut], [PTOAS fixture][gm] | No `TALLOC_IMPL` in PTO-ISA `0beeffdd` | [All 65,536 BF16 values staged into L1 and a six-frame, two-ID round trip][gm-st] |
+| Explicit intra-block event | `set_intra_block`, `wait_intra_block` | Cube uses event `e` or `e+16`, AIV uses local `e` | Named operations | — | [AIV0/AIV1 handshakes with payload reuse][events] |
+| Explicit Buffer-ID | `get_buf`, `rls_buf` on AIC and AIV | Mode 0 on AIC (`M`, `FIX`, `MTE1`, `MTE2`) and AIV (`V`, `MTE2`, `MTE3`), static ID 0–31 or dynamic `INDEX` | Static and dynamic intrinsics | — | [Six fixed- and alternating-slot cases across AIC L0C, AIC L1+L0C and AIV UB (12 frames each)][token-st], [A5 CI][manual-ci] |
+| Automatic Buffer-ID | Compile-wide `AutoSyncStrategy.BUFID` (`EVENT` default), or paired `ptoas_buffer_id_sync=True` on mixed-kernel initializers | Selects `--enable-bufid_sync`, records JIT cache and `.pto` sidecar replay metadata; manual-token functions own their IDs | [Option and replay tests][opts] | — | [EVENT and BUFID loop-reuse parity][auto-st], [A5 CI][auto-ci] |
+
+`local_slot_num` configures A2/A3 Tile storage. A5 rejects it. Split and no-split protocols must agree across peers. A row-narrowed compact accumulator requires compatible physical and valid row pitches for split C2V. See [pipe restrictions][restrictions].
+
+For manual Buffer-ID synchronization ([#3692][manual]), pair each acquire and release in `pl.range` and keep dynamic IDs in `[0, 31]`. Assign one ID per reusable slot across the participating pipelines on that core. Mode 1 hardware validation and framework-managed Mutex ID allocation remain outside the current contract. For automatic synchronization ([#3709][auto]), `passes.AutoSyncStrategy.EVENT` (`--enable-insert-sync`) is the default on all targets; A5 compiles can opt in to `passes.AutoSyncStrategy.BUFID` (`--enable-bufid_sync`), and mixed kernels also retain paired `ptoas_buffer_id_sync=True`. Functions containing manual tokens own their local synchronization. Under BUFID, compilation and replay reject manual tokens in a Vector caller that borrows a C2V FIFO slot, and reject an A5 unit mixing a dynamic-only manual function with an automatic sibling when the installed PTOAS build fails the ownership probe because it cannot skip a dynamic-only function while allocating IDs for its peer ([PTOAS #1804][ptoas-1804]).
+
+The GM Tensor hardware cases use row split 1; A2/A3 hardware CI also verified both cases ([#3661][gm-pr]). Pinned PTO-ISA `0beeffdd` still lacks CPU `TALLOC_IMPL` and explicit-lane FIFO overloads ([#3268][tracker]). The original 910B DeepSeek sparse-decode run is tracked separately in [#2286](https://github.com/hw-native-sys/pypto/issues/2286).
+
+[sim]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142550355758
+[device]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142541298110
+[odd-gm]: https://github.com/hw-native-sys/pypto/pull/3789
+[fix]: https://github.com/hw-native-sys/pypto/pull/3433
+[lane]: https://github.com/hw-native-sys/pypto/pull/3434
+[fragment]: https://github.com/hw-native-sys/pypto/pull/3578
+[mailbox]: https://github.com/hw-native-sys/pypto/pull/3611
+[isa-472]: https://github.com/hw-native-sys/pto-isa/issues/472#issuecomment-7473746701
+[ptoas-1802]: https://github.com/hw-native-sys/PTOAS/issues/1802#issuecomment-7473751107
+[events]: https://github.com/hw-native-sys/pypto/pull/3432
+[opts]: ../../../../tests/ut/backend/test_ptoas_mixed_options.py
+[restrictions]: https://github.com/hw-native-sys/pypto/pull/3523
+[manual]: https://github.com/hw-native-sys/pypto/pull/3692
+[manual-ci]: https://github.com/hw-native-sys/pypto/actions/runs/47292321561/job/144903776237
+[auto]: https://github.com/hw-native-sys/pypto/pull/3709
+[auto-ci]: https://github.com/hw-native-sys/pypto/actions/runs/47767617372/job/146456578203
+[ptoas-1804]: https://github.com/hw-native-sys/PTOAS/issues/1804#issuecomment-7504268345
+[gm]: https://github.com/hw-native-sys/PTOAS/blob/v0.79/test/lit/pto/tpush_tpop_globaltensor_frontend_a5.pto
+[gm-pr]: https://github.com/hw-native-sys/pypto/pull/3661
+[gm-ut]: ../../../../tests/ut/codegen/test_global_fifo_entries.py
+[gm-st]: ../../../../tests/st/runtime/cross_core/test_global_fifo_entries.py
+[token-st]: ../../../../tests/st/runtime/ops/test_a5_buffer_tokens.py
+[auto-st]: ../../../../tests/st/runtime/test_auto_sync_strategy.py
+[tracker]: https://github.com/hw-native-sys/pypto/issues/3268
+
 ## Motivation
 
 When a mixed InCore function is decomposed into co-scheduled kernels (e.g., data-movement on Vector, compute on Cube), these kernels need an efficient, synchronized data channel. TPUSH/TPOP with ring buffer flow control provides this.
@@ -186,8 +235,8 @@ function tpop_*(TILE, SPLIT):
     else:  // PLATFORM_A5
         TILE.data = ring_buf + target_tag * SLOT_SIZE   // zero-copy
 
-    // 3. Signal producer: slot is free for reuse
-    SET flag_free[dir]: target_tag
+    // 3. Keep the slot live until the consumer finishes reading it.
+    // The matching TFREE publishes the free credit.
 
     // 4. Advance to next slot
     target_tag = (target_tag + 1) % SLOT_NUM
@@ -267,5 +316,5 @@ Flag usage (per AIV peer):
 | `aiv_initialize_pipe(...)` | Vector | Setup | Bind ring buffer, init tags, pre-signal free slots for C2V |
 | `tpush_to_aiv(TILE, SPLIT)` | Cube | Producer | Wait free → DMA tile → signal ready |
 | `tpush_to_aic(TILE, SPLIT)` | Vector | Producer | Wait free → DMA tile → signal ready |
-| `tpop_from_aic(TILE, SPLIT)` | Vector | Consumer | Wait ready → load tile → signal free |
-| `tpop_from_aiv(TILE, SPLIT)` | Cube | Consumer | Wait ready → load tile → signal free |
+| `tpop_from_aic(TILE, SPLIT)` | Vector | Consumer | Wait ready → obtain tile, retain until TFREE |
+| `tpop_from_aiv(TILE, SPLIT)` | Cube | Consumer | Wait ready → obtain tile, retain until TFREE |

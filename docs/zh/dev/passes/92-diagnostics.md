@@ -26,7 +26,7 @@ Severity 与 phase 解耦：`Warning` 可以在 `PrePipeline` 触发，`PerfHint
 
 ## 函数约定错误
 
-`IRProperty::SignatureContractValid` 在 `pipeline_input` 阶段将
+`IRProperty::SignatureContractValid` 在流水线入口或 Pass 破坏有效签名约定时将
 `ParamDirectionOrder`（1005）、`ReturnWritableContract`（1006）和 `SubmitOmittedOut`（1007）报告为错误。
 即使关闭全部建议性诊断，这些错误仍会使编译失败。详见[验证器参考](99-verifier.md#签名约定错误)。
 

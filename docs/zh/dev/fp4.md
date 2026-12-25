@@ -59,8 +59,8 @@ PyPTO 提供两种不同的打包 FP4 数据类型。本页介绍它们共用的
 | `fillpad`、`fillpad_expand`、`fillpad_inplace` | 两种格式的 ND Vec；零值、最小值和最大值填充均保留有效载体矩形 |
 | DN 数值转换 | 完整静态连续的二维 BF16↔打包或打包↔打包转换；使用 PYPTO/DSA_RP 静态地址；部分有效、带填充及分块布局均被拒绝 |
 | 直接对打包类型执行 `reshape` 或 `transpose` | 不支持；在现有别名契约允许时，先对字节别名执行 reshape |
-| 原生打包 FP4 `matmul_mx` | Tensor 和 Tile API 支持两种格式及 E2M1/E1M2 混合组合，使用 FP32 累加器；需要 PTOAS v0.80 或兼容的更新版本 |
-| MXFP4 `quant_mx` | 仅 E2M1，输入为 FP16/BF16，支持 OCP 和 axis0 上受支持的 NV 路径；使用 PYPTO/DSA_RP 静态分配 |
+| 原生打包 FP4 `matmul_mx` | Tensor 和 Tile API 支持两种格式及 E2M1/E1M2 混合组合，使用 FP32 累加器；需要 PTOAS v0.85 或兼容的更新版本 |
+| MXFP4 `quant_mx` | 仅 E2M1，输入为 FP16/BF16，两个轴均支持 OCP 和 NV，使用 PYPTO/DSA_RP 静态分配 |
 | `pl.tile.quant_mx_raw` | 显式提供工作区，返回原生 E2M1 数据（MXFP8 返回 INT8）及原始 UINT8 指数；支持静态部分有效区域和 axis0 交错 |
 | Ascend910/A2A3 上执行打包 FP4 | 不支持 |
 
@@ -77,7 +77,7 @@ Mat→Left/Right 搬运随布局切换打包轴，不进行数值转换。直接
 
 PyPTO 保留上述载体 ABI，在输出 PTO 时扩展 Mat/Left/Right 的打包轴物理和有效维度。
 GM 和 Vec 描述符仍使用载体维度，分配字节数不变。生成可执行代码前会探测所选汇编器的
-操作数、累加器和 scale 逻辑维度。通过 `PTOAS_ROOT` 选择 PTOAS v0.80 或兼容的更新版本。仅生成 IR（`skip_ptoas=True`）仍可用于检查。
+操作数、累加器和 scale 逻辑维度。通过 `PTOAS_ROOT` 选择 PTOAS v0.85 或兼容的更新版本。仅生成 IR（`skip_ptoas=True`）仍可用于检查。
 
 ## 数值转换限制
 
@@ -99,7 +99,7 @@ fp8_nz = pl.cast(packed, pl.FP8E4M3FN, layout=pl.NZ)
 已按 lane 编写的内核几何不再拆分，仍可使用直接路径。显式 NZ 请求要求使用有地址的直接路径。结果保持逻辑 `[M, 2*K]` 维度，
 NZ 描述符决定物理存储。NZ 的物理行数须为 16 的倍数，有效行尾通过 `valid_shape` 表达。
 该布局选项仅支持 Tile。E1M2 和 FP8E5M2 没有此直接路径。
-该路径需要 PTOAS v0.80 或更新版本及匹配的 A5 ISA。
+该路径需要 PTOAS v0.85 或更新版本及匹配的 A5 ISA。
 
 直接转换为 NZ 时，源 `tile.slice` 保留父 tile 的行跨度和动态行偏移。源窗口的 UB 地址必须能证明为
 32 字节对齐，因此静态打包列偏移须为 32 的倍数。父行跨度为 32 字节的倍数时，
@@ -188,7 +188,7 @@ PTOAS 规划或无地址源、动态偏移、嵌套视图及跨步/分形窗口�
 部分搬运的硬件测试逐字节比较所有载体，包括未写入的输出区域。固定版本模拟器的 DN
 结果会损坏；部分 ND 用例虽字节比较一致，仍在清理阶段崩溃，因此这些用例仅在 A5 上运行。
 
-## MX 量化
+## MX 量化 {#mx-quantization}
 
 `pl.quant_mx(..., dtype=pl.fp4e2m1x2)` 每 32 个 FP16/BF16 值分为一组进行量化。
 axis1 将 `[M,K]` 转为数据 `[M,K/2]` 和缩放因子 `[M,K/32]`；axis0 将 `[N,K]`
@@ -196,19 +196,41 @@ axis1 将 `[M,K]` 转为数据 `[M,K/2]` 和缩放因子 `[M,K/32]`；axis0 将 
 公开量化接口要求 tile 完全有效、`K%64==0`、axis1 的 `M%16==0`，以及 FP4 axis0
 的 `N%64==0`，以满足 32 字节载体行跨度。
 
-默认采用 `quant_scale_alg="ocp"`。`"nv"` 支持 FP16/BF16 的 axis0 路径；PTOAS
-不支持 FP16/BF16 的 axis1 NV 路径或 E1M2 量化。打包量化要求 PYPTO 或 DSA_RP
+默认采用 `quant_scale_alg="ocp"`。输入为 FP16/BF16 时，两个轴均可选择 `"nv"`。
+仍不支持 E1M2 量化。打包量化要求 PYPTO 或 DSA_RP
 提供静态地址，因为 PTOAS 无法将其自定义 FP4 类型 reshape 为所需的静态有效描述符。
 
-`pl.tile.quant_mx_raw` 保持源朝向，返回原生打包数据及 UINT8 指数编码，不进行复合
-缩放因子分块。工作区使用源 dtype。axis0 每个分组行需要一整行源 tile 的物理容量；
-axis1 的两个工作区每组各需一个元素，FP32 展开路径的 scaling 容量翻倍。
-指令按源 tile 计算工作区地址，PyPTO 为 PTOAS v0.79 生成零拷贝视图。
-该汇编器还要求扁平 axis1 的 scaling 容量向上对齐至 128 个 FP16/BF16 元素或 64 个 FP32 元素。
-PYPTO 和 DSA_RP 规划器可使用物理连续的分形工作区，PTOAS level2 规划器要求工作区视图无分形。
-支持静态部分有效区域；axis1 要求物理列数等于有效列数，且 FP4 物理列数为 64 的倍数。
-axis0 每 32 个有效行分组；`interleave=True` 要求 FP16/BF16 的物理行数和有效行数
-均为 64 的倍数。量化入口见[算子目录](../user/ops/01-catalog.md)。
+`pl.tile.quant_mx_raw` 保持源朝向，返回打包 FP4 或 INT8 数据及 UINT8 指数，支持静态部分有效区域。
+打包 FP4 要求物理列数为 64 的倍数。两个只写工作区均使用源 dtype，存储须连续且起始地址按
+32 字节对齐。无分形工作区的物理行宽按 32 字节向上取整。
+PYPTO 和 DSA_RP 可使用地址静态确定的分形工作区。`row_plus_one` 的 NZ 面板间有一行填充，
+工作区子视图只能位于单个面板内。PTOAS level2 规划器要求工作区无分形。
+
+FP16/BF16 输入有列填充时，PyPTO 会把输入复制到独立的 Vec tile，避免 TQUANT 清零填充列时
+改写父块数据。若物理列数 `P` 整除 128，则 `valid_rows * P` 也必须是 128 的倍数。
+
+对 axis1，设有效列数 `K` 为 32 的倍数，分组总数 `G = valid_rows * (K / 32)`。
+下表按源元素个数列出最小物理容量。`up(x, n)` 表示将 `x` 向上取整到 `n` 的倍数。
+
+| axis1 指数布局 | 输入类型 | `max` | `scaling` |
+| -------------- | -------- | ----- | --------- |
+| 扁平，OCP | FP16/BF16 | `up(G, 128)` | `up(G, 8)` |
+| 扁平，NV | FP16/BF16 | `up(G, 64)` | `up(G, 128)` |
+| 扁平，OCP 或 NV | FP32 | `up(G, 64)` | `up(G, 64)`，展开时为 `up(2*G, 64)` |
+| 二维，OCP 或 NV | FP16/BF16 | `K <= 256` 时为 `up(G, 16)`，否则为 `G` | `G` |
+| 二维，OCP 或 NV | FP32 | `G + (K / 32) % 2` | `G + (K / 32) % 2` |
+
+扁平指数要求物理列数等于 `K`。当源 tile 的物理元素数超过 1,024，且物理元素数与有效元素数
+均为 256 的倍数时，FP32 路径会展开。有列填充时，使用 `canonical_axis1=True` 并保证至少两行有效。
+物理行数为 1 时始终采用扁平规则。二维 MXFP8 路径中，若输入为 FP16/BF16 且总分组数小于 8，
+TQUANT 会将每个 32 字节指数行的填充区用作临时存储。二维 FP32 路径建议每行使用偶数个分组，
+以避免[相邻行的指数计算错误](https://github.com/hw-native-sys/PTOAS/blob/v0.84/docs/PTO_IR_manual.md#L9258-L9265)。
+
+axis0 每 32 个有效行分为一组。`interleave=True` 要求物理行数和有效行数均为 64 的倍数。
+每个工作区须按源行跨度为各组行分配空间，并覆盖最后一次向量读取。该次读取通常为 256 字节，
+FP16/BF16 的 NV 路径读取最大值时为 128 字节。
+
+量化入口见[算子目录](../user/ops/01-catalog.md)。
 原生 FP4 矩阵乘通过 Tensor 和 Tile API 提供。`tensor.matmul_mx` 接受静态二维
 ND/DN 数据：ND 载体形状为 `[M,K/2]` / `[K,N/2]`，DN 为 `[M/2,K]` / `[K/2,N]`。
 缩放形状按逻辑值计，为 `[M,K/32]` / `[K/32,N]`；输出为 FP32 `[M,N]`。

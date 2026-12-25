@@ -25,6 +25,8 @@
 
 namespace pypto::backend {
 
+using ir::tile_view_semantics::TileLayoutSpec;
+
 const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
   static const AscendCrossCoreSpec spec{
       /*requires_gm_pipe_buffer=*/true,
@@ -36,6 +38,8 @@ const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
       /*requires_split_load_tpop_workaround=*/true,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/false,
       /*supports_fp32_nz_vec_to_mat_insert=*/false,
+      /*requires_row_split_v2c_gm_entry=*/false,
+      /*rejects_l1_fifo_tile_assemble=*/true,
   };
   return spec;
 }
@@ -51,6 +55,8 @@ const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
       /*requires_split_load_tpop_workaround=*/false,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/true,
       /*supports_fp32_nz_vec_to_mat_insert=*/true,
+      /*requires_row_split_v2c_gm_entry=*/true,
+      /*rejects_l1_fifo_tile_assemble=*/false,
   };
   return spec;
 }
@@ -61,8 +67,7 @@ bool AscendCrossCoreSpec::SupportsAIVNZMatInsert(DataType dtype) const {
 }
 
 bool AscendCrossCoreSpec::RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const {
-  return SupportsAIVNZMatInsert(dtype) && view.blayout == ir::TileLayout::col_major &&
-         view.slayout == ir::TileLayout::row_major && view.fractal == 512 &&
+  return SupportsAIVNZMatInsert(dtype) && TileLayoutSpec::From(view) == TileLayoutSpec::NZ() &&
          (view.compact == ir::CompactMode::null || view.compact == ir::CompactMode::row_plus_one);
 }
 
@@ -89,8 +94,7 @@ ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*
     case ir::MemorySpace::Mat:
       // A2/A3 GM->Mat loads require NZ. A5 V2C inserts Vec tiles into the Mat FIFO with
       // TINSERT_IMPL<TInsertMode::NZ>; Mat->Right converts to ZN later on the AIC.
-      result.blayout = ir::TileLayout::col_major;
-      result.slayout = ir::TileLayout::row_major;
+      ir::tile_view_semantics::SetTileLayout(result, TileLayoutSpec::NZ(original_view.fractal));
       return result;
     case ir::MemorySpace::Vec:
       // A2/A3 GM-backed C2V pops materialize through an ND GlobalTensor. PTO-ISA Vec loads

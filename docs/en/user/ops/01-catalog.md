@@ -15,6 +15,7 @@ this page does not repeat them.
 | -------- | ----- | ------------ |
 | [`create_tensor`][pypto.language.tensor.create] | `pl.` | Allocate a DDR tensor. `manual_dep=True` opts it out of dependency tracking for its lifetime |
 | [`create_tile`][pypto.language.tile.create] | `pl.` (t) | Allocate an on-chip buffer |
+| [`from_buffer`][pypto.language.tile.from_buffer] | `pl.tile.` | Borrow an NZ Mat view of an A5 L1 reservation annotated with `pl.Ptr`. `byte_offset` defaults to zero. |
 | [`create_l1`][pypto.language.tensor.create_l1] | `pl.` (t) | Allocate in L1 explicitly |
 | [`full`][pypto.language.tensor.full] | `pl.` | A tensor filled with a constant |
 | [`arange`][pypto.language.tensor.ci] | `pl.` | Consecutive integers (`tensor.ci`) |
@@ -30,8 +31,8 @@ this page does not repeat them.
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec` (default) or `Mat`, via `target_memory=` |
 | [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR. Acc convolution writeback supports `pl.NHWC`, `pl.NCHW` and `pl.NCDHW` on Ascend950, and `pl.NC1HWC0` on Ascend910. |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | On-chip → on-chip; the only path into `Left` / `Right` / `Bias` |
-| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a cross-core buffer |
-| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Reference a peer core's buffer |
+| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a FIFO buffer or assign to `pl.Ptr` for shared Mat views. |
+| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Import a peer FIFO buffer or use `pl.Ptr` for an AIC Mat reservation. |
 
 See [Memory and Data Movement](../language/03-memory.md) for which moves are legal.
 
@@ -132,8 +133,8 @@ Tensor `pl.col_sum(x, is_binary=True)` selects binary-tree reduction with compil
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
 | `quant` | `pl.tile.` (t) | Ascend950 per-row FP32 quantization with nearest-even rounding and saturation. A scale gives symmetric INT8, and supplying offset selects asymmetric UINT8. |
-| `quant_mx` | `pl.` (T/t) | Ascend950 block-32 dynamic quantization to FP8E4M3FN or packed `fp4e2m1x2` data plus FP8E8M0 scales. FP4 requires FP16/BF16 input; axis1 returns `[M,K/2]`, axis0 transposes `[N,K]` to `[K,N/2]`. `quant_scale_alg="ocp"` is the default; `"nv"` covers axis0 for every source dtype and axis1 for FP32, while axis1 FP16/BF16 NV is unsupported by PTOAS. Tensor calls materialize GM data and MX-layout scales; tile calls stay on-chip. GM-staged FP8/FP4 results can feed `tensor.matmul_mx`; FP4 tile results require explicit cross-core staging and supported Mat→Left/Right placement before tile matmul (see [FP4](../../dev/fp4.md)). |
-| `quant_mx_raw` | `pl.tile.` (t) | Direct Ascend950 TQUANT with explicit max/scaling workspaces. Returns native FP4E2M1X2 or INT8 data and raw UINT8 exponent codes, without blocked MX scale packing. Axis1 accepts any positive row count and K divisible by 32 (64 for native FP4); source valid rows may be smaller than physical rows. Axis0 consumes source orientation directly and groups 32 valid rows; `interleave=True` interleaves exponent pairs for FP16/BF16 with rows divisible by 64. The instruction indexes write-only workspace storage from the source tile. PTOAS v0.79 additionally rounds flat axis1 scaling capacity to 128 B16 or 64 FP32 elements. |
+| `quant_mx` | `pl.` (T/t) | Ascend950 block-32 quantization to FP8E4M3FN, FP8E5M2 or packed `fp4e2m1x2` data plus FP8E8M0 scales. FP4 requires FP16/BF16 input. Axis1 returns FP4 `[M,K/2]` and axis0 transposes `[N,K]` to `[K,N/2]`. Both axes support `quant_scale_alg="ocp"` (default) and `"nv"`. FP8E5M2 requires OCP. Tensor calls materialize GM data and MX-layout scales. Tile calls stay on-chip. GM-staged FP8/FP4 results can feed `tensor.matmul_mx`. FP4 tile results require explicit cross-core staging and supported Mat→Left/Right placement before tile matmul (see [FP4](../../dev/fp4.md)). |
+| `quant_mx_raw` | `pl.tile.` (t) | Direct Ascend950 TQUANT returning FP4E2M1X2 or INT8 data and raw UINT8 exponents. Axis1 groups 32 valid columns. For padded columns use `canonical_axis1=True` with at least two valid rows. FP4 requires physical columns divisible by 64. Axis0 groups 32 valid rows. To interleave axis0 exponent pairs, set `interleave=True` with physical and valid row counts divisible by 64. Allocate separate write-only `max` and `scaling` workspaces with 32-byte aligned bases. See [MX workspace sizes](../../dev/fp4.md#mx-quantization). |
 | `dequant` | `pl.tile.` (t) | Ascend910 and Ascend950 row-wise dequantization of signed INT8/INT16 to FP32 with one FP32 scale and offset per valid row. |
 | `tmov_x2zz` | `pl.` (t) | Ascend950 exponent X-to-ZZ layout conversion (UINT8). Workspace `tmp` is write-only; axis1 needs `dst_rows`/`dst_cols` for ZZ `[M,G]` over flat TQUANT exp, and accepts either that flat `[1, M*G]` source or a shaped `[M,G]` one — a shaped multi-row source must be compact (physical column stride equal to its valid column count). Either form needs physical capacity for `align16(M)*G` bytes because the row padding is zeroed in place, so a shaped source for `M=17` is physically `[32,G]` with valid `[17,G]`. Typically used via `quant_mx` lowering rather than directly |
 
@@ -197,9 +198,13 @@ The mixed-kernel surface — AIC and AIV cooperating inside one InCore function.
 
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Push a tile to the peer core |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Send a tile to the peer |
 | [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | Pop a tile pushed by the peer |
-| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped slot back to the producer |
+| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped tile slot back to the producer |
+| [`talloc_gm_entry_to_aiv`][pypto.language.system.talloc_gm_entry_to_aiv] [`talloc_gm_entry_to_aic`][pypto.language.system.talloc_gm_entry_to_aic] | `pl.` | Acquire a writable view of a GM FIFO slot |
+| [`tpush_gm_entry_to_aiv`][pypto.language.system.tpush_gm_entry_to_aiv] [`tpush_gm_entry_to_aic`][pypto.language.system.tpush_gm_entry_to_aic] | `pl.` | Notify the peer that the GM slot is ready |
+| [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | Wait for a readable view of the peer's GM slot |
+| [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | Release the GM slot after the last read |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | Set up the cross-core pipe |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | Set FP32 scalar / packed 64-bit vector Fixpipe controls |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | Shard across AIV lanes / gather back on AIC |
@@ -249,11 +254,14 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 | Barrier | [`pld.tensor.barrier`][pypto.language.distributed.op.tensor_ops.barrier] | — | — | — | — | Signal is INT32, single-shot per call. |
 | Put | [`pld.tensor.put`][pypto.language.distributed.op.tensor_ops.put] | — | — | `None_` / `Add` | All GM dtypes | `dst` must be window-bound. Supports chunked + pipelined staging. |
 | Get | [`pld.tensor.get`][pypto.language.distributed.op.tensor_ops.get] | — | — | — | All GM dtypes | `src` must be window-bound. Supports chunked + pipelined staging. |
+| Async GET | `pld.tensor.get_async` | A5 URMA, InCore | — | — | Matching GM dtypes | Reads a remote window into local GM and returns the destination alias. The producer task owns completion. |
+| Async PUT | `pld.tensor.put_async` | A5 URMA, InCore | — | — | Matching GM dtypes | Returns the destination alias; the producer task owns completion. The remote destination is window-bound; the local source may be ordinary GM. |
 | Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | Side-effect-only signal deposit. |
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | `Ge` only | — | — | INT32 signal | Register a monotonic counter condition without spinning the AIV; Simpler keeps the ordinary waiter TaskId incomplete and later work uses ordinary `deps=[wait_tid]`. |
-| Async GET | `pld.tile.get_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Scatter GET with in-kernel wait or task completion. |
-| Async PUT | `pld.tile.put_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Gather PUT with in-kernel wait or task completion. |
+| GET event | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | `session` | — | — | Dense GM | A5 URMA or A3 RDMA (defer only). Create the session from the source window. |
+| PUT event | [`pld.tensor.put_async_event`][pypto.language.distributed.op.tensor_ops.put_async_event] | `session` | — | — | Dense GM | A5 URMA or A3 RDMA (defer only). Create the session from the destination window. |
+| Session configuration | [`pld.system.set_session_config`][pypto.language.distributed.op.system_ops.set_session_config] | `session`, `cqe_policy`, `submit_mode`, `batch_size` | — | — | — | A5 URMA only. Use `wait_event` for configured waitable events. Leave `NoCqe` events unconsumed. |
 | Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | Any (tile) | Tile-level cross-rank load. |
 | Remote Store (tile) | [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store] | — | — | `None_` / `Add` | Any (tile) for `None_`; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Tile-level cross-rank store. |
 | Remote Store (tensor) | [`pld.tensor.remote_store`][pypto.language.distributed.op.tensor_ops.remote_store] | — | — | `None_` / `Add` | All GM dtypes; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Pushes a *computed* tensor-level value cross-rank; lowers 1:1 to [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store], so no GM round-trip in between. |

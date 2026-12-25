@@ -100,8 +100,12 @@ Each chip sub-build records the selected implementation in
 `kernel_config.py`, including built-in collectives. Loading a previously compiled
 artifact uses the implementation recorded in that artifact.
 
-HBG's orchestration API lives under `src/common/host_build_graph/host/orchestration/`;
-Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
+HBG selects `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`.
+For standalone A5 code generation configure the Ascend950 backend first.
+Without a configured target, standalone output uses the A2/A3 signature.
+On A5 every `rt_submit_graph` takes `simpler::hbg::GraphSubmitOptions` with
+the requested `calendar_hash` or bucket zero for that Graph configuration.
+A2/A3 omits this argument. Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
 Builtin entry templates access the HBG context through `current_orch_context()`
 and the TensorMap/RingBuffer context through `current_runtime()`.
 
@@ -598,6 +602,8 @@ The optional `runtime` argument selects the Simpler runtime ABI. If omitted, cod
 kernels marked `deferred_completion_waiter` set `may_defer` on their launch, including inside Graph bodies.
 CCU allgather lowering marks the AIV wrapper for both `CCU_SCHED` and `CCU_MS`. The wrapper registers
 the CCU DONE event with the runtime so the task can complete after the wrapper returns.
+A5 URMA transfer kernels also set `may_defer`. Even a native `pld.system.wait_event` needs
+the launch's async group to poll for completion.
 
 HBG also sets `launch_spec.set_phase_anchor(true)` on tasks that publish or wait for a peer signal.
 Codegen checks each dispatched kernel for `pld.system.notify`, `pld.system.wait` and
@@ -617,7 +623,7 @@ names, native source path and entry symbol, plus parameter size/alignment in
 bytes. C++ derives the rendering specifications from these descriptors; Python
 serializes their runtime configuration without rediscovering entries or assigning
 IDs. See
-[CCU allgather source generation](../passes/44-lower_l2_tensor_collectives.md)
+[CCU allgather source generation](../passes/39-lower_l2_tensor_collectives.md)
 for the ABI and runtime integration boundary.
 
 `OrchestrationResult.builtin_sources` is the complete rendering contract for
@@ -662,7 +668,7 @@ carriers of `manual_dep_edges` no longer exist — the
 ManualDepsOnSubmitOnly structural property verifies that no cross-function
 `Call` carries it; only the `system.task_dummy` barrier op keeps the attr as
 its fanin contract. Compiler-derived edges come from
-[`AutoDeriveTaskDependencies`](../passes/47-auto_derive_task_dependencies.md)
+[`AutoDeriveTaskDependencies`](../passes/50-auto_derive_task_dependencies.md)
 in `Call.attrs["compiler_manual_dep_edges"]` (a separate key, allowed on plain
 calls). That pass never analyzes a user-written MANUAL scope — inside
 `pl.manual_scope()` the explicit `deps=[...]` list stays the only source of
@@ -735,7 +741,7 @@ on scope exit. Codegen's response depends on the edge's provenance:
 Provenance is the attr key. Note that `attrs["dummy_task"]` is *not* an
 authorship marker: the parser stamps it on a user-written
 `pl.system.task_dummy(deps=[...])` exactly as
-[`ExpandManualPhaseFence`](../passes/48-expand_manual_phase_fence.md) does on the
+[`ExpandManualPhaseFence`](../passes/51-expand_manual_phase_fence.md) does on the
 barriers it synthesises, so every `manual_dep_edges` carrier is enforced. The
 synthesised barrier only ever names a TaskId live in the manual scope it
 rewrites, so its fanin always resolves.

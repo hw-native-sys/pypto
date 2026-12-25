@@ -43,7 +43,7 @@ void CheckQuantParameter(const TileTypePtr& tile, const TileView& view, const Ex
   auto physical_cols = As<ConstInt>(tile->shape_[1]);
   auto parameter_cols = As<ConstInt>(view.valid_shape[1]);
   CHECK_SPAN(physical_cols && physical_cols->value_ == 1 && parameter_cols && parameter_cols->value_ == 1 &&
-                 view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box,
+                 tile_view_semantics::TileLayoutSpec::From(view).IsDN(),
              span)
       << "tile.quant requires " << role << " to be an unboxed column-major [rows, 1] column tile";
   CHECK_SPAN(AreExprsEqual(view.valid_shape[0], valid_rows), span)
@@ -54,8 +54,7 @@ TypePtr DeduceQuantType(const std::vector<ExprPtr>& args) {
   CHECK(args.size() == 2 || args.size() == 3) << "tile.quant requires src, scale, and an optional offset";
   auto src = CheckQuantInput(args[0], "source");
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src);
-  CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box,
-             args[0]->span_)
+  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND(), args[0]->span_)
       << "tile.quant requires a row-major unboxed source tile";
   const auto physical_cols = As<ConstInt>(src->shape_[1]);
   constexpr int kDestinationRowAlignment = 32;

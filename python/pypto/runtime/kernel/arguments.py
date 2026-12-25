@@ -14,11 +14,16 @@ import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pypto.ir.param_info import _DATATYPE_TO_CTYPE, block_nz_shape
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime.runtime_pin import check_runtime_pin
+
+if TYPE_CHECKING:
+    import ctypes
+
+    from pypto.torch.interop import ScalarArgument
 
 
 def _load_api() -> Any:
@@ -109,6 +114,10 @@ class SourcePool:
                 del self._sources[key]
 
 
+def _typed_scalar(scalar: "ScalarArgument") -> "ctypes._SimpleCData[Any]":
+    return _DATATYPE_TO_CTYPE[str(scalar.dtype)](scalar.value)
+
+
 class BorrowedArguments:
     """A call's TaskArgs and retryable leases; release only after run retirement."""
 
@@ -146,7 +155,7 @@ class BorrowedArguments:
                 )
                 self.task_args.add_tensor(view, tags[meta.direction], transfer=api.TensorTransfer.NONE)
             for scalar in frame.scalars:
-                self.task_args.add_scalar(_DATATYPE_TO_CTYPE[str(scalar.dtype)](scalar.value))
+                self.task_args.add_scalar(_typed_scalar(scalar))
         except BaseException:
             # Nothing was enqueued. It is safe to revoke these leases; a failed
             # revocation still retains its storage in the session's source pool.

@@ -1152,8 +1152,8 @@ def test_all_to_all_v_resets_counts_before_atomic_publication():
     assert isinstance(epilogue.args[3], ir.ConstInt) and epilogue.args[3].value == -2
 
 
-def test_all_to_all_v_waits_preserve_acquires_and_put_release():
-    """Readiness and completion waits retain the standard acquire behavior."""
+def test_all_to_all_v_acquires_before_cached_counts_and_releases_put():
+    """Readiness reaches the next count read. Completion only precedes DMA."""
     lowered = passes.lower_composite_ops()(_build_all_to_all_v_before())
 
     reparsed = pl.parse_program(ir.python_print(lowered))
@@ -1164,22 +1164,22 @@ def test_all_to_all_v_waits_preserve_acquires_and_put_release():
     invalidations = [
         call for call in calls if call.op.name == ir.get_op("system.cacheinvalid").name and not call.args
     ]
-    assert len(invalidations) == 3, "entry reset, readiness wait, and completion wait must invalidate GM"
+    assert len(invalidations) == 2
+    ready_wait, final_wait = _collect_barrier_calls(fenced).waits
+    positions = {id(call): i for i, call in enumerate(calls)}
+    reset_read, count_read = [
+        i for i, call in enumerate(calls) if call.op.name == ir.get_op("tensor.read").name
+    ]
+    # The readiness wait can leave an acquire pending on the destination loop's back edge.
+    assert calls[reset_read - 1] is invalidations[0]
+    assert calls[count_read - 1] is invalidations[1]
+
     put_position = next(i for i, call in enumerate(calls) if call.op.name == ir.get_op("pld.tile.put").name)
     assert calls[put_position + 1].op.name == ir.get_op("system.fence").name, (
         "outgoing payload must retain its release fence"
     )
-    ready_wait, final_wait = _collect_barrier_calls(fenced).waits
-    positions = {id(call): i for i, call in enumerate(calls)}
-    assert calls[positions[id(ready_wait)] + 1] is invalidations[1]
-    assert (
-        positions[id(invalidations[0])]
-        < positions[id(ready_wait)]
-        < positions[id(invalidations[1])]
-        < put_position
-        < positions[id(final_wait)]
-        < positions[id(invalidations[2])]
-    )
+    assert reset_read < count_read < positions[id(ready_wait)] < put_position < positions[id(final_wait)]
+    ir.assert_structural_equal(passes.insert_comm_fence()(fenced), fenced)
 
 
 def test_all_to_all_v_in_host_orchestrator_is_left_for_host_collective_lowering():

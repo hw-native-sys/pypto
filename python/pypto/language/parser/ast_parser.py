@@ -13,7 +13,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn, cast
 
-from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
+from pypto._function_attrs import AUTO_SCOPE_ATTR, DISPATCH_LEVEL_ATTR, EXTERNAL_SOURCE_ATTR
 from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
@@ -381,6 +381,25 @@ class ASTParser:
         self.expr_evaluator.bind_local_dynamic_symbol(declared.name, param_var)
         self.type_resolver.bind_local_dynamic_symbol(declared.name, param_var)
 
+    def _record_param_dim_symbols(self, param_type: ir.Type, span: ir.Span) -> None:
+        """Register symbols recoverable from an argument's local Tensor shape."""
+        if isinstance(param_type, ir.TensorArrayType):
+            if self.function.func_type != ir.FunctionType.Spmd and (
+                self.function.func_level != ir.Level.HOST or self.function.func_role != ir.Role.Orchestrator
+            ):
+                raise ParserTypeError(
+                    "Tensor array parameters require a HOST orchestrator",
+                    span=span,
+                    hint="Pass only the selected Tensor to a CHIP function.",
+                )
+            param_type = param_type.element_type
+        # A bare dynamic symbol names this dimension in the argument descriptor.
+        # Only these symbols can replace tensor.dim queries during parsing.
+        if isinstance(param_type, ir.TensorType):
+            for extent in param_type.shape:
+                if isinstance(extent, ir.Var):
+                    self.function.param_dim_symbols.add(extent.unique_id)
+
     def parse_function(
         self,
         func_def: ast.FunctionDef,
@@ -417,7 +436,13 @@ class ASTParser:
         self.type_resolver.register_window_definitions(func_def)
         self.function.func_name = func_name
         self.function.func_level = func_level
-        self.regions.effective_level = func_level
+        self.function.func_role = func_role
+        self.regions.host_spmd_wrapper = (
+            func_type == ir.FunctionType.Spmd and (func_attrs or {}).get(DISPATCH_LEVEL_ATTR) == "HOST"
+        )
+        # An outlined HOST SPMD wrapper carries its dispatch level in attrs.
+        # Its CHIP calls still accept HOST keywords such as outer_calendar_hash.
+        self.regions.effective_level = ir.Level.HOST if self.regions.host_spmd_wrapper else func_level
         # auto_scope rides in func_attrs; absent ⇒ default True.
         self.function.func_auto_scope = bool((func_attrs or {}).get(AUTO_SCOPE_ATTR, True))
         self.function.func_type = func_type
@@ -486,14 +511,7 @@ class ASTParser:
                 )
                 symbols_used_so_far.update(collect_type_symbol_ids(param_type))
 
-                # A bare ``pl.dynamic()`` Var in a tensor param's shape names that
-                # argument's runtime extent. Orchestration codegen defines exactly
-                # these symbols from the task-arg descriptors, which is what makes
-                # them usable as values — and what ``_fold_tensor_dim`` folds onto.
-                if isinstance(param_type, ir.TensorType):
-                    for extent in param_type.shape:
-                        if isinstance(extent, ir.Var):
-                            self.function.param_dim_symbols.add(extent.unique_id)
+                self._record_param_dim_symbols(param_type, param_span)
 
                 # Register in scope
                 self.scope_manager.define_var(param_name, param_var, allow_redef=True)
@@ -651,6 +669,10 @@ class ASTParser:
                 continue
             attrs[key] = value
 
+        if self.function.func_type == ir.FunctionType.Spmd and attrs.get(DISPATCH_LEVEL_ATTR) == "HOST":
+            self.regions.host_spmd_wrapper = True
+            self.regions.effective_level = ir.Level.HOST
+
         # The builder rejects a key already present, which covers a duplicate
         # across two pl.func_attr calls as well as one between the body and a
         # decorator attrs= (those were merged in at begin_function).
@@ -789,6 +811,20 @@ class ASTParser:
                 self.comments.discard_stale_pending_before(stmt)
             self.parse_statement(stmt)
 
+    def _parse_printed_allocation(self, target: ast.Name, call: ast.Call, span: ir.Span) -> bool:
+        """Preserve allocation identity when parsing printer-generated IR."""
+        if self.ops.is_printed_alloc_call(call):
+            # A signature MemRef may already refer to this allocation by name.
+            alloc = self.ops.parse_printed_alloc_call(call)
+            ptr = self.type_resolver.interned_base_ptr(target.id) or ir.Var(target.id, ir.PtrType(), span)
+            self.builder.emit(ir.AssignStmt(ptr, alloc, span))
+            self.scope_manager.define_var(target.id, ptr, span=span)
+            return True
+        if is_pld_call(call, "alloc_window_buffer") or _is_dump_call(call, "alloc_window_buffer"):
+            self._parse_alloc_window_buffer_assignment(target, call)
+            return True
+        return False
+
     def parse_annotated_assignment(self, stmt: ast.AnnAssign) -> None:  # noqa: PLR0912
         """Parse annotated assignment: var: type = value.
 
@@ -805,23 +841,16 @@ class ASTParser:
         var_name = stmt.target.id
         span = self.span_tracker.get_span(stmt)
 
-        # Check if this is a yield assignment: var: type = pl.yield_(...)
-        if isinstance(stmt.value, ast.Call):
-            func = stmt.value.func
-            if isinstance(func, ast.Attribute) and func.attr == "yield_":
-                # Handle yield assignment
-                yield_exprs: list[ir.Expr] = []
-                for arg in stmt.value.args:
-                    expr = self.parse_expression(arg)
-                    yield_exprs.append(expr)
-
-                # Emit yield statement
-                yield_span = self.span_tracker.get_span(stmt.value)
-                self.builder.set_yield(yield_exprs, yield_span)
-                self.control.track_yield_var(var_name, yield_exprs)
-
-                # Don't register in scope yet - will be done when if statement completes
-                return
+        if (
+            isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and stmt.value.func.attr == "yield_"
+        ):
+            # Control flow registers the target when the enclosing statement completes.
+            yield_exprs = [self.parse_expression(arg) for arg in stmt.value.args]
+            self.builder.set_yield(yield_exprs, self.span_tracker.get_span(stmt.value))
+            self.control.track_yield_var(var_name, yield_exprs)
+            return
 
         # Parse value expression
         if stmt.value is None:
@@ -830,44 +859,29 @@ class ASTParser:
                 span=self.span_tracker.get_span(stmt),
                 hint="Provide a value for the assignment",
             )
-        is_ptr_type_annotation = (
-            isinstance(stmt.annotation, ast.Attribute)
-            and isinstance(stmt.annotation.value, ast.Name)
-            and stmt.annotation.value.id == "pl"
-            and stmt.annotation.attr in ("Ptr", "MemRefType")
-        ) or (isinstance(stmt.annotation, ast.Name) and stmt.annotation.id in ("Ptr", "MemRefType"))
-
-        if (
-            is_ptr_type_annotation
-            and isinstance(stmt.value, ast.Call)
-            and self.ops.is_printed_alloc_call(stmt.value)
-        ):
-            value_expr = self.ops.parse_printed_alloc_call(stmt.value)
-            # Adopt the Var a signature annotation already interned for this
-            # name. A parameter's MemRef may name a base Ptr allocated here, and
-            # the signature parses first; minting a second Var would leave the
-            # parameter's MemRef pointing at a different allocation identity
-            # than the alloc that defines it.
-            ptr_var = self.type_resolver.interned_base_ptr(var_name) or ir.Var(var_name, ir.PtrType(), span)
-            self.builder.emit(ir.AssignStmt(ptr_var, value_expr, span))
-            self.scope_manager.define_var(var_name, ptr_var, span=span)
-            return
-
-        # Printer round-trip: ``buf: pl.Ptr = pld.[tensor.]alloc_window_buffer(N)``.
-        # The printer adds a ``pl.Ptr`` annotation for clarity; route the
-        # annotated form through the same dedicated alloc parser as the
-        # unannotated form.
-        if is_ptr_type_annotation and (
-            is_pld_call(stmt.value, "alloc_window_buffer") or _is_dump_call(stmt.value, "alloc_window_buffer")
-        ):
-            self._parse_alloc_window_buffer_assignment(stmt.target, stmt.value)
-            return
+        # Resolve the LHS once, including the normal Ptr marker. A direct
+        # reservation needs this type before the RHS defaults to an INT32 FIFO.
+        ann = stmt.annotation
+        legacy_memref = isinstance(ann, ast.Name) and ann.id == "MemRefType"
+        skip_annotation = isinstance(ann, ast.Constant) and isinstance(ann.value, str)
+        if isinstance(ann, ast.Attribute) and isinstance(ann.value, ast.Name):
+            legacy_memref = ann.value.id == "pl" and ann.attr == "MemRefType"
+            skip_annotation = (ann.value.id, ann.attr) in {("pl", "UnknownType"), ("pld", "WindowBufferType")}
+        resolved = None if skip_annotation or legacy_memref else self.type_resolver.resolve_type(ann)
+        reservation = None
+        if isinstance(stmt.value, ast.Call) and (legacy_memref or isinstance(resolved, ir.PtrType)):
+            if self._parse_printed_allocation(stmt.target, stmt.value, span):
+                return
+            if isinstance(resolved, ir.PtrType):
+                reservation = self.ops.parse_ptr_reservation(stmt.value)
 
         # Printer round-trip: ``res: pl.Tuple[..., TASK_ID] = pl.submit(...)``.
         # The annotation is checked against the inferred Submit type below
         # via the standard ``override_type`` validation path; the single-LHS
         # Submit handler builds the Submit and binds it to ``var_name`` directly.
-        if is_pl_call(stmt.value, "submit"):
+        if reservation is not None:
+            value_expr = reservation
+        elif is_pl_call(stmt.value, "submit"):
             # AnnAssign targets can also be Attribute/Subscript at runtime; the
             # typeshed type is narrower than the grammar.
             if not isinstance(stmt.target, ast.Name):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -893,30 +907,13 @@ class ASTParser:
         else:
             value_expr = self.parse_expression(stmt.value)
 
-        # Validate annotation value types and preserve omitted inferred metadata.
-        override_type = None
-        # Skip annotations the resolver can't handle:
-        # - String forward refs (e.g. "SomeType")
-        # - pl.UnknownType (emitted by printer for unrepresentable types)
-        # - Singleton marker types the resolver has no entry for
-        #   (pl.MemRefType / pl.Ptr / pld.WindowBufferType): no shape/dtype to
-        #   validate; the Var's type is fully determined by the RHS-inferred
-        #   type. Markers listed in `_MARKER_TYPE_GETTERS` (pl.AsyncEvent,
-        #   pld.CommCtx, ...) resolve normally — for them the kind check is a
-        #   no-op, so they need no entry here under either spelling.
-        ann = stmt.annotation
-        is_unresolvable = (isinstance(ann, ast.Constant) and isinstance(ann.value, str)) or (
-            isinstance(ann, ast.Attribute)
-            and isinstance(ann.value, ast.Name)
-            and (
-                (ann.value.id == "pl" and ann.attr in ("UnknownType", "MemRefType", "Ptr"))
-                or (ann.value.id == "pld" and ann.attr == "WindowBufferType")
+        if isinstance(resolved, ir.PtrType) and not isinstance(value_expr.type, ir.PtrType):
+            raise ParserTypeError(
+                "pl.Ptr requires a direct reserve_buffer or import_peer_buffer call or an existing Ptr",
+                span=span,
             )
-        )
-        if is_unresolvable:
-            resolved = None
-        else:
-            resolved = self.type_resolver.resolve_type(ann)
+
+        override_type = None
         if resolved is not None and not isinstance(resolved, list):
             inferred_for_validation = normalize_inferred_type_for_annotation(resolved, value_expr)
             self.type_resolver.validate_annotation_consistency(
@@ -1100,7 +1097,9 @@ class ASTParser:
         self.scope_manager.define_var(var_name, var, span=span)
 
         # Track buffer metadata for attribute access (e.g., pipe_buf.base)
-        if isinstance(stmt.value, ast.Call):
+        if isinstance(value_expr.type, ir.PtrType):
+            self.ops.buffer_meta.pop(var_name, None)
+        elif isinstance(stmt.value, ast.Call):
             self.ops.track_buffer_meta(var_name, stmt.value)
 
     @staticmethod
@@ -1133,6 +1132,10 @@ class ASTParser:
     ) -> ir.Var:
         """Assign to existing Var if possible, otherwise create a new let binding."""
         existing_var = self.scope_manager.lookup_var(var_name)
+        # Assignments in a HOST template are local to one logical member.
+        # Even a name also used by the enclosing function needs its own Var.
+        if self.scope_manager.current_scope_type() == "host_spmd":
+            existing_var = self.scope_manager.scopes[-1].get(var_name)
         in_graph = self.regions.is_inside_scope(ir.ScopeKind.Graph)
 
         if in_graph and is_dep_var_type(value_expr.type):

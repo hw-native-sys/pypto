@@ -18,9 +18,9 @@ Writes are SSA-functional: ``update_element(arr, i, v)`` returns a new
 
 from pypto.ir.op import array as _ir_ops
 from pypto.pypto_core import DataType
-from pypto.pypto_core.ir import Expr
+from pypto.pypto_core.ir import Expr, TensorArrayType, TensorType
 
-from ..typing import IntLike, Scalar
+from ..typing import IntLike, Scalar, Tensor
 from ..typing.array import Array
 
 __all__ = ["create", "get_element", "update_element"]
@@ -46,7 +46,7 @@ def create(extent: int, dtype: DataType) -> Array:
     return Array(expr=call_expr)
 
 
-def get_element(array: Array, index: IntLike) -> Scalar:
+def get_element(array: Array, index: IntLike) -> Scalar | Tensor:
     """Read an element from an array at the given index.
 
     Args:
@@ -54,9 +54,11 @@ def get_element(array: Array, index: IntLike) -> Scalar:
         index: Element index (Python int, raw Expr, or Scalar DSL value).
 
     Returns:
-        ``Scalar`` wrapping the ``array.get_element`` Call expression.
+        A local scalar or a Tensor aliasing the selected HOST array element.
     """
     call_expr = _ir_ops.get_element(array.unwrap(), _unwrap_intlike(index))
+    if isinstance(call_expr.type, TensorType):
+        return Tensor(expr=call_expr)
     return Scalar(expr=call_expr)
 
 
@@ -71,6 +73,8 @@ def update_element(array: Array, index: IntLike, value: IntLike) -> Array:
     Returns:
         ``Array`` wrapping the ``array.update_element`` Call expression.
     """
+    if isinstance(array.unwrap().type, TensorArrayType):
+        raise TypeError("Cannot replace a Tensor array element binding")
     value_expr = _unwrap_intlike(value)
     if isinstance(value_expr, int) and not isinstance(value_expr, Expr):
         # The IR-level op requires an Expr value; wrap a bare int as ConstInt

@@ -114,9 +114,13 @@ finally:
 | **显式释放** | `w.free_tensor(t)`；`close()` 是兜底，不是方案 |
 | **绑定在它的 worker 上** | 不能移交给另一个 `ChipWorker` |
 
-A2/A3 上可用 `exportable=True` 分配 VMM 内存，再调用
-`worker.export_buffer(tensor)`。同机消费者在自己的当前 ACL context 中通过
-`simpler.buffer_export.BufferMapping` 导入返回的租约；原 worker 仍持有内存所有权。
+在 A2/A3 和 A5 上可用 `exportable=True` 分配 VMM 内存，再调用
+`exported = worker.export_buffer(tensor)`。Simpler 优先选择 Fabric V2。共享租约前，
+请检查 `exported.handle_type`。`"fabric"` 要求消费者选择同一 SuperPoD 内的设备，
+回退到 `"ipc"` 时则要求同一主机和同一设备。PyPTO 的分布式 worker 仅支持通过本地 mailbox 路径导出。
+
+消费者在自己的当前 ACL context 中通过 `simpler.buffer_export.BufferMapping` 导入租约。
+原 worker 仍持有内存所有权。
 调用方必须保持 worker 和 mapping 存活。释放 tensor 或关闭 worker 前，依次完成：
 等待外部访问结束、注销外部资源、成功关闭 mapping、调用
 `worker.release_export(exported)`。仍有导出租约时，free 和 close 会拒绝清理。
@@ -130,9 +134,9 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 未完成的资源仍由 worker 持有，可再次 close。VMM free 失败会撤销使用资格，同时
 保留仅用于清理的身份：可重试 `free_tensor` 或 close，不可继续计算、复制或导出该 tensor。
 
-共享范围限定为同机可信进程。native 导出关闭 PID 白名单校验，租约是生命周期合同，
-不代表目标进程授权。同一 backing 应复用一个消费者 mapping；重复导入同一 shareable
-handle 受 CANN 自身约束。
+仅通过保密通道向可信消费者共享句柄。两种句柄都不校验导入进程的 PID。
+请勿记录句柄，释放租约也无法撤销已泄露的句柄。CANN 限制同一句柄的重复导入，
+同一 backing 应复用一个消费者 mapping。
 
 ### 低精度张量分配的数据类型
 
@@ -149,7 +153,8 @@ handle 受 CANN 自身约束。
 | `platform` / `device_id` | 用哪块设备，以及 worker 会接受哪种产物 |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
-| `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+| `calendar_pgo_mode` | A5 Host Build Graph（HBG）Calendar 缓存未命中时的性能反馈优化（PGO）策略 |
+| `outer_calendar_hash` | 用户指定的 A5 HBG 顶层调度桶号，取值为无符号 64 位整数，默认 `0` |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
 或 `compiled.prepare(config=...)` 中设置容量。后续调用可省略容量或重复传入相同值，
@@ -159,10 +164,32 @@ handle 受 CANN 自身约束。
 为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值
 会触发 `DeprecationWarning`。
 
-当 Graph 阶段重复执行、外围任务经常变化时，可使用 `RunConfig(calendar_pgo_mode="graph_only")`。
-默认值（`"default"` 或 `0`）对所有阶段启用缓存和训练。`"graph_only"`（`1`）只对 Graph 阶段启用缓存和训练。
-`"disabled"`（`2`）跳过缓存、采样和训练，仍校验 Graph 配置。
-该选项不影响编译和其他运行时。使用即时执行模式时，在 `pypto.torch.init()` 中设置一次即可。
+在 A5 HBG 上，派发编译后的程序时传入 `config=RunConfig(outer_calendar_hash=7)`，
+即时执行时使用 `op(x, out, outer_calendar_hash=7)`。PyPTO 原样传递桶号，
+不会根据张量形状、步长、别名关系或标量参数自动修改。派发时，PyPTO 将桶号写入
+`CallConfig.outer_calendar_hash`，由 Simpler 校验类型和范围。省略时使用 `0` 号桶。
+
+即时执行时，`outer_calendar_hash=` 是派发专用关键字。同名内核形参请按位置传入。
+例如，`op(x, 7, outer_calendar_hash=12)` 将 `7` 传给第二个形参，并选择 `12` 号桶。
+省略位置实参时使用该形参的默认值，缺少必填参数时会抛出 `TypeError`。
+
+同一个已注册的可调用对象只有在顶层任务调度兼容时才能复用桶号。任务数量、启动核数、
+Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为每次 CHIP 派发单独指定桶号](../distributed/03-execution.md)。
+每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
+如果芯片程序在主机端读取张量数据来决定控制流，PyPTO 仍会在注册时关闭两级缓存。
+
+三种 `calendar_pgo_mode` 都复用已缓存的计划。缓存未命中时，`"default"`（`0`）训练顶层和 Graph 的计划，
+`"graph_only"`（`1`）只训练 Graph 的计划，`"disabled"`（`2`）两者都不训练。
+未训练的层会缓存静态计划。例如，从 `"disabled"` 切换到 `"default"` 时，只要静态计划仍在缓存中，
+就会继续复用。需要重新训练时，请为对应层选择新桶号。该选项不影响编译和其他运行时。
+使用即时执行模式时，可在 `pypto.torch.init()` 中设置一次或使用默认值。
+
+在 A5 真机或仿真的 `host_build_graph` 运行时上排查问题时，可用
+`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭在线 Calendar PGO。
+若要对比同一程序开启和关闭 PGO 的效果，可在默认开启 PGO 的 Worker 上分别调用
+`worker.register(compiled)` 和 `worker.register(compiled, disable_pgo=True)`，两个句柄使用独立的注册记录。
+`worker.run(compiled, ...)` 和 Worker 上下文内的 `compiled(...)` 使用默认注册。
+Worker 或注册时关闭了 PGO，单次派发无法重新开启。L3 用法见[分布式执行](../distributed/03-execution.md)。
 
 **`RunConfig` 里有些字段属于 harness，不属于派发。** `rtol` / `atol`、`golden_data_dir`、`save_kernels` 与 `codegen_only` 是由系统测试 harness 读取的 —— 那条路径会编译、生成 golden 并比对。走 `compiled(...)`、`worker.run(...)` 或注册句柄时，它们不起作用；**尤其是 `codegen_only=True` 在这条路径上并不会阻止派发**，别指望用它来避免一次 launch。（`save_kernels_dir` 是例外：`RunConfig.compile_kwargs()` 会把它作为 `ir.compile` 的 `output_dir` 转发。）
 

@@ -71,9 +71,12 @@ through those two base classes and treats everything else as a leaf.
 Hoisted scalars and tensors follow the boundary ABI described below.
 
 Hoisting a scalar out of a conditional also moves its evaluation before the guard.
-A branch-local integer division or remainder that would require hoisting is rejected
-unless its divisor is a literal other than zero or minus one. Compute the guarded
-value at the call site or move the conditional outside the Graph.
+For integer division and remainder, the divisor can be a literal other than zero
+or minus one, or an integer `max` with a representable positive literal bound.
+The bound can be inline or named by a same-type scalar assignment. For example,
+`d = pl.max(1, n - 8)` makes `n // d` safe even when `n <= 8`. This proof does
+not rely on the guard, cross a cast, or excuse an unsafe division inside the
+`max`. Keep other guarded divisions at the call site with their guards.
 
 ### A bare rename is deleted, not accepted
 
@@ -327,7 +330,7 @@ Two allocations are deliberately left where they are:
 | Left in place | Why |
 | ------------- | --- |
 | `tensor.full` | Orchestration codegen has no lowering for it at the call site either, so hoisting would only move the failure. Step D rejects it outright |
-| A create under a loop | It is a *fresh* buffer per iteration. Collapsing N buffers into one parameter would make iterations alias, and the cross-task edges that would have to re-serialise them were derived by [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md), well upstream of here |
+| A create under a loop | It is a *fresh* buffer per iteration. Collapsing N buffers into one parameter would make iterations alias, and the cross-task edges that would have to re-serialise them were derived by [`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md), well upstream of here |
 
 Outside loops and conditionals, Step C can hoist a create whose shape the caller can derive from boundary inputs. Literal-shaped creates can also hoist from conditionals. A conditional create with a runtime shape stays under its guard. Its extent must be replay-invariant or derived from inputs in the Graph key. Each compatible recording retains its own shape and layout.
 

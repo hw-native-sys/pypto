@@ -58,6 +58,7 @@ namespace tensor_to_tile {
 
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
+using tile_view_semantics::TileLayoutSpec;
 using transform_utils::FlattenToStmts;
 
 namespace {
@@ -1309,7 +1310,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto tile_name = MakeTileValueName(op->var_->name_hint_);
     auto tile_var = std::make_shared<Var>(tile_name, new_result->GetType(), op->var_->span_);
     if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) RecordColumnView(tile_var, new_result);
-    RecordPackedTile(tile_var, new_result);
+    RecordConversionFacts(tile_var, new_result);
     InheritCachePolicy(tile_var, new_result);
     stmts.push_back(std::make_shared<AssignStmt>(tile_var, new_result, op->span_));
     var_remap_[op->var_.get()] = tile_var;
@@ -1450,13 +1451,27 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
   }
 
+  // Record facts on the lowered SSA value so later conversions can use them
+  // without walking back through definitions or aliases.
+  void RecordConversionFacts(const VarPtr& var, const ExprPtr& value) {
+    if (!IsA<AsyncSessionType>(var->GetType())) {
+      RecordPackedTile(var, value);
+      return;
+    }
+    auto& scratch = conversion_context_.session_scratch;
+    if (auto builder = As<Call>(value); IsOp(builder, "pld.system.make_session")) {
+      if (builder->args_.size() == 2) scratch.emplace(var, builder->args_[1]);
+    } else if (auto alias = scratch.find(value); alias != scratch.end()) {
+      scratch.emplace(var, alias->second);
+    }
+  }
+
   /// Track packed storage in O(N); views can inherit pitch absent from TileView.
   void RecordPackedTile(const VarPtr& var, const ExprPtr& value) {
     auto type = As<TileType>(var->GetType());
     if (!type) return;
     const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-        !view.stride.empty()) {
+    if (!TileLayoutSpec::From(view).IsND() || !view.stride.empty()) {
       return;
     }
     bool packed = conversion_context_.packed_tiles.count(value) != 0;
@@ -1480,7 +1495,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) {
       RecordColumnView(assign->var_, assign->value_);
     }
-    RecordPackedTile(assign->var_, assign->value_);
+    RecordConversionFacts(assign->var_, assign->value_);
     InheritCachePolicy(assign->var_, assign->value_);
     return result;
   }
@@ -1544,7 +1559,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     INTERNAL_CHECK_SPAN(type, span) << "Internal error: storage expansion requires a tile";
     if (AreExprVectorsEqual(type->shape_, shape)) return source;
     const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    if (view.slayout == TileLayout::none_box && view.blayout == TileLayout::col_major) {
+    if (TileLayoutSpec::From(view).IsDN()) {
       // TFILLPAD addresses rows. Work in the transposed flat descriptor
       // when the contiguous dimension is a column, then recover the layout.
       auto transpose = [&](const ExprPtr& value) {
@@ -1616,7 +1631,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     const auto padded_cols = GetConstantDimension(desired[1]);
     CHECK_SPAN(src_cols && src_rows && storage_cols && dst_cols && dst_rows && padded_cols && *src_cols > 0 &&
                    *src_rows > 0 && *dst_cols > 0 && *src_cols % 2 == 0 && *dst_cols % 2 == 0 &&
-                   view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box,
+                   TileLayoutSpec::From(view).IsND(),
                span)
         << "FP8 reshape with a padded pitch requires a static row-major source with complete byte "
            "pairs; use a GM tensor view for other layouts";

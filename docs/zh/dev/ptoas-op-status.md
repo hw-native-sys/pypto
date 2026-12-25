@@ -22,7 +22,7 @@ lowering/compiler plumbing 使用的额外内部 op 未纳入，也不列 VPTO�
 
 ## 内存规划视图编译看护（Planner View Compilation Guard）
 
-`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
+`test-sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
 `fillpad_inplace` 的内存规划和视图回归测试：
 
 ```bash
@@ -81,7 +81,7 @@ python -m pytest tests/st/runtime/ops/test_fillpad_inplace.py --memory-planner=p
 映射为 `[1, N]`。
 
 A2/A3 窄化转换遵循分配与代码生成共享的安全规则，使用互不重叠的输入、输出存储，
-详见 [MemoryReuse](passes/40-memory_reuse.md)。静态有效范围视图保留各自操作数
+详见 [MemoryReuse](passes/46-memory_reuse.md)。静态有效范围视图保留各自操作数
 原有的存储，不会让转换的输入和输出共享同一缓冲区。
 
 只有依赖临时空间的转换（或 A2/A3 上显式传入 tmp 的转换）要求静态有效范围。
@@ -284,16 +284,16 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | **Frontend Pipe（15）** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
-| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogue 支持标量与按列控制字，并校验对应的传输类型。详见[量化模式表](passes/26-expand_mixed_kernel.md#c2v-fixpipe-契约)。 |
-| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
+| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_gm_entry_to_aiv` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_gm_entry_to_aic` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogue 支持标量与按列控制字，并校验对应的传输类型。详见[量化模式表](passes/26-expand_mixed_kernel.md#c2v-fixpipe-契约)。 `pl.system.tpush_gm_entry_to_aiv` 发布已写入的 GM 槽。 |
+| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpush_gm_entry_to_aic` 发布已写入的 GM 槽 |
+| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aic` 返回 GM 槽视图 |
+| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aiv` 返回 GM 槽视图 |
+| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aic` (Tile), `pl.system.tfree_gm_entry_to_aic` (GM) |
+| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aiv` (Tile), `pl.system.tfree_gm_entry_to_aiv` (GM) |
 | pto.tpush | TPUSH | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |
 | pto.tpop | TPOP | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |
 | pto.tfree | TFREE | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |

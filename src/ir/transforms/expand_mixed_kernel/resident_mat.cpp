@@ -345,18 +345,24 @@ class LowerUpdates : public IRMutator {
                      m->value_ % alignment->rows == 0 && n->value_ % alignment->cols == 0,
                  sp)
           << "A shared resident Mat requires a static, fully boxed NZ destination";
-      auto addr =
-          Bind(stmts, name, OnCore(cross_core_pipe::CreateReserveBuffer(name, *size, sp), CoreSide::AIC));
-      auto peer =
-          Bind(stmts, name + "_import",
-               OnCore(cross_core_pipe::CreateImportPeerBuffer(name, kernel_ + "_aic", sp), CoreSide::AIV));
+      auto as_ptr = [&](const CallPtr& call) {
+        auto kwargs = call->kwargs_;
+        kwargs.emplace_back("as_ptr", true);
+        return reg.Create(call->op_->name_, {}, kwargs, sp);
+      };
+      auto addr = Bind(stmts, name,
+                       OnCore(as_ptr(cross_core_pipe::CreateReserveBuffer(name, *size, sp)), CoreSide::AIC));
+      auto peer = Bind(
+          stmts, name + "_import",
+          OnCore(as_ptr(cross_core_pipe::CreateImportPeerBuffer(name, kernel_ + "_aic", sp)), CoreSide::AIV));
+      auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, sp);
       auto descriptor = [&](const VarPtr& address, CoreSide side) {
-        return OnCore(reg.Create("tile.bind_reserved_mat", {address, shape}, {{"dtype", tile->dtype_}}, sp),
-                      side);
+        return OnCore(
+            reg.Create("tile.bind_reserved_mat", {address, shape, zero}, {{"dtype", tile->dtype_}}, sp),
+            side);
       };
       auto local = Bind(stmts, name + "_cube", descriptor(addr, CoreSide::AIC));
       peers_[name] = Bind(stmts, name + "_vector", descriptor(peer, CoreSide::AIV));
-      auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, sp);
       auto origin = std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, sp);
       auto load =
           reg.Create("tile.gather_row",
@@ -395,16 +401,15 @@ class LowerUpdates : public IRMutator {
       auto view = tile_view_semantics::GetEffectiveTileView(*source_type);
       const auto& spec = PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
       if (!spec.RequiresAIVNZMatInsert(source_type->dtype_, view)) {
-        CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-                       view.compact == CompactMode::null,
-                   sp)
+        CHECK_SPAN(
+            tile_view_semantics::TileLayoutSpec::From(view).IsND() && view.compact == CompactMode::null, sp)
             << "A shared Mat insert requires a row-major ND or supported NZ Vec source";
-        source = Bind(stmts, "insert_nz",
-                      reg.Create("tile.move", {source},
-                                 {{"target_memory", MemorySpace::Vec},
-                                  {"blayout", TileLayout::col_major},
-                                  {"slayout", TileLayout::row_major}},
-                                 sp));
+        const auto nz = tile_view_semantics::TileLayoutSpec::NZ();
+        source = Bind(
+            stmts, "insert_nz",
+            reg.Create(
+                "tile.move", {source},
+                {{"target_memory", MemorySpace::Vec}, {"blayout", nz.blayout}, {"slayout", nz.slayout}}, sp));
       }
       event("system.wait_intra_block", CoreSide::AIV, ready_);
       Bind(stmts, "insert_result",

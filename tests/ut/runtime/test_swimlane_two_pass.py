@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pypto.runtime.runner as _runner
 import pytest
 import torch
@@ -240,6 +241,17 @@ def test_golden_capture_inherits_active_worker_capacities(tmp_path, monkeypatch,
     stub_device_runner._execute_on_device.assert_called_once()
 
 
+def test_dep_capture_preserves_uint64_bucket(tmp_path, monkeypatch):
+    captured = {}
+
+    def capture(cmd, **kwargs):
+        captured.update(json.loads(Path(cmd[-1]).read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(_runner.subprocess, "run", capture)
+    _runner._capture_deps_subprocess({"outer_calendar_hash": np.uint64(2**64 - 1)}, tmp_path)
+    assert captured["outer_calendar_hash"] == 2**64 - 1
+
+
 def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_device_runner):
     stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
 
@@ -254,6 +266,7 @@ def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_de
                 "device_id": 0,
                 "dfx_dir": str(tmp_path / "dfx"),
                 "calendar_pgo_mode": 1,
+                "outer_calendar_hash": 17,
                 "ring_overrides": {
                     "ring_task_window": [16, 32, 64, 128],
                     "ring_heap": 512 * 1024 * 1024,
@@ -267,6 +280,7 @@ def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_de
     assert _dep_gen_capture.main([str(spec_path)]) == 0
     config = stub_device_runner._execute_on_device.call_args.kwargs["config"]
     assert config.calendar_pgo_mode == 1
+    assert config.outer_calendar_hash == 17
     assert config.ring_task_window == [16, 32, 64, 128]
     assert config.ring_heap == 512 * 1024 * 1024
     assert config.ring_dep_pool == [64, 0, 0, 256]

@@ -23,7 +23,14 @@ from typing import overload
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp, Span
+from pypto.pypto_core.ir import (
+    AtomicType,
+    Call,
+    CommEngine,
+    Expr,
+    ReduceOp,
+    Span,
+)
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 
@@ -335,28 +342,69 @@ def put_async(
     return _ir_core.create_op_call("pld.tensor.put_async", args, {"engine": engine_value}, actual_span)
 
 
-def get_async_event(
-    dst: Expr, peer: int | Expr, src: Expr, *, engine: CommEngine = CommEngine.URMA, span: Span | None = None
+def put_async_event(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    span: Span | None = None,
 ) -> Call:
-    """Submit a single-peer GET of dense GM views and expose its completion event.
+    """Submit a single-peer PUT from a dense local GM view to a remote window.
+
+    With URMA, src may be ordinary GM or a readable window in any domain. RDMA
+    requires both endpoints to be registered DistributedTensor windows in the
+    same RDMA-only DEVICE domain. Build the session from the destination context.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+            Use session.set_config(...) for URMA controls. Only implicit default submissions can
+            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+        span: Source location for the call. Captured from the caller when omitted.
+
+    Returns:
+        A tuple-valued call returning the destination alias and completion event.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    args = [dst, peer_expr, src, session]
+    return _ir_core.create_op_call("pld.tensor.put_async_event", args, {}, actual_span)
+
+
+def get_async_event(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    With URMA, dst may be ordinary device memory or a window in any communication
+    domain. RDMA requires both endpoints to be registered DistributedTensor windows
+    in the same RDMA-only DEVICE domain.
+    The full src range must lie in the peer's registered memory region for this session.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+            Use session.set_config(...) for URMA controls. Only implicit default submissions can
+            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
-        A tuple-valued call. Element 0 aliases dst and element 1 is its pending AsyncEventType
-        handle.
+        A tuple-valued call returning the destination alias and completion event.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    engine_value = _normalize_async_engine(engine, "pld.tensor.get_async_event")
-    return _ir_core.create_op_call(
-        "pld.tensor.get_async_event", [dst, peer_expr, src], {"engine": engine_value}, actual_span
-    )
+    args = [dst, peer_expr, src, session]
+    return _ir_core.create_op_call("pld.tensor.get_async_event", args, {}, actual_span)
 
 
 def get_async(
@@ -640,10 +688,10 @@ def all_to_all(
 ) -> Call:
     """Build a ``pld.tensor.all_to_all(...)`` Call.
 
-    3-arg push-based InCore composite: Tensor [NR, SIZE] input, DistributedTensor
-    [NR, SIZE] target (window-as-result), INT32 barrier signal.  Lowered by
-    LowerCompositeOps into a 2-phase push decomposition (push via
-    ``pld.tensor.put`` / TPUT → barrier → return target).
+    The input supplies one row per destination. The result aliases the
+    target window. InCore expands the push and barrier inline. CHIP
+    orchestration submits one local AIV task, while HOST orchestration
+    dispatches the same FP32 kernel once per participant.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     _args: list[Expr] = [input, target, signal]
@@ -763,6 +811,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

@@ -196,13 +196,14 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
       //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
+      //     kAttrResourceDeps /
       //     kAttrArgDirOverrideVars /
       //     kAttrDumpVars                  -> vector<VarPtr>
       // Inferring from the first element would silently accept mismatched
       // payloads (e.g. ``manual_dep_edges=[1]``) and fail later in codegen
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
-      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr) {
+      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr || key == kAttrWorkers) {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -217,7 +218,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
         }
         kwargs.emplace_back(key, std::move(idxs));
       } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
-                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
+                 key == kAttrResourceDeps || key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {
@@ -531,7 +532,7 @@ void BindIR(nb::module_& m) {
   auto reg_type_class = nb::class_<RegType, Type>(ir, "RegType", "Logical register descriptor");
   // The lane count must be an integer, not text coerced by older nanobind releases.
   reg_type_class.def(nb::init<int64_t, DataType, RegKind>(), nb::arg("shape").noconvert(), nb::arg("dtype"),
-                     nb::arg("kind"), "Create a register descriptor with a positive logical lane count");
+                     nb::arg("kind"), "Create a register descriptor with 1, 2, 4, 8, 64, 128 or 256 lanes");
   reg_type_class.def_static("ureg", &RegType::GetUReg, "Get the type of the linear squeeze-store state.");
   BindFields<RegType>(reg_type_class);
   reg_type_class.def_prop_ro(
@@ -743,6 +744,16 @@ void BindIR(nb::module_& m) {
                              "Create a distributed tensor type preserving all optional metadata.");
   BindFields<DistributedTensorType>(dist_tensor_type_class);
 
+  ir.def(
+      "_get_implicit_tile_layout",
+      [](const nb::sequence& shape, std::optional<MemorySpace> memory_space) {
+        const auto layout =
+            tile_view_semantics::GetImplicitTileLayout(NormalizeShapeSequence(shape), memory_space);
+        return nb::make_tuple(layout.blayout, layout.slayout, layout.fractal);
+      },
+      nb::arg("shape"), nb::arg("memory_space") = nb::none(),
+      "Return the implicit (blayout, slayout, fractal) for a physical tile shape and memory space.");
+
   // TileType - const shared_ptr
   auto tile_type_class =
       nb::class_<TileType, ShapedType>(ir, "TileType", "Tile type representation (multi-dimensional tensor)");
@@ -762,6 +773,12 @@ void BindIR(nb::module_& m) {
       "valid_shape expands to shape; an absent view uses the implicit fields derived from "
       "(shape, memory_space). Callers needing semantic fields should use this method.");
   BindFields<TileType>(tile_type_class);
+
+  auto tensor_array = nb::class_<TensorArrayType, Type>(
+      ir, "TensorArrayType", "Fixed-length HOST array of independently bound tensor references.");
+  tensor_array.def(nb::init<int64_t, TensorTypePtr>(), nb::arg("extent"), nb::arg("element_type"),
+                   "Create a tensor array with a positive static length.");
+  BindFields<TensorArrayType>(tensor_array);
 
   // ArrayType - on-core fixed-size 1-D homogeneous array (C-stack local)
   auto array_type_class = nb::class_<ArrayType, ShapedType>(
@@ -1507,24 +1524,25 @@ void BindIR(nb::module_& m) {
   auto submit_class = nb::class_<Submit, Expr>(ir, "Submit", "Task-launch expression (pl.submit)");
 
   submit_class.def(nb::init<const OpPtr&, const std::vector<ExprPtr>&, const std::vector<ExprPtr>&,
-                            const TypePtr&, const Span&>(),
+                            const TypePtr&, const Span&, const std::vector<ExprPtr>&>(),
                    nb::arg("op"), nb::arg("args"), nb::arg("deps"), nb::arg("type"), nb::arg("span"),
-                   "Create a Submit expression");
+                   nb::arg("resource_deps") = std::vector<ExprPtr>{}, "Create a Submit expression");
 
   submit_class.def(
       "__init__",
       [](Submit* self, const OpPtr& op, const std::vector<ExprPtr>& args, const std::vector<ExprPtr>& deps,
          const nb::dict& kwargs_dict, const nb::object& attrs_or_none, const TypePtr& type, const Span& span,
          const std::optional<ExprPtr>& core_num, bool sync_start, bool allow_early_resolve,
-         const std::optional<ExprPtr>& predicate) {
+         const std::optional<ExprPtr>& predicate, const std::vector<ExprPtr>& resource_deps) {
         auto kwargs = ConvertKwargsDict(kwargs_dict);
         auto attrs = ConvertAttrsFromPython(attrs_or_none);
         new (self) Submit(op, args, deps, std::move(kwargs), std::move(attrs), type, span, core_num,
-                          sync_start, allow_early_resolve, predicate);
+                          sync_start, allow_early_resolve, predicate, resource_deps);
       },
       nb::arg("op"), nb::arg("args"), nb::arg("deps"), nb::arg("kwargs"), nb::arg("attrs").none(),
       nb::arg("type"), nb::arg("span"), nb::arg("core_num") = nb::none(), nb::arg("sync_start") = false,
       nb::arg("allow_early_resolve") = false, nb::arg("predicate") = nb::none(),
+      nb::arg("resource_deps") = std::vector<ExprPtr>{},
       "Create a Submit expression with kwargs and explicit attrs map and type. "
       "The optional core_num (an INDEX/INT Expr) and sync_start carry the SPMD launch spec "
       "for pl.spmd_submit; omit them for a plain pl.submit. "
@@ -2007,7 +2025,8 @@ void BindIR(nb::module_& m) {
       .value("Default", CommEngine::kDefault, "Use the default allgather lowering")
       .value("URMA", CommEngine::kURMA, "A5 URMA remote transfer")
       .value("CCU_SCHED", CommEngine::kCCU_SCHED, "A5 CCU allgather with direct peer HBM writes")
-      .value("CCU_MS", CommEngine::kCCU_MS, "A5 CCU allgather with CCU MS staging");
+      .value("CCU_MS", CommEngine::kCCU_MS, "A5 CCU allgather with CCU MS staging")
+      .value("RDMA", CommEngine::kRDMA, "A3 RDMA single-peer transfer");
 
   nb::enum_<AccPhase>(ir, "AccPhase", nb::is_arithmetic(),
                       "Producer-side unit-flag phase for GEMV accumulator operations")

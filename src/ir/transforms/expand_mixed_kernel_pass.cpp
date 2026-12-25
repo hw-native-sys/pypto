@@ -58,6 +58,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -71,6 +72,8 @@
 
 namespace pypto {
 namespace ir {
+
+using tile_view_semantics::TileLayoutSpec;
 
 namespace {
 
@@ -841,7 +844,7 @@ class PipeFunctionFactsCollector : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_)) {
       facts_.definitions[op->var_.get()] = call;
-      if (IsOp(call, "tile.tpop_from_aiv")) {
+      if (IsOp(call, "tile.tpop_from_aiv") && !AsTensorTypeLike(op->var_->GetType())) {
         auto type = As<TileType>(op->var_->GetType());
         INTERNAL_CHECK_SPAN(type, op->span_) << "tile.tpop_from_aiv result must be a TileType";
         facts_.v2c_pops.emplace_back(call, type);
@@ -1057,10 +1060,8 @@ std::shared_ptr<const TileType> RequireMxCallType(const CallPtr& call, const Til
 bool IsCanonicalMxCarrier(const ExprPtr& source, const TileType& consumer, const TileDefMap& definitions) {
   auto source_type = As<TileType>(source->GetType());
   if (!source_type || !IsFullValid(*source_type)) return false;
-  const TileView consumer_view = tile_view_semantics::GetEffectiveTileView(consumer);
-  const TileView source_view = tile_view_semantics::GetEffectiveTileView(*source_type);
-  if (source_view.blayout != TileLayout::row_major || source_view.slayout != TileLayout::row_major ||
-      source_view.fractal != tile_view_semantics::kMXScaleFractal) {
+  if (tile_view_semantics::GetEffectiveTileLayout(*source_type) !=
+      TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal)) {
     return false;
   }
 
@@ -1076,7 +1077,7 @@ bool IsCanonicalMxCarrier(const ExprPtr& source, const TileType& consumer, const
 
   ExprPtr logical_expr;
   bool widened_valid_shape = false;
-  if (consumer_view.blayout == TileLayout::row_major) {
+  if (tile_view_semantics::GetEffectiveTileLayout(consumer).IsRowMajor()) {
     std::tie(logical_expr, widened_valid_shape) = unwrap_widening(source);
   } else {
     auto carrier_var = AsVarLike(source);
@@ -1198,9 +1199,9 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
     auto transpose = OpRegistry::GetInstance().Create("tile.transpose_view", {carrier}, {}, stmt->span_);
     auto transpose_type = As<TileType>(transpose->GetType());
     CHECK_SPAN(transpose_type, stmt->span_) << "tile.transpose_view must produce an MX tile";
-    const TileView transpose_view = tile_view_semantics::GetEffectiveTileView(*transpose_type);
-    CHECK_SPAN(transpose_type->shape_.size() == 2 && transpose_view.blayout == TileLayout::row_major &&
-                   transpose_view.slayout == TileLayout::row_major && IsMxScaleView(*transpose_type),
+    CHECK_SPAN(transpose_type->shape_.size() == 2 && transpose_type->dtype_ == DataType::FP8E8M0 &&
+                   tile_view_semantics::GetEffectiveTileLayout(*transpose_type) ==
+                       TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal),
                stmt->span_)
         << "tile.transpose_view could not construct the row/row MX V2C carrier";
     auto transposed = std::make_shared<Var>(source_name + "_mx_nd", transpose_type, stmt->span_);
@@ -1247,6 +1248,9 @@ class AdaptManualVtoCPush : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
     const ExprPtr& source = call->args_[0];
+    // A Tensor push publishes an already-written GM entry; adapting it as a UB
+    // tile would introduce a spurious ND-to-NZ copy.
+    if (AsTensorTypeLike(source->GetType())) return IRMutator::VisitStmt_(op);
     auto src_type = As<TileType>(source->GetType());
     INTERNAL_CHECK_SPAN(src_type, op->span_) << "Internal error: tile.tpush_to_aic source must be a TileType";
 
@@ -1271,7 +1275,7 @@ class AdaptManualVtoCPush : public IRMutator {
         backend::BuildAscendCrossCoreTransferView(cross_core, GetBoundaryTpopMemory(CoreSide::AIC), src_view);
     // Already in the boundary layout: either a second run of this pass, or an
     // author who staged the move by hand. Either way there is nothing to add.
-    if (fractal_view.blayout == src_view.blayout && fractal_view.slayout == src_view.slayout) {
+    if (TileLayoutSpec::From(fractal_view).SameOrder(TileLayoutSpec::From(src_view))) {
       return IRMutator::VisitStmt_(op);
     }
 
@@ -1425,7 +1429,7 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
 // every producer partition crosses through a real boundary move, is assembled
 // into private Vec storage, and releases its FIFO slot before the next pop.
 // Keeping the original stores preserves caller-visible tensor side effects.
-// Consumer loads become copies of slices, preserving their snapshot semantics
+// Consumer loads become private copies of snapshot windows, preserving their values
 // even when a later vector operation overwrites its input tile in place.
 // This analysis is O(N log N): two IR walks, indexed SSA roots, and one sort
 // per disjoint tensor's partition list. No element-sized coverage bitmap.
@@ -1618,8 +1622,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       } else if (auto constant = As<ConstInt>(value)) {
         values.push_back(MakeIndexConst(constant->value_, value->span_));
       } else {
-        // GM load/store accepts narrow integers; on-chip slice/assemble only
-        // accepts 64-bit or INDEX coordinates. Widen without truncating them.
+        // Widen narrow GM coordinates for slice, extract and assemble, which
+        // require 64-bit integers or INDEX.
         values.push_back(MakeCast(value, DataType::INDEX, value->span_));
       }
     }
@@ -1728,10 +1732,11 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       // Explicit ND Vec layout is required: the Acc tile's NZ layout must not
       // leak into the consumer snapshot. The normal boundary lowering turns
       // this move into TPUSH/TPOP with the backend's transfer representation.
+      constexpr auto layout = TileLayoutSpec::ND();
       auto payload = bind("_c2v_payload", registry.Create("tile.move", {write.call->args_[0]},
                                                           {{"target_memory", MemorySpace::Vec},
-                                                           {"blayout", TileLayout::row_major},
-                                                           {"slayout", TileLayout::none_box}},
+                                                           {"blayout", layout.blayout},
+                                                           {"slayout", layout.slayout}},
                                                           span));
       snapshot =
           bind("_c2v_snapshot",
@@ -1747,9 +1752,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       const auto type = As<TileType>(read.call->GetType());
       const auto view = tile_view_semantics::GetEffectiveTileView(*type);
       const auto& valid = view.valid_shape.empty() ? type->shape_ : view.valid_shape;
-      // A GM load reads only its valid extent, whereas a slice's whole
-      // physical window must fit in the snapshot. Use that valid extent as
-      // the slice allocation; static dimensions are required by tile.slice.
+      // A GM load reads only its valid extent. Both slice and extract require
+      // their entire static window to fit in the snapshot, even at a padded edge.
       // Dynamic/empty valid regions need an explicit transfer instead of an
       // overhanging on-chip view whose bounds cannot be represented here.
       bool padded = false;
@@ -1760,12 +1764,24 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                "use explicit tile moves for dynamic or empty valid regions";
         padded |= count != static_value(type->shape_[dim]);
       }
-      auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
-      auto slice = registry.Create(
-          "tile.slice", {snapshot, valid_tuple, normalize_index_tuple(read.call->args_[1]), valid_tuple},
-          span);
-      auto slice_var = std::make_shared<Var>(assign->var_->name_hint_ + "_c2v_slice", slice->GetType(), span);
-      std::vector<StmtPtr> emitted{std::make_shared<AssignStmt>(slice_var, slice, span)};
+      const auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
+      const auto offsets = normalize_index_tuple(read.call->args_[1]);
+      // PTOAS subviews retain the snapshot's physical dimensions. ND TINSERT
+      // checks both against the destination, so pack oversized sources first
+      // (#3898). TEXTRACT cannot convert a row-major Vec to a column vector.
+      const bool needs_extract =
+          padded && static_value(valid[1]) > 1 &&
+          (rows > static_value(type->shape_[0]) || cols > static_value(type->shape_[1]));
+      const auto window =
+          needs_extract
+              ? registry.Create("tile.extract",
+                                {snapshot, offsets->elements_[0], offsets->elements_[1], valid_tuple},
+                                {{"target_memory", MemorySpace::Vec}}, span)
+              : registry.Create("tile.slice", {snapshot, valid_tuple, offsets, valid_tuple}, span);
+      auto window_var =
+          std::make_shared<Var>(assign->var_->name_hint_ + (needs_extract ? "_c2v_extract" : "_c2v_slice"),
+                                window->GetType(), span);
+      std::vector<StmtPtr> emitted{std::make_shared<AssignStmt>(window_var, window, span)};
       CallPtr copy;
       if (padded) {
         auto bind = [&](const std::string& suffix, const CallPtr& call) {
@@ -1782,7 +1798,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
             "_c2v_copy",
             registry.Create(
                 "tile.assemble",
-                {storage, slice_var, std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span)},
+                {storage, window_var, std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span)},
                 span));
         // The fresh allocation keeps the original physical shape and never
         // aliases the shared snapshot. Only the inserted region is valid;
@@ -1802,7 +1818,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
           kwargs.emplace_back("blayout", view.blayout);
           kwargs.emplace_back("slayout", view.slayout);
         }
-        copy = registry.Create("tile.move", {slice_var}, kwargs, span);
+        copy = registry.Create("tile.move", {window_var}, kwargs, span);
       }
       emitted.push_back(std::make_shared<AssignStmt>(
           assign->var_, transform_utils::PreserveCallAttrs(read.call, copy), span));
@@ -2126,7 +2142,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
         const bool is_mx_scale_boundary = has_mx_scale_boundary && cross_core.requires_vto_c_fractal_adapt;
         if (is_mx_scale_boundary && op_split != kSplitNone) {
           const auto consumer = As<TileType>(bm.dest_var->GetType());
-          if (tile_view_semantics::GetEffectiveTileView(*consumer).blayout == TileLayout::col_major) {
+          if (tile_view_semantics::GetEffectiveTileLayout(*consumer).blayout == TileLayout::col_major) {
             // MX_B uses a transposed row/row carrier. Both pipe endpoints must
             // name its physical axis; the Mat pop retains the logical view.
             op_split = op_split == kSplitLeftRight ? kSplitUpDown : kSplitLeftRight;
@@ -2166,13 +2182,11 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
                   tile_view_semantics::GetEffectiveTileView(*push_dest_type));
             }
 
-            const auto source_view = tile_view_semantics::GetEffectiveTileView(*src_type);
             // A fused producer can already write the boundary's NZ layout.
             // Keep its handle intact and push it directly into the Mat FIFO,
             // avoiding a redundant Vec layout conversion after decoding.
-            const bool already_fractal = source_view.blayout == fractal_view.blayout &&
-                                         source_view.slayout == fractal_view.slayout &&
-                                         source_view.fractal == fractal_view.fractal;
+            const bool already_fractal =
+                tile_view_semantics::GetEffectiveTileLayout(*src_type) == TileLayoutSpec::From(fractal_view);
             if (!already_fractal) {
               auto tmov_type = std::make_shared<TileType>(src_type->shape_, src_type->dtype_, std::nullopt,
                                                           fractal_view, MemorySpace::Vec);
@@ -2815,8 +2829,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
         if (!call || (!call->HasKwarg("blayout") && !call->HasKwarg("slayout"))) return false;
         const auto tile = As<TileType>(move.result_type);
         if (!tile) return false;
-        const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-        return view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box;
+        return !tile_view_semantics::GetEffectiveTileLayout(*tile).IsND();
       });
   auto automatic_pipe_setup =
       BuildAutomaticPipeSetup(func->name_, aic_name, aiv_name, aic_final, aiv_final, slot_num_override,
@@ -3338,7 +3351,12 @@ Pass ExpandMixedKernel() {
       func = adapted;
     }
 
-    return std::make_shared<Program>(new_functions, program->name_, program->span_);
+    auto expanded = std::make_shared<Program>(new_functions, program->name_, program->span_);
+    cross_core_pipe::ValidateGmFifoContracts(expanded);
+    // Validate after Group specialization has rewritten peer names. This contract
+    // must hold even when optional property verification is disabled.
+    cross_core_pipe::ValidateReservedMatBindings(expanded);
+    return expanded;
   };
 
   return CreateProgramPass(pass_func, "ExpandMixedKernel", kExpandMixedKernelProperties);

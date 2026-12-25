@@ -48,6 +48,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 using transform_utils::FlattenToStmts;
 using transform_utils::Substitute;
 
@@ -122,12 +124,9 @@ class VarUseCounter : public IRVisitor {
 bool IsNaturalNzMatLoad(const TileTypePtr& result_tile, bool assume_mat = false) {
   if (!result_tile) return false;
   if (result_tile->memory_space_ != MemorySpace::Mat && !assume_mat) return false;
-  const auto view = result_tile->tile_view_.has_value()
-                        ? *result_tile->tile_view_
-                        : tile_view_semantics::GetImplicitTileView(
-                              result_tile->shape_,
-                              assume_mat ? std::make_optional(MemorySpace::Mat) : result_tile->memory_space_);
-  return view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major;
+  // An unresolved load being considered for Mat gets Mat's implicit order.
+  if (result_tile->tile_view_) return TileLayoutSpec::From(*result_tile->tile_view_).IsNZ();
+  return tile_view_semantics::GetImplicitTileLayout(result_tile->shape_, MemorySpace::Mat).IsNZ();
 }
 
 bool HasKwarg(const std::vector<std::pair<std::string, std::any>>& kwargs, const std::string& name) {

@@ -546,7 +546,6 @@ void OrchestrationStmtCodegen::GenerateSingleReturnAlias(const Var* result_var, 
                                                          const std::string& var_name) {
   FunctionPtr callee = program_->GetFunction(call->op_->name_);
   if (!callee) return;
-  auto out_indices = CollectOutIndices(callee);
   // Find the Out/InOut parameter that the callee's ReturnStmt actually
   // returns. When the kernel declares multiple Out params (e.g., a real
   // result plus per-block GM scratch tensors used by a pl.spmd-dispatched
@@ -555,15 +554,20 @@ void OrchestrationStmtCodegen::GenerateSingleReturnAlias(const Var* result_var, 
   // so this is a pointer-identity lookup; the fallback is reachable only for
   // IR with a single output, where it is unambiguous.
   const auto& ret_map = GetReturnedParamIndices(callee);
-  auto returned_idx = ret_map.empty() ? std::nullopt : ret_map[0];
-  if (!returned_idx && out_indices.empty()) return;
-  INTERNAL_CHECK_SPAN(returned_idx.has_value() || out_indices.size() == 1, call->span_)
+  const auto returned_idx = ret_map.empty() ? std::nullopt : ret_map.front();
+  if (returned_idx) {
+    EmitTensorAlias(result_var, var_name, call, *returned_idx);
+    return;
+  }
+
+  const auto out_indices = CollectOutIndices(callee);
+  if (out_indices.empty()) return;
+  INTERNAL_CHECK_SPAN(out_indices.size() == 1, call->span_)
       << "Internal error: cannot map return of callee '" << callee->name_ << "' to one of its "
       << out_indices.size()
       << " Out/InOut params; its ReturnStmt does not reference a param directly, so the IR violates "
          "IRProperty::ReturnParamsExplicit (run NormalizeReturnOrder). Aliasing would be a guess";
-  size_t param_idx = returned_idx ? *returned_idx : out_indices[0];
-  EmitTensorAlias(result_var, var_name, call, param_idx);
+  EmitTensorAlias(result_var, var_name, call, out_indices.front());
 }
 
 void OrchestrationStmtCodegen::GenerateTupleReturnAliases(const CallPtr& call, const Var* result_var) {
@@ -592,12 +596,7 @@ void OrchestrationStmtCodegen::GenerateTupleReturnAliases(const CallPtr& call, c
   std::vector<size_t> out_indices;
   size_t tuple_out_base = 0;
   if (!precise) {
-    const auto& effective_dirs = callee->param_directions_;
-    for (size_t i = 0; i < effective_dirs.size(); ++i) {
-      if (effective_dirs[i] == ParamDirection::Out || effective_dirs[i] == ParamDirection::InOut) {
-        out_indices.push_back(i);
-      }
-    }
+    out_indices = CollectOutIndices(callee);
     int max_tuple_index = -1;
     for (const auto& elem : elements_it->second) {
       max_tuple_index = std::max(max_tuple_index, elem.index);
@@ -713,12 +712,7 @@ void OrchestrationStmtCodegen::GenerateSubmitReturnAliases(const CallPtr& call, 
   std::vector<size_t> out_indices;
   size_t tuple_out_base = 0;
   if (!precise) {
-    const auto& effective_dirs = callee->param_directions_;
-    for (size_t i = 0; i < effective_dirs.size(); ++i) {
-      if (effective_dirs[i] == ParamDirection::Out || effective_dirs[i] == ParamDirection::InOut) {
-        out_indices.push_back(i);
-      }
-    }
+    out_indices = CollectOutIndices(callee);
     tuple_out_base = n_outs >= out_indices.size() ? (n_outs - out_indices.size()) : 0;
   }
 

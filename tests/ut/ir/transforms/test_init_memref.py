@@ -14,8 +14,10 @@ Exact comparison still checks all variable storage fields and allocation alias
 patterns. Roundtrip instruments compare the original IR without normalization.
 DefFields always alpha-map; open references retain their identity by default.
 
-Two tests are kept as raw-IR / diagnostic tests because the inputs cannot be
+Some tests are kept as raw-IR / diagnostic tests because the inputs cannot be
 expressed via the DSL:
+  * ``test_remap_dynamic_return_shape`` — keeps a ``tensor.dim`` call in the
+    signature that the frontend would normally fold to a shape symbol.
   * ``test_rejects_dynamic_tile_shape`` — verifies ``pytest.raises`` on B3.
   * ``test_if_phi_preserves_dynamic_valid_shape_vars`` — a regression test for
     issue #870 that constructs a ``TileView`` with dynamic ``valid_shape``
@@ -39,6 +41,36 @@ from .storage_test_utils import without_call_memrefs
 
 class TestBasic:
     """Basic MemRef creation, memory space assignment, and alloc generation."""
+
+    @pytest.mark.parametrize("kind", [ir.FunctionType.InCore, ir.FunctionType.Spmd])
+    @pytest.mark.parametrize("as_tuple", [False, True], ids=["tensor", "tuple"])
+    def test_remap_dynamic_return_shape(self, kind, as_tuple):
+        """The writable parameter and return shape must refer to the same rebuilt input (#4005)."""
+        span = ir.Span.unknown()
+        idx = ir.DataType.INDEX
+        n = ir.Var("n", ir.ScalarType(idx), span)
+        x = ir.Var("x", ir.TensorType([n, 32], ir.DataType.BF16), span)
+        dim = ir.create_op_call("tensor.dim", [x, ir.ConstInt(0, idx, span)], {}, span)
+        rows = ir.Mul(dim, ir.ConstInt(3, idx, span), idx, span)
+        out = ir.Var("out", ir.TensorType([rows, 32], ir.DataType.BF16), span)
+        result = ir.MakeTuple([out], span) if as_tuple else out
+        params = [(x, ir.ParamDirection.In), (out, ir.ParamDirection.Out)]
+        func = ir.Function("kernel", params, [result.type], ir.ReturnStmt([result], span), span, kind)
+        before = ir.Program([func], "DynamicReturn", span)
+
+        after = passes.init_mem_ref()(before).get_function("kernel")
+        assert after is not None
+        new_x, new_out = after.params
+        assert not new_x.same_as(x)
+        ret = after.return_types[0]
+        if as_tuple:
+            assert isinstance(ret, ir.TupleType)
+            ret = ret.types[0]
+        for ty in (new_out.type, ret):
+            assert isinstance(ty, ir.TensorType)
+            extent = ty.shape[0]
+            assert isinstance(extent, ir.Mul) and isinstance(extent.left, ir.Call)
+            assert extent.left.args[0].same_as(new_x)
 
     @pytest.mark.parametrize("start, stop, scale", [(1, 3, 32), (0, 8, 1)])
     def test_constant_normalization_preserves_unreachable_branch(self, start, stop, scale):
@@ -71,6 +103,33 @@ class TestBasic:
         # control flow while avoiding invalid bounds in its unreachable arm.
         assert len(branches) == 1
         assert branches[0].has_else()
+
+    def test_result_dimension_refers_to_rebuilt_parameter(self):
+        # A parameter-dependent annotation needs the parser's signature scope.
+        Before = pl.parse_program("""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Out[pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]],
+    ) -> pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]:
+        return view
+""")
+        Expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32, pl.MemRef("mem_ddr_0", 0, 1024)],
+        view: pl.Out[pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32, pl.MemRef("mem_ddr_1", 0, 0)]],
+    ) -> pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]:
+        return view
+""")
+        After = passes.init_mem_ref()(Before)
+        ir.assert_structural_equal(After, Expected)
 
     def test_simple_load_add_store(self):
         """load-add-store sequence: Vec tiles get unique MemRefs, params get DDR."""

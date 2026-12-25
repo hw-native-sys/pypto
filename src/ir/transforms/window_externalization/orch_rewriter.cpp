@@ -598,17 +598,17 @@ class OrchRewriter : public IRMutator {
         // Bind the key to a plain local: capturing a structured binding in the
         // lambda below is a C++20 extension and this target builds as C++17.
         const std::string& key = attr.first;
-        if (key == kAttrManualDepEdges) continue;
+        if (key == kAttrManualDepEdges || key == kAttrResourceDeps) continue;
         if (std::any_of(kViewSynthesizedKeys.begin(), kViewSynthesizedKeys.end(),
                         [&key](const char* synth) { return key == synth; })) {
           continue;
         }
         submit_attrs.emplace_back(attr.first, attr.second);
       }
-      new_call =
-          std::make_shared<Submit>(cloned_gvar, new_args, submit->deps_, submit->kwargs_,
-                                   std::move(submit_attrs), new_return_type, submit->span_, submit->core_num_,
-                                   submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+      new_call = std::make_shared<Submit>(
+          cloned_gvar, new_args, submit->deps_, submit->kwargs_, std::move(submit_attrs), new_return_type,
+          submit->span_, submit->core_num_, submit->sync_start_, submit->allow_early_resolve_,
+          submit->predicate_, submit->resource_deps_);
     } else {
       new_call = std::make_shared<Call>(cloned_gvar, new_args, call->kwargs_, new_attrs, new_return_type,
                                         call->span_);

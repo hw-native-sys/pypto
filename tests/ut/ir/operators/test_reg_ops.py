@@ -80,7 +80,7 @@ def test_duplicate_highest_rejects_invalid_operands():
         call("duplicate_highest", [vec(), vec()])
     with pytest.raises(ValueError, match="Mask lane mismatch"):
         call("duplicate_highest", [vec(), mask(128)])
-    for lanes in (1, 32, 128):
+    for lanes in (1, 8, 128):
         with pytest.raises(ValueError, match="one full 256-byte register"):
             call("duplicate_highest", [vec(lanes)])
 
@@ -118,17 +118,25 @@ def test_bf16_round_trip_conversion(src, dst, attrs):
 
 @pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
 def test_packed_fp4_load_decode(dtype):
-    src = ir.Var("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
-    loaded = call("load", [src, integer(32)], lanes=32)
-    assert reg_type(loaded).lanes == 32  # Packed byte carriers, not nibbles.
+    src = ir.Var("src", ir.TileType([128], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    loaded = call("load", [src, integer(64)], lanes=64)
+    assert reg_type(loaded).lanes == 64  # Packed byte carriers, not nibbles.
     assert reg_type(loaded).dtype == dtype
     decoded = call("convert", [loaded], dtype=DataType.BF16)
-    assert reg_type(decoded).lanes == 64
+    assert reg_type(decoded).lanes == 128
     assert reg_type(decoded).dtype == DataType.BF16
     with pytest.raises(ValueError, match="capacity"):
-        call("load", [src, integer(33)], lanes=32)
+        call("load", [src, integer(65)], lanes=64)
     with pytest.raises(ValueError, match="rounding"):
         call("convert", [loaded], dtype=DataType.BF16, rounding="R")
+
+
+def test_e8m0_transfer_preserves_scale_type():
+    scale = ir.Var("scale", ir.TileType([256], DataType.FP8E8M0, memory_space=ir.MemorySpace.Vec), SPAN)
+    loaded = call("load", [scale, integer(0)], lanes=256)
+    assert reg_type(loaded).dtype == DataType.FP8E8M0
+    with pytest.raises(ValueError, match="Store dtype mismatch"):
+        call("store", [scale, integer(0), vec(256, DataType.UINT8)])
 
 
 def test_load_rejects_removed_dist():
@@ -138,11 +146,10 @@ def test_load_rejects_removed_dist():
 
 
 @pytest.mark.parametrize("shape", [[64], [1, 64]])
-def test_hf8_conversion_does_not_enable_hf8_load(shape):
+def test_hf8_load_and_conversion(shape):
     source = ir.Var("src", ir.TileType(shape, DataType.HF8, memory_space=ir.MemorySpace.Vec), SPAN)
-    with pytest.raises(ValueError, match="Unsupported load/store dtype"):
-        call("load", [source, integer(0)], lanes=64)
-    converted = call("convert", [vec(dtype=DataType.HF8), mask()], dtype=DataType.FP32)
+    loaded = call("load", [source, integer(0)], lanes=64)
+    converted = call("convert", [loaded, mask()], dtype=DataType.FP32)
     assert reg_type(converted).dtype == DataType.FP32
 
 
@@ -166,14 +173,63 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
     assert isinstance(stored_type, ir.TileType)
     assert stored_type.tile_view is not None
     assert stored_type.tile_view.compact == ir.CompactMode.row_plus_one
-    with pytest.raises(ValueError, match=r"rows \+ 1"):
+    with pytest.raises(ValueError, match="padding"):
         call("store", [dst, integer(0), value], block_stride=rows)
     with pytest.raises(ValueError, match="padding"):
         call("store", [dst, integer(rows * 16), value], block_stride=rows + 1)
     with pytest.raises(ValueError, match="capacity"):
         call("store", [dst, integer(offset + (rows + 1) * 16), value], block_stride=rows + 1)
-    with pytest.raises(ValueError, match="RowPlusOne"):
-        call("load", [dst, integer(0)], lanes=64)
+    assert reg_type(call("load", [dst, integer(0)], lanes=64)).lanes == 64
+    with pytest.raises(ValueError, match="padding"):
+        call("load", [dst, integer((rows - 1) * 16)], lanes=64)
+
+
+@pytest.mark.parametrize("dtype,block", [(DataType.FP8E4M3FN, 32), (DataType.BF16, 16), (DataType.FP32, 8)])
+@pytest.mark.parametrize("padded", [False, True])
+def test_physical_nz_access(dtype, block, padded):
+    pitch = 17 if padded else 16
+    view = ir.TileView(
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        compact=ir.CompactMode.row_plus_one if padded else ir.CompactMode.null,
+    )
+    buf = ir.Var(
+        "buf", ir.TileType([16, 8 * block], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    lanes = block * 8
+    value = vec(lanes, dtype)
+    for row in range(16):
+        offset = row * block
+        load = call("load", [buf, integer(offset)], lanes=lanes, block_stride=pitch)
+        store = call("store", [buf, integer(offset), value], block_stride=pitch)
+        for op in (load, store):
+            effect = ir.get_reg_memory_effect(op)
+            assert effect["begin"] == offset
+            assert effect["end"] == (row + 7 * pitch + 1) * block
+    # A contiguous vector in the first panel is legal, even with a padded pitch.
+    call("store", [buf, integer(0), value])
+    with pytest.raises(ValueError, match="aligned"):
+        call("store", [buf, integer(1), value], block_stride=pitch)
+    with pytest.raises(ValueError, match="capacity"):
+        call("store", [buf, integer(pitch * block), value], block_stride=pitch)
+    if padded:
+        for op in ("load", "store"):
+            args = [buf, integer(0)] + ([value] if op == "store" else [])
+            kwargs = {"lanes": lanes} if op == "load" else {}
+            with pytest.raises(ValueError, match="padding"):
+                call(op, args, block_stride=16, **kwargs)
+
+
+@pytest.mark.parametrize("options", [{"start_offset": 16}, {"valid_shape": [15, 128]}, {"stride": [128, 1]}])
+def test_physical_nz_rejects_unsupported_views(options):
+    view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, **options)
+    buf = ir.Var(
+        "buf", ir.TileType([16, 128], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    with pytest.raises(ValueError, match="full 2D"):
+        call("load", [buf, integer(0)], lanes=128, block_stride=16)
+    with pytest.raises(ValueError, match="full 2D"):
+        call("store", [buf, integer(0), vec(128, DataType.BF16)], block_stride=16)
 
 
 @pytest.mark.parametrize("start_offset", [None, 0])
@@ -243,15 +299,15 @@ def test_broadcast_one_lane_register_reduction():
         call("broadcast", [reduced], lanes=64, dtype=DataType.INT32)
 
 
-def test_fp8_conversion_requires_byte_reinterpretation_for_register_store():
+def test_fp8_conversion_can_store_directly_or_reinterpret_as_bytes():
     fp8 = DataType.FP8E4M3FN
     converted = call("convert", [vec()], dtype=fp8, rounding="R", saturate=False)
     fp8_tile = ir.Var("fp8", ir.TileType([64], fp8, memory_space=ir.MemorySpace.Vec), SPAN)
     loaded = call("load", [fp8_tile, integer(0)], lanes=64)
     assert reg_type(loaded).dtype == fp8
     assert reg_type(call("convert", [loaded], dtype=DataType.FP32)).lanes == 64
-    with pytest.raises(ValueError, match="dtype"):
-        call("store", [fp8_tile, integer(0), converted])
+    stored = call("store", [fp8_tile, integer(0), converted])
+    ir.assert_structural_equal(stored.type, fp8_tile.type)
     as_bytes = call("interpret_cast", [converted], dtype=DataType.UINT8)
     assert reg_type(as_bytes).dtype == DataType.UINT8
     assert reg_type(as_bytes).lanes == 64
@@ -277,7 +333,7 @@ def test_binary_schema(name):
     result = call(name, [vec(), vec(), mask()], pmode="zero")
     assert reg_type(result).lanes == 64
     with pytest.raises(ValueError, match="lane|shape"):
-        call(name, [vec(), vec(32)])
+        call(name, [vec(), vec(8)])
     with pytest.raises(ValueError, match="dtype"):
         call(name, [vec(), vec(dtype=DataType.INT32)])
     with pytest.raises(ValueError, match="VecReg"):
@@ -468,12 +524,12 @@ def test_dtype_matrix(name, dtype):
     "name,args",
     [
         ("mask_and", [mask(), vec()]),
-        ("mask_or", [mask(), mask(32)]),
+        ("mask_or", [mask(), mask(8)]),
         ("mask_xor", [vec(), vec()]),
         ("mask_not", [vec()]),
-        ("compare", [vec(), vec(), mask(32)]),
-        ("select", [mask(32), vec(), vec()]),
-        ("store", [tile(), integer(0), vec(), mask(32)]),
+        ("compare", [vec(), vec(), mask(8)]),
+        ("select", [mask(8), vec(), vec()]),
+        ("store", [tile(), integer(0), vec(), mask(8)]),
     ],
 )
 def test_mask_kind_lane_rejections(name, args):
@@ -514,9 +570,9 @@ def test_convert_with_source_mask(dst, rounding):
     "source,predicate,dst,diagnostic",
     [
         (vec(), vec(), DataType.INT32, "Expected MaskReg"),
-        (vec(), mask(32), DataType.INT32, "Mask lane mismatch"),
+        (vec(), mask(8), DataType.INT32, "Mask lane mismatch"),
         (vec(), mask(), DataType.UINT32, "Unsupported convert dtype pair"),
-        (vec(dtype=DataType.FP4E2M1X2), mask(32), DataType.BF16, "Mask lane mismatch"),
+        (vec(dtype=DataType.FP4E2M1X2), mask(8), DataType.BF16, "Mask lane mismatch"),
     ],
 )
 def test_convert_rejects_invalid_masks(source, predicate, dst, diagnostic):
@@ -582,10 +638,10 @@ def test_group_broadcast_expands_group_slots():
     assert reg_type(call("group_broadcast", [groups], lanes=64)).lanes == 64
 
 
-@pytest.mark.parametrize(("source_lanes", "lanes"), [(2, 63), (3, 64), (16, 64)])
+@pytest.mark.parametrize(("source_lanes", "lanes"), [(4, 2), (64, 64), (128, 256)])
 def test_group_broadcast_rejects_mismatched_geometry(source_lanes, lanes):
     # The group count must divide the result width, and must itself be an
-    # executable group count: 3 and 16 are neither.
+    # executable group count of at most eight.
     with pytest.raises(ValueError):
         call("group_broadcast", [vec(lanes=source_lanes)], lanes=lanes)
 
@@ -702,10 +758,10 @@ def test_fp8_scale_load_checks_effective_address(base, origin, offset):
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2])
-def test_other_encoded_loads_remain_contiguous(dtype):
+def test_encoded_loads_accept_block_stride(dtype):
     src = ir.Var("src", ir.TileType([2304], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
-    with pytest.raises(ValueError, match="Unsupported block-strided load dtype"):
-        call("load", [src, integer(256)], lanes=256, block_stride=9)
+    loaded = call("load", [src, integer(256)], lanes=256, block_stride=9)
+    assert reg_type(loaded).dtype == dtype
 
 
 def test_schema_fixture_declares_scope_and_future_emitter():
@@ -779,6 +835,8 @@ _DTYPE_CANDIDATES = [
     DataType.INT64,
     DataType.UINT64,
     DataType.INT4,
+    DataType.HF8,
+    DataType.FP8E8M0,
     DataType.FP8E4M3FN,
     DataType.FP8E5M2,
     DataType.FP4E2M1X2,
@@ -834,8 +892,15 @@ def test_memory_generator_dtype_matrix_before_codegen(name, dtype):
         return call(name, [scalar], lanes=64, dtype=dtype)
 
     supported = _ORDINARY_DTYPES | ({DataType.BF16} if name != "index_gen" else set())
-    if name == "load":
-        supported |= {DataType.FP8E4M3FN, DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2}
+    if name in ("load", "store"):
+        supported |= {
+            DataType.FP8E4M3FN,
+            DataType.FP8E5M2,
+            DataType.FP8E8M0,
+            DataType.HF8,
+            DataType.FP4E2M1X2,
+            DataType.FP4E1M2X2,
+        }
     if dtype not in supported:
         with pytest.raises(ValueError, match="dtype|type|BF16"):
             construct()
@@ -975,7 +1040,7 @@ def test_ureg_cannot_be_used_as_a_vector_or_mask():
     [
         (DataType.INT32, 64, "UINT16/UINT32"),
         (DataType.FP32, 64, "UINT16/UINT32"),
-        (DataType.UINT32, 32, "256-byte"),
+        (DataType.UINT32, 8, "256-byte"),
         (DataType.UINT16, 64, "256-byte"),
     ],
 )
@@ -997,7 +1062,7 @@ def test_reg_copy_validation():
     with pytest.raises(ValueError, match="dtype mismatch"):
         call("copy", [vec(), vec(dtype=DataType.INT32), mask()])
     with pytest.raises(ValueError, match="lane shape mismatch"):
-        call("copy_mask", [mask(), mask(32)])
+        call("copy_mask", [mask(), mask(8)])
 
 
 def test_index_gen_rejects_unknown_order():

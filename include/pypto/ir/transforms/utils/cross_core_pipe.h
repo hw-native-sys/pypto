@@ -15,6 +15,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -25,6 +26,7 @@
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
@@ -54,9 +56,7 @@ bool IsBufferPeerOperation(const CallPtr& call);
 
 struct PipeDirectionMetadata {
   bool has_ops = false;
-  bool has_inconsistent_slot_size = false;
   std::optional<int64_t> slot_size_bytes;
-  std::vector<int64_t> observed_slot_sizes;
   // C2V consumer physical layouts, accumulated across nested scopes and peers.
   std::set<std::string> acc_push_layouts;
   bool has_acc_push = false;
@@ -68,16 +68,20 @@ struct PipeDirectionMetadata {
 struct CrossCorePipeMetadata {
   PipeDirectionMetadata c2v;
   PipeDirectionMetadata v2c;
+  // The first Tile transfer provides the source location for missing setup.
+  CallPtr first_transfer;
+  bool has_tile_initializer = false;
+  bool has_gm_initializer = false;
+  // Only top-level Tile setup preceding the first transfer on this ID dominates it.
+  int aic_dir_mask = 0;
+  int aiv_dir_mask = 0;
   bool has_reserve_buffer = false;
   bool has_import_peer_buffer = false;
-  bool has_aic_initialize_pipe = false;
-  bool has_aiv_initialize_pipe = false;
 
   [[nodiscard]] bool HasCrossCoreOps() const { return c2v.has_ops || v2c.has_ops; }
-  [[nodiscard]] bool HasAnySetup() const {
-    return has_reserve_buffer || has_import_peer_buffer || has_aic_initialize_pipe || has_aiv_initialize_pipe;
-  }
 };
+
+using CrossCorePipes = std::map<int, CrossCorePipeMetadata>;
 
 struct AutomaticPipeSetup {
   std::vector<StmtPtr> aic_stmts;
@@ -121,17 +125,16 @@ std::optional<int64_t> TryGetNonNegativeConstInt(const ExprPtr& expr);
 // half its effective valid rows. Runtime valid row counts must be positive and even.
 std::optional<int> GetA5C2VRowTailBoxStride(const TypePtr& type);
 std::optional<int64_t> TryGetTileSlotSizeBytes(const TypePtr& type);
-void RecordObservedSlotSize(PipeDirectionMetadata& metadata, int64_t slot_size);
 void RecordTileSlotSize(PipeDirectionMetadata& metadata, const TypePtr& type);
-void MergeDirectionMetadata(PipeDirectionMetadata& dst, const PipeDirectionMetadata& src);
-CrossCorePipeMetadata MergeCrossCorePipeMetadata(const CrossCorePipeMetadata& lhs,
-                                                 const CrossCorePipeMetadata& rhs);
 int BuildDirMask(const CrossCorePipeMetadata& metadata);
 /// Ring depth PTOAS derives itself when `initialize_pipe` carries no `slot_num` clause
 /// (`slotNum = dirMask == 3 ? 4 : 8`). This mirrors PTOAS and must not be retuned as a policy knob:
 /// only hand-written `pl.system.{aic,aiv}_initialize_pipe` still reaches that path, since automatic
 /// pipes always emit an explicit `slot_num`.
 int GetPtoasImplicitSlotNum(int dir_mask);
+
+/// Verify setup dominance and the shared layout of caller-owned GM FIFOs in each Group.
+void ValidateGmFifoContracts(const ProgramPtr& program);
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata);
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 
@@ -149,8 +152,7 @@ CallPtr CreateInitializePipe(core_affinity::CoreSide side, int dir_mask, int slo
                              std::optional<int> local_slot_num, const Span& span,
                              const std::optional<AccPushEpilogue>& epilogue = std::nullopt);
 
-void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePipeMetadata& metadata);
-CrossCorePipeMetadata CollectDominatingPipeSetupMetadata(const std::vector<StmtPtr>& stmts);
+void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePipes& pipes);
 
 // `slot_num_override` (from pl.cross_core_slot(slot_num=N)) overrides the ring depth used to size
 // the transport ring and emitted initialize_pipe `slot_num` attribute. nullopt selects
@@ -164,8 +166,6 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
                                            bool explicit_c2v_layout, const Span& span);
 
 std::vector<StmtPtr> PrependPipeSetup(const std::vector<StmtPtr>& prologue, const std::vector<StmtPtr>& body);
-
-std::string FormatObservedSlotSizes(const std::vector<int64_t>& slot_sizes);
 
 }  // namespace cross_core_pipe
 }  // namespace ir

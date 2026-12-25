@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 
 namespace pypto {
@@ -143,56 +144,46 @@ std::vector<int> EnumerateLegalKs(int m, int n, const L0TileConfig& cfg, int64_t
   return ks;
 }
 
-// Which operand a full-K output-stationary tile hoists (defined with LoadCycles
-// below; forward-declared so EstimateTraffic mirrors the same min-hoist route).
-bool OSHoldsHoldA(int m, int n, const L0TileConfig& cfg);
+// One traversal of each operand includes all its panels and K blocks.
+// Derive the orientation, issue cost and diagnostic traffic together so a
+// hoisted panel is counted the same way in all three results.
+struct OperandMoves {
+  bool rows_outer;
+  double cycles;
+  int64_t bytes;
+};
 
-// L1<->L0 operand + drain traffic in BYTES for the chosen tile under its regime.
-// Inspection-only (the chooser ranks by the roofline wall, not this value); the
-// reload counts follow the regime's stationarity, mirroring LoadCycles so the
-// reported traffic is honest for every regime (A/B-stationary AND the full-K
-// output-stationary min-hoist, not just split-K OS):
-//   A traffic ≈ bytes_a * M * K * (ceil(N/n), or 1 when A is held)
-//   B traffic ≈ bytes_b * K * N * (ceil(M/m), or 1 when B is held)
-//   C traffic ≈ gamma_c * bytes_c * M * N   (gamma_c = 2 when the accumulator is read)
-int64_t EstimateTraffic(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
-  const int64_t M = cfg.M;
-  const int64_t N = cfg.N;
-  const int64_t K = cfg.K;
-  const int64_t ceil_n = CeilDiv(N, n);
-  const int64_t ceil_m = CeilDiv(M, m);
-  int64_t a_traffic = 0;
-  int64_t b_traffic = 0;
-  switch (r.stat) {
-    case Stationarity::kAStationary:
-      a_traffic = static_cast<int64_t>(cfg.bytes_a) * M * K;  // A loaded once (k == K)
-      b_traffic = static_cast<int64_t>(cfg.bytes_b) * K * N * ceil_m;
-      break;
-    case Stationarity::kBStationary:
-      a_traffic = static_cast<int64_t>(cfg.bytes_a) * M * K * ceil_n;
-      b_traffic = static_cast<int64_t>(cfg.bytes_b) * K * N;  // B loaded once (k == K)
-      break;
-    case Stationarity::kOutputStationary:
-      // Full-K OS hoists one operand (mirror LoadCycles' min-hoist via OSHoldsHoldA so
-      // this metric matches the wall the tile was scored under); split-K re-streams both.
-      if (!cfg.independent_output_tiles && static_cast<int64_t>(k) >= K && OSHoldsHoldA(m, n, cfg)) {
-        a_traffic = static_cast<int64_t>(cfg.bytes_a) * M * K;           // A held once
-        b_traffic = static_cast<int64_t>(cfg.bytes_b) * K * N * ceil_m;  // B streamed
-      } else if (!cfg.independent_output_tiles && static_cast<int64_t>(k) >= K) {
-        a_traffic = static_cast<int64_t>(cfg.bytes_a) * M * K * ceil_n;  // A streamed
-        b_traffic = static_cast<int64_t>(cfg.bytes_b) * K * N;           // B held once
-      } else {
-        a_traffic = static_cast<int64_t>(cfg.bytes_a) * M * K * ceil_n;  // split-K: both re-streamed
-        b_traffic = static_cast<int64_t>(cfg.bytes_b) * K * N * ceil_m;
-      }
-      break;
-  }
+OperandMoves PriceOperandMoves(int m, int n, int k, const L0TileConfig& cfg, Stationarity stat) {
+  const auto panels_m = CeilDiv(cfg.M, m);
+  const auto panels_n = CeilDiv(cfg.N, n);
+  const auto blocks_k = CeilDiv(cfg.K, k);
+  const int64_t bytes_a = static_cast<int64_t>(cfg.bytes_a) * cfg.M * cfg.K;
+  const int64_t bytes_b = static_cast<int64_t>(cfg.bytes_b) * cfg.K * cfg.N;
+  const double a =
+      cfg.cost_model.MoveCycles(MemorySpace::Left, static_cast<double>(bytes_a), panels_m * blocks_k);
+  const double b =
+      cfg.cost_model.MoveCycles(MemorySpace::Right, static_cast<double>(bytes_b), panels_n * blocks_k);
+
+  // Split K retains partial sums. Independent output windows also stream
+  // both operands. Otherwise the outer loop holds one operand resident.
+  const bool os = stat == Stationarity::kOutputStationary;
+  const bool stream_both = os && (cfg.independent_output_tiles || k < cfg.K);
+  const bool hold_a_is_cheaper =
+      a + b * static_cast<double>(panels_m) <= a * static_cast<double>(panels_n) + b;
+  const bool rows_outer = stat == Stationarity::kAStationary || (os && hold_a_is_cheaper);
+  const auto passes_a = stream_both || !rows_outer ? panels_n : 1;
+  const auto passes_b = stream_both || rows_outer ? panels_m : 1;
+  const double cycles = a * static_cast<double>(passes_a) + b * static_cast<double>(passes_b);
+  return {rows_outer, cycles, bytes_a * passes_a + bytes_b * passes_b};
+}
+
+int64_t EstimateTraffic(const OperandMoves& moves, const L0TileConfig& cfg) {
   const int64_t gamma_c = cfg.c_read ? 2 : 1;
-  const int64_t c_traffic = gamma_c * static_cast<int64_t>(cfg.bytes_c) * M * N;
+  const int64_t c_traffic = gamma_c * static_cast<int64_t>(cfg.bytes_c) * cfg.M * cfg.N;
   const int64_t repetitions = ReductionRepetitions(cfg);
-  CHECK(a_traffic + b_traffic <= (std::numeric_limits<int64_t>::max() - c_traffic) / repetitions)
+  CHECK(moves.bytes <= (std::numeric_limits<int64_t>::max() - c_traffic) / repetitions)
       << "ChooseL0Tile: repeated reduction traffic exceeds int64 range";
-  return (a_traffic + b_traffic) * repetitions + c_traffic;
+  return moves.bytes * repetitions + c_traffic;
 }
 
 int64_t RepeatedReductionWork(int64_t work, const L0TileConfig& cfg) {
@@ -206,155 +197,20 @@ int64_t PaddedComputeVolume(int m, int n, int k, const L0TileConfig& cfg) {
   return RepeatedReductionWork(CeilDiv(cfg.M, m) * m * CeilDiv(cfg.N, n) * n * CeilDiv(cfg.K, k) * k, cfg);
 }
 
-// Roofline cost model (output-stationary, single L0C -- the algorithm
-// the pass realizes today). See l0_tile_chooser.h and the pto-isa cost-model
-// study (DESIGN_SPACE.md). All costs are in core cycles.
-
-// Cube MAD cost over the full padded grid. Per-TMATMUL cost is
-//   mad_head + cpr * ceil(m/16) * ceil(k/kt) * ceil(n/16),
-// with kt = mad_k_fractal_bytes/bytes_a. cpr = cube passes per K-fractal: 1 for <=2-byte
-// inputs (bf16), and mad_fp32_passes for full fp32 (arch-specific: a2a3=2, a5=8 -- a5's
-// cube does a ~4x fuller fp32 mantissa decomposition; the fractal WIDTH kt is C0-derived
-// and arch-invariant, so this pass count is the only arch-varying fp32 cube term).
-// The K-fractal count is summed over the K-blocks the emit ACTUALLY runs:
-// floor(K/k) full k-wide blocks plus, when k does not divide K (the K-peel), one
-// narrower tail block of width K - floor(K/k)*k scored at ITS width -- not rounded
-// up to k. MAD is the primary ranking key, so charging the peel tail as a full
-// k-block would over-price non-divisor candidates and mis-rank them. For a divisor
-// k this reduces exactly to (K/k)*ceil(k/kt) -- unchanged.
+// Charge the instructions the emitter runs, including the narrower K peel.
 int64_t MadCycles(int m, int n, int k, const L0TileConfig& cfg) {
-  const int64_t kt = std::max<int64_t>(1, cfg.mad_k_fractal_bytes / static_cast<int64_t>(cfg.bytes_a));
-  const int64_t cpr = (cfg.bytes_a == 4) ? std::max<int64_t>(1, static_cast<int64_t>(cfg.mad_fp32_passes))
-                                         : std::max<int64_t>(1, static_cast<int64_t>(cfg.bytes_a) / 2);
-  const int64_t num_full = cfg.K / k;                        // full k-wide K-blocks
-  const int64_t k_tail = cfg.K - num_full * k;               // peel tail width (0 if k | K)
-  const int64_t k_blocks = num_full + (k_tail > 0 ? 1 : 0);  // == CeilDiv(K, k)
-  const int64_t k_fractals = num_full * CeilDiv(k, kt) + (k_tail > 0 ? CeilDiv(k_tail, kt) : 0);
-  // All supported cube targets issue 16x16 M/N fractals. Search spacing may
-  // be stricter (for example a boxed Mat bias), but does not reduce MAD work.
-  constexpr int64_t kMadMnFractal = 16;
-  const int64_t per_mn =
-      k_blocks * cfg.mad_head + cpr * CeilDiv(m, kMadMnFractal) * k_fractals * CeilDiv(n, kMadMnFractal);
-  return RepeatedReductionWork(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n) * per_mn, cfg);
-}
-
-// Bandwidth-weighted held-A vs held-B interior load cycles for a full-K OS tile
-// (see LoadCycles below for the two expressions). Returns true when hoisting A
-// (rows outer) is at least as cheap as hoisting B. This is the SINGLE definition
-// of the OS hoist: LoadCycles routes its k==K cost through it, and ChooseL0Tile
-// records the result into L0TileResult::os_holds_a so BuildFullKPipelined emits
-// the SAME hoist the wall was scored under. (Previously the emit re-derived the
-// hoist from raw byte traffic, which disagrees with this cycle-weighted min under
-// the ~200:132 L0A:L0B bandwidth ratio -- latent because the final tile pick was
-// unaffected, but it made estimated_cost_cycles wrong and the emitted loop order
-// diverge from the scored one on asymmetric shapes.) Tie -> hold A (rows outer),
-// matching the Stationarity enum / ascending-aspect order.
-bool OSHoldsHoldA(int m, int n, const L0TileConfig& cfg) {
-  const double M = cfg.M, N = cfg.N, K = cfg.K;
-  const double ceil_n = static_cast<double>(CeilDiv(cfg.N, n));
-  const double ceil_m = static_cast<double>(CeilDiv(cfg.M, m));
-  const double ba = static_cast<double>(cfg.bytes_a);
-  const double bb = static_cast<double>(cfg.bytes_b);
-  const double held_a = (ba * M * K) / cfg.bw_a + (bb * K * N * ceil_m) / cfg.bw_b;  // hold A, stream B
-  const double held_b = (ba * M * K * ceil_n) / cfg.bw_a + (bb * K * N) / cfg.bw_b;  // hold B, stream A
-  return held_a <= held_b;
-}
-
-// Mirror BuildFullKPipelined's loop orientation. The held/stationary operand is
-// emitted in the outer loop; the other output axis is the moving inner loop that
-// carries the dbC marker. Keeping this decision shared with the roofline's
-// bandwidth-weighted OS hoist ensures eligibility is checked against the loop
-// orientation the pass actually emits.
-bool PipelinedRowsOuter(int m, int n, const L0TileConfig& cfg, Stationarity stat) {
-  return stat == Stationarity::kAStationary ||
-         (stat == Stationarity::kOutputStationary && OSHoldsHoldA(m, n, cfg));
+  const auto bits = static_cast<int64_t>(cfg.bytes_a) * 8;
+  int64_t per_output = (cfg.K / k) * cfg.cost_model.MadCycles(m, k, n, bits);
+  if (const int tail = cfg.K % k) per_output += cfg.cost_model.MadCycles(m, tail, n, bits);
+  return RepeatedReductionWork(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n) * per_output, cfg);
 }
 
 int64_t PipelinedInnerFullTiles(int m, int n, const L0TileConfig& cfg, Stationarity stat) {
-  return PipelinedRowsOuter(m, n, cfg, stat) ? cfg.N / n : cfg.M / m;
+  return PriceOperandMoves(m, n, cfg.K, cfg, stat).rows_outer ? cfg.N / n : cfg.M / m;
 }
 
-// L1->L0 load cost (cycles). The MTE1 pipe is shared, so A and B loads serialize;
-// each is weighted by its port bandwidth (the 2:1 L0A/L0B asymmetry). The reload
-// counts depend on the stationarity / reuse route. The full-K emitter
-// (BuildFullKPipelined) ALWAYS hoists one operand to the outer loop -- it is
-// loaded once per outer step and reused across the inner sweep, the other
-// streamed -- so "output-stationary" at k == K is NOT "both re-streamed"; it
-// picks the cheaper hoist. Only the split-K emitter (BuildSplitKGrid, k < K)
-// genuinely re-streams both, because partial sums pin the L0C accumulator and no
-// operand panel stays resident across the K blocks.  (op-sim work-calibrated:
-// the old OS "M*K*ceil_n" charged the hoisted operand as re-extracted per inner
-// tile -- a phantom saving that made A/B-stationary look cheaper than OS.)
-//   held A (k==K) : A once (M*K)      ; B streamed (K*N*ceil_m)
-//   held B (k==K) : A streamed (M*K*ceil_n) ; B once (K*N)
-//   OS, k==K      : min(held-A, held-B) route (the emit hoists the cheaper)
-//   OS, k<K       : both re-streamed (A M*K*ceil_n, B K*N*ceil_m)
-double LoadCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
-  const double M = cfg.M, N = cfg.N, K = cfg.K;
-  const double ceil_n = static_cast<double>(CeilDiv(cfg.N, n));
-  const double ceil_m = static_cast<double>(CeilDiv(cfg.M, m));
-  const double ba = static_cast<double>(cfg.bytes_a);
-  const double bb = static_cast<double>(cfg.bytes_b);
-  const double held_a = (ba * M * K) / cfg.bw_a + (bb * K * N * ceil_m) / cfg.bw_b;  // hold A, stream B
-  const double held_b = (ba * M * K * ceil_n) / cfg.bw_a + (bb * K * N) / cfg.bw_b;  // hold B, stream A
-  switch (r.stat) {
-    case Stationarity::kAStationary:
-      return held_a;  // A held (requires k == K)
-    case Stationarity::kBStationary:
-      return held_b;  // B held (requires k == K)
-    case Stationarity::kOutputStationary:
-      if (!cfg.independent_output_tiles && k >= static_cast<int>(K)) {
-        // Route through the shared hoist decision so the scored cost matches the
-        // operand BuildFullKPipelined actually hoists (recorded in os_holds_a).
-        return OSHoldsHoldA(m, n, cfg) ? held_a : held_b;
-      }
-      // split-K: BuildSplitKGrid re-streams both operands across the K blocks.
-      return (ba * M * K * ceil_n) / cfg.bw_a + (bb * K * N * ceil_m) / cfg.bw_b;
-  }
-  return std::min(held_a, held_b);
-}
-
-// The odd part of x: x divided by its largest power-of-2 factor (odd(8)=1,
-// odd(12)=3, odd(10)=5). x must be positive (guaranteed: n >= min_n >= 16 and
-// N0 >= 1, so the fractal count n1 >= 1).
-int64_t OddPart(int64_t x) {
-  while ((x & 1) == 0) x >>= 1;
-  return x;
-}
-
-// L0C drain cost over the full problem. FIXPIPE drains one output tile at a time,
-// so drain is TILE-DEPENDENT -- splitting the OUTPUT (M/N) raises the drain count,
-// while splitting K does NOT (partial sums accumulate in the single L0C, one drain
-// per (m,n) block). This term stops the chooser from over-splitting M/N on
-// shallow-K shapes.
-//
-// per_tile = drain_fixed                                                   // fixed issue overhead (m-indep)
-//          + m * ( max(drain_row, bytes_c*n/bw_drain)                      // per-row: floor OR throughput
-//                  + drain_penalty * (odd(N1) - 1) )                       // misalignment serialization
-//
-// Direct fit of an on-device FIXPIPE sweep (dense m x n surface). Per the writeback
-// model (pto-isa docs/isa/cube/fixpipe-model.md + nz-fractal-layout.md), FIXPIPE
-// addresses one M-row of the `N1 M1 M0 N0` FRACTAL_NZ accumulator at a time (=> cost
-// ∝ m), each row a grouped nburst/loop over the N1 = ceil(n/N0) N-fractals (N0 =
-// C0/bytes_c = 8 for the fp32 L0C accumulator, output-dtype independent). The per-row
-// cost is max(FLOOR, THROUGHPUT): a fixed per-row burst-issue/addressing floor
-// (drain_row, N-independent) that dominates narrow N, OR the fractal byte throughput
-// (bytes_c*n/bw_drain) that dominates wide N -- the sweep confirmed both regimes
-// (flat base below the ~n=131 crossover, byte-throughput above; a byte-only model
-// under-costs narrow N up to 2.2x, a flat-only model under-costs wide N 1.5x). A
-// non-pow2 fractal count adds the odd residual odd(N1)-1 serial burst passes at
-// drain_penalty per M-row. The predicate is a NON-POWER-OF-2 N-fractal count N1, not
-// literally N%32: n=80 -> odd(ceil(80/8))=odd(10)=5 (penalized), but so is n=96 ->
-// odd(12)=3 even though 96%32==0; aligned pow2 N1 (n=64->8, n=128->16) pays nothing.
-// So a misaligned-N tile is priced drain-heavy and is not over-picked. The drain is
-// write-side, so no gamma_c (C read-back rides the load traffic, not the writeback).
 double StoreWindowCycles(int m, int n, const L0TileConfig& cfg) {
-  const int64_t n0 = std::max<int64_t>(1, cfg.drain_c0_bytes / static_cast<int64_t>(cfg.bytes_c));
-  const int64_t n1 = CeilDiv(static_cast<int64_t>(n), n0);  // N-fractal count
-  const double throughput = static_cast<double>(cfg.bytes_c) * n / cfg.bw_drain;
-  const double per_row = std::max(cfg.drain_row_cycles, throughput) +
-                         cfg.drain_penalty_cycles * static_cast<double>(OddPart(n1) - 1);
-  return cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
+  return cfg.cost_model.DrainCycles(m, n, cfg.bytes_c, cfg.drain_target);
 }
 
 double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) {
@@ -362,7 +218,7 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) 
   const int tail_n = cfg.N % n;
   const double full = StoreWindowCycles(m, n, cfg);
   if (!cfg.price_direct_store_edges || double_buffer_c || (tail_m == 0 && tail_n == 0)) {
-    return static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n)) * full;
+    return static_cast<double>(CeilDiv(cfg.M, m)) * static_cast<double>(CeilDiv(cfg.N, n)) * full;
   }
   const int full_m = cfg.M / m;
   const int full_n = cfg.N / n;
@@ -390,9 +246,8 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) 
 // drain-bound. The bubble uses average tile costs (C_tile=compute/T,
 // D_tile=drain/T). A narrower tail can have a higher irregular-width penalty,
 // so the uniform-window estimate can underprice or overprice a peeled tail.
-int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
-  const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
-                                  static_cast<double>(MadCycles(m, n, k, cfg)));
+int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r, double load_cycles) {
+  const double compute = std::max(load_cycles, static_cast<double>(MadCycles(m, n, k, cfg)));
   const double drain = DrainCycles(m, n, cfg, r.dbc);
   double wall;
   if (r.dbc) {
@@ -416,12 +271,8 @@ bool Better(const Candidate& a, const Candidate& b, const L0TileConfig& cfg) {
   const int64_t a_kblocks = CeilDiv(cfg.K, a.k);
   const int64_t b_kblocks = CeilDiv(cfg.K, b.k);
   if (a_kblocks != b_kblocks) return a_kblocks < b_kblocks;
-  // Among wall-ties (MAD-bound: the load is hidden under max(C_load, C_mad)),
-  // prefer the lower HIDDEN load. The L0A/L0B bandwidth asymmetry (2:1) favours
-  // one aspect, and that aspect wins the moment the real shape leaves the perfect
-  // MAD-bound knee. This disambiguates aspect-swapped (m,n)<->(n,m) tiles that the
-  // symmetric area/k keys below cannot -- otherwise the ascending-m scan would
-  // pick the load-suboptimal small-m aspect.
+  // Prefer less hidden MTE1 work when the MAD term masks a difference
+  // in traversal count, bandwidth or instruction startup.
   if (a.load_cycles != b.load_cycles) return a.load_cycles < b.load_cycles;
   const int64_t a_area = static_cast<int64_t>(a.m) * a.n;
   const int64_t b_area = static_cast<int64_t>(b.m) * b.n;
@@ -440,7 +291,8 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
   const bool is_full_k_output_grid = k == cfg.K && (m != cfg.M || n != cfg.N);
   const bool output_stationary = regime.stat == Stationarity::kOutputStationary;
   const bool n_resource_is_pipelined = regime.stat == Stationarity::kAStationary || output_stationary;
-  const bool n_resource_is_nested = output_stationary && OSHoldsHoldA(m, n, cfg);
+  const auto moves = PriceOperandMoves(m, n, k, cfg, regime.stat);
+  const bool n_resource_is_nested = output_stationary && moves.rows_outer;
   if (cfg.max_n_pipelined > 0 && is_full_k_output_grid && n_resource_is_pipelined &&
       n > cfg.max_n_pipelined) {
     return std::nullopt;
@@ -459,10 +311,10 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
   c.m = m;
   c.n = n;
   c.k = k;
-  c.traffic = EstimateTraffic(m, n, k, cfg, regime);
-  c.cost_cycles = WallCycles(m, n, k, cfg, regime);
+  c.traffic = EstimateTraffic(moves, cfg);
+  c.load_cycles = moves.cycles * ReductionRepetitions(cfg);
+  c.cost_cycles = WallCycles(m, n, k, cfg, regime, c.load_cycles);
   c.padded_compute = PaddedComputeVolume(m, n, k, cfg);
-  c.load_cycles = LoadCycles(m, n, k, cfg, regime) * ReductionRepetitions(cfg);
   c.regime = regime;
   return c;
 }
@@ -597,15 +449,17 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
         cfg.box_align_n > 0)
       << "ChooseL0Tile: tile and physical L0C alignments must be positive";
   CHECK(cfg.n_origin_alignment > 0) << "ChooseL0Tile: N extraction origin alignment must be positive";
-  CHECK(cfg.bw_a > 0.0 && cfg.bw_b > 0.0 && cfg.bw_drain > 0.0)
-      << "ChooseL0Tile: roofline bandwidths must be strictly positive (got bw_a=" << cfg.bw_a
-      << ", bw_b=" << cfg.bw_b << ", bw_drain=" << cfg.bw_drain << ") -- they divide the load/drain cost.";
-  CHECK(cfg.drain_c0_bytes > 0 && cfg.drain_row_cycles >= 0.0 && cfg.drain_penalty_cycles >= 0.0 &&
-        cfg.drain_fixed_cycles >= 0.0)
+  const auto& costs = cfg.cost_model;
+  CHECK(costs.bw_l0a > 0.0 && costs.bw_l0b > 0.0 && costs.bw_drain > 0.0)
+      << "ChooseL0Tile: roofline bandwidths must be strictly positive (got bw_a=" << costs.bw_l0a
+      << ", bw_b=" << costs.bw_l0b << ", bw_drain=" << costs.bw_drain
+      << ") -- they divide the load/drain cost.";
+  CHECK(costs.drain_c0_bytes > 0 && costs.drain_row_cycles >= 0.0 && costs.drain_penalty_cycles >= 0.0 &&
+        costs.drain_fixed_cycles >= 0.0)
       << "ChooseL0Tile: drain params must be non-negative with a positive fractal C0 (got drain_c0_bytes="
-      << cfg.drain_c0_bytes << ", drain_row_cycles=" << cfg.drain_row_cycles
-      << ", drain_penalty_cycles=" << cfg.drain_penalty_cycles
-      << ", drain_fixed_cycles=" << cfg.drain_fixed_cycles << ").";
+      << costs.drain_c0_bytes << ", drain_row_cycles=" << costs.drain_row_cycles
+      << ", drain_penalty_cycles=" << costs.drain_penalty_cycles
+      << ", drain_fixed_cycles=" << costs.drain_fixed_cycles << ").";
 
   // Without padding, the problem dimensions themselves must already meet the
   // cube minimum. Callers (the pass) should pre-screen and skip with a
@@ -658,11 +512,8 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
       << (min_c_elements ? std::to_string(*min_c_elements) : std::string("unrepresentable"))
       << " elements for logical " << min_m << " x " << min_n << ")";
 
-  // 3. Score the design space. The baseline (output-stationary, dbC=1) is today's
-  //    realizable algorithm and is always scored. Within a regime the wall
-  //    objective couples m, n, k non-separably (the BW-weighted load-optimal
-  //    aspect m:n = bytes_b*BW_A : bytes_a*BW_B = 2:1 for BF16 trades against the
-  //    per-tile MAD head and ceil waste), so we score every legal tile.
+  // 3. Score every legal tile. The best panel traversal depends on both
+  // the move costs and the number of MAD and FIXPIPE instructions.
   std::optional<Candidate> best =
       EnumerateBest(cfg, base_regime, A0, B0, C0_base, /*require_inner_pair=*/false,
                     /*require_full_k=*/false);
@@ -719,11 +570,9 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   result.padded_compute_volume = best->padded_compute;
   result.stationarity = best->regime.stat;
   result.double_buffer_c = best->regime.dbc;
-  // Record the full-K OS hoist (bandwidth-weighted held-A vs held-B) so
-  // BuildFullKPipelined emits the same operand the wall was scored under. Only
-  // consulted for output-stationary k == K; A/B-stationary force the loop order
-  // from `stationarity` and split-K uses a different emitter.
-  result.os_holds_a = OSHoldsHoldA(best->m, best->n, cfg);
+  // This flag describes the full-K output-stationary emitter only.
+  result.os_holds_a =
+      PriceOperandMoves(best->m, best->n, cfg.K, cfg, Stationarity::kOutputStationary).rows_outer;
 
   // 6. Perf-hint diagnostics for borderline cases (callers may forward via
   //    EmitDiagnostics with severity PerfHint).

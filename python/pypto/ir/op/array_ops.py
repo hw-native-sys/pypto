@@ -58,11 +58,15 @@ def get_element(array: Expr, index: int | Expr, span: Span | None = None) -> Cal
         span: Optional source span for debugging (auto-captured if not provided).
 
     Returns:
-        Call expression that returns a ``ScalarType``.
+        Call returning a local scalar or a reference to the selected Tensor.
     """
     actual_span = _get_span_or_capture(span)
+    tensor_array = isinstance(array.type, _ir_core.TensorArrayType)
+    if tensor_array and isinstance(index, bool):
+        raise TypeError("Tensor array index must be an integer")
     index_expr = _normalize_expr(index, actual_span)
-    return _ir_core.create_op_call("array.get_element", [array, index_expr], {}, actual_span)
+    op = "tensor_array.get_element" if tensor_array else "array.get_element"
+    return _ir_core.create_op_call(op, [array, index_expr], {}, actual_span)
 
 
 def update_element(array: Expr, index: int | Expr, value: Expr, span: Span | None = None) -> Call:

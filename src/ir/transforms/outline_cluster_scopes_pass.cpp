@@ -11,6 +11,7 @@
 
 #include <any>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,12 +26,14 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/scalar_output_hoist.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
@@ -45,13 +48,43 @@ namespace pass {
 
 namespace {
 
-/// Dispatch wrappers have no scalar execution body. Lift caller-computable
-/// assignments before outlining, visiting nested wrappers inside-out so a
-/// conversion under Cluster -> Spmd reaches the enclosing orchestration.
-class DispatchScalarHoister : public IRMutator {
+/// Dispatch wrappers forward arguments without executing their definitions.
+/// Visit nested wrappers inside-out so scalar conversions and input slices
+/// under Cluster -> Spmd reach the enclosing orchestration.
+class DispatchArgumentHoister : public IRMutator {
  protected:
   StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override { return Hoist(op); }
-  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override { return Hoist(op); }
+  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override {
+    if (!op->HasAttr(kAttrWorkers)) return Hoist(op);
+    CheckHostWorkers(op->GetAttr<std::vector<int32_t>>(kAttrWorkers), op->span_);
+    // The domain pass must see each window next to its HOST allocation.
+    // Keep rank-dependent slices and selections in the template even if
+    // their source is also referenced by a window descriptor.
+    std::vector<StmtPtr> windows;
+    std::vector<StmtPtr> members;
+    var_collectors::VarDefUseCollector local;
+    local.VisitStmt(op->body_);
+    for (const auto& stmt : transform_utils::FlattenToStmts(op->body_)) {
+      auto assignment = As<AssignStmt>(stmt);
+      auto call = assignment ? As<Call>(assignment->value_) : nullptr;
+      if (!IsOp(call, "pld.tensor.window")) {
+        members.push_back(stmt);
+        continue;
+      }
+      var_collectors::VarDefUseCollector inputs;
+      inputs.VisitExpr(call);
+      for (auto* var : inputs.var_uses) {
+        CHECK_SPAN(!local.var_defs.count(var), call->span_)
+            << "pld.spmd window arguments must be defined in the enclosing HOST function";
+      }
+      windows.push_back(stmt);
+    }
+    if (windows.empty()) return op;
+    auto launch = MutableCopy(op);
+    launch->body_ = SeqStmts::Flatten(std::move(members), op->span_);
+    windows.push_back(launch);
+    return SeqStmts::Flatten(std::move(windows), op->span_);
+  }
 
  private:
   template <typename ScopeT>
@@ -64,7 +97,7 @@ class DispatchScalarHoister : public IRMutator {
     for (const Var* var : refs.var_uses_ordered) {
       if (!refs.var_defs.count(var)) live_in.push_back(var);
     }
-    auto plan = outline_utils::PlanScalarOutputHoist(body, live_in, {}, true);
+    auto plan = outline_utils::PlanScalarOutputHoist(body, live_in, {}, /*hoist_dispatch_args=*/true);
     if (plan.hoisted.empty() && body == op->body_) return op;
     auto scope = MutableCopy(op);
     scope->body_ = plan.new_body;
@@ -121,12 +154,13 @@ FunctionPtr UnwrapNestedSpmd(const FunctionPtr& group_func, SpmdLaunchSpec* spec
       // ASTParser._reject_spmd_submit_only_kwargs_in_cluster); guard here for
       // hand-built / deserialized IR so the invalid case fails loudly instead of
       // miscompiling.
-      INTERNAL_CHECK_SPAN(
-          op->GetAttr<VarPtr>(kAttrTaskIdVar) == nullptr && !op->HasAttr(kAttrManualDepEdges) &&
-              !op->GetAttr<bool>("allow_early_resolve", false) && !op->HasAttr(kAttrPredicate),
-          op->span_)
+      INTERNAL_CHECK_SPAN(op->GetAttr<VarPtr>(kAttrTaskIdVar) == nullptr &&
+                              !op->HasAttr(kAttrManualDepEdges) && !op->HasAttr(kAttrResourceDeps) &&
+                              !op->GetAttr<bool>("allow_early_resolve", false) &&
+                              !op->HasAttr(kAttrPredicate),
+                          op->span_)
           << "Internal error: a pl.spmd() nested inside pl.cluster() cannot carry a producer "
-             "TASK_ID (kAttrTaskIdVar), dependency edges (kAttrManualDepEdges), an "
+             "TASK_ID (kAttrTaskIdVar), completion or resource dependencies, an "
              "allow_early_resolve hint, or a dispatch predicate (kAttrPredicate); it is unwrapped "
              "into the Group function and never outlined to a Submit. The parser must reject this "
              "at parse time.";
@@ -190,10 +224,10 @@ class LaunchSpecStamper : public IRMutator {
     auto resolved = Resolve(submit);
     if (!resolved) return visited;
     auto attrs = WithLiftedDumpVars(submit->attrs_, submit->op_->name_, submit->args_);
-    return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                          std::move(attrs), submit->GetType(), submit->span_,
-                                          std::optional<ExprPtr>(resolved->first), resolved->second,
-                                          submit->allow_early_resolve_, submit->predicate_);
+    return std::make_shared<const Submit>(
+        submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(attrs), submit->GetType(),
+        submit->span_, std::optional<ExprPtr>(resolved->first), resolved->second,
+        submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
   }
 
  private:
@@ -294,7 +328,7 @@ class LaunchSpecStamper : public IRMutator {
 };
 
 /// Assert no ``Submit`` inside a Group / Spmd wrapper body carries a dispatch
-/// predicate. Applied to every wrapper in the resulting program — freshly
+/// predicate or resource dependencies. Applied to every wrapper in the resulting program — freshly
 /// outlined here, or already declared by the input program.
 ///
 /// A ``with pl.at(level=pl.Level.CORE_GROUP, predicate=...):`` nested inside
@@ -310,13 +344,16 @@ class LaunchSpecStamper : public IRMutator {
 /// parses on its own, and only ``InlineFunctions`` (pass 1) reveals which call
 /// site it lands in. So this fires on user input as readily as on hand-built or
 /// deserialized IR, and reports as ``CHECK`` rather than ``INTERNAL_CHECK``.
-void AssertNoInnerDispatchPredicate(const FunctionPtr& wrapper_func) {
-  class PredicateFinder : public IRVisitor {
+void CheckInnerDispatchMetadata(const FunctionPtr& wrapper_func) {
+  class DispatchMetadataChecker : public IRVisitor {
    public:
-    explicit PredicateFinder(std::string func_name) : func_name_(std::move(func_name)) {}
+    explicit DispatchMetadataChecker(std::string func_name) : func_name_(std::move(func_name)) {}
 
    protected:
     void VisitExpr_(const SubmitPtr& op) override {
+      CHECK_SPAN(op->resource_deps_.empty(), op->span_)
+          << "resource_deps on a Submit inside wrapper '" << func_name_
+          << "' would be ignored. Declare it on the outer dispatch.";
       CHECK_SPAN(!op->predicate_.has_value(), op->span_)
           << "pl.at(..., predicate=(...)) is not supported inside pl.cluster() / pl.spmd(). It "
              "ended up in the wrapper function '"
@@ -333,7 +370,7 @@ void AssertNoInnerDispatchPredicate(const FunctionPtr& wrapper_func) {
     std::string func_name_;
   };
 
-  PredicateFinder finder(wrapper_func->name_);
+  DispatchMetadataChecker finder(wrapper_func->name_);
   finder.VisitStmt(wrapper_func->body_);
 }
 
@@ -382,7 +419,7 @@ Pass OutlineClusterScopes() {
         continue;
       }
 
-      DispatchScalarHoister hoister;
+      DispatchArgumentHoister hoister;
       auto dispatch_body = hoister.VisitStmt(func->body_);
 
       // First pass: outline Cluster scopes
@@ -473,7 +510,8 @@ Pass OutlineClusterScopes() {
     for (const auto& wrapper : all_outlined_functions) {
       if (wrapper && wrapper->body_ &&
           (wrapper->func_type_ == FunctionType::Group || wrapper->func_type_ == FunctionType::Spmd)) {
-        AssertNoInnerDispatchPredicate(wrapper);
+        CheckInnerDispatchMetadata(wrapper);
+        if (IsHostSpmd(wrapper)) (void)InspectHostSpmd(wrapper, program);
       }
     }
 

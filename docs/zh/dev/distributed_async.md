@@ -26,17 +26,50 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 ## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
-`pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
+使用远端窗口（GET 的源或 PUT 的目标）所在 URMA 域的 session。每次提交返回目标别名和一个事件。
+两个端点必须是形状和数据类型相同的连续行优先 ND 视图。降低时直接使用视图偏移。
+显式步长在非单例维度上必须是静态的，且与紧密排列一致。对于形状为 `[1, 32]` 的视图，
+`[32, 1]` 和 `[64, 1]` 均合法。形状改为 `[2, 32]` 时，后者会产生行间空隙，因此被拒绝。
 
-原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
+`pld.tensor.get_async_event(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tile.put_async(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
-`cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。原生 Gather PUT 适配器用条件映射处理这些控制项，
-不生成运行时枚举查表，因此不会继承 issue #3808 记录的 A5 `.rodata` 查表缺陷。
-每个事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
+`pld.tensor.put_async_event(dst, peer, src, session)` 提交一次 Gather PUT。
+
+### Session 策略
+
+`s.set_config(...)` 与 `pld.system.set_session_config(s, ...)` 是同一条有序的原地写入。
+别名共享更新。每次调用都替换完整策略，省略字段恢复为 `OneCqe`、`Immediate` 和 `UINT32_MAX`。
+显式 `batch_size` 范围为 `[0, INT32_MAX]`，延迟提交时必须为正数。
+设置策略保留队列游标、累计计数和已暂存的请求。
+
+若同一逻辑句柄的配置在任何 PUT 或 GET 使用前就被覆盖，编译器只保留最后一次写入，位置不变。
+通过别名配置或调用 `s.set_config()` 重置时也适用。其他逻辑句柄的提交使用各自的配置。
+
+- `cqe_policy` 控制完成事件。`OneCqe` 逐笔等待。`NoCqe` 不产生可等待的事件，
+  由同一 session、同一队列上携带数据的 `Final` 覆盖。等待资格由提交时的策略决定。
+- `submit_mode` 控制发布时机。`Immediate` 立即发布，`Defer` 在每次提交时按当前阈值检查累计数，
+  `DeferAndSubmit` 随本次提交发布整个批次。设置策略和等待都不会发布请求。
+- 只有在到达提交点的所有路径上都未配置过 session 时，才能使用 `defer_wait_event`。
+  即使显式重置为默认值，可等待事件也须使用 `wait_event`。
+
+分支或循环结束后，各路径的 `batch_size` 和 `submit_mode` 可以不同，也可以分别使用
+`OneCqe` 和 `Final`。调用方须确保每条路径都在等待前发布批次。若部分路径使用 `NoCqe`，
+其余路径产生可等待事件，则须在下一次传输前重新调用 `set_config`。
+
+A5 仅打包 `.text` 段，因此配置适配器用条件表达式映射枚举（见 #3808）。
+PUT 和 GET 以引用传递 session，不在每次提交时重复写入策略。
+
+### 完成与可见性
+
+对于原生 GET 和 PUT，Simpler 将完成队列设为 `ExternalPoller`。生成的等待适配器从原始调度参数中获取
+发起任务的 `AsyncCtx`，并使用提交时的 session 和 event 调用 `simpler::urma::wait_native_event`。
+这样，发起操作的 AIV 会先推进队列，再由 ISA 检查已发布的队尾。使用数据前请检查布尔返回值。
+提交失败或目标完成位置尚未发布时，等待返回 false。
+
+每个可等待事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
 `pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
 `TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
 调用 `pld.system.defer_wait_event(event)` 时，Simpler 将完成条件登记到所属任务，
@@ -50,7 +83,7 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。提交前，适配器检查计算所得的字节数是否在 1 字节至 256 MiB 的范围内，以及整个目标区间是否落在通信窗口内。无效请求会向所属任务报告错误。调用方须确保源区间位于本地分配范围内，目标区间位于该窗口内对应的张量视图范围内。
 
-## 支持的 tensor 异步传输
+## 由任务负责完成的 Tensor PUT 和 GET
 
 | 维度 | 当前支持 | 尚未支持 |
 | ---- | -------- | -------- |
@@ -105,8 +138,97 @@ workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
 
 **兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
-校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session PUT 和 GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
+校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。对于 `pld.tensor.put_async`
+和 `pld.tensor.get_async`，由任务负责完成传输。使用显式 session 的
+`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 会返回事件，
+发起传输的 AIV 可以等待该事件，也可以将完成责任移交给任务。多 SGE 传输仍属于后续工作。
 
-## Session 复用
+## URMA session 复用
 
-编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
+一次 InCore 调用中，每个 AIV 对同一 URMA 域的所有 peer 和远端窗口共用一个 `pld.system.make_session` 结果。新的原生 session 可能接管同一队列组，使尚未完成的等待返回 false。即使数据正确，也要单独检查每次等待的状态。
+
+在 L3 中，[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) 先判断两个窗口是否共享工作区。即使已证明共域，也只有在到达第二个构造点的每条路径上都已执行第一次构造，且第一个 session 仍持有当前 AIV 的队列时，才能复用它。跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的事件。
+
+已知不同域的窗口共享 session 时编译报错。若两个外部形参是否共域取决于 `worker.submit`，Pass 会给出警告并保留代码中指定的 session 关系。请在每次提交时核对实际绑定。独立 InCore IR 仅允许同一来源窗口复用 session。
+
+配置不阻止复用。合并时只要任一 session 调用过 `set_config`，包括通过别名重置，编译器就对合并后的 session 告警一次。合并后的句柄共享一条物理队列、队列游标和待发布的批次。每个逻辑句柄独立保留 `cqe_policy`、`submit_mode` 和 `batch_size`。别名共享原句柄的配置更新，其他句柄的配置和 `defer_wait_event` 使用资格不受影响。
+
+例如，先在同一队列的两个句柄上分别设置 `Defer` 阈值 8 和 2。第一个句柄提交一笔 PUT，暂存一个请求。第二个句柄再提交一笔 PUT，共享计数达到 2，两笔请求一起发布。若希望所有别名同步切换配置，请显式复用同一个句柄。
+
+## A3 RDMA 显式 Tensor 事件与 defer
+
+本期只开放显式 `make_session`、Tensor PUT/GET 与 `defer_wait_event`。
+V1 Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待后续。
+原有 URMA Tensor API 保留，默认 engine 仍为 URMA。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+PUT 使用 `pld.tensor.put_async_event(dst, peer, src, s)`；两方向都返回
+`(dst_alias, event)`。支持 tuple 解包、直接取 `pair[1]` 和 defer 时省略 session。
+每个 event 必须恰好 defer 一次；显式传入的 session 必须匹配生产者。
+提交 helper 复用调用方 session，检查容量并登记一次完成条件；defer 的 codegen
+只是已由 verifier 校验的标记，不重复登记。提交或登记失败传给 task，后继不能被放行。
+
+每次显式构造时，AIV 适配代码创建一个不绑定 peer 的原生 `pto::comm::AsyncSession`。
+Session 在 QP 0 上绑定 scratch、本地 rank 和同步 ID。每次提交先用
+`RdmaPeerTensor` 换算远端视图，再构造 `RdmaTput(dst, src, workspace, peer)`
+或 `RdmaTget(dst, src, workspace, peer)`，调用 `send_request_entry(ctx, request, session)`。
+同一 Session 可以切换 peer。PTOAS 调用保留 tile 操作数，让内存规划器知道这块 UB
+要保留到最后一次提交。只有构造时会绑定 scratch。遇到队列满时，生成的内核没有重试路径，
+因此调用 `fail_request`，避免把未提交的请求当成成功。
+AICPU 在对应 AIV FIN 后确认完成；FIN 不等于 RDMA 已成功。
+
+构造桥接函数取得任务的 deferred `AsyncCtx`，校验通信域、workspace 和 rank，
+适配规划好的 UB tile，再调用 ISA `BuildAsyncSession<RDMA>`。即使没有后续传输，
+构造失败也会立即标记任务失败；该函数不提交 WQE、不轮询或回收 CQ。
+PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚不提供 RDMA
+所需的 rank、scratch 和成功状态合同。原生 lowering 补齐之前，保留小型桥接，
+将 SDK 任务状态处理集中在 Simpler，而不复制到业务生成代码中。完成条件仍只在
+提交时登记，CQ 的完成推进由 AICPU 负责。
+
+两端必须是同一 RDMA-only DEVICE 域中的注册窗口，dtype 相同且物理连续。
+默认 QP 0；请求正长度、64 字节对齐，且不大于 INT32_MAX。
+省略 scratch 时，`ConvertTensorToTileOps` 在每个 RDMA 构造点前创建一个
+静态形状为 `[1, 512]` 的行主序 UINT8 Vec tile。显式传入的 scratch 必须是
+`pl.tile.create` 的直接结果，并满足相同的 dtype、形状、布局和内存空间要求。
+`MaterializeAsyncSessions` 在合并前拒绝切片、`tile.extract` 的结果和别名。
+Tensor 事件接口不接收 scratch。转换后的 `pld.tile.put_async` 和 `pld.tile.get_async`
+都引用构造时绑定的 tile，将其保留到最后一次提交。即使使用相同窗口，RDMA session 也各自独立。
+`rdma_config` 仍由 prepare/create_comm_domain 传给 SDK，Host 只准备资源和调度。
+
+传输长度按完整 `shape` 计算。FP32 的 `[1,64]` 视图即使设置
+`valid_shape=[1,16]` 也会传输 256 B。支持物理连续的动态 `[1,n]` 单行视图，
+拒绝行间有空隙的视图。
+V1 Tensor 接口和核内 `wait_event` 仍仅支持 URMA。
+
+二进制缓存和生成源码旁的 `.o`/`.so` 按 SDK 实际编译选项区分。相同 commit、相同
+产物目录先开启再关闭 RDMA 时，仍会重新编译并拒绝不支持的内核，旧 `.o` 不能绕过。
+Simpler/PTO-ISA revision 的既有失效机制覆盖 helper 更新，不保存单独的 RDMA ABI 字段。
+旧产物需重新生成。
+A3 SDK 自带 IN_DIE 后端编译选项。`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` 仅用于
+显式启用专项实机测试，不控制 SDK 的编译能力。
+
+专项验收为 Tensor PUT/GET × defer × 256 B、4 KiB、64 KiB 六组，检查同 session
+多次提交、GET 后继读取、PUT 远端数据、源不变和两侧 canary；失败不能放行后继。
+先在队列外运行 `tests/scripts/prepare_rdma_onboard.py` 构建设备产物，再将每个
+`test_registered_rdma_tensor_events` 用例单独提交给 task-submit；专项 JUnit 必须零跳过。
+不据此宣称 CQ 绕回、跨 task 共享 CQ 或 A5 已验证。
+
+被拒绝的请求可能使原生 run lane 进入 poisoned 状态，此时域释放和 Worker 关闭可能
+报告回收尚未确认，原生句柄及排序令牌继续保留。失败资源恢复由
+[simpler #2823](https://github.com/hw-native-sys/simpler/issues/2823) 跟踪。
+隔离运行的负例验证错误传递、后继阻断及所有权保留，不据此宣称失败资源已回收。
+
+从空输出目录在设备队列外准备全部七个用例：
+
+```bash
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=get
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=put
+```
+
+GET 准备命令同时生成 `failure-get-defer-256/{fill_all,transfer_all,readback_all}`，
+供 `test_failed_rdma_blocks_successor` 使用，不需要额外的私有准备脚本。

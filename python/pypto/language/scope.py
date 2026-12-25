@@ -159,6 +159,10 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     ``deps=[...]`` as a precision tool to patch edges the runtime cannot
     infer; in ``pl.manual_scope()``, use it to declare every edge.
 
+    On A5 Host Build Graph, ``resource_deps=[...]`` protects earlier tasks
+    from being starved of execution resources by this task. It neither
+    waits for their completion nor extends their tensor lifetimes.
+
     In a distributed HOST orchestrator, the returned TaskId is backed by the
     L3 runtime's opaque ``TaskHandle``. Each explicit ``deps=[producer]`` entry
     lowers to ``TaskArgs.add_dep_wait(producer)`` and therefore adds ordering
@@ -214,7 +218,10 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     The optional ``calendar_hash=<int-expr>`` kwarg is valid when submitting a
     ``@pl.jit.graph`` / ``FunctionType.Graph`` callee and passes an explicit
     ``uint64_t`` bucket ID to A5 Graph Calendar online PGO via
-    ``simpler::hbg::GraphSubmitOptions``.
+    ``simpler::hbg::GraphSubmitOptions``. On A5 HBG, when a HOST submits a CHIP
+    orchestrator, ``outer_calendar_hash=<int-expr>`` overrides the HOST's outer
+    bucket for that submission only. Both ``worker=`` and ``outer_calendar_hash=``
+    are reserved for dispatch. Pass same-named CHIP parameters positionally.
 
     The return annotation is ``Any`` (not ``NoReturn``) because the parser
     intercepts the call and binds a 2-tuple to the LHS — downstream code
@@ -251,7 +258,7 @@ def spmd_submit(*args: Any, **kwargs: Any) -> Any:
     ``core_num`` is a **required keyword argument** (a positive integer
     expression) — the positional slots are the kernel's own arguments.
     ``sync_start`` (default ``False``) requires all blocks to launch atomically.
-    ``deps=[...]``, ``allow_early_resolve=True``, ``timing_slot=N`` and
+    ``deps=[...]``, ``resource_deps=[...]``, ``allow_early_resolve=True``, ``timing_slot=N`` and
     ``predicate=(...)`` work exactly as on [`submit`][pypto.language.submit]
     (note: a ``sync_start`` task cannot itself be
     block-by-block pre-staged, but it can still be flagged to let its consumers

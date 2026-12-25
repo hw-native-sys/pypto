@@ -157,25 +157,69 @@ void CheckBlockLoadAlignment(const TileType& tile, const ExprPtr& offset, const 
   CHECK_SPAN(bytes % 32 == 0, offset->span_) << mode << " reg.load requires a 32-byte aligned address";
 }
 
+// Direct VMI transfers operate on byte, halfword and word carriers. Encoded
+// formats still need a typed lowering. Keep this independent of arithmetic.
+bool TransferDType(DataType dtype) {
+  if (dtype.IsInt()) return dtype.GetBit() == 8 || dtype.GetBit() == 16 || dtype.GetBit() == 32;
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 || dtype == DataType::HF8 ||
+         dtype == DataType::FP8E8M0 || dtype.IsPackedFp4();
+}
+
+enum class DirectAccess { None, Load, Store };
+
+// A full NZ view is physically dense apart from the optional padding row.
+// The stride is in 32-byte blocks and the offset is already physical.
+void CheckNZAccess(const TileType& tile, const TileView& view, const ExprPtr& offset, int64_t extent,
+                   int stride) {
+  const int64_t block = 32 / static_cast<int64_t>(tile.dtype_.GetByte());
+  CHECK(tile.shape_.size() == 2 && view.fractal == 512 &&
+        (view.valid_shape.empty() ||
+         tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile.shape_)) &&
+        view.stride.empty() && (!view.start_offset || Constant(view.start_offset, "NZ origin") == 0))
+      << "Register NZ access requires a full 2D fractal-512 view with implicit pitch and zero origin";
+  const auto rows = Constant(tile.shape_[0], "NZ rows");
+  CHECK(rows % 16 == 0 && Constant(tile.shape_[1], "NZ columns") % block == 0)
+      << "Register NZ access requires complete NZ panels";
+  auto start = As<ConstInt>(offset);
+  CHECK(!start || start->value_ % block == 0) << "NZ offset must be 32-byte aligned";
+  if (tile.memref_) {
+    auto base = As<ConstInt>((*tile.memref_)->byte_offset_);
+    CHECK(!base || base->value_ % 32 == 0) << "NZ allocation must be 32-byte aligned";
+  }
+  if (view.compact != CompactMode::row_plus_one) return;
+  const int64_t pitch = rows + 1;
+  if (!start) {
+    CHECK(stride == pitch) << "Dynamic RowPlusOne offset requires block_stride equal to rows + 1";
+    return;
+  }
+  // Do not treat gaps between blocks as writes. A panel step preserves
+  // the row, so even a very long row transfer needs just one check.
+  const int64_t blocks = stride % pitch == 0 ? 1 : (extent - 1) / (stride * block) + 1;
+  CHECK(blocks <= kMaxTrackedRegStrideBlocks) << "Cannot prove RowPlusOne padding safety";
+  for (int64_t i = 0; i < blocks; ++i) {
+    CHECK((start->value_ / block + i * stride) % pitch != rows)
+        << "RowPlusOne register access touches padding";
+  }
+}
+
 TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_destination = false,
-                   bool native_decode = false, int block_stride = 0) {
+                   DirectAccess direct = DirectAccess::None, int block_stride = 1) {
   auto t = As<TileType>(args[0]->GetType());
   CHECK_SPAN(t, args[0]->span_) << "reg.load/store requires a Vec Tile";
   CHECK(t->GetMemorySpace() == MemorySpace::Vec) << "reg.load/store requires Vec UB memory";
-  CHECK(Supported(t->dtype_) || (native_decode && NativeDecodeDType(t->dtype_)))
+  CHECK(direct == DirectAccess::None ? Supported(t->dtype_) : TransferDType(t->dtype_))
       << "Unsupported load/store dtype";
   auto offset_type = As<ScalarType>(args[1]->GetType());
   CHECK(offset_type && offset_type->dtype_ == DataType::INDEX) << "offset must be an INDEX scalar";
   int64_t capacity = Product(t->shape_);
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
+  const bool nz = direct != DirectAccess::None && t->tile_view_ &&
+                  tile_view_semantics::TileLayoutSpec::From(*t->tile_view_).IsNZ() &&
+                  (row_plus_one || t->tile_view_->compact == CompactMode::null);
   if (row_plus_one) {
-    // A padded NZ tile uses physical element offsets for block stores, not
-    // logical ND indices. Only this explicit pitch is supported; ordinary
-    // contiguous/indexed loads and stores must not reinterpret padded bytes.
-    const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
+    CHECK(nz) << "RowPlusOne requires a direct register load or store";
     const auto cols = Constant(t->shape_[1], "RowPlusOne columns");
-    CHECK(!read && t->dtype_ == DataType::BF16 && block_stride == rows + 1)
-        << "RowPlusOne BF16 register stores require block_stride equal to rows + 1";
     CHECK(capacity <= std::numeric_limits<int64_t>::max() - cols) << "RowPlusOne capacity overflows";
     capacity += cols;
   }
@@ -183,29 +227,25 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
       << "Register access exceeds capacity bounds";
-  if (row_plus_one && offset_const) {
-    const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
-    constexpr int64_t kBf16BlockElements = 16;
-    CHECK(offset % kBf16BlockElements == 0 && offset / kBf16BlockElements % (rows + 1) < rows)
-        << "RowPlusOne store offset must address a 32-byte aligned logical row, not padding";
-  }
   if (linear_destination) {
     CHECK_SPAN(IsLinearContiguousVecTile(*t), args[0]->span_)
         << "squeeze_store destination requires a contiguous one- or two-dimensional Vec Tile view";
   }
   if (t->tile_view_) {
     const auto& v = *t->tile_view_;
+    if (nz) CheckNZAccess(*t, v, args[1], lanes, block_stride);
     // Offsets and block strides address flat storage. A boxed/padded View
     // needs a separate physical-layout contract; block_stride alone does not
     // make its logical indexing contiguous.
-    if (!linear_destination && !row_plus_one) {
-      CHECK(v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
-            v.compact == CompactMode::null)
+    const bool linear_vector =
+        direct != DirectAccess::None && v.blayout == TileLayout::col_major && IsLinearContiguousVecTile(*t);
+    if (!linear_destination && !nz && !linear_vector) {
+      CHECK(tile_view_semantics::TileLayoutSpec::From(v).IsND() && v.compact == CompactMode::null)
           << "Register memory requires a contiguous row-major View";
     }
     // Verify the full physical stride, not just the last dimension: flattening
     // a padded row would otherwise read padding as the next logical row.
-    if (!linear_destination && !row_plus_one && !v.stride.empty()) {
+    if (!linear_destination && !nz && !linear_vector && !v.stride.empty()) {
       CHECK(v.stride.size() == t->shape_.size()) << "View stride rank mismatch";
       int64_t stride = 1;
       for (size_t i = t->shape_.size(); i > 0; --i) {
@@ -214,7 +254,7 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
       }
     }
     if (auto start = As<ConstInt>(v.start_offset)) CHECK(start->value_ >= 0) << "Negative View offset";
-    if (read && !v.valid_shape.empty()) {
+    if (read && !nz && !v.valid_shape.empty()) {
       CHECK(v.valid_shape.size() == t->shape_.size()) << "valid_shape rank mismatch";
       // A contiguous read can cross rows; both endpoints and every crossed
       // row must lie in the initialized rectangular valid_shape.
@@ -255,7 +295,7 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // Stream destinations have already proved their effective (possibly
     // implicit) layout above; ordinary register accesses retain their contract.
     CHECK(linear_destination || t->shape_.size() == 1 ||
-          (native_decode && NativeDecodeDType(t->dtype_) && IsLinearContiguousVecTile(*t)))
+          (direct != DirectAccess::None && t->shape_.size() == 2))
         << "2D register memory access requires an explicit contiguous View";
   }
   if (t->memref_ && !(*t->memref_)->is_pinned_ && offset_const) {
@@ -654,7 +694,7 @@ REGISTER_OP("reg.load")
               << "FP8E4M3FN block-strided reg.load requires 256 lanes, got " << lanes;
           CheckBlockLoadAlignment(*tile, a[1], "FP8E4M3FN block-strided");
         } else {
-          CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+          CHECK_SPAN(TransferDType(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
         }
         const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
         // VSLDB operates in whole 32-byte blocks. Bound all bytes of every
@@ -663,7 +703,7 @@ REGISTER_OP("reg.load")
             << "block-strided reg.load requires whole 32-byte blocks";
         extent = BlockStrideExtent(tile->dtype_, lanes, stride, a[0]->span_);
       }
-      auto t = Memory(a, extent, true, /*linear_destination=*/false, /*native_decode=*/true, stride);
+      auto t = Memory(a, extent, true, /*linear_destination=*/false, DirectAccess::Load, stride);
       return std::make_shared<RegType>(lanes, t->dtype_, RegKind::VecReg);
     });
 REGISTER_OP("reg.store")
@@ -681,11 +721,12 @@ REGISTER_OP("reg.store")
     .set_output_reuses_input(0)
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 3 || a.size() == 4) << "reg.store expects tile, offset, value, optional mask";
-      auto v = Register(a[2], RegKind::VecReg);
-      const auto extent =
-          BlockStrideExtent(v->GetDType(), v->GetShape(), GetKwargOr<int>(k, "block_stride", 1), a[0]->span_);
-      auto t = Memory(a, extent, false, /*linear_destination=*/false, /*native_decode=*/false,
-                      GetKwargOr<int>(k, "block_stride", 0));
+      auto v = As<RegType>(a[2]->GetType());
+      CHECK_SPAN(v && v->GetRegKind() == RegKind::VecReg, a[2]->span_) << "Expected VecReg";
+      CHECK_SPAN(TransferDType(v->GetDType()), a[2]->span_) << "Unsupported register store dtype";
+      const int stride = GetKwargOr<int>(k, "block_stride", 1);
+      const auto extent = BlockStrideExtent(v->GetDType(), v->GetShape(), stride, a[0]->span_);
+      auto t = Memory(a, extent, false, /*linear_destination=*/false, DirectAccess::Store, stride);
       CHECK(t->dtype_ == v->GetDType()) << "Store dtype mismatch";
       if (a.size() == 4) {
         CHECK(Register(a[3], RegKind::MaskReg)->GetShape() == v->GetShape()) << "Mask lane mismatch";
@@ -791,11 +832,8 @@ REGISTER_OP("reg.create_group_mask")
       if (auto active = As<ConstInt>(a[0])) {
         CHECK_SPAN(active->value_ >= 0 && active->value_ <= size, a[0]->span_)
             << "active_elems_per_group must be in [0, group_size]";
-      } else {
-        CHECK_SPAN((size & (size - 1)) == 0, a[0]->span_)
-            << "reg.create_group_mask with a runtime count requires a power-of-two group_size, got " << size
-            << ". Use a constant active_elems_per_group for this group_size.";
       }
+      // Every supported width is a power of two, so both factors must be powers of two as well.
       return std::make_shared<RegType>(groups * size, DataType::BOOL, RegKind::MaskReg);
     });
 
@@ -1224,7 +1262,7 @@ REGISTER_OP("reg.squeeze")
 REGISTER_OP("reg.squeeze_store_init")
     .set_op_category("RegOp")
     .set_description("Initialize a region-local UReg squeeze-store state")
-    .set_reg_op("pto.init_align")
+    .set_reg_op("pto.addptr")
     .add_argument("dst", "Destination Vec Tile")
     .add_argument("offset", "Initial element offset")
     .set_input_memory(0, MemorySpace::Vec)
@@ -1240,7 +1278,7 @@ REGISTER_OP("reg.squeeze_store_init")
 REGISTER_OP("reg.squeeze_store_step")
     .set_op_category("RegOp")
     .set_description("Append selected lanes and return the next UReg squeeze-store state")
-    .set_reg_op("pto.vstur")
+    .set_reg_op("pto.vmi.compress_store")
     .add_argument("ureg", "Current UReg squeeze-store state")
     .add_argument("dst", "The stream destination")
     .add_argument("value", "One physical UINT16/UINT32 VecReg")
@@ -1264,7 +1302,7 @@ REGISTER_OP("reg.squeeze_store_step")
 REGISTER_OP("reg.squeeze_store_flush")
     .set_op_category("RegOp")
     .set_description("Finalize the UReg squeeze-store state and return the destination alias")
-    .set_reg_op("pto.vstar")
+    .set_reg_op("pto.vmi.compress_store")  // PTOAS flushes the last append when its pointer is dead.
     .add_argument("ureg", "Final UReg squeeze-store state")
     .add_argument("dst", "The stream destination")
     .set_input_memory(1, MemorySpace::Vec)

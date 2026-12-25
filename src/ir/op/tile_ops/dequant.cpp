@@ -45,9 +45,9 @@ TileTypePtr CheckParameter(const ExprPtr& value, const ExprPtr& valid_rows, cons
       << "tile.dequant requires " << role << " valid rows to fit its physical shape";
   const auto valid_cols = As<ConstInt>(view.valid_shape[1]);
   const auto physical_cols = As<ConstInt>(tile->shape_[1]);
-  CHECK_SPAN(view.slayout == TileLayout::none_box && physical_cols && physical_cols->value_ > 0 &&
-                 (!valid_cols || (valid_cols->value_ > 0 && valid_cols->value_ <= physical_cols->value_)) &&
-                 (view.blayout == TileLayout::row_major || view.blayout == TileLayout::col_major),
+  const auto layout = tile_view_semantics::TileLayoutSpec::From(view);
+  CHECK_SPAN((layout.IsND() || layout.IsDN()) && physical_cols && physical_cols->value_ > 0 &&
+                 (!valid_cols || (valid_cols->value_ > 0 && valid_cols->value_ <= physical_cols->value_)),
              value->span_)
       << "tile.dequant requires " << role
       << " to be an unboxed tile with a readable value in column zero of each valid row";
@@ -65,8 +65,7 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
       source_span)
       << "tile.dequant requires a rank-2 signed INT8 or INT16 source tile";
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src);
-  CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box,
-             source_span)
+  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND(), source_span)
       << "tile.dequant requires a row-major unboxed source tile";
 
   CHECK_SPAN(src_view.valid_shape.size() == 2, source_span)

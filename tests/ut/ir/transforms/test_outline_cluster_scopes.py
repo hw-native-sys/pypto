@@ -11,6 +11,7 @@
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
 
@@ -33,6 +34,62 @@ def _launch_calls(func):
 
 class TestOutlineClusterScopes:
     """Test OutlineClusterScopes pass."""
+
+    def test_host_spmd_captures_arrays_and_keeps_rank_local(self):
+        @pl.program
+        class Before:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(
+                self,
+                w: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+                rank: pl.Scalar[pl.INDEX],
+            ):
+                return
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                with pld.spmd([2, 0]):
+                    r = pld.rank_idx()
+                    self.chip(w[r], out[r], r)
+
+        @pl.program
+        class Expected:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(
+                self,
+                w: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+                rank: pl.Scalar[pl.INDEX],
+            ):
+                return
+
+            @pl.function(type=pl.FunctionType.Spmd)
+            def host_spmd_0(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                pl.func_attr({"dispatch_level": "HOST"})
+                r = pld.rank_idx()
+                weight = w[r]
+                result = out[r]
+                self.chip(weight, result, r)
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                self.host_spmd_0(w, out, attrs={"workers": [2, 0]})
+
+        After = passes.outline_cluster_scopes()(passes.flatten_call_expr()(Before))
+        ir.assert_structural_equal(After, Expected)
 
     def test_reject_cluster_copy_outside_kernel(self):
         """Group dispatch cannot copy a computed tensor into an output buffer."""
@@ -239,6 +296,48 @@ class TestOutlineClusterScopes:
         Expected = passes.convert_to_ssa()(Expected)
         After = passes.outline_cluster_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
+
+    def test_dispatch_hoists_only_caller_computable_slices(self):
+        """Keep a data-dependent offset local even when its parent slice can move (#3895)."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], index: pl.Tensor[[1], pl.INT32], i: pl.Scalar[pl.INDEX]
+            ):
+                with pl.cluster():
+                    offset = i * 2
+                    pair = pl.slice(x, [2, 32], [offset, 0])
+                    fixed = pl.slice(pair, [1, 32], [1, 0])
+                    row = pl.read(index, [0])
+                    selected = pl.slice(pair, [1, 32], [row, 0])
+                    _sum = pl.add(fixed, selected)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Group)
+            def main_cluster_0(
+                self,
+                index: pl.Tensor[[1], pl.INT32],
+                pair: pl.Tensor[[2, 32], pl.FP32],
+                fixed: pl.Tensor[[1, 32], pl.FP32],
+            ):
+                row = pl.read(index, [0])
+                selected = pl.slice(pair, [1, 32], [row, 0])
+                _sum = pl.add(fixed, selected)
+
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], index: pl.Tensor[[1], pl.INT32], i: pl.Scalar[pl.INDEX]
+            ):
+                offset = i * 2
+                pair = pl.slice(x, [2, 32], [offset, 0])
+                fixed = pl.slice(pair, [1, 32], [1, 0])
+                self.main_cluster_0(index, pair, fixed)
+
+        after = passes.outline_cluster_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
 
     def test_outline_cluster_in_orchestration_function(self):
         """Test that Cluster scopes in Orchestration functions are also outlined."""
@@ -1306,6 +1405,31 @@ class TestOutlineSpmdScopeTaskId:
         assert isinstance(submits[1].deps[0], ir.Var)
         # Two distinct Spmd wrapper functions were synthesised.
         assert len(_funcs_by_type(After, ir.FunctionType.Spmd)) == 2
+
+    def test_resource_deps_alone_force_submit(self):
+        """The for form has no task capture and no completion predecessor."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, a: pl.Tensor[[4, 32], pl.FP32], out: pl.Out[pl.Tensor[[4, 32], pl.FP32]]
+            ) -> pl.Tensor[[4, 32], pl.FP32]:
+                with pl.spmd(2) as previous:
+                    i = pl.tile.get_block_idx()
+                    pl.store(pl.load(a, [i, 0], [1, 32]), [i, 0], out)
+                for j in pl.spmd(2, resource_deps=[previous]):
+                    pl.store(pl.load(a, [j, 0], [1, 32]), [j + 2, 0], out)
+                return out
+
+        after = self._run(Before)
+        orch = _funcs_by_type(after, ir.FunctionType.Orchestration)[0]
+        first, second = self._submit_values(orch)
+        assert not first.resource_deps and not second.deps
+        assert "resource_deps" not in second.attrs
+        assert len(second.resource_deps) == 1
+        assert isinstance(second.resource_deps[0], ir.Var)
+        assert second.resource_deps[0].name_hint.startswith("previous")
 
     def test_allow_early_resolve_threads_onto_submit(self):
         """``pl.spmd(..., allow_early_resolve=True) as tid`` sets the Submit's flag."""

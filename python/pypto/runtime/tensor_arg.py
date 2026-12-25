@@ -7,12 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""``make_tensor_arg`` used by generated distributed orchestration code.
+"""Bind tensor arguments for distributed orchestration.
 
-The generated ``orchestration/host_orch.py`` builds simpler ``TaskArgs`` by
-calling ``make_tensor_arg(orch._worker, tensors["<name>"])`` for every tensor
-parameter. Current simpler deliberately separates this address-free wire
-conversion from the direct-chip ``make_chip_tensor_arg`` helper.
+The runtime converts inputs before calling a generated HOST entry. The
+callback slices Simpler descriptors directly and passes them to TaskArgs.
 This pypto-owned wrapper widens that conversion to also accept worker-resident
 :class:`~pypto.runtime.DeviceTensor` handles (and already-built simpler
 ``Tensor`` values), so distributed programs can be invoked with
@@ -63,9 +61,7 @@ _PYPTO_OWNER_REF_ATTR = "_pypto_tensor_owner_ref"
 # address and a fresh one that reuses that address hash and compare equal (the
 # ABA case) and would share one cache entry.
 #
-# Generated ``host_orch`` converts every tensor parameter once per rank per
-# dispatch (DP8 decode: ~142 tensors x 8 ranks), so rebuilding an identical
-# descriptor each time was pure host-side dispatch latency.
+# Repeated dispatches of a resident shard reuse its descriptor.
 _WIRE_TENSOR_ATTR = "_pypto_wire_tensor"
 
 
@@ -123,7 +119,7 @@ def _require_device_tensor_owner(worker: Any, arg: Any) -> None:
 
 @cache
 def _modules() -> tuple[Any, Any, Any]:
-    """Import and cache runtime modules on first ``make_tensor_arg`` call.
+    """Import and cache runtime modules on first use.
 
     The imports stay inside this function so importing pypto never requires
     simpler (only available in the runtime environment). ``functools.cache``

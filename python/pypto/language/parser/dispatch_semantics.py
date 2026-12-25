@@ -60,7 +60,29 @@ INTEGER_DTYPES = frozenset(
 PREDICATE_CMP_TYPES = (ir.Eq, ir.Ne, ir.Gt, ir.Lt, ir.Ge, ir.Le)
 
 
-def validate_placement_callee(caller: ir.Level | None, callee: ir.Function, span: ir.Span) -> None:
+def is_host_to_chip_dispatch(caller: ir.Level | None, target: ir.Level | None, role: ir.Role | None) -> bool:
+    """Compare level values since the NODE, PROCESSOR and UMA aliases are distinct enum members."""
+    return (
+        caller is not None
+        and caller.value == ir.Level.HOST.value
+        and target is not None
+        and target.value == ir.Level.CHIP.value
+        and role == ir.Role.Orchestrator
+    )
+
+
+def validate_placement_callee(
+    caller: ir.Level | None, callee: ir.Function, span: ir.Span, *, has_worker: bool
+) -> None:
+    """Require explicit HOST-to-CHIP placement for ordinary calls and submits."""
+    if not has_worker:
+        if is_host_to_chip_dispatch(caller, callee.level, callee.role):
+            raise ParserTypeError(
+                f"HOST dispatch to '{callee.name}' requires an explicit worker= argument",
+                span=span,
+                hint="Pass worker=0 for a single chip or worker=r for logical rank r.",
+            )
+        return
     if callee.role != ir.Role.Orchestrator:
         raise ParserTypeError("Placement requires an Orchestrator callee", span=span)
     # Nanobind keeps enum aliases (POD and NODE) as distinct Python members.
@@ -184,14 +206,15 @@ class DispatchSemantics:
     def reject_spmd_submit_only_kwargs_in_cluster(
         self,
         dep_vars: "list[ir.Var]",
+        resource_deps: "list[ir.Var]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         span: "ir.Span",
     ) -> None:
         """Reject Submit-only ``pl.spmd()`` kwargs on a ``pl.cluster()``-nested scope.
 
-        Covers ``deps=[...]``, ``allow_early_resolve=True`` and
-        ``predicate=(...)``: each is carried by a ``Submit`` field (``deps_`` /
+        Covers ``deps=[...]``, ``resource_deps=[...]``, ``allow_early_resolve=True`` and
+        ``predicate=(...)``: each is carried by a ``Submit`` field (``deps_`` / ``resource_deps_`` /
         ``allow_early_resolve_`` / ``predicate_``) with no plain-``Call``
         equivalent. A cluster-nested Spmd scope is unwrapped into the Group
         function by ``OutlineClusterScopes`` (``UnwrapNestedSpmd``) and never
@@ -205,6 +228,8 @@ class DispatchSemantics:
         # Report the kwarg the user actually wrote, so the message names it.
         if dep_vars:
             kwarg, lost = "deps=[...]", "the dependency edges"
+        elif resource_deps:
+            kwarg, lost = "resource_deps=[...]", "the resource dependencies"
         elif allow_early_resolve:
             kwarg, lost = "allow_early_resolve=True", "the early-dispatch hint"
         elif predicate is not None:
@@ -223,6 +248,7 @@ class DispatchSemantics:
         self,
         *,
         user_dep_vars: list["ir.Var"],
+        resource_deps: list["ir.Var"],
         core_num: "ir.Expr | None",
         sync_start: bool,
         allow_early_resolve: bool,
@@ -244,6 +270,8 @@ class DispatchSemantics:
         metadata_fields: list[str] = []
         if user_dep_vars:
             metadata_fields.append("deps")
+        if resource_deps:
+            metadata_fields.append("resource_deps")
         if core_num is not None:
             metadata_fields.append("core_num")
         if sync_start:
@@ -372,7 +400,7 @@ class DispatchSemantics:
         return cast(ast.expr, _Substituter().visit(copied))
 
     def unroll_deps_comprehension(
-        self, comp: ast.ListComp, method_name: str, span: ir.Span
+        self, comp: ast.ListComp, method_name: str, span: ir.Span, key: str
     ) -> list[ast.expr]:
         """Form 2: unroll ``[<body> for x in <iter> if <filter>]`` to a flat
         list of ``ast.expr`` per kept element. The body is returned as AST
@@ -386,19 +414,19 @@ class DispatchSemantics:
         """
         if len(comp.generators) != 1:
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension supports a single `for` clause (v1)",
+                f"'{method_name}' {key}= comprehension supports a single `for` clause (v1)",
                 span=span,
                 hint="Inline the inner generator(s) or write a single flat `for ... in ...`.",
             )
         gen = comp.generators[0]
         if gen.is_async:
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension cannot be `async for` (v1)",
+                f"'{method_name}' {key}= comprehension cannot be `async for` (v1)",
                 span=span,
             )
         if not isinstance(gen.target, ast.Name):
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension target must be a single name (v1)",
+                f"'{method_name}' {key}= comprehension target must be a single name (v1)",
                 span=span,
                 hint="Use `for i in ...`, not `for i, j in ...`.",
             )
@@ -406,7 +434,7 @@ class DispatchSemantics:
 
         if not self.is_python_resolvable_ast(gen.iter):
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable depends on an IR variable; "
+                f"'{method_name}' {key}= comprehension iterable depends on an IR variable; "
                 f"cannot unroll at parse time",
                 span=span,
                 hint="Use a Python `range(...)`, a tuple of const ints, or a module-level list. "
@@ -415,7 +443,7 @@ class DispatchSemantics:
         for if_ in gen.ifs:
             if not self.is_python_resolvable_ast(if_, extra_python_names=frozenset([loop_name])):
                 raise ParserTypeError(
-                    f"'{method_name}' deps= comprehension filter depends on an IR variable; "
+                    f"'{method_name}' {key}= comprehension filter depends on an IR variable; "
                     f"cannot unroll at parse time",
                     span=span,
                     hint="Filter clauses may reference only Python-level constants "
@@ -429,7 +457,7 @@ class DispatchSemantics:
         # construct.
         if isinstance(iterable, _DslRangeIterator):
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable is a DSL loop "
+                f"'{method_name}' {key}= comprehension iterable is a DSL loop "
                 f"(`pl.range` / `pl.parallel` / `pl.pipeline`); cannot unroll at parse time",
                 span=span,
                 hint="Use a Python `range(...)` for a parse-time-unrolled list, or write "
@@ -439,7 +467,7 @@ class DispatchSemantics:
             iter_values = list(iterable)
         except TypeError as e:
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable did not produce a sequence: {e}",
+                f"'{method_name}' {key}= comprehension iterable did not produce a sequence: {e}",
                 span=span,
                 hint="The iterable must be a Python `range`, list, or tuple.",
             ) from e
@@ -448,7 +476,7 @@ class DispatchSemantics:
             # ``True``/``False`` does not silently index slot 0/1.
             if isinstance(v, bool) or not isinstance(v, int):
                 raise ParserTypeError(
-                    f"'{method_name}' deps= comprehension iterable yielded a non-integer "
+                    f"'{method_name}' {key}= comprehension iterable yielded a non-integer "
                     f"value ({type(v).__name__}); only integer indices are supported",
                     span=span,
                 )
@@ -466,31 +494,24 @@ class DispatchSemantics:
             self.services.expr_evaluator.closure_vars = saved_closure
         return result
 
-    def synthesize_deps_array(self, entries: list[ir.Expr], span: ir.Span) -> ir.Var:
-        """Emit ``_submit_deps_buf = pl.array.create(N, pl.TASK_ID)`` followed
-        by N ``array.update_element`` rebinds, returning the final array Var.
-
-        Triggered when any ``deps=`` entry needs Form 1 / Form 2 desugaring.
-        The synthesized array is single-use (referenced only as the produced
-        Call's ``manual_dep_edges`` source) and is locally scoped — never
-        threaded through a loop iter_arg — so existing array-carry, SSA, and
-        DCE machinery treat it as any other locally-bound ``pl.array.create``
-        followed by writes.
-        """
+    def synthesize_deps_array(self, entries: list[ir.Expr], span: ir.Span, key: str) -> ir.Var:
+        """Build a local TASK_ID array for indexed entries in either dependency list."""
+        # Keep the two arrays distinct when both lists use indexed TaskIds.
+        name = f"_submit_{key}_buf"
         n = len(entries)
         size_expr = ir.ConstInt(n, DataType.INDEX, span)
         create_call = ir.create_op_call("array.create", [size_expr], {"dtype": DataType.TASK_ID}, span)
-        buf_var = self.services.builder.let("_submit_deps_buf", create_call, span=span)
+        buf_var = self.services.builder.let(name, create_call, span=span)
         for i, entry in enumerate(entries):
             idx_expr = ir.ConstInt(i, DataType.INDEX, span)
             upd_call = ir.create_op_call("array.update_element", [buf_var, idx_expr, entry], {}, span)
-            buf_var = self.services.builder.let("_submit_deps_buf", upd_call, span=span)
+            buf_var = self.services.builder.let(name, upd_call, span=span)
         return buf_var
 
     def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
-        self, method_name: str, keywords: list[ast.keyword], span: ir.Span
+        self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"
     ) -> list[ir.Var]:
-        """Extract the optional ``deps=[tid1, tid2]`` kwarg on a ``pl.submit(...)`` call.
+        """Extract ``deps`` or ``resource_deps`` using the same TaskId syntax.
 
         Accepted entry shapes:
 
@@ -512,9 +533,9 @@ class DispatchSemantics:
         When every entry is a bare TaskId / Array Var, the direct path is
         kept verbatim so existing codegen golden output is byte-identical.
 
-        Returns an empty list when ``deps=`` is absent.
+        Returns an empty list when the selected keyword is absent.
         """
-        deps_kw = next((kw for kw in keywords if kw.arg == "deps"), None)
+        deps_kw = next((kw for kw in keywords if kw.arg == key), None)
         if deps_kw is None:
             return []
 
@@ -525,19 +546,21 @@ class DispatchSemantics:
         #     (Form 2). The comprehension is unrolled into a flat list of
         #     ast.expr entries which are then processed like a list literal.
         if isinstance(deps_kw.value, ast.ListComp):
-            ast_entries: list[ast.expr] = self.unroll_deps_comprehension(deps_kw.value, method_name, span)
+            ast_entries: list[ast.expr] = self.unroll_deps_comprehension(
+                deps_kw.value, method_name, span, key
+            )
         elif isinstance(deps_kw.value, (ast.List, ast.Tuple)):
             ast_entries = []
             for elt in deps_kw.value.elts:
                 if isinstance(elt, ast.ListComp):
-                    ast_entries.extend(self.unroll_deps_comprehension(elt, method_name, span))
+                    ast_entries.extend(self.unroll_deps_comprehension(elt, method_name, span, key))
                 else:
                     ast_entries.append(elt)
         else:
             raise ParserTypeError(
-                f"'{method_name}' deps= must be a list / tuple / comprehension of TaskId values",
+                f"'{method_name}' {key}= must be a list / tuple / comprehension of TaskId values",
                 span=self.services.span_tracker.get_span(deps_kw.value),
-                hint="Use deps=[tid] where tid is a TaskId from a prior "
+                hint=f"Use {key}=[tid] where tid is a TaskId from a prior "
                 "`_, tid = pl.submit(...)`, a loop iter_arg, `arr[i]` on a TASK_ID array, "
                 "or `None`.",
             )
@@ -562,12 +585,12 @@ class DispatchSemantics:
                 # form rather than silently re-shaping the user's intent.
                 if is_array_var and needs_desugar:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got array entry "
                         f"'{ast.unparse(elt)}' after a per-element / comprehension entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 if is_array_var:
                     saw_whole_array = True
@@ -576,18 +599,18 @@ class DispatchSemantics:
             if is_per_element_task_id_read(expr):
                 if saw_whole_array:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got per-element entry "
                         f"'{ast.unparse(elt)}' after a whole-array entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 direct_entries.append(expr)
                 needs_desugar = True
                 continue
             raise ParserTypeError(
-                f"'{method_name}' deps= entries must be a TaskId variable, "
+                f"'{method_name}' {key}= entries must be a TaskId variable, "
                 f"a TASK_ID array element (e.g. `arr[i]`), or None — "
                 f"got '{ast.unparse(elt)}'",
                 span=elt_span,
@@ -607,7 +630,7 @@ class DispatchSemantics:
             return cast(list[ir.Var], direct_entries)
         if not direct_entries:
             return []
-        synth = self.synthesize_deps_array(direct_entries, span)
+        synth = self.synthesize_deps_array(direct_entries, span, key)
         return [synth]
 
     def parse_submit_dumps_kwarg(
@@ -713,50 +736,59 @@ class DispatchSemantics:
             extra_attrs["task_timing_slot"] = slot
         return slot
 
-    def parse_calendar_hash_kwarg(self, construct: str, keywords: list[ast.keyword]) -> "ir.Expr | None":
-        """Extract the optional ``calendar_hash=<int-expr>`` Graph PGO bucket ID.
-
-        Accepted on ``pl.graph(...)``, ``pl.submit(self.graph_fn, ...)``, and
-        direct calls to ``FunctionType.Graph`` functions. Returns an
-        integer-typed scalar IR expression (converted to ``uint64_t`` in
-        orchestration codegen for ``simpler::hbg::GraphSubmitOptions``), or
-        ``None`` when absent or explicitly ``None``.
-        """
-        kw = next((k for k in keywords if k.arg == "calendar_hash"), None)
-        if kw is None:
-            return None
-        if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+    def parse_calendar_hash_kwarg(
+        self, construct: str, keywords: list[ast.keyword], key: str = "calendar_hash"
+    ) -> "ir.Expr | None":
+        """Read a Graph bucket or a HOST-to-CHIP outer bucket in the caller's scope."""
+        kw = next((k for k in keywords if k.arg == key), None)
+        if kw is None or (isinstance(kw.value, ast.Constant) and kw.value.value is None):
             return None
         value_span = self.services.span_tracker.get_span(kw.value)
-        if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
-            raise ParserTypeError(
-                f"'{construct}' calendar_hash must be an integer scalar expression, got bool",
-                span=value_span,
-                hint="Pass an integer bucket ID (e.g. `calendar_hash=0` or `calendar_hash=seq_len // 128`).",
-            )
+        hint = f"Pass an integer bucket ID (e.g. `{key}=0` or `{key}=seq_len // 128`)."
+        if key == "outer_calendar_hash":
+            # ConstInt stores int64_t. Keep the bits of high uint64 buckets and
+            # mark them unsigned so the HOST printer and codegen recover the ID.
+            value = kw.value.value if isinstance(kw.value, ast.Constant) else None
+            if isinstance(kw.value, ast.Name) and self.services.scope_manager.lookup_var(kw.value.id) is None:
+                value = self.services.expr_evaluator.closure_vars.get(kw.value.id)
+            if type(value) is int and value >= 1 << 63:
+                if value >= 1 << 64:
+                    raise ParserTypeError(f"{key} must fit uint64, got {value}", span=value_span)
+                return ir.ConstInt(value - (1 << 64), DataType.UINT64, value_span)
         expr = self.callbacks.expression(kw.value)
         expr_type = expr.type
         if not isinstance(expr_type, ir.ScalarType) or expr_type.dtype not in INTEGER_DTYPES:
             raise ParserTypeError(
-                f"'{construct}' calendar_hash must be an integer scalar expression, got {expr_type}",
+                f"'{construct}' {key} must be an integer scalar expression, got {expr_type}",
                 span=value_span,
-                hint="Pass an integer bucket ID (e.g. `calendar_hash=0` or `calendar_hash=seq_len // 128`).",
+                hint=hint,
             )
+        # A UINT64 ConstInt with bit 63 set has a negative int64_t storage value.
+        if (
+            key == "outer_calendar_hash"
+            and isinstance(expr, ir.ConstInt)
+            and expr_type.dtype != DataType.UINT64
+            and expr.value < 0
+        ):
+            raise ParserTypeError(f"{key} must fit uint64, got {expr.value}", span=value_span)
         return expr
 
     def record_calendar_hash_attr(
         self, construct: str, keywords: list[ast.keyword], extra_attrs: dict[str, Any], span: "ir.Span"
     ) -> "ir.Expr | None":
-        """Parse ``calendar_hash=`` and record its Call/Submit attr when present."""
-        calendar_hash = self.parse_calendar_hash_kwarg(construct, keywords)
-        if calendar_hash is not None:
-            if "calendar_hash" in extra_attrs:
-                raise ParserSyntaxError(
-                    f"Function '{construct}' got duplicate 'calendar_hash' in keyword argument and attrs",
-                    span=span,
-                )
-            extra_attrs["calendar_hash"] = calendar_hash
-        return calendar_hash
+        """Record the single Calendar bucket applicable to this dispatch."""
+        keys = [kw.arg for kw in keywords if kw.arg in ("calendar_hash", "outer_calendar_hash")]
+        if not keys:
+            return None
+        key = keys[0]
+        if len(keys) > 1 or key in extra_attrs:
+            raise ParserSyntaxError(
+                f"Function '{construct}' got duplicate '{key}' in dispatch metadata", span=span
+            )
+        bucket = self.parse_calendar_hash_kwarg(construct, keywords, key)
+        if bucket is not None:
+            extra_attrs[key] = bucket
+        return bucket
 
     def parse_submit_predicate_kwarg(self, method_name: str, keywords: list[ast.keyword]) -> ir.Expr | None:
         """Extract the optional ``predicate=(<tensor>[<indices>] <op> <int>)`` kwarg.
@@ -996,6 +1028,8 @@ class DispatchSemantics:
         """
         placement_kwargs = [kw for kw in keywords if kw.arg in {"worker", "device"}]
         placement_attrs = [key for key in ("worker", "device") if key in extra_attrs]
+        if self.regions.in_host_spmd and (placement_kwargs or placement_attrs):
+            raise ParserSyntaxError("pld.spmd() already selects workers, omit worker= and device=", span=span)
         if placement_attrs and func_obj is not None and func_obj.role != ir.Role.Orchestrator:
             # Printed attrs must obey the same role restriction as worker=/device=.
             # Otherwise a plain kernel call could acquire the dispatch-only layout

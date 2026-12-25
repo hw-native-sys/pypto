@@ -35,6 +35,10 @@ struct AscendToolchainSpec {
   /// PTO-ISA selects the requested algorithm using the precisionType attribute.
   bool honors_high_precision_algorithm = false;
   bool supports_packed_fp4_incore = false;
+  /// A5 HBG requires GraphSubmitOptions on every submit. A2/A3 has no such type.
+  bool requires_graph_submit_options = false;
+  /// Local resource predecessors on ordinary Host Build Graph tasks.
+  bool supports_resource_deps = false;
 };
 
 struct AscendKernelAbiSpec {

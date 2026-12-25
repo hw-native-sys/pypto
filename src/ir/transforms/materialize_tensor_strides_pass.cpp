@@ -105,7 +105,7 @@ void CheckMxViewIsCanonical(const TensorView& view, const std::vector<ExprPtr>& 
       << "LegalizeMxScaleTensorViews did not run or missed it";
 }
 
-/// Rewrite a TensorType (or recursively a TupleType containing TensorTypes)
+/// Rewrite a TensorType (including elements of tuples and HOST tensor arrays)
 /// so that any ``view.has_value() && view.stride.empty()`` slot is filled
 /// with a packed canonical stride per ``BuildLogicalStridesFromLayout``.
 ///
@@ -117,6 +117,12 @@ void CheckMxViewIsCanonical(const TensorView& view, const std::vector<ExprPtr>& 
 /// is rejected.
 TypePtr MaterializeType(const TypePtr& type, const Span& span, bool mx_legalized) {
   if (!type) return type;
+
+  if (auto array = As<TensorArrayType>(type)) {
+    auto element = MaterializeType(array->element_type_, span, mx_legalized);
+    if (element == array->element_type_) return type;
+    return std::make_shared<TensorArrayType>(array->extent_, As<TensorType>(element));
+  }
 
   if (auto dist_type = As<DistributedTensorType>(type)) {
     if (!dist_type->tensor_view_.has_value()) {
@@ -319,7 +325,7 @@ class MaterializeTensorStridesMutator : public IRMutator {
     return std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
                                     submit->attrs_, std::move(new_return_type), submit->span_,
                                     submit->core_num_, submit->sync_start_, submit->allow_early_resolve_,
-                                    submit->predicate_);
+                                    submit->predicate_, submit->resource_deps_);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {

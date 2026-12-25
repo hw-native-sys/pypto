@@ -76,6 +76,7 @@ enum class CommEngine : int {
   kURMA = 1,
   kCCU_SCHED = 2,  // Also the stored value of the original direct-HBM CCU engine.
   kCCU_MS = 3,
+  kRDMA = 4,
 };
 
 inline bool IsCcuEngine(CommEngine engine) {
@@ -85,8 +86,8 @@ inline bool IsCcuEngine(CommEngine engine) {
 enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
 enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
-// Lowering records the unique completion mode of each tile transfer after SSA verification.
-inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
+// Lowering records the unique completion mode of each event-returning transfer after SSA verification.
+inline constexpr char kAttrAsyncTransferCompletionMode[] = "completion_mode";
 // Its only two values. Named because the attribute is written by MaterializeAsyncSessions,
 // re-derived by the AsyncSessionsMaterialized verifier and read by the Ascend emitter to pick
 // the native versus adapter route: a typo in any one of them is a silent `false` that sends a
@@ -151,6 +152,8 @@ inline std::string CommEngineToString(CommEngine engine) {
       return "CCU_SCHED";
     case CommEngine::kCCU_MS:
       return "CCU_MS";
+    case CommEngine::kRDMA:
+      return "RDMA";
     default:
       throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }

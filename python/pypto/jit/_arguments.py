@@ -30,6 +30,8 @@ from .specializer import (
     _annotation_names,
     _classify_params,
     _extern_annotation_source,
+    _LangArray,
+    _LangDynVar,
     _LangTensor,
     _LangTuple,
     _normalize_extern_return_calls,
@@ -524,6 +526,22 @@ def signature_tensor_meta(
             dyn_dims[i] = DynDim(name=dim.name, literal=dim.name, static_bound=0)
     layout = _annotation_layout(annotation, param_name, func_name)
     return _build_tensor_meta(extents, dtype, dyn_dims, layout)
+
+
+def tensor_array_meta(
+    annotation: Any, dyn_dims: dict[int, DynDim], name: str, func_name: str
+) -> TensorMeta | None:
+    """A HOST array is specialized from its declaration, independent of storage placement."""
+    if not isinstance(annotation, _LangArray) or not isinstance(annotation.dtype, _LangTensor):
+        return None
+    element = annotation.dtype
+    if type(annotation.extent) is not int or annotation.extent <= 0:
+        raise TypeError(f"Tensor array {name!r} requires a positive integer extent")
+    if type(element) is not _LangTensor or element.shape is None or element.dtype is None:
+        raise TypeError(f"Tensor array {name!r} requires a shaped, non-window Tensor element")
+    meta = signature_tensor_meta(element, element.dtype, dyn_dims, _LangDynVar, name, func_name)
+    meta.array_extent = annotation.extent
+    return meta
 
 
 def signature_constexpr_value(

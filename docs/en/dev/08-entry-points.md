@@ -200,7 +200,7 @@ Its fields split three ways, and each way is a type:
 | Read by | Type | Fields |
 | ------- | ---- | ------ |
 | `ir.compile` | `CompileOptions` | `backend_type`, `execution_mode` (legacy `platform`), `strategy`, `dump_passes`, `dump_ptoas_passes`, `profiling` (`compile_profiling`), `diagnostic_phase`, `disabled_diagnostics`, `analyze_auto_scopes_for_deps`, `output_dir` (`save_kernels_dir`), `memory_planner`, `sync_strategy`, `distributed_config`, `allow_reg_spill` |
-| Worker setup and dispatch | `RunOptions` | `platform`, `device_id`, fixed [ring capacities](05-runtime-ring-sizing.md), `calendar_pgo_mode` and a nested `DfxOptions` |
+| Worker setup and dispatch | `RunOptions` | `platform`, `device_id`, fixed [ring capacities](05-runtime-ring-sizing.md), `calendar_pgo_mode`, `outer_calendar_hash` and a nested `DfxOptions` |
 | A dispatch's diagnostics | `DfxOptions` | `enable_chip_swimlane`, `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, `enable_scope_stats` ([DFX](03-runtime-dfx.md)) |
 | The system-test harness only | — | `rtol`, `atol`, `golden_data_dir`, `save_kernels`, `codegen_only` |
 | Nobody — derived | — | `backend_type`, RunConfig’s constructor/read alias over its `arch` storage |
@@ -329,10 +329,9 @@ its PTO file. Recompile to change the policy or allocation level.
 
 Under BUFID, a function with hand-written `get_buf` or `rls_buf` operations
 owns all its local dependencies. If every function in a compilation unit owns
-its IDs, PyPTO omits automatic insertion. For a mixed unit, PTOAS v0.79 skips
-functions containing a static manual token and allocates IDs for their automatic
-siblings. If a manual function in that unit uses only dynamic IDs, v0.79 can
-allocate a conflicting ID. PyPTO diagnoses this combination at compile and replay.
+its IDs, PyPTO omits automatic insertion. PTOAS v0.85 requires a single policy
+per module. PyPTO rejects a mix of manual and automatic ownership at compile
+time and replay, whether the manual IDs are static or dynamic.
 To use EVENT instead, recompile with `sync_strategy=passes.AutoSyncStrategy.EVENT` and leave
 `ptoas_buffer_id_sync=False` on both peers.
 The reproducer is in [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804).
@@ -431,4 +430,4 @@ This execution ABI is distinct from logical IR returns: it does not evaluate
 tuples. Call/Submit result binding inside a program instead follows the
 callee's explicit return-to-parameter map.
 
-`allow_reg_spill` defaults to `True` and applies only to generated A5 RegScope VF helpers.
+`allow_reg_spill` defaults to `False` and applies only to generated A5 RegScope VF helpers.

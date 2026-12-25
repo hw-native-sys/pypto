@@ -6,6 +6,55 @@
 
 参见 [集群架构](00-cluster_architecture.md) 了解硬件背景。
 
+## A5 支持与验证记录
+
+本表于 2026-12-22 对照 PyPTO `main`（[PTOAS v0.80](https://github.com/hw-native-sys/PTOAS/tree/v0.80)、[PTO-ISA `0beeffdd`](https://github.com/hw-native-sys/pto-isa/tree/0beeffddf404c17dc7ff26e88c3e90bee1e3413a)）更新，延续 2026-12-02 审计基线（`524185fea`、[PTOAS v0.79](https://github.com/hw-native-sys/PTOAS/tree/v0.79)、[PTO-ISA `d5008d76`](https://github.com/hw-native-sys/pto-isa/tree/d5008d76c67d180e2a8a184001576b68d81d6c3e)）；各项真机结果的具体工具链版本见对应 PR 与 CI 记录。CPU 模拟器和 NPU 分别列出；“—”表示尚无对应组合的验证记录。
+
+| 传输或操作 | DSL | IR / 降低 | PTOAS 编译 | CPU 模拟器 | A5 真机 |
+| ---------- | --- | --------- | ---------- | ---------- | ------- |
+| SRAM Tile，L0C → UB、UB → L1，split 1/2 | Push、pop、free、pipe ID | 消费端环形缓冲，V2C 布局转换 | 两个方向 | [拆分用例][sim] | [拆分用例][device] |
+| SRAM Tile，split 0 | 两个方向 | 无拆分协议 | 两个方向 | [模拟器用例][sim] | [V2C][device]；[通用 C2V、双向及 SPMD 双向用例][odd-gm]（PTOAS 0.80，PTO-ISA `b226bae3`） |
+| GM 支撑的 **Tile**，C2V 奇数行/列 split 3/4 | C2V 拆分（公开 A5 Tile 初始化默认走 SRAM；外部内核走 `DIR_C2V_GM`） | 同时需要 GM 工作区和消费端缓冲 | 需要 GM，拒绝 SRAM 奇数拆分和 V2C 奇数拆分 | — | [split 3/4 下隐式、同号、交换 lane 共 6 个精确用例][odd-gm] |
+| C2V Fixpipe 布局、量化、ReLU | C2V 初始化，split 0 | 检查累加器和载荷类型 | [支持组合][fix] | — | [54 个数值用例][fix] |
+| FIFO 逻辑 lane | AIV push 1/2、pop 1/2，GM C2V pop 3/4 | 可选 i64 lane，A5 SRAM C2V pop 读取执行该指令的 AIV 自己的 UB | A3 和 A5 | PTO-ISA `0beeffdd` 未实现显式 lane 重载 | [静态 / 动态 lane，4 槽传 12 帧][lane]；[GM 奇数拆分 C2V lane][odd-gm] |
+| 直写 Fixpipe 邮箱 | AIC push 指定 `dst` | FP32 split 1，或 BF16 split 0 指定一个静态 lane | A5 | — | [FP32 分片][fragment]、[BF16 单 lane][mailbox] |
+| L1 → UB DMA（已放弃，不计划支持） | 拒绝：`tile.move(Mat, Vec)` 与 Mat 源 `aiv_shard` 无直接降低路径 | 后续代际硬件移除该直连，已撤回直接降低方案（[PTO-ISA #472][isa-472]） | 原始 `pto.mte_l1_ub` 在 VPTO 上可降低；启用自动同步的 level-3 EmitC 拒绝该指令（[PTOAS #1802][ptoas-1802]，按不计划支持关闭） | — | — |
+| 纯 GM Tensor，V2C/C2V | `gm_slot_tensor`、`talloc_gm_entry_to_*`、`tpop_gm_entry_from_*` | 生产端通过条目写入，消费端读完再 TFREE，消费侧无需预留 SRAM | [A3 和 A5 上按行拆分的 PyPTO 内核][gm-ut]、[PTOAS 用例][gm] | PTO-ISA `0beeffdd` 缺少 `TALLOC_IMPL` | [校验装入 L1 的全部 65,536 个 BF16 值，以及两个 ID 上六帧往返的结果][gm-st] |
+| 显式块内事件 | `set_intra_block`、`wait_intra_block` | Cube 使用 `e` 或 `e+16`，AIV 使用本地 `e` | 具名操作 | — | [AIV0/AIV1 握手并复用载荷][events] |
+| 显式 Buffer-ID | AIC 与 AIV 上的 `get_buf`、`rls_buf` | mode 0：AIC 支持 `M`、`FIX`、`MTE1`、`MTE2`，AIV 支持 `V`、`MTE2`、`MTE3`；静态 ID 0–31 或动态 `INDEX` | 静态和动态指令 | — | [AIC L0C、AIC L1+L0C、AIV UB 固定槽与双槽交替共 6 个用例（各 12 帧精确一致）][token-st]、[A5 CI][manual-ci] |
+| 自动 Buffer-ID | 编译级 `AutoSyncStrategy.BUFID`（默认 `EVENT`），或混合核两端初始化时设 `ptoas_buffer_id_sync=True` | 选择 `--enable-bufid_sync`，记录 JIT 缓存键与 `.pto` sidecar 回放元数据；含手工令牌的函数自行管理 ID | [选项与回放测试][opts] | — | [EVENT 与 BUFID 循环复用一致性用例][auto-st]、[A5 CI][auto-ci] |
+
+`local_slot_num` 配置 A2/A3 的 Tile 缓冲深度，A5 会报错。两端必须使用一致的拆分协议。行有效范围收窄的 compact 累加器在 split C2V 下需要匹配物理行距和有效行距。[管道限制][restrictions] 列出了具体诊断。
+
+手工使用 Buffer-ID（[#3692][manual]）时，在 `pl.range` 中配对获取与释放，并保证动态 ID 落在 `[0, 31]`。同一核内多条流水复用同一槽位时共用一个 ID。mode 1 的硬件验证以及框架托管的 Mutex ID 分配不在当前契约范围内。自动同步（[#3709][auto]）在所有目标上默认使用 `passes.AutoSyncStrategy.EVENT`（`--enable-insert-sync`）；A5 编译可选择 `passes.AutoSyncStrategy.BUFID`（`--enable-bufid_sync`），混合核初始化也继续支持成对设置 `ptoas_buffer_id_sync=True`。包含手工令牌的函数自行管理局部同步。启用 BUFID 时，若借用 C2V FIFO 槽位的 Vector 调用方插入手工令牌，或同一 A5 编译单元混合了仅使用动态手工 ID 的函数与依赖自动分配的对端且当前安装的 PTOAS 未通过所有权探测（无法在为对端分配 ID 时跳过仅含动态手工令牌的函数，[PTOAS #1804][ptoas-1804]），编译和回放均会报错。
+
+GM Tensor 真机用例使用按行拆分（split 1），A2/A3 硬件 CI 也已验证这两个用例（[#3661][gm-pr]）。当前锁定的 PTO-ISA `0beeffdd` 仍缺少 CPU `TALLOC_IMPL` 与显式 lane 的 FIFO 重载（[#3268][tracker]）。910B 上原始 DeepSeek 稀疏解码模型的验证进度见 [#2286](https://github.com/hw-native-sys/pypto/issues/2286)。
+
+[sim]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142550355758
+[device]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142541298110
+[odd-gm]: https://github.com/hw-native-sys/pypto/pull/3789
+[fix]: https://github.com/hw-native-sys/pypto/pull/3433
+[lane]: https://github.com/hw-native-sys/pypto/pull/3434
+[fragment]: https://github.com/hw-native-sys/pypto/pull/3578
+[mailbox]: https://github.com/hw-native-sys/pypto/pull/3611
+[isa-472]: https://github.com/hw-native-sys/pto-isa/issues/472#issuecomment-7473746701
+[ptoas-1802]: https://github.com/hw-native-sys/PTOAS/issues/1802#issuecomment-7473751107
+[events]: https://github.com/hw-native-sys/pypto/pull/3432
+[opts]: ../../../../tests/ut/backend/test_ptoas_mixed_options.py
+[restrictions]: https://github.com/hw-native-sys/pypto/pull/3523
+[manual]: https://github.com/hw-native-sys/pypto/pull/3692
+[manual-ci]: https://github.com/hw-native-sys/pypto/actions/runs/47292321561/job/144903776237
+[auto]: https://github.com/hw-native-sys/pypto/pull/3709
+[auto-ci]: https://github.com/hw-native-sys/pypto/actions/runs/47767617372/job/146456578203
+[ptoas-1804]: https://github.com/hw-native-sys/PTOAS/issues/1804#issuecomment-7504268345
+[gm]: https://github.com/hw-native-sys/PTOAS/blob/v0.79/test/lit/pto/tpush_tpop_globaltensor_frontend_a5.pto
+[gm-pr]: https://github.com/hw-native-sys/pypto/pull/3661
+[gm-ut]: ../../../../tests/ut/codegen/test_global_fifo_entries.py
+[gm-st]: ../../../../tests/st/runtime/cross_core/test_global_fifo_entries.py
+[token-st]: ../../../../tests/st/runtime/ops/test_a5_buffer_tokens.py
+[auto-st]: ../../../../tests/st/runtime/test_auto_sync_strategy.py
+[tracker]: https://github.com/hw-native-sys/pypto/issues/3268
+
 ## 动机
 
 当混合 InCore 函数被分解为协同调度的内核（如 Vector 上的数据搬运、Cube 上的计算）时，这些内核需要高效的同步数据通道。带环形缓冲区流控的 TPUSH/TPOP 正是为此设计。
@@ -186,8 +235,8 @@ function tpop_*(TILE, SPLIT):
     else:  // PLATFORM_A5
         TILE.data = ring_buf + target_tag * SLOT_SIZE   // zero-copy
 
-    // 3. Signal producer: slot is free for reuse
-    SET flag_free[dir]: target_tag
+    // 3. Keep the slot live until the consumer finishes reading it.
+    // The matching TFREE publishes the free credit.
 
     // 4. Advance to next slot
     target_tag = (target_tag + 1) % SLOT_NUM
@@ -267,5 +316,5 @@ Flag usage (per AIV peer):
 | `aiv_initialize_pipe(...)` | Vector | 初始化 | 绑定环形缓冲区，初始化标签，预信号 C2V 空闲槽 |
 | `tpush_to_aiv(TILE, SPLIT)` | Cube | 生产者 | 等待空闲 → DMA tile → 信号就绪 |
 | `tpush_to_aic(TILE, SPLIT)` | Vector | 生产者 | 等待空闲 → DMA tile → 信号就绪 |
-| `tpop_from_aic(TILE, SPLIT)` | Vector | 消费者 | 等待就绪 → 加载 tile → 信号空闲 |
-| `tpop_from_aiv(TILE, SPLIT)` | Cube | 消费者 | 等待就绪 → 加载 tile → 信号空闲 |
+| `tpop_from_aic(TILE, SPLIT)` | Vector | 消费者 | 等待就绪 → 获取 tile，保留至 TFREE |
+| `tpop_from_aiv(TILE, SPLIT)` | Cube | 消费者 | 等待就绪 → 获取 tile，保留至 TFREE |

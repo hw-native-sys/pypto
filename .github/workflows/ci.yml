@@ -76,11 +76,8 @@ jobs:
             exit 0
           fi
 
-          # Every failure below writes docs_only=false and exits 0 rather than
-          # letting the step die. A *failed* `changes` job would skip every job
-          # that needs it (the promised conservative path is the FULL pipeline,
-          # not a skip), and for the matrix `unit-tests` a skip is worse still --
-          # see the note on that job.
+          # Keep `changes` green on classification errors so dependent jobs
+          # can run the full pipeline.
           fail_open() {
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             echo "docs_changed=true" >> "$GITHUB_OUTPUT"
@@ -301,10 +298,8 @@ jobs:
   clang-tidy:
     # Build inputs come from build-constraints.txt rather than from whatever
     # PyPI offers today; pip applies a constraints file to build-dependency
-    # installs too, so this reaches the CMake configure below. The path carries
-    # this job's checkout directory: unlike unit-tests it checks out into
-    # clang-tidy-checkout, and pip fails hard on a constraints file that is not
-    # there.
+    # installs too, so this reaches the CMake configure below. Use this job's
+    # own clang-tidy-checkout directory so pip can find the constraints file.
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/clang-tidy-checkout/build-constraints.txt
       PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/clang-tidy-checkout/build-constraints.txt

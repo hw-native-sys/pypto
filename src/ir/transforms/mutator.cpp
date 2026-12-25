@@ -270,6 +270,11 @@ TypePtr IRMutator::RemapTypeViaVisitor(const TypePtr& type) {
   // accordingly. Copy-on-write inside CloneTypeWithMemRefAndRemapExprs is the
   // load-bearing no-op short-circuit — it returns the original type when no
   // embedded expression actually changes.
+  if (auto array = As<TensorArrayType>(type)) {
+    auto element = RemapTypeViaVisitor(array->element_type_);
+    if (element == array->element_type_) return type;
+    return std::make_shared<TensorArrayType>(array->extent_, As<TensorType>(element));
+  }
   if (auto tuple_type = As<TupleType>(type)) {
     std::vector<TypePtr> new_types;
     new_types.reserve(tuple_type->types_.size());
@@ -528,19 +533,21 @@ ExprPtr IRMutator::VisitExpr_(const SubmitPtr& op) {
     }
   }
 
-  // Mutate deps_ — first-class field, distinct from attrs.
-  std::vector<ExprPtr> new_deps;
   bool deps_changed = false;
-  new_deps.reserve(op->deps_.size());
-  for (size_t i = 0; i < op->deps_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->deps_[i], op->span_) << "Submit has null dep at index " << i;
-    auto new_dep = ExprFunctor<ExprPtr>::VisitExpr(op->deps_[i]);
-    INTERNAL_CHECK_SPAN(new_dep, op->span_) << "Submit dep at index " << i << " mutated to null";
-    new_deps.push_back(new_dep);
-    if (new_dep.get() != op->deps_[i].get()) {
-      deps_changed = true;
+  auto rewrite_deps = [&](const std::vector<ExprPtr>& deps) {
+    std::vector<ExprPtr> result;
+    result.reserve(deps.size());
+    for (size_t i = 0; i < deps.size(); ++i) {
+      INTERNAL_CHECK_SPAN(deps[i], op->span_) << "Submit has null dep at index " << i;
+      auto new_dep = ExprFunctor<ExprPtr>::VisitExpr(deps[i]);
+      INTERNAL_CHECK_SPAN(new_dep, op->span_) << "Submit dep at index " << i << " mutated to null";
+      deps_changed |= new_dep != deps[i];
+      result.push_back(std::move(new_dep));
     }
-  }
+    return result;
+  };
+  auto new_deps = rewrite_deps(op->deps_);
+  auto new_resource_deps = rewrite_deps(op->resource_deps_);
 
   // Mutate core_num_ — an SPMD launch-spec Expr (pl.spmd_submit). It is a
   // first-class field carrying an SSA value (ConstInt or closure Var), so
@@ -610,7 +617,7 @@ ExprPtr IRMutator::VisitExpr_(const SubmitPtr& op) {
   return std::make_shared<const Submit>(op->op_, std::move(new_args), std::move(new_deps), op->kwargs_,
                                         std::move(attrs_to_use), std::move(new_type), op->span_,
                                         std::move(new_core_num), op->sync_start_, op->allow_early_resolve_,
-                                        std::move(new_predicate));
+                                        std::move(new_predicate), std::move(new_resource_deps));
 }
 
 ExprPtr IRMutator::VisitExpr_(const MakeTuplePtr& op) {

@@ -89,6 +89,32 @@ def test_remote_load_lifts_to_op_call_with_tile_return_type():
     assert call.type.shape[0].value == 32
 
 
+@pytest.mark.parametrize(
+    "cache", [pl.CachePolicy.DEFAULT, pl.CachePolicy.BYPASS, pl.CachePolicy.NOT_ALLOC_KEEP]
+)
+def test_remote_load_cache_roundtrip(cache):
+    @pl.program
+    class P:
+        @pl.function
+        def kernel(self, data: pld.DistributedTensor[[64], pl.FP16], peer: pl.Scalar[pl.INT32]):
+            _t = pld.tile.remote_load(data, peer, [0], [32], cache=cache)
+
+    call = _find_call(_get_func(P, "kernel"), "pld.tile.remote_load")
+    assert call.kwargs["cache"] == int(cache)
+    ir.assert_structural_equal(P, pl.parse_program(str(P)))
+
+
+@pytest.mark.parametrize("cache", [True, pl.CachePolicy.DCACHE_BYPASS])
+def test_remote_load_rejects_invalid_tile_cache_policy(cache):
+    with pytest.raises(InvalidOperationError, match="cache"):
+
+        @pl.program
+        class P:
+            @pl.function
+            def kernel(self, data: pld.DistributedTensor[[64], pl.FP16], peer: pl.Scalar[pl.INT32]):
+                _t = pld.tile.remote_load(data, peer, [0], [32], cache=cache)
+
+
 def test_remote_load_threads_target_and_peer_through_args():
     """The parser packs ``[target, peer, offsets, shape]`` as positional args
     on the IR call (kwargs collapsed)."""

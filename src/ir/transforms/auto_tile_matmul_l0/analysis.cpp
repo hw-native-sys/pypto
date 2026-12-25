@@ -281,17 +281,11 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.l0a_bytes = static_cast<uint32_t>(l0a_bytes);
   cfg.l0b_bytes = static_cast<uint32_t>(l0b_bytes);
   cfg.l0c_bytes = static_cast<uint32_t>(l0c_bytes);
-  const auto& cost_model = l0.cost_model;
-  cfg.bw_a = cost_model.bw_l0a;
-  cfg.bw_b = cost_model.bw_l0b;
-  cfg.bw_drain = cost_model.bw_drain;
-  cfg.drain_fixed_cycles = cost_model.drain_fixed_cycles;
-  cfg.drain_row_cycles = cost_model.drain_row_cycles;
-  cfg.drain_penalty_cycles = cost_model.drain_penalty_cycles;
-  cfg.drain_c0_bytes = cost_model.drain_c0_bytes;
-  cfg.mad_head = cost_model.mad_head_cycles;
-  cfg.mad_k_fractal_bytes = cost_model.mad_k_fractal_bytes;
-  cfg.mad_fp32_passes = cost_model.mad_fp32_passes;
+  cfg.cost_model = l0.cost_model;
+  // A grid without a direct GM store is only supported for a Mat scratch consumer.
+  if (restrict_output_grid && !direct_store) {
+    cfg.drain_target = backend::AscendL0CostModel::DrainTarget::Mat;
+  }
   cfg.bytes_a = bytes_a;
   cfg.bytes_b = bytes_b;
   cfg.bytes_c = bytes_c;
@@ -496,7 +490,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   const bool has_fp32_drain =
       out_tile->dtype_ == DataType::FP32 && rhs_tile->dtype_ == input_dtype &&
       (input_dtype == DataType::BF16 || input_dtype == DataType::FP16 || input_dtype == DataType::FP32);
-  if (cost_model.price_direct_store_edges && direct_store && has_fp32_drain) {
+  if (direct_store && has_fp32_drain) {
     const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
     const auto rows = As<ConstInt>(output_valid_shape[0]);
     const auto cols = As<ConstInt>(output_valid_shape[1]);
@@ -517,13 +511,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     INTERNAL_CHECK_SPAN(fixed_output_m <= M && fixed_output_m <= cfg.M, assign->span_)
         << "Internal error: NZ output tiling must preserve the complete valid M extent";
     cfg.min_m = cfg.M;
-    cfg.bw_drain = cost_model.bw_drain_nz.value_or(cost_model.bw_drain);
-    // For the full static FP32 rectangles covered by the 910B2 calibration, both
-    // buffering modes use the NZ width penalty. Only single-C schedules price
-    // each partial store window separately in DrainCycles.
-    if (cfg.price_direct_store_edges && cost_model.drain_penalty_cycles_nz) {
-      cfg.drain_penalty_cycles = *cost_model.drain_penalty_cycles_nz;
-    }
+    cfg.drain_target = backend::AscendL0CostModel::DrainTarget::Nz;
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
     cfg.align_n = std::max(cfg.align_n, static_cast<int>(direct_store->c0));

@@ -1615,7 +1615,7 @@ class SliceInputStridesOptimizer {
         for (const auto& [index, value] : bindings->second) {
           const auto& param = func->params_[index];
           auto local = value;
-          if (IsOrchestrationLike(func) && local.packed_nd) {
+          if ((IsOrchestrationLike(func) || IsHostSpmd(func)) && local.packed_nd) {
             // Keep the constraint on the actual pitches, but spell a packed
             // parameter's strides in the scope where its views are inferred.
             local.SetPackedStrides(TypeStorage(param->GetType()).strides);
@@ -1705,7 +1705,8 @@ class SliceInputStridesOptimizer {
             CHECK_SPAN(static_strides, *binding.span)
                 << FunctionTypeToString(function.func_type_)
                 << " sliced tensor argument requires static physical strides; pass the full parent "
-                   "tensor and use parent-relative indices instead";
+                   "tensor and use parent-relative indices instead (parameter "
+                << name << "." << function.params_[index]->name_hint_ << ")";
             result[name][index] = {binding.strides, binding.layout};
           }
           for (const auto& pitch : param.assumed_pitches) {
@@ -2489,7 +2490,7 @@ class SliceInputStridesOptimizer {
         auto& bindings = caller_bindings_[callee->name_];
         for (size_t i = 0; i < params.size(); ++i) {
           auto value = ResolveStorage(args[i]);
-          if (IsOrchestrationLike(callee) && value.packed_nd) {
+          if ((IsOrchestrationLike(callee) || IsHostSpmd(callee)) && value.packed_nd) {
             const auto formal = AsTensorTypeLike(params[i]->GetType());
             const auto actual = AsTensorTypeLike(args[i]->GetType());
             const auto declared = TypeStorage(params[i]->GetType());

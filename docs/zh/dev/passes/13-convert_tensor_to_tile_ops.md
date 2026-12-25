@@ -205,6 +205,13 @@ pass 追踪原返回值的存储来源，同步更新 `Call` 和 `Submit`。例�
 `f(tmp, x, out) -> out` 变成 `f(x, tmp, out) -> (tmp, out)`。原来读取唯一结果的调用方
 改为读取槽位 1，Submit 的任务 ID 移至槽位 2。
 
+有些内核和 Group/Spmd 包装函数在转换时才获得可写参数。如果每个逻辑结果都能追溯到
+完整的张量形参，pass 也能补齐原本缺失或不完整的写回列表。函数按形参顺序返回每个
+可写缓冲区一次，包括通信信号和包装函数的私有存储。例如，原来返回
+`(input, fresh, fresh)` 的内核可以只返回新增的 `Out`。调用方直接复用只读实参
+作为第一个结果，后两个别名共用同一写回值。`Submit` 的任务 ID 仍在末尾。
+无返回值的函数保持原样。对于存储来源不明确的不完整签名，pass 保留原有结果。
+
 宿主按位置绑定没有 IR 调用方的编排入口。若提升方向会改变入口参数顺序或增加公开返回值，
 pass 会保留入口声明的方向。即使方向提升不改变参数顺序，入口也会保持原有的返回顺序。
 内部任务仍使用推导出的方向。
@@ -286,7 +293,7 @@ load 会把同一个操作数放进同一块 buffer。
 
 Mat 驻留 parent 的 `tile.slice` 并不是整块 buffer。它以 `pto.subview` 到达 codegen，
 携带运行期 offset 与 **parent 的**行间距，而两者都无法进入 `alloc_tile`：动态 offset
-无法折叠进常量 `addr`（见 [`AllocateMemoryAddr`](41-allocate_memory_addr.md)），行间距
+无法折叠进常量 `addr`（见 [`AllocateMemoryAddr`](47-allocate_memory_addr.md)），行间距
 也不在类型里。ptoas 同样没有针对该窗口的转置读取 —— 它拒绝以 view 作为 mat 源的
 `pto.tmov`（"expects mat-source tmov to use matching src/dst shapes"），也在任意目标
 尺寸下拒绝对其做 `pto.treshape`（"expects src and dst to have the same total byte
@@ -447,6 +454,17 @@ c_tile = pl.tile.matmul_acc(acc_tile, a_mat, b_mat)
 本 pass 不处理的每一种情况，最终仍由 PyPTO 而非 ptoas 报错：
 [PTO codegen](../codegen/00-pto_codegen.md) 会校验它发射的每一条 `pto.alloc_tile`
 的分块网格。
+
+## 带 session 的异步传输
+
+`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 分别转换为内部算子
+`pld.tile.put_async` 和 `pld.tile.get_async`。两端保持在 GM，目标别名、event、
+session 和提交控制参数均保持不变。
+
+RDMA 的 `make_session` 省略 scratch 时，Pass 在构造点插入 `tile.create`，
+创建一个 `[1, 512]` UINT8 Vec tile。通过该 session 或其 SSA 别名提交时，
+第五个操作数都引用同一个 tile，两种内存规划器都能在分配 UB 前看到其生命周期。
+URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 session 合并和事件完成。
 
 ## Transpose 下沉
 

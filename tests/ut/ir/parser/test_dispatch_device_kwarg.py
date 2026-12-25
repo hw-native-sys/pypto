@@ -59,8 +59,110 @@ def _find_callee_call(func: ir.Function, callee_name: str) -> ir.Call:
 
 
 # ---------------------------------------------------------------------------
-# Positive cases — parser stashes the IR expression on ``call.attrs['worker']``
+# Placement checks — parser stashes the IR expression on ``call.attrs['worker']``
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("caller", "target"), [("HOST", "CHIP"), ("NODE", "UMA")])
+@pytest.mark.parametrize(
+    "dispatch",
+    [
+        "self.chip(x)",
+        "result, tid = pl.submit(self.chip, x)",
+        "with pl.at(level=pl.Level.{target}, role=pl.Role.Orchestrator):\n            pass",
+    ],
+)
+def test_host_to_chip_requires_worker(caller, target, dispatch):
+    # Even a single-chip program must select its logical worker explicitly.
+    with pytest.raises(ParserTypeError, match="requires an explicit worker="):
+        pl.parse(f"""
+@pl.program
+class Program:
+    @pl.function(level=pl.Level.{caller}, role=pl.Role.Orchestrator)
+    def host(self, x: pl.Tensor[[4], pl.FP32]):
+        {dispatch.format(target=target)}
+
+    @pl.function(level=pl.Level.{target}, role=pl.Role.Orchestrator)
+    def chip(self, x: pl.Tensor[[4], pl.FP32]) -> pl.Tensor[[4], pl.FP32]:
+        return x
+""")
+
+
+def test_external_chip_placement_matches_method_calls():
+    # Standalone functions use a separate parser path from self.chip(...).
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def other(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    with pytest.warns(DeprecationWarning, match="device= is deprecated"):
+
+        @pl.program
+        class Program:
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(self, x: pl.Tensor[[4], pl.FP32]):
+                for r in pl.range(2):
+                    chip(x, worker=r, outer_calendar_hash=r)
+                other(x, device=0)
+
+    host = _get_func(Program, "host")
+    dispatch = _find_callee_call(host, "chip")
+    worker = dispatch.attrs["worker"]
+    assert isinstance(worker, ir.Var) and worker.name_hint == "r"
+    assert dispatch.attrs["outer_calendar_hash"] is worker
+    legacy = _find_callee_call(host, "other").attrs["worker"]
+    assert isinstance(legacy, ir.ConstInt) and legacy.value == 0
+
+
+def test_outer_calendar_hash_preserves_high_bit_uint64_constants():
+    """Both captured and inline UINT64 constants use signed int64 storage."""
+    high_bit = ir.ConstInt(-(1 << 63), pl.UINT64, ir.Span.unknown())
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0, outer_calendar_hash=high_bit)
+            _tid = pl.submit(self.chip, x, worker=0, outer_calendar_hash=pl.const(-1, pl.UINT64))
+
+    printed = ir.python_print(Program, format=False)
+    assert f"outer_calendar_hash={1 << 63}" in printed
+    assert f"outer_calendar_hash={2**64 - 1}" in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
+
+
+def test_external_chip_requires_one_explicit_worker():
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    with pytest.raises(ParserTypeError, match="requires an explicit worker="):
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def missing(x: pl.Tensor[[4], pl.FP32]):
+            chip(x)
+
+    with pytest.raises(ParserTypeError, match="only one worker or device"):
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def duplicate(x: pl.Tensor[[4], pl.FP32]):
+            chip(x, worker=0, device=0)
+
+
+def test_worker_rejected_on_incore_scope():
+    with pytest.raises(ParserTypeError, match="requires a HOST-to-CHIP Orchestrator scope"):
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip():
+            with pl.at(level=pl.Level.CORE_GROUP, worker=0):
+                pass
 
 
 def test_forward_dispatch_accepts_printed_placement_attrs():
@@ -90,6 +192,26 @@ def test_forward_placement_rejects_non_orchestrator():
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(self):
                 return
+
+
+def test_integer_calendar_attrs_roundtrip_on_call_and_submit():
+    """Raw integer metadata must survive even when the keyword codec expects an Expr."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0, attrs={"outer_calendar_hash": 7})
+            _tid = pl.submit(self.chip, x, worker=0, attrs={"outer_calendar_hash": 9})
+
+    printed = ir.python_print(Program, format=False)
+    assert '"outer_calendar_hash": 7' in printed
+    assert '"outer_calendar_hash": 9' in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
 
 
 def test_device_int_literal():

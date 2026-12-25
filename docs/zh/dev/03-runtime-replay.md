@@ -163,6 +163,38 @@ L3 构建按 L2 重放；旧 L3 的 sidecar 会让 `DistributedCompiledProgram.f
 
 ## 重放 L3 / 分布式构建
 
+Worker 在调用 HOST 入口前将输入、输出、临时张量和保序 Token 绑定为 Simpler 描述符。
+动态维度从 `x.shapes` 恢复。沿首维选取完整分片时生成 `x[r]`，循环中包含通信窗口操作时也适用。
+通用切片沿用源 Buffer 标识，根据起始字节偏移和元素步长计算视图。
+只有读写 CPU 数据的入口才导入 PyTorch 并创建 `ImportRegistry`。每次回调在首次访问操作数时建立映射，
+按操作检查读写权限，后续访问复用映射，退出回调时释放。生成代码通过 `MappedArg` 应用字节偏移，
+再根据操作数类型和元素步长建立零拷贝 PyTorch 视图。每次提交持有底层存储直到任务完成。
+
+对于普通 CPU `torch.Tensor` 参数，请在 `prepare()` 派生子进程前分配共享存储。
+`DistributedWorker` 按派发槽位和形参缓存 HOST 描述符，每种组合最多保留一个。
+同一个 Torch Storage 上的新视图只要基址、容量、字节偏移、形状、步长和数据类型相同，就可以复用该描述符。
+Worker 假定共享存储在其生命周期内保持注册。
+更换存储或改变视图元数据会触发重新绑定。任务完成后，用 `copy_()` 原地更新数据仍可保留原绑定。
+注销程序时，Worker 会清除该程序缓存的 HOST 描述符。
+
+如果旧版 HOST 入口接收 PyTorch 张量，请先重新生成产物再重放。
+
+生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs` 描述共享临时张量，
+由调用方在 Worker 启动前分配。入口直接调用 `TaskArgs.add_tensor` 和
+`orch.submit_next_level`。编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
+`transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
+入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
+HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必须显式指定逻辑
+worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
+`orch.submit_sub`，无需指定芯片编号。
+
+在 A5 和 A5 仿真的 `host_build_graph` 模式下，每次 CHIP 提交默认继承
+`CallConfig.outer_calendar_hash`（默认值为 `0`）。普通调用或 `pl.submit` 上显式指定的
+`outer_calendar_hash` 仅覆盖本次提交的桶号。在 `pld.spmd` 中，HOST 对 CHIP 调用的桶号表达式
+只求值一次，整组共用结果，因此该表达式不能依赖逻辑 rank。即使提交失败，生成的 HOST 辅助函数也会恢复原值。
+如果旧版 HOST 模块会根据张量布局和标量实参计算桶号，需要重新生成该模块才能使用新行为。
+PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会禁用其 PGO。
+
 分布式（L3）程序——即 `@pl.jit.host` orchestrator 编译出的
 `DistributedCompiledProgram`——支持同样的「改 `.pto` 再重跑」循环，
 但它的 build 目录形态不同：**没有顶层 `kernel_config.py`**（每个 rank
@@ -225,3 +257,14 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 `dfx_outputs/rank{r}/d{k}/`；onboard 泳道使用
 [运行时 DFX 开关](03-runtime-dfx.md) 里描述的抓图/计时两趟协议。
 因此「改完再跑」既支持正确性复检，也支持 L3 运行时诊断。
+
+### 重载后重新绑定数组
+
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 5。`array_extent`
+记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
+入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
+
+使用 `DistributedCompiledProgram.from_dir(...)` 重载后，在
+[已准备的 Worker 上重新绑定数组](06-persistent-l3.md#绑定-host-tensor-数组)。
+数组的存储由调用方持有。单次 `replay()` 无法重建这些绑定，因此这类签名不生成
+`debug/run.py`。

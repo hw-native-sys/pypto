@@ -25,8 +25,9 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
-from pypto import CacheConfig, cache_stats, ir, passes
+from pypto import CacheConfig, cache_stats, codegen, ir, passes
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
@@ -114,7 +115,7 @@ def _generated(
         return_aliases=[],
         num_return_types=0,
         platform=platform,
-        backend_type="Ascend910",
+        backend_type="Ascend950" if platform in ("a5", "a5sim") else "Ascend910",
     )
     if kind is BuildKind.SINGLE_CHIP:
         _chip(root)
@@ -172,7 +173,7 @@ def fake_runtime(monkeypatch, device_elf):
             config.ORCHESTRATION,
             [(k, b"kernel bytes" if platform.endswith("sim") else device_elf()) for k in config.KERNELS],
             b"orchestration bytes",
-            "test_runtime",
+            config.RUNTIME_CONFIG.get("runtime", "test_runtime"),
             config.RUNTIME_CONFIG,
         )
 
@@ -252,7 +253,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(
         tmp_path / "orchestration/host_orch.py",
-        "def _alloc_intermediates(tensors, world_size=1): tensors['scratch'] = [0] * world_size\n"
+        "def _intermediate_specs(world_size): yield 'scratch', (1,), 'int32', world_size\n"
         "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
         "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
@@ -260,10 +261,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
     _write(tmp_path / "sub_workers/record.py", "def record(args): return args\n")
     _write(tmp_path / "sub_workers/__required__.json", '["inspect"]')
-    kernel_config = tmp_path / "next_levels/right/kernel_config.py"
-    kernel_config.write_text(
-        kernel_config.read_text().replace("enable_sdma=True", "host_tensor_indices=[0], enable_sdma=True")
-    )
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
     monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
     monkeypatch.setitem(sys.modules, "simpler.worker", None)
@@ -287,7 +284,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     assert exported.alloc_intermediates is not None
     tensors: dict[str, Any] = {}
     exported.alloc_intermediates(tensors, world_size=2)
-    assert tensors == {"scratch": [0, 0]}
+    assert [value.item() for value in tensors["scratch"]] == [0, 0]
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
@@ -305,8 +302,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     args, config = object(), object()
     run(orch, args, config)
     orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
-    assert orch.record.call_args.args[3].host_tensor_indices["right"] == {0}
-    assert (orch._pypto_chip_count, orch._pypto_commless_seq) == (2, 0)
 
 
 def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):
@@ -348,6 +343,90 @@ def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monke
         assert restored.get_simpler_callable("right").callable == chips["right"][0]
     assert not list(store.root.rglob("__pycache__"))
     assert not (tmp_path / "readonly-runs").exists()
+
+
+def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, monkeypatch):
+    from pypto._identity import ComponentInputs, ToolchainInputs  # noqa: PLC0415
+    from pypto.backend import pto_backend  # noqa: PLC0415
+    from pypto.jit import _build_identity, _toolchain, decorator  # noqa: PLC0415
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    # Keep the installation fixed. Only the effective compiler options change.
+    # Exercise the real toolchain memo, JIT object lookup and on-disk READY lookup.
+    flags = ["-DPTO_RDMA_SUPPORTED", "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED"]
+    sdk = SimpleNamespace(incore_compile_cache_token=lambda core: {"flags": list(flags)})
+    compiler = SimpleNamespace(sdk=sdk)
+    component = ComponentInputs(unavailable_reason=None, reported_version="fixed")
+    inventory = ToolchainInputs(component, component, component, component, component)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: compiler)
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_build_identity, "discover_builds", lambda *args: inventory)
+    monkeypatch.setattr(_prebuilt, "_dispatch_header_digest", lambda *_: "a" * 64)
+    # The fake runtime emits a fixture ELF. Do not load the SDK text extractor
+    # when the public load() path restores that same image from disk.
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    monkeypatch.setattr(decorator, "_ptoas_available", lambda: True)
+    monkeypatch.setattr(
+        pto_backend,
+        "_run_ptoas",
+        lambda source, target, **kwargs: Path(target).write_text("// external PTOAS output\n"),
+    )
+    assemble = fake_runtime.runner._compile_and_assemble
+    publish = assemble.side_effect
+
+    def compile_with_flags(*args, **kwargs):
+        if "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED" not in flags:
+            raise RuntimeError("A3 RDMA kernels require the PTO IN_DIE backend")
+        return publish(*args, **kwargs)
+
+    assemble.side_effect = compile_with_flags
+
+    @pl.jit.incore
+    def transfer(
+        src: pld.DistributedTensor[[1, 64], pl.FP32],
+        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+        peer: pl.Scalar[pl.INT32],
+    ):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+        pair = pld.tensor.get_async_event(dst, peer, src, session)
+        pld.system.defer_wait_event(pair[1], session)
+        return pair[0]
+
+    @pl.jit
+    def entry(
+        src: pld.DistributedTensor[[1, 64], pl.FP32],
+        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+        peer: pl.Scalar[pl.INT32],
+    ):
+        return transfer(src, dst, peer)
+
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+    )
+    # The unit harness installs pass-dump hooks, which deliberately bypass
+    # persistence. Use the ordinary no-diagnostics context for this cache test.
+    with passes.PassContext([]):
+        identity = _toolchain.capture_toolchain("a2a3", "tensormap_and_ringbuffer")
+        assert identity.usable, identity.failures
+        compiled = entry.compile(config=config)
+        compiled.load()
+        before = cache_stats()
+        entry._artifact_objects.clear()
+        entry.compile(config=config).load()
+        assert cache_stats().ready_hits == before.ready_hits + 1, "must exercise an actual disk READY hit"
+        # Keep the in-memory object and persistent READY files. SDK capability
+        # removal must change identity before either path can return these ELFs.
+        assert assemble.call_count == 1
+        flags.pop()
+        with pytest.raises(RuntimeError, match="IN_DIE backend"):
+            entry.compile(config=config).load()
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        assert assemble.call_count == 2
 
 
 @pytest.mark.parametrize("kind", list(BuildKind))
@@ -467,12 +546,12 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
-@pytest.mark.parametrize("schema", [1, 3])
+@pytest.mark.parametrize("schema", [1, 3, 4])
 @pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
 def test_pre_entry_validation_prebuilt_rejected_before_callable(
     tmp_path, fake_runtime, platform, legacy_manifest, schema
 ):
-    """Legacy READY artifacts lack entry validation or alignment metadata."""
+    """Older READY artifacts cannot certify entry validation, ELF alignment or the current dispatch ABI."""
     kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
     _generated(tmp_path, kind)
     _prebuilt.prepare_prebuilt(tmp_path, platform, kind)
@@ -488,6 +567,71 @@ def test_pre_entry_validation_prebuilt_rejected_before_callable(
         _prebuilt.load_prebuilt(tmp_path, platform, kind)
     fake_runtime.interface.CoreCallable.build.assert_not_called()
     fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+
+@pytest.mark.parametrize("header", ["dma_workspace.h", "intrinsic.h"])
+def test_standalone_prebuilt_checks_tmr_layout_before_export(tmp_path, fake_runtime, monkeypatch, header):
+    """A matching schema alone cannot identify the offset embedded by an off-pin compiler."""
+    root = tmp_path / "program"
+    _generated(root, BuildKind.DISTRIBUTED)
+    for path in (root / "next_levels").glob("*/kernel_config.py"):
+        path.write_text(path.read_text().replace("test_runtime", "tensormap_and_ringbuffer"))
+
+    # Model a wheel without a Git stamp or an available compiler.
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    src = package / "_assets/src"
+    headers = {
+        "dma_workspace.h": src / "common/platform/include/common/dma_workspace.h",
+        "intrinsic.h": src / "a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
+    }
+    for path in headers.values():
+        _write(path, "// original layout")
+    _prebuilt.prepare_prebuilt(root, "a2a3sim", BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(root)
+
+    headers[header].write_text("// changed layout")
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        compiled.get_simpler_callable("right")
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    headers[header].write_text("// original layout")
+    assert compiled.get_simpler_callable("right").runtime_name == "tensormap_and_ringbuffer"
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_hbg_checks_all_children_before_export(tmp_path, fake_runtime, monkeypatch, platform, legacy):
+    """Reject a pre-ABI-check child or a changed OrchOps table before building any callable."""
+    root = tmp_path / "program"
+    _generated(root, BuildKind.DISTRIBUTED, platform)
+    for path in (root / "next_levels").glob("*/kernel_config.py"):
+        path.write_text(path.read_text().replace("test_runtime", "host_build_graph"))
+
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    header = package / "_assets/src/common/host_build_graph/host/orch_ops.h"
+    _write(header, "// ABI v2")
+    _prebuilt.prepare_prebuilt(root, platform, BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(root)
+
+    manifest = root / "next_levels/right" / _prebuilt.BINARY_MANIFEST
+    original = manifest.read_text()
+    if legacy:
+        manifest.write_text(json.dumps({**json.loads(original), "dispatch_header_digest": None}))
+    else:
+        header.write_text("// changed OrchOps")
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        compiled.get_simpler_callable("left")
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    manifest.write_text(original)
+    header.write_text("// ABI v2")
+    assert compiled.get_simpler_callable("left").runtime_name == "host_build_graph"
 
 
 def test_failed_child_never_publishes_ready_and_can_retry(tmp_path, fake_runtime):
@@ -967,7 +1111,8 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
 
     monkeypatch.setitem(sys.modules, "simpler_setup", None)
-    # The compiler may already have imported Simpler in a previous test.
+    # Real compiler regressions may already have imported this adapter. Hide
+    # both import surfaces to model a cold process without the optional SDK.
     monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", None)
     assert implicit_extern_include_dirs() == ()
     assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
@@ -2247,6 +2392,7 @@ def test_unresolved_linker_dependency_compiles_privately(tmp_path, automatic_jit
 
     from pypto.jit import _persistent, _toolchain  # noqa: PLC0415
 
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     kernel, builds = automatic_jit_case
     script = tmp_path / "wrapper.so"
     script.write_text(command)
@@ -2663,6 +2809,81 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime, d
     (tmp_path / "prebuilt/ccu_0.so").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="size mismatch"):
         _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runtime, platform):
+    """External callers can register either a HOST dependency or a named CHIP directly."""
+    _generated(
+        tmp_path,
+        BuildKind.DISTRIBUTED,
+        platform=platform,
+        distributed_config=DistributedConfig(device_ids=[0, 1], runtime="host_build_graph"),
+    )
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def right(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def entry(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
+            self.right(x, count, worker=0, outer_calendar_hash=count)
+            self.right(x, count, worker=0)
+
+    source = codegen.DistributedCodegen().generate(Program, use_calendar=platform == "a5sim")
+    assert "pypto.runtime" not in source
+    fake_runtime.interface.CommBufferSpec = Mock()
+    fake_runtime.interface.DataType = Mock()
+    fake_runtime.interface.TensorArgType = Mock()
+    # Building the submission only requires writes to TaskArgs. Bucket selection
+    # must not inspect the tensor layout, aliases or packed scalar arguments.
+    args = Mock(spec=["add_tensor", "add_scalar"])
+    fake_runtime.interface.TaskArgs = Mock(return_value=args)
+    _write(tmp_path / "orchestration/host_orch.py", source)
+    dynamic = Mock()
+    fixed = Mock()
+    chips = {
+        "left": (dynamic, "host_build_graph", {"host_tensor_indices": [0]}),
+        "right": (fixed, "host_build_graph", {}),
+    }
+    fake_runtime.runner._compile_and_assemble.side_effect = lambda root, platform: chips[root.name]
+    compiled = DistributedCompiledProgram.from_dir(tmp_path)
+    exported = compiled.get_simpler_callable()
+    expected = dynamic._with_calendar_pgo_disabled.return_value if platform == "a5sim" else dynamic
+    assert exported.chip_callables["left"] is expected
+    assert exported.chip_callables["right"] is fixed
+    assert compiled.get_simpler_callable("left").callable is expected
+    assert compiled.get_simpler_callable("right").callable is fixed
+    fixed._with_calendar_pgo_disabled.assert_not_called()
+
+    tensors = {"x": object(), "count": 1}
+    run = exported.bind(
+        tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
+    )
+    keys = []
+    orch = SimpleNamespace(
+        submit_next_level=lambda handle, args, cfg, **kwargs: keys.append(cfg.outer_calendar_hash)
+    )
+    config = SimpleNamespace(output_prefix="", outer_calendar_hash=15)
+    for count in (1, 0, 2):
+        tensors["count"] = count
+        run(orch, None, config)
+        assert config.outer_calendar_hash == 15
+    assert keys == ([1, 15, 0, 15, 2, 15] if platform == "a5sim" else [15] * 6)
+
+    # A raw Simpler CallConfig starts unset. Only A5 HBG needs an explicit default.
+    unset = SimpleNamespace(output_prefix="", outer_calendar_hash=None)
+    run(orch, None, unset)
+    assert keys[-2:] == ([2, 0] if platform == "a5sim" else [None, None])
+    assert unset.outer_calendar_hash is None
+
+    # A synchronous rejection must also leave the caller's default bucket intact.
+    orch.submit_next_level = Mock(side_effect=RuntimeError("rejected"))
+    with pytest.raises(RuntimeError, match="rejected"):
+        run(orch, None, config)
+    assert config.outer_calendar_hash == 15
 
 
 if __name__ == "__main__":

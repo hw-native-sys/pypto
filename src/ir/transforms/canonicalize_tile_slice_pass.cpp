@@ -192,6 +192,8 @@ namespace pypto {
 namespace ir {
 namespace pass {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 constexpr const char* kPassName = "CanonicalizeTileSlice";
@@ -332,7 +334,7 @@ std::optional<SliceInfo> ParseSliceWindow(const AssignStmtPtr& assign,
   // swaps even without an explicit transpose_view.
   if (!require_canonical && call->args_.size() == 5 && slice_tile && slice_tile->dtype_ == DataType::FP32 &&
       memory_space.value_or(MemorySpace::Vec) == MemorySpace::Vec &&
-      tile_view_semantics::GetEffectiveTileView(*slice_tile).slayout == TileLayout::none_box) {
+      !tile_view_semantics::GetEffectiveTileLayout(*slice_tile).IsBoxed()) {
     const auto drop_dims = As<MakeTuple>(call->args_[4]);
     if (drop_dims && drop_dims->elements_.size() == 1) {
       const auto axis = As<ConstInt>(drop_dims->elements_[0]);
@@ -633,7 +635,7 @@ class SliceCollector : public IRVisitor {
         const bool full_rank = args.size() < 5 || (drop_dims && drop_dims->elements_.empty());
         const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
         // A loop-carried window can change its base on the back edge.
-        if (full_rank && view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+        if (full_rank && TileLayoutSpec::From(view).IsND() &&
             (!windows.count(window->source.get()) || packed_windows.count(window->source.get()))) {
           packed_windows.emplace(op->var_.get(), *window);
         }
@@ -817,7 +819,7 @@ class SliceCollector : public IRVisitor {
     const auto source_var = AsVarLike(source);
     if (type && source_var && type->dtype_ == DataType::FP32 && type->shape_.size() == 2 &&
         type->memory_space_.value_or(MemorySpace::Vec) == MemorySpace::Vec &&
-        tile_view_semantics::GetEffectiveTileView(*type).slayout == TileLayout::none_box &&
+        !tile_view_semantics::GetEffectiveTileLayout(*type).IsBoxed() &&
         (windows.count(source_var.get()) || coefficient_views.count(source_var.get())) &&
         (!windows.count(source_var.get()) ||
          windows.at(source_var.get()).memory_space.value_or(MemorySpace::Vec) == MemorySpace::Vec)) {
@@ -850,7 +852,7 @@ class SliceCollector : public IRVisitor {
         source_type->dtype_ == DataType::FP32 && target_type->shape_.size() == 2 &&
         source_type->shape_.size() == 2 &&
         it->second.memory_space.value_or(MemorySpace::Vec) == MemorySpace::Vec &&
-        tile_view_semantics::GetEffectiveTileView(*source_type).slayout == TileLayout::none_box &&
+        !tile_view_semantics::GetEffectiveTileLayout(*source_type).IsBoxed() &&
         AreExprsEqual(target_type->shape_[0], source_type->shape_[1]) &&
         AreExprsEqual(target_type->shape_[1], source_type->shape_[0]);
     if (!coefficient_transpose && !NamesSameWindowExtent(target_type, source_type)) {
@@ -1278,9 +1280,8 @@ class RowWiseCoefficientMutator : public IRMutator {
         const auto rows = As<ConstInt>(coefficient->shape_[0]);
         needs_copy |= !tile_view_semantics::ShapeExprListsEquivalent(
                           coefficient->shape_, As<TileType>(args[1]->GetType())->shape_) ||
-                      !rows || rows->value_ % 8 != 0 || view.blayout != TileLayout::col_major ||
-                      view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
-                      view.compact != CompactMode::null || view.fractal != TileView{}.fractal;
+                      !rows || rows->value_ % 8 != 0 || TileLayoutSpec::From(view) != TileLayoutSpec::DN() ||
+                      view.pad != PadValue::null || view.compact != CompactMode::null;
       }
     }
     if (!needs_copy) return false;

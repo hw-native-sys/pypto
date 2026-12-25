@@ -383,6 +383,8 @@ MIGRATION_FAMILIES = (
     MigrationFamily(
         "G20: Cross-core pipe ownership",
         (
+            "system.talloc_to_aic",
+            "system.talloc_to_aiv",
             "tile.tpush_to_aic",
             "tile.tpush_to_aiv",
             "tile.tpop_from_aic",
@@ -403,6 +405,8 @@ MIGRATION_FAMILIES = (
             "pld.tile.get",
             "pld.tile.put",
             "pld.system.make_session",
+            "pld.system.session_view",
+            "pld.system.set_session_config",
             "pld.tile.get_async",
             "pld.tile.put_async",
             "pld.system.defer_wait_event",
@@ -418,12 +422,12 @@ MIGRATION_FAMILIES = (
             "pld.system.rank",
             "pld.system.nranks",
         ),
+        # Explicit sessions/defer have an A3 RDMA emitter and an A5 URMA
+        # emitter. Native wait and the V1 transfer callbacks remain A5-only.
         a5_only=frozenset(
             {
-                "pld.system.make_session",
-                "pld.tile.get_async",
-                "pld.tile.put_async",
-                "pld.system.defer_wait_event",
+                "pld.system.session_view",
+                "pld.system.set_session_config",
                 "pld.system.wait_event",
                 "pld.tensor.get_async",
                 "pld.tensor.put_async",

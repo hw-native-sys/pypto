@@ -47,8 +47,7 @@ inline bool HasDirectFp4ToFp8SourceGeometry(const TileTypePtr& source) {
   if (view.valid_shape.empty()) return false;
   const auto valid_columns = As<ConstInt>(view.valid_shape.back());
   if (!valid_columns || valid_columns->value_ <= 0) return false;
-  if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-      view.compact != CompactMode::null) {
+  if (!tile_view_semantics::TileLayoutSpec::From(view).IsND() || view.compact != CompactMode::null) {
     return false;
   }
   if (view.stride.empty()) return true;
@@ -79,7 +78,7 @@ inline bool IsDensePackedFp4DnCast(const CallPtr& call) {
     const auto cols = As<ConstInt>(tile->shape_[1]);
     if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0) return false;
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    if (view.blayout != TileLayout::col_major || view.slayout != TileLayout::none_box ||
+    if (!tile_view_semantics::TileLayoutSpec::From(view).IsDN() ||
         !tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile->shape_)) {
       return false;
     }

@@ -172,8 +172,8 @@ boundary-tile valid regions remain consistent through `tpush/tpop`.
 
 ### Structure
 
-`_CrossCoreRuntime` uses `threading.Condition` to implement blocking queue semantics.
-It maintains:
+Each worker's thread-local `_CrossCoreRuntime` points to the same `_GroupPipes`
+for one invocation. A `threading.Condition` protects these channels per pipe ID.
 
 - normal channels:
   - to AIV: `_to_aiv` and `_to_aiv_split[split][lane]`
@@ -184,7 +184,7 @@ It maintains:
 
 It also provides:
 
-- `reset(no_split_dual_aiv_dispatch=False)`: clear channels and configure no-split dual-dispatch mode before each mixed-group call
+- `reset(no_split_dual_aiv_dispatch=False)` starts a sequential Group with fresh queues and dispatch settings.
 - `snapshot()`: queue-depth snapshot for timeout diagnostics, including no-split dual-dispatch mode and dual-nosplit queue depths
 
 ### Push/Pop semantics
@@ -228,15 +228,15 @@ Timeout errors include:
 
 ### Metadata construction (`_build_group_meta`)
 
-For each `FunctionType.Group` function in a `Program`, codegen pairs by naming convention:
-
-- `<group>_aic`
-- `<group>_aiv`
+Codegen reads the direct AIC and AIV calls in a Group and verifies that
+both receive the complete Group argument list in order. Split transfers,
+dual AIV dispatch or a receive in the first endpoint require concurrent
+replay. An unsplit producer followed by its consumer runs in source order.
 
 Metadata fields:
 
 - `aic` / `aiv`: callee names
-- `split`: Group split first; fallback to AIV split when Group split is 0
+- `split` comes from FIFO operations, falling back to the Group and AIV split attributes.
 - `dual_aiv_dispatch`: read from AIV attrs; for `split==0`, this forces dual AIV-lane dispatch in debug runtime
 
 ### Scheduler entry
@@ -248,6 +248,14 @@ In `visit_call()`, for `GlobalVar` calls:
 
 `_run_group_call()` dispatches to `_run_mixed_kernels()` when metadata exists.
 
+FIFO queues, AIV dispatch mode and per-pipe conversion settings belong to
+one Group invocation. A sequential Group starts with empty queues and
+default settings even if it omits pipe initialization. A concurrent Group
+owns its queues and cancellation signal until its last worker exits. A
+late worker cannot send data to a retry, even with the same pipe ID.
+Cancellation wakes FIFO waiters. It cannot interrupt a running Torch
+operation, so avoid reusing writable tensors while a worker is still active.
+
 ### Thread model
 
 `_run_mixed_kernels(group_name, meta, *args)` behavior:
@@ -258,9 +266,9 @@ In `visit_call()`, for `GlobalVar` calls:
   - `split == 0 and dual_aiv_dispatch == True` -> 2 lanes
   - `split == 0 and dual_aiv_dispatch == False` -> 1 lane
 - each thread writes thread-local `subblock_idx` (AIC uses 0, AIV uses lane id)
-- runtime mode switch:
-  - scheduler calls `reset(no_split_dual_aiv_dispatch=(split == 0 and dual_aiv_dispatch))`
-  - no-split dual-lane pipe semantics are enabled only when required by group metadata
+- `gm_pipe` records whether the backend uses a GM workspace. With no split,
+  only a GM pipe and dual dispatch together require a payload for each lane.
+  Native A5 transport retains one payload even when both lanes join a barrier.
 - return contract: only `aiv lane0` return value is propagated as Group return;
   if other lanes/roles produce non-`None` returns, runtime raises a contract violation error
 
@@ -289,7 +297,7 @@ For concurrency failures, codegen reports the first captured thread traceback to
 ## Current Limitations
 
 - `system.*` ops are emitted as no-ops in debug mode
-- Group pairing relies on `<group>_aic/_aiv` naming convention
+- Concurrent replay requires a forwarding Group with one AIC and one AIV member.
 - `split=1/2` requires an even split dimension; `split=3/4` requires an odd one
 - Group return is fixed to AIV lane0 output
 - Runtime is a Python semantic simulator, not equivalent to hardware pipeline timing

@@ -22,7 +22,12 @@ from pypto.ir.param_info import _extract_func_param_infos
 from pypto.pypto_core import codegen, passes
 from pypto.runtime import DomainBufferSpec
 from pypto.runtime.comm_domain import CommDomain, DomainState, build_domain_layout
-from pypto.runtime.distributed_args import decode_domain_ref, encode_domain_ref, pack_window_args
+from pypto.runtime.distributed_args import (
+    bind_domain_tokens,
+    decode_domain_ref,
+    encode_domain_ref,
+    pack_window_args,
+)
 
 
 @pl.program
@@ -85,7 +90,7 @@ def test_domain_prefix_survives_host_bindings(dim_name):
             orch,
             None,
             None,
-            tensors={"x": SimpleNamespace(shape=(8,)), "domain_prefix": 3},
+            tensors={"x": SimpleNamespace(shapes=(8,)), "domain_prefix": 3},
             callables={},
             sub_ids={},
             _keep=[],
@@ -98,13 +103,77 @@ def test_domain_prefix_survives_host_bindings(dim_name):
         assert options["retain_after_run"] is persistent
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_rdma_config_reaches_generated_domain_acquisition(persistent):
+    """A prepared worker passes resources without taking ownership of Simpler's domain lifetime."""
+    pytest.importorskip("simpler.task_interface")
+    from pypto.runtime.distributed_runner import _make_dispatch_orchestration  # noqa: PLC0415
+    from simpler.workspace_config import RdmaConfig  # noqa: PLC0415
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, dst: pld.DistributedTensor[[16], pl.FP32], src: pld.DistributedTensor[[16], pl.FP32]
+        ):
+            scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+            out, event = pld.tensor.get_async_event(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, dst: pld.DistributedTensor[[16], pl.FP32], src: pld.DistributedTensor[[16], pl.FP32]):
+            self.kernel(dst, src)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            a = pld.alloc_window_buffer(64)
+            b = pld.alloc_window_buffer(64)
+            dst = pld.window(a, [16], dtype=pl.FP32)
+            src = pld.window(b, [16], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(dst, src, device=r)
+
+    program = passes.materialize_comm_domain_scopes()(Transfer)
+    module = {}
+    exec(codegen.DistributedCodegen().generate(passes.materialize_dist_tensor_ctx()(program)), module)
+    for config in (None, RdmaConfig(qp_num=2)):
+        orch = MagicMock()
+        # A zero world size exercises domain acquisition without launching CHIP work.
+        dispatch = _make_dispatch_orchestration(
+            module["host"],
+            {},
+            {},
+            {},
+            None,
+            0,
+            [],
+            persistent=persistent,
+            domain_prefix="decode:",
+            rdma_config=config,
+        )
+        dispatch(orch, None, None)
+        orch.get_or_allocate_domain.assert_called_once()
+        options = orch.get_or_allocate_domain.call_args.kwargs
+        assert options["name"] == "decode:comm_d0"
+        assert options["retain_after_run"] is persistent
+        assert options["workspace_engines"] == (("rdma",) if config is None else {"rdma": config})
+        orch.allocate_domain.assert_not_called()
+
+
 def test_public_parameter_metadata_follows_source_order():
     program, params = plan()
     host = codegen.DistributedCodegen().generate(program)
     assert "__index_0 = _args.scalar(0)" in host
     assert "__index_2 = _args.scalar(2)" in host
-    assert "__ref_0 = decode_domain_ref(_args, 3)" in host
-    assert "__ref_2 = decode_domain_ref(_args, 6)" in host
+    assert (
+        "__ref_0 = CommDomainRef(_args.scalar(3).to_bytes(8, 'little'), _args.scalar(4), _args.scalar(5))"
+        in host
+    )
+    assert (
+        "__ref_2 = CommDomainRef(_args.scalar(6).to_bytes(8, 'little'), _args.scalar(7), _args.scalar(8))"
+        in host
+    )
     assert "__slot_2 = __domain_2.buffers[__index_2].name" in host
     assert "_entry_bindings" not in host
     assert [(p.name, p.is_distributed) for p in params] == [
@@ -159,7 +228,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
         domains.append((owner, native))
     orch.get_domain.side_effect = dict((o.ref, n) for o, n in domains).__getitem__
     module["TaskArgs"] = MagicMock
-    module["_submit_chip"] = submit = MagicMock()
+    submit = orch.submit_next_level
     (d, _), (e, _) = domains
     # One ordering token per domain, but one context per window parameter, even for the same buffer twice.
     for a, b, expected in [
@@ -179,7 +248,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             *encode_domain_ref(b.domain_ref),
         )
         assert entry_args.tensor_count() == 0
-        tensors = {"n": -7, "x": object(), ".domain_tokens": {owner.ref: owner._tokens for owner in owners}}
+        tensors = {"n": -7, "x": object(), ".domain_tokens": bind_domain_tokens(owners)}
         orch.get_domain.reset_mock()
         module["host"](
             orch,
@@ -192,7 +261,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             world_size=3,
         )
         assert orch.get_domain.call_count == len({a.domain_ref, b.domain_ref})
-        calls = submit.call_args.args[2].mock_calls
+        calls = submit.call_args.args[1].mock_calls
         assert [call.args[0] for call in calls] == expected
         submit.reset_mock()
         for pos in (0, 2):

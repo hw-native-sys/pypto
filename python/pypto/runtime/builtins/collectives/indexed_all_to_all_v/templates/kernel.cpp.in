@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
+#include "comm/async/backends/urma/cq_poll.h"
 #include "platform_comm/comm_context.h"
 #include "pto/comm/comm_types.hpp"
 #include "pto/comm/pto_comm_inst.hpp"
@@ -127,8 +128,9 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) void BuildIndexedSqes(
     const uint32_t used_bbs = (48 + 16 * n + 63) / 64;
     uint64_t word = 0;
     if (lane == 0) {
-      // Normal odr=1; final WRITE odr=5, fence=1, CQE=1 (DeepEP).
-      const uint64_t flags = slot + n == rows ? 0x2dULL : 0x01ULL;
+      // A CQE retires through the last BB of its WQE. For a padded final
+      // slot the scalar submitter puts the fence and CQE on the last NOP.
+      const uint64_t flags = slot + n == rows && used_bbs == kBbsPerSlot ? 0x2dULL : 0x01ULL;
       word = header0 | owner | (slot_head % depth) | (flags << 16);
     } else if (lane == 1) {
       word = header1 | (static_cast<uint64_t>(n) << 24);
@@ -226,7 +228,39 @@ AICORE inline __gm__ uint8_t* UrmaWorkspace(__gm__ CommContext* ctx) {
   return reinterpret_cast<__gm__ uint8_t*>(comm_workspace<CommWorkspaceKind::URMA>(*ctx).addr);
 }
 
-AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, int peer, __gm__ uint8_t* input,
+// Simpler provisions externally polled CQs. The indexed transport owns its
+// per-peer row exclusively until Barrier B and never registers a deferred
+// completion. It must drive the consumer before the ISA can observe the tails.
+struct IndexedCqAccess {
+  static AICORE uint32_t load(uint64_t addr) { return ld_dev(reinterpret_cast<__gm__ uint32_t*>(addr), 0); }
+  static AICORE uint64_t load64(uint64_t addr) { return ld_dev(reinterpret_cast<__gm__ uint64_t*>(addr), 0); }
+  static AICORE void store(uint64_t addr, uint32_t value) {
+    st_dev(value, reinterpret_cast<__gm__ uint32_t*>(addr), 0);
+    dsb(DSB_DDR);
+  }
+};
+
+AICORE inline bool CompleteIndexed(const pto::comm::AsyncSession& session, uint32_t peer) {
+  namespace isa = pto::comm::urma;
+  auto* wq = isa::detail::GetWqContext(session, peer);
+  auto* cq = isa::detail::GetCqContext(session, peer);
+  const uint32_t head = wq->bbProducer;
+  const uint32_t completions = wq->submittedWqeCount;
+  if (cq->cqConsumer == isa::UrmaCqConsumer::ExternalPoller) {
+    enum class State { READY, PENDING, FAILED };
+    const uint64_t start = isa::detail::UrmaReadSystemCycle();
+    uint32_t polls = 0;
+    while (true) {
+      const auto state = simpler::urma::poll_completion_row<IndexedCqAccess, State>(wq, cq, head, completions);
+      if (state == State::READY) break;
+      if (state == State::FAILED || isa::detail::UrmaPollTimedOut(start, ++polls)) return false;
+    }
+  }
+  bool done = false;
+  return isa::detail::UrmaPollCqAt(session, peer, session.qpIdxBase, head, completions, true, done) && done;
+}
+
+AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, uint32_t peer, __gm__ uint8_t* input,
                                  __gm__ uint8_t* target, __gm__ const int32_t* index, uint32_t rows,
                                  uint32_t row_bytes, uint32_t input_rows) {
   if (rows == 0) return;
@@ -238,12 +272,22 @@ AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, int peer, __gm__ uint8
     return;
   }
   auto* info = reinterpret_cast<__gm__ UrmaInfo*>(session.contextGm);
-  auto* wq = urma::detail::GetWqContextAt(session, peer, 0);
-  auto* cq = urma::detail::GetCqContextAt(session, peer, 0);
-  auto* mem = urma::detail::GetRemoteMemInfo(info, peer, 0);
-  if (wq->wqeShiftSize != 6 || wq->depth < kBbsPerSlot || wq->depth > 65536 ||
-      (wq->depth & (wq->depth - 1)) != 0 || cq->depth == 0) {
-    FailIndexed("indexed_all_to_all_v: unsupported queue geometry");
+  // The ISA validates the per-core jetty range. Check the PER_PEER tables
+  // before forming row pointers, and the completion path before any SQ store.
+  if (info->rankCount != ctx->rankNum || peer >= info->rankCount || info->sqPtr == 0 ||
+      info->scqPtr == 0 || info->memPtr == 0 ||
+      static_cast<uint64_t>(info->rankCount) * info->rowsPerPeer != info->jettyCount) {
+    FailIndexed("indexed_all_to_all_v: invalid URMA peer tables");
+    return;
+  }
+  auto* wq = urma::detail::GetWqContext(session, peer);
+  auto* cq = urma::detail::GetCqContext(session, peer);
+  auto* mem = urma::detail::GetRemoteMemInfo(info, peer, session.qpIdxBase);
+  if (wq->bufAddr == 0 || wq->headAddr == 0 || wq->dbAddr == 0 || wq->wqeShiftSize != 6 ||
+      wq->depth < kBbsPerSlot || mem->addr == 0 || mem->eidAddr == 0 || cq->dbMode != UrmaDbMode::SW_DB ||
+      (cq->cqConsumer != UrmaCqConsumer::ExternalPoller && cq->cqConsumer != UrmaCqConsumer::AivSelf) ||
+      !simpler::urma::valid_completion_row(wq, cq)) {
+    FailIndexed("indexed_all_to_all_v: invalid URMA queue or peer memory");
     return;
   }
   const uint64_t offset = reinterpret_cast<uint64_t>(target) - ctx->windowsIn[ctx->rankId];
@@ -259,7 +303,7 @@ AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, int peer, __gm__ uint8
   const uint64_t header1 = (mem->tpn & 0xffffffULL) | (static_cast<uint64_t>(mem->tid & 0xfffffU) << 32);
   auto* eid = reinterpret_cast<__gm__ uint64_t*>(mem->eidAddr);
   const uint64_t eid0 = eid[0], eid1 = eid[1];
-  uint32_t head = ld_dev(reinterpret_cast<__gm__ uint32_t*>(wq->headAddr), 0);
+  uint32_t head = wq->bbProducer;
   uint32_t completions = wq->submittedWqeCount;
   const uint32_t total_sqes = (rows + kSgesPerSqe - 1) / kSgesPerSqe;
   // Like DeepEP, the entire peer transfer must fit before publishing any SQE.
@@ -267,14 +311,11 @@ AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, int peer, __gm__ uint8
     FailIndexed("indexed_all_to_all_v: peer transfer exceeds SQ capacity");
     return;
   }
-  const uint32_t required_bbs = total_sqes * kBbsPerSlot;
-  if (!urma::detail::UrmaRingHasRoom(wq, cq, head, completions, required_bbs, 1)) {
-    bool done = false;
-    if (!urma::detail::UrmaPollCqAt(session, peer, 0, head, completions, true, done) || !done ||
-        !urma::detail::UrmaRingHasRoom(wq, cq, head, completions, required_bbs, 1)) {
-      FailIndexed("indexed_all_to_all_v: cannot reclaim queue space");
-      return;
-    }
+  const UrmaQueueCapacityRequest request{head, completions, total_sqes * kBbsPerSlot, 1};
+  if (!urma::detail::HasUrmaQueueCapacity(wq, cq, request) &&
+      (!CompleteIndexed(session, peer) || !urma::detail::HasUrmaQueueCapacity(wq, cq, request))) {
+    FailIndexed("indexed_all_to_all_v: cannot reclaim queue space");
+    return;
   }
   for (uint32_t first = 0; first < rows;) {
     const uint32_t left = (rows - first + kSgesPerSqe - 1) / kSgesPerSqe;
@@ -294,25 +335,27 @@ AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, int peer, __gm__ uint8
     head += n * kBbsPerSlot;
     first += n * kSgesPerSqe;
     // Intermediate doorbells start transport while the next SQEs are built.
-    // Only the final WRITE requests a CQE for the entire peer transfer.
-    if (first >= rows) ++completions;
-    urma::detail::CommitPostedWqes(wq, head, completions);
+    if (first >= rows) {
+      // Use the ISA's fenced zero-SGE NOP to close a padded slot. The
+      // resulting CQE covers the entire SQ prefix, including the padding.
+      const uint32_t last_sges = (rows - 1) % kSgesPerSqe + 1;
+      if (48 + 16 * last_sges <= (kBbsPerSlot - 1) * 64) {
+        urma::detail::FillUrmaFinalNopStaged(session, wq, mem, head - 1, peer, session.qpIdxBase);
+      }
+      ++completions;
+    }
+    urma::detail::CommitPostedWqes(wq, head, completions, session);
   }
 }
 
-AICORE inline void WaitIndexed(__gm__ CommContext* ctx, int peer) {
+AICORE inline void WaitIndexed(__gm__ CommContext* ctx, uint32_t peer) {
   using namespace pto::comm;
-  using namespace pto::comm::urma;
   AsyncSession session;
   if (!BuildAsyncSession<DmaEngine::URMA>(UrmaWorkspace(ctx), peer, session)) {
     FailIndexed("indexed_all_to_all_v: invalid URMA completion session");
     return;
   }
-  auto* wq = urma::detail::GetWqContextAt(session, peer, 0);
-  const uint32_t head = ld_dev(reinterpret_cast<__gm__ uint32_t*>(wq->headAddr), 0);
-  const uint32_t completions = wq->submittedWqeCount;
-  bool done = false;
-  if (!urma::detail::UrmaPollCqAt(session, peer, 0, head, completions, true, done) || !done) {
+  if (!CompleteIndexed(session, peer)) {
     FailIndexed("indexed_all_to_all_v: payload completion failed");
     return;
   }

@@ -115,7 +115,10 @@ void IRPythonPrinter::VisitStmt_(const AssignStmtPtr& op) {
   const bool stale_alias_binding =
       reassignment && !As<Call>(op->value_) && tile && tile->memref_ && (*tile->memref_)->is_pinned_;
   VisitExpr(op->var_);
-  if (!concise_ && !stale_alias_binding) {
+  const auto call = As<Call>(op->value_);
+  const bool ptr_reservation = As<PtrType>(op->var_->GetType()) && (IsOp(call, "system.reserve_buffer") ||
+                                                                    IsOp(call, "system.import_peer_buffer"));
+  if (ptr_reservation || (!concise_ && !stale_alias_binding)) {
     stream_ << ": " << Print(op->var_->GetType());
   }
   stream_ << " = ";
@@ -374,7 +377,9 @@ bool IRPythonPrinter::PrintScopeNoDepsAttr(const ScopeStmtPtr& op) {
 }
 
 bool IRPythonPrinter::PrintScopeDepsAttr(const ScopeStmtPtr& op) {
-  return PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  bool printed = PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  if (PrintScopeVarListKwarg(op, kAttrResourceDeps, "resource_deps")) printed = true;
+  return printed;
 }
 
 // One ``<indent>pl.set_cache_policy(<tensor>, pl.CachePolicy.<NAME>)`` line per
@@ -500,6 +505,10 @@ void IRPythonPrinter::VisitStmt_(const HierarchyScopeStmtPtr& op) {
   if (op->role_.has_value()) {
     stream_ << ", role=" << prefix_ << ".Role." << RoleToString(*op->role_);
   }
+  if (auto worker = op->GetAttr<ExprPtr>(kAttrWorker, nullptr)) {
+    stream_ << ", worker=";
+    VisitExpr(worker);
+  }
   if (!op->name_hint_.empty()) {
     stream_ << ", name_hint=\"" << op->name_hint_ << "\"";
   }
@@ -595,6 +604,23 @@ void IRPythonPrinter::VisitStmt_(const GraphScopeStmtPtr& op) {
 }
 
 void IRPythonPrinter::VisitStmt_(const SpmdScopeStmtPtr& op) {
+  if (op->HasAttr(kAttrWorkers)) {
+    const auto workers = op->GetAttr<std::vector<int32_t>>(kAttrWorkers);
+    stream_ << "with pld.spmd([";
+    for (size_t i = 0; i < workers.size(); ++i) {
+      if (i) stream_ << ", ";
+      stream_ << workers[i];
+    }
+    stream_ << "]";
+    PrintScopeDepsAttr(op);
+    stream_ << ")";
+    PrintScopeTaskIdVarSuffix(op);
+    stream_ << ":\n";
+    IncreaseIndent();
+    PrintStmtBlock(op->body_);
+    DecreaseIndent();
+    return;
+  }
   // Detect the ``for i in pl.spmd(...):`` desugaring emitted by the parser:
   // SpmdScopeStmt(body=InCoreScopeStmt(body=<AssignStmt(i, Call(tile.get_block_idx)), ...>)).
   // Printing it back as a for-loop keeps round-trips stable: the for-form binds the

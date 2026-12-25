@@ -106,7 +106,7 @@ def handshake_step(
 > 其 signal buffer 可在连续调用间复用（多数为自清理尾声；`all_to_all_v` 的
 > builtin 内核为携带信用的两轮屏障）。
 
-## 延迟完成：释放物理核，保留逻辑任务
+## 延迟完成：释放物理核，保留逻辑任务 {#deferred-completion}
 
 `pld.system.wait` 是阻塞式 `TWAIT`：AIV 留在 kernel 内，等待之后的语句继续在同一
 AIV 上执行。`pld.system.defer_wait` 的契约不同。它向 runtime 注册计数器条件后即
@@ -214,27 +214,70 @@ Python future、host callback 或等待信号的 host thread。需要在同一�
 因此该值以单次远程写抵达对端，中间不经过全局内存往返。短形式 `pld.remote_store`
 会按传入的操作数在两者之间分派。
 
-### A5 异步 GET 和 PUT
+## A5 异步 GET 和 PUT
 
-使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tile.get_async` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
+原 Tile 异步提交调用请迁移到 `pld.tensor.put_async_event` 或 `pld.tensor.get_async_event`，保留 session 和 peer，将 Tensor 传输上的 `cqe_policy`、`submit_mode` 和 `batch_size` 移至 `session.set_config(...)`。由任务负责完成的 `pld.tensor.put_async` 和 `pld.tensor.get_async` 接口保持不变。
+
+用**远端窗口**创建 session。对于 GET，将原来的 `engine=` 参数移到
+`make_session`，即使使用默认的 URMA 引擎，也要显式传入 `session=s`。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
+dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+ok = pld.system.wait_event(fetched)
+```
+
+PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`，由发起传输的 AIV 处理 `sent`。
+每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
+非单例维度的显式步长必须为行优先 ND 紧密排列的静态步长。
+形状为 `[1, 32]` 的视图允许步长 `[32, 1]` 或 `[64, 1]`。
+本地端可以是普通 GM。在同一 AIV 上，同一 URMA 域的不同 peer 和视图应共用一个 session。
+对于不同的 InCore 形参，L3 编译器只有在能证明两者共域，且到达第二个构造点的每条路径上
+第一个 session 都仍在作用域内并持有队列时，才会合并两次构造。
+若任一 session 配置过，编译器会在合并时告警。两个句柄共享队列和待发布的批次，
+各自保留独立的配置，重置也只影响当前句柄及其别名。
+使用[外部域](03-execution.md)时，请在每次 `worker.submit` 时核对实际绑定，
+让同一域的所有远端窗口显式共用一个 session。
+
+每个可等待事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
+检查 `pld.system.wait_event(event)` 返回的布尔值。
+对于隐式默认提交，`pld.system.defer_wait_event(event)` 将完成责任移交给任务，此时缓冲区必须保持有效直至任务退役。
+接收方读取 PUT 结果前仍需跨 rank 同步。
+
+通过 `session.set_config(...)` 或 `pld.system.set_session_config(session, ...)` 原地更新后续传输的策略。
+每次都写入完整配置，省略字段取默认值 `OneCqe`、`Immediate` 和 `UINT32_MAX`。
+`session.set_config()` 显式恢复默认值。设置策略和等待都不会发布暂存请求。
+下例从同一远端源窗口读取两次，第二笔 GET 发布整个批次。
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.get_async(left, peer, window, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-right, final = pld.tile.get_async(right, peer, window, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                                  submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+session.set_config(
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+pld.tensor.get_async_event(left, peer, window, session)
+session.set_config(
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
+_, final = pld.tensor.get_async_event(right, peer, window, session)
 ready = pld.system.wait_event(final)
 ```
 
-`pld.tile.put_async` 在原生等待路径上接受相同的三个控制参数。使用远端目标窗口的上下文创建 session：
+对 PUT，从远端目标窗口创建 session。下例中的 `left` 和 `right` 是该窗口中互不重叠的两个视图。
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-_, final = pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                              submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+session.set_config(
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+pld.tensor.put_async_event(left, peer, first_src, session)
+session.set_config(
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
+_, final = pld.tensor.put_async_event(right, peer, last_src, session)
 ready = pld.system.wait_event(final)
 ```
 
@@ -273,7 +316,7 @@ PUT 处于同一个 `@pl.jit.incore` kernel 中。若要推广到两个以上的
 orchestration 中接受。`tests/st/distributed/test_l3_urma_async.py` 中两种形态都有：
 两 rank 形态见 `rendezvous`，全 rank 形态见 `rendezvous_readback`。
 
-调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
+调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，使用未经配置的 session，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
 
 ## Put 和 Get (`pld.tensor.*`)
 
@@ -405,3 +448,18 @@ for peer in pl.range(nranks):
 - [01-collectives](01-collectives.md) — 基于这些原语构建的集合通信
 - [03-execution](03-execution.md) — DistributedWorker 生命周期
 - [04-debugging](04-debugging.md) — 常见故障模式
+
+## A3 RDMA 显式 Tensor 事件与 defer
+
+创建一个 session 后可多次提交。编译器默认为每个 RDMA session 分配 512 字节 UB。
+也可以将 `pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)` 的直接结果
+作为 `make_session` 的第二个参数传入。不支持切片、`tile.extract` 的结果或别名。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+PUT 使用 `pld.tensor.put_async_event`。窗口约束、scratch 生命周期、完成语义及专项验收流程见
+[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-tensor-defer)。

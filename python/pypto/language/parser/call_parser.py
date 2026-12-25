@@ -27,7 +27,7 @@ from .diagnostics import (
     ParserTypeError,
     UndefinedVariableError,
 )
-from .dispatch_semantics import DispatchSemantics, validate_placement_callee
+from .dispatch_semantics import DispatchSemantics, is_host_to_chip_dispatch, validate_placement_callee
 from .parser_state import FunctionContext, InlineState, ParseCallbacks, ParserServices, ProgramBindings
 from .syntax_helpers import is_pl_call
 from .type_resolver import (
@@ -237,8 +237,8 @@ class CallParser:
         var = self.callbacks.assign(target.id, call_expr, span)
         self.services.scope_manager.define_var(target.id, var, span=span)
 
-    @staticmethod
     def validate_kernel_call_kwargs(
+        self,
         method_name: str,
         func_obj: ir.Function | None,
         keywords: list[ast.keyword],
@@ -249,17 +249,18 @@ class CallParser:
         """Reject unknown keyword arguments on a cross-function kernel call.
 
         ``attrs=`` surfaces call-site directions and is always allowed.
-        ``deps=`` / ``dumps=`` / ``timing_slot=`` are accepted only on
+        ``deps=`` / ``resource_deps=`` / ``dumps=`` / ``timing_slot=`` are accepted only on
         ``pl.submit(...)``;
         ``core_num=`` / ``sync_start=`` only on ``pl.spmd_submit(...)``;
-        ``worker=`` (or deprecated ``device=``) only for an Orchestrator callee. Raises
+        ``worker=`` (or deprecated ``device=``) only for an Orchestrator callee;
+        ``outer_calendar_hash=`` only for HOST-to-CHIP dispatches. Raises
         ``ParserTypeError`` with a targeted hint for the common
         deps/dumps-on-a-plain-call mistakes.
         """
         allowed_kwargs = {"attrs"}
         is_graph_callee = func_obj is None or func_obj.func_type == ir.FunctionType.Graph
         if as_submit:
-            allowed_kwargs.add("deps")
+            allowed_kwargs.update({"deps", "resource_deps"})
             allowed_kwargs.add("dumps")
             allowed_kwargs.add("allow_early_resolve")
             allowed_kwargs.add("predicate")
@@ -270,15 +271,25 @@ class CallParser:
             allowed_kwargs.add("calendar_hash")
         if func_obj is None or func_obj.role == ir.Role.Orchestrator:
             allowed_kwargs.update({"worker", "device"})
+            caller = self.dispatch.regions.effective_level
+            if not as_spmd and (
+                (func_obj is None and caller is not None and caller.value == ir.Level.HOST.value)
+                or (
+                    func_obj is not None
+                    and not is_graph_callee
+                    and is_host_to_chip_dispatch(caller, func_obj.level, func_obj.role)
+                )
+            ):
+                allowed_kwargs.add("outer_calendar_hash")
         for kw in keywords:
             if kw.arg in allowed_kwargs:
                 continue
             hint = f"Allowed keyword arguments: {sorted(allowed_kwargs)}"
-            if kw.arg == "deps" and not as_submit:
+            if kw.arg in ("deps", "resource_deps") and not as_submit:
                 hint = (
                     "Plain self.kernel(...) is fire-and-forget. To attach "
                     "dependency edges, submit it: "
-                    "`out, tid = pl.submit(self.kernel, ..., deps=[...])`."
+                    f"`out, tid = pl.submit(self.kernel, ..., {kw.arg}=[...])`."
                 )
             elif kw.arg in ("core_num", "sync_start") and not as_spmd:
                 hint = (
@@ -292,6 +303,8 @@ class CallParser:
                     "plain self.kernel(...) call, declare the dump target with a "
                     "`pl.dump_tag(x)` statement before the call instead."
                 )
+            elif kw.arg == "outer_calendar_hash":
+                hint = "Use outer_calendar_hash= when dispatching a CHIP orchestrator from HOST."
             elif kw.arg == "calendar_hash":
                 hint = (
                     "calendar_hash= is only valid on pl.graph(...) or non-SPMD "
@@ -318,6 +331,17 @@ class CallParser:
             )
         param_info = [f"{p.name_hint}: {d.name}" for p, d in zip(func_obj.params, func_obj.param_directions)]
         raise ParserTypeError(message, span=span, hint=f"Parameters: {param_info}")
+
+    def _validate_host_spmd_call(
+        self, callee: ir.Function | None, span: ir.Span, *, as_submit: bool = False
+    ) -> None:
+        """Check the same HOST contract for method and bare-name CHIP calls."""
+        if not self.dispatch.regions.in_host_spmd:
+            return
+        if as_submit:
+            raise ParserSyntaxError("A pld.spmd() group cannot contain a nested submit", span=span)
+        if callee is not None and (callee.level != ir.Level.CHIP or callee.role != ir.Role.Orchestrator):
+            raise ParserTypeError("pld.spmd() requires a CHIP orchestrator callee", span=span)
 
     def parse_kernel_call(
         self,
@@ -363,6 +387,7 @@ class CallParser:
             )
         gvar = self.bindings.global_vars[method_name]
         func_obj = self.bindings.gvar_to_func.get(gvar)
+        self._validate_host_spmd_call(func_obj, span, as_submit=as_submit)
 
         # Reject unknown kwargs (``attrs`` always; ``deps`` / ``dumps`` only on
         # submit; ``core_num`` / ``sync_start`` only on spmd_submit; ``device``
@@ -394,9 +419,13 @@ class CallParser:
         # ``attrs={"dump_vars": [...]}`` round-trip dict (printed metadata), not
         # a user-facing kwarg.
         user_dep_vars: list[ir.Var] = []
+        resource_deps: list[ir.Var] = []
         explicit_dump_vars: list[ir.Var] = []
         if as_submit:
             user_dep_vars = self.dispatch.parse_submit_deps_kwarg(method_name, keywords, span)
+            resource_deps = self.dispatch.parse_submit_deps_kwarg(
+                method_name, keywords, span, key="resource_deps"
+            )
             explicit_dump_vars = self.dispatch.parse_submit_dumps_kwarg(method_name, args, keywords, span)
         else:
             explicit_dump_vars = self.extract_dump_vars_from_attrs(method_name, args, keywords, span)
@@ -417,12 +446,13 @@ class CallParser:
         # Placement is the logical immediate-child selector, including legacy
         # device spellings recovered from dispatch attrs.
         worker_expr = self.dispatch.parse_dispatch_worker_kwarg(keywords, extra_attrs, func_obj, span)
-        if worker_expr is not None:
-            caller_level = self.dispatch.regions.effective_level
+        caller_level = self.dispatch.regions.effective_level
+        has_worker = worker_expr is not None or self.dispatch.regions.in_host_spmd
+        if has_worker or (caller_level is not None and caller_level.value == ir.Level.HOST.value):
             if func_obj is None:
-                self.bindings.pending_placements.append((caller_level, gvar, span))
+                self.bindings.pending_placements.append((caller_level, gvar, span, has_worker))
             else:
-                validate_placement_callee(caller_level, func_obj, span)
+                validate_placement_callee(caller_level, func_obj, span, has_worker=has_worker)
         # ``pl.spmd_submit`` parses the SPMD launch spec (``core_num=`` /
         # ``sync_start=``) into a (positive int Expr, bool) pair recorded on
         # the resulting Submit.
@@ -445,6 +475,7 @@ class CallParser:
                 self.dispatch.validate_predicate_deps(method_name, predicate, user_dep_vars, span)
             self.dispatch.reject_submit_dispatch_metadata_in_cluster(
                 user_dep_vars=user_dep_vars,
+                resource_deps=resource_deps,
                 core_num=core_num_expr,
                 sync_start=sync_start,
                 allow_early_resolve=allow_early_resolve,
@@ -473,7 +504,7 @@ class CallParser:
                 return_types,
                 is_inline=bool(return_types) and func_obj.func_type == ir.FunctionType.Inline,
                 callee=func_obj,
-                worker_dispatch=worker_expr is not None,
+                worker_dispatch=has_worker,
             )
             return_types = self.argument_bound_return_types(func_obj, args, return_types)
             return_types = self.kernel_writeback_types(func_obj, args, return_types)
@@ -486,6 +517,7 @@ class CallParser:
             no_dep_indices=no_dep_indices,
             dump_vars=dump_vars,
             user_dep_vars=user_dep_vars,
+            resource_deps=resource_deps,
             worker_expr=worker_expr,
             augment_task_id=as_submit,
             core_num=core_num_expr,
@@ -628,6 +660,7 @@ class CallParser:
         no_dep_indices: list[int] | None = None,
         dump_vars: list[ir.Var] | None = None,
         user_dep_vars: list[ir.Var] | None = None,
+        resource_deps: list[ir.Var] | None = None,
         worker_expr: ir.Expr | None = None,
         augment_task_id: bool = False,
         core_num: ir.Expr | None = None,
@@ -668,6 +701,7 @@ class CallParser:
                 ``augment_task_id=True`` — ManualDepsOnSubmitOnly invariant);
                 codegen emits a ``set_dependencies(arr, count)`` call built
                 from the entries (array entries expand to one slot each).
+            resource_deps: Placement-only TaskId references for a Submit.
             worker_expr: Logical immediate-child selector from ``worker=``
                 (or legacy ``device=``). Stored as a typed Expr under
                 ``attrs['worker']`` for scope analysis, SSA and codegen.
@@ -753,8 +787,9 @@ class CallParser:
                     sync_start=sync_start,
                     allow_early_resolve=allow_early_resolve,
                     predicate=predicate,
+                    resource_deps=resource_deps or [],
                 )
-            return ir.Submit(gvar, args, deps_list, return_type, span)
+            return ir.Submit(gvar, args, deps_list, return_type, span, resource_deps=resource_deps or [])
 
         if attrs is not None:
             return ir.Call(gvar, args, {}, attrs, return_type, span)
@@ -1010,6 +1045,7 @@ class CallParser:
         func_name = ext_func.name
         span = self.services.span_tracker.get_span(call)
 
+        self._validate_host_spmd_call(ext_func, span)
         # Validate no naming conflict with internal program functions
         if func_name in self.bindings.global_vars:
             raise ParserSyntaxError(
@@ -1033,6 +1069,7 @@ class CallParser:
         self.bindings.external_funcs[func_name] = ext_func
 
         extra_attrs: dict[str, Any] = {}
+        worker_expr = None
         if ext_func.func_type == ir.FunctionType.Graph:
             for kw in call.keywords:
                 if kw.arg != "calendar_hash":
@@ -1042,6 +1079,22 @@ class CallParser:
                         hint="Pass arguments positionally except for calendar_hash",
                     )
             self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
+        elif ext_func.role == ir.Role.Orchestrator:
+            # Standalone orchestrators have the same placement contract as self.method calls.
+            allowed = {"worker", "device"}
+            if is_host_to_chip_dispatch(self.dispatch.regions.effective_level, ext_func.level, ext_func.role):
+                allowed.add("outer_calendar_hash")
+            self.reject_keyword_args(func_name, call, span, allowed=allowed)
+            self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
+            worker_expr = self.dispatch.parse_dispatch_worker_kwarg(
+                call.keywords, extra_attrs, ext_func, span
+            )
+            validate_placement_callee(
+                self.dispatch.regions.effective_level,
+                ext_func,
+                span,
+                has_worker=worker_expr is not None or self.dispatch.regions.in_host_spmd,
+            )
         else:
             self.reject_keyword_args(func_name, call, span)
         self.validate_kernel_call_arity(func_name, ext_func, len(call.args), span)
@@ -1059,10 +1112,13 @@ class CallParser:
             # after expansion supplies their final arguments. Format checks remain active.
             is_inline=bool(return_types) and ext_func.func_type == ir.FunctionType.Inline,
             callee=ext_func,
+            worker_dispatch=worker_expr is not None or self.dispatch.regions.in_host_spmd,
         )
         return_types = self.argument_bound_return_types(ext_func, args, return_types)
         return_types = self.kernel_writeback_types(ext_func, args, return_types)
-        return self.make_call_with_return_type(gvar, args, return_types, span, extra_attrs=extra_attrs)
+        return self.make_call_with_return_type(
+            gvar, args, return_types, span, worker_expr=worker_expr, extra_attrs=extra_attrs
+        )
 
     @staticmethod
     def is_docstring(stmt: ast.stmt) -> bool:
@@ -1195,6 +1251,7 @@ class CallParser:
             sync_start=submit.sync_start,
             allow_early_resolve=submit.allow_early_resolve,
             predicate=submit.predicate,
+            resource_deps=submit.resource_deps,
         )
 
     def parse_recorded_call(self, call: ast.Call) -> ir.Call:

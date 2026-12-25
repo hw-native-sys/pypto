@@ -11,6 +11,7 @@
 import ast
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import Error, ir
 from pypto.backend.pto_backend import generate
@@ -109,6 +110,42 @@ def _compile(program, output):
             dump_passes=True,
             distributed_config=DistributedConfig(device_ids=[0, 1, 2], num_sub_workers=0),
         )
+
+
+def test_spmd_context_slots_and_ccu_registrations_follow_worker_ids(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            src: pld.DistributedTensor[[1, 64], pl.BF16],
+            dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            x = pld.alloc_window_buffer(128)
+            y = pld.alloc_window_buffer(256)
+            z = pld.alloc_window_buffer(8)
+            with pld.spmd([2, 0]):
+                a = pld.window(x, [1, 64], dtype=pl.BF16)
+                b = pld.window(y, [2, 64], dtype=pl.BF16)
+                c = pld.window(z, [2, 1], dtype=pl.INT32)
+                self.chip(a, b, c)
+
+    _compile(Program, tmp_path)
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    assert "members=[0, 2]" in host
+    assert "_workers = [2, 0]" in host
+    assert host.count(".add_domain_context(__comm_d0)") == 3
+    assert host.count("add_order_tokens(") == 1
+    assert host.count('get_or_register_ccu(callables["chip"]') == 2
+    assert "0: [_ccu_registration_1]" in host
+    assert "2: [_ccu_registration_0]" in host
+    assert "ccu_bindings=__ccu_bindings_0)" in host
+    assert host.count("orch.submit_next_level_group(") == 1
 
 
 def test_mixed_ccu_modes_split_domains_with_the_same_workers(tmp_path):
@@ -211,13 +248,16 @@ def _assert_local_bindings(source):
 
     def check_call(call, env):
         if not (
-            isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "_submit_chip"
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "submit_next_level"
         ):
             return
         bindings = next(kw.value for kw in call.keywords if kw.arg == "ccu_bindings")
         registrations = value(bindings, env)
         assert isinstance(registrations, list) and registrations
-        worker, callee = value(call.args[4], env), value(call.args[1], env)
+        worker = value(next(kw.value for kw in call.keywords if kw.arg == "worker"), env)
+        callee = value(call.args[0], env)
         for rank, chip, _domain in registrations:
             assert (rank, chip) == (worker, callee)
         submitted.append((worker, callee, [domain for _, _, domain in registrations]))
@@ -295,7 +335,7 @@ def test_overlapping_domains_codegen(tmp_path, submit):
     assert "ccu_bindings=[_ccu_registration_0, _ccu_registration_1]" in host
     assert "ccu_bindings=[_ccu_registration_2, _ccu_registration_3, _ccu_registration_4]" in host
     assert "ccu_bindings=[_ccu_registration_5, _ccu_registration_6]" in host
-    assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
+    assert host.rindex(".get_or_register_ccu(") < host.index("orch.submit_next_level(")
     _assert_local_bindings(host)
     for chip in ("chip0", "chip1", "chip2"):
         root = tmp_path / "next_levels" / chip
@@ -355,7 +395,7 @@ def test_same_callable_binds_different_domains(tmp_path):
     assert [rank for rank, _, _ in submissions] == [0, 1, 1, 2]
     domains = [handles for _, _, handles in submissions]
     assert domains[0] == domains[1] != domains[2] == domains[3]
-    assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
+    assert host.rindex(".get_or_register_ccu(") < host.index("orch.submit_next_level(")
     assert len(list((tmp_path / "next_levels/chip/ccu").glob("module_*.cpp"))) == 1
 
 
@@ -775,7 +815,7 @@ def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_b
     host = files["orchestration/host_orch.py"]
     _assert_local_bindings(host)
     assert host.count(".get_or_register_ccu(") == (6 if shared and not same_module else 4)
-    assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
+    assert host.rindex(".get_or_register_ccu(") < host.index("orch.submit_next_level(")
     for rank in range(2):
         assert f'callables["chip"], ccu_id=0, worker={rank})' in host
         assert f'callables["other"], ccu_id=0, worker={rank})' in host
@@ -841,7 +881,7 @@ def test_registration_is_reused_only_for_the_same_callable(tmp_path, same_callab
     assert [(rank, chip) for rank, chip, _ in submissions] == [
         (rank, chip) for rank in range(2) for chip in ("chip", "chip" if same_callable else "other")
     ]
-    assert source.rindex(".get_or_register_ccu(") < source.index("_submit_chip(")
+    assert source.rindex(".get_or_register_ccu(") < source.index("orch.submit_next_level(")
     for chip in ("chip",) if same_callable else ("chip", "other"):
         wrapper = next((tmp_path / "next_levels" / chip / "kernels/aiv").glob("*bf16_p2*.cpp"))
         assert "constexpr uint32_t ccu_id = 0;" in wrapper.read_text()

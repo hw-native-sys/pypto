@@ -48,7 +48,8 @@ namespace pypto::ir {
 /// separate copies had already drifted over where the arity bound lives.
 [[nodiscard]] inline std::optional<size_t> SubmissionSessionIndex(const OpPtr& op, size_t arg_count) {
   const auto* entry = LookupOpEntry(op);
-  if (entry == nullptr) return std::nullopt;
+  // A setter mutates the same handle as a transfer but never produces an event.
+  if (entry == nullptr || IsOp(op, "pld.system.set_session_config")) return std::nullopt;
   const auto index = entry->GetMutableSessionArg();
   if (!index || *index >= arg_count) return std::nullopt;
   return index;
@@ -71,22 +72,11 @@ namespace pypto::ir {
  * **Null means "not determined", never "no window".** It covers both an origin this walk cannot
  * see and an *ambiguous* one — two different windows reaching the value on different paths.
  *
- * What a caller does with null depends on what it is about to decide, and the two callers
- * deliberately differ:
- *
- * - `MaterializeAsyncSessions` and `AsyncSessionsChecker` **decline**: do not merge, do not
- *   report a mismatch. Merging on an undetermined origin would join two sessions that are not
- *   interchangeable, and reporting one would reject a legal program. Under-merging is always
- *   correct, so silence is the safe answer for both.
- * - `MaterializeDistTensorCtx` **rejects** (`CHECK_SPAN` at the `pld.tile.{get,put}_async`
- *   context-identity boundary). It is about to replace the window operand with an explicit
- *   CommCtx SSA value, so it must *prove* the session and the remote endpoint share a
- *   parameter; an unproven pair there would be miscompiled rather than merely left alone.
- *   `tests/ut/ir/parser/test_put_async_op.py::test_session_context_through_loop_and_branch`
- *   pins that a loop-carried ambiguous window is refused with a user-facing diagnostic.
- *
- * So null is "I could not prove it", and each caller supplies the consequence that its own
- * decision warrants. A new caller must choose one explicitly rather than assume silence.
+ * `MaterializeAsyncSessions` cannot merge an unresolved origin. The context
+ * pass still needs a concrete window to supply its CommCtx. External L3
+ * windows have such identities even when the runtime domain relationship
+ * between two external parameters is unknown. UrmaWorkspaces handles that
+ * separate question after the walk resolves the identities.
  */
 class SessionOrigins {
  public:
@@ -120,8 +110,10 @@ class SessionOrigins {
   [[nodiscard]] std::pair<const Var*, VarPtr> Source(const ExprPtr& expr) const {
     auto call = As<Call>(expr);
     // A session forwards to its context operand; anything else is already a context value.
-    const auto& ctx =
-        IsOp(call, "pld.system.make_session") && !call->args_.empty() ? call->args_.front() : expr;
+    const auto& ctx = (IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view")) &&
+                              !call->args_.empty()
+                          ? call->args_.front()
+                          : expr;
     auto query = As<Call>(ctx);
     if (IsOp(query, "pld.system.get_comm_ctx") && !query->args_.empty()) {
       return {nullptr, resolve_window_(query->args_.front())};
@@ -143,15 +135,9 @@ class SessionOrigins {
 /// two separate `pld.system.get_comm_ctx(w)` queries on one window are interchangeable, and
 /// keying on the context values would see two unrelated `Var`s and keep both sessions.
 ///
-/// A window produced by an allocation rather than taken as a parameter is deliberately not
-/// seeded: `MaterializeCommDomainScopes` does that for its own analysis, and an unseeded window
-/// simply resolves to null here, which declines the merge. Under-merging is always correct.
-///
-/// The plan is consumed only *before* `MaterializeDistTensorCtx` appends the CommCtx argument
-/// suffix, so a `Submit`'s `args_` is still a plain prefix of its callee's `params_` and the
-/// param-indexed lookup in `DistParamAliasCollector` is exact. Moving this analysis after that
-/// pass requires re-checking that indexing against `.claude/rules/pass-submit-awareness.md`
-/// rule 5, which only holds while the gap or the suffix is empty.
+/// UrmaWorkspaces separately associates HOST allocation-backed windows with
+/// their owning domain. Consume this parameter plan before the context pass
+/// appends the CommCtx argument suffix to Call and Submit sites.
 [[nodiscard]] inline std::unordered_map<std::string, dist_tensor_alias::FunctionCtxPlan>
 BuildWindowIdentityPlans(const ProgramPtr& program) {
   std::unordered_map<std::string, dist_tensor_alias::FunctionCtxPlan> plans;

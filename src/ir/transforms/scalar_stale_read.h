@@ -12,12 +12,21 @@
 #ifndef SRC_IR_TRANSFORMS_SCALAR_STALE_READ_H_
 #define SRC_IR_TRANSFORMS_SCALAR_STALE_READ_H_
 
+#include <functional>
+
+#include "pypto/ir/expr.h"
 #include "pypto/ir/stmt.h"
 
 namespace pypto::ir::pass {
 
-// Check the final scalar GM operations of one lowered kernel.
-void VerifyScalarStaleReads(const StmtPtr& body);
+using AcquireBarrierPredicate = std::function<bool(const CallPtr&)>;
+
+// Check mixed cached / DCACHE_BYPASS scalar GM accesses of one lowered kernel.
+// `is_acquire_barrier` identifies communication acquire boundaries (such as
+// `system.syncall`, `pld.system.wait`, or GET `pld.system.wait_event`) whose
+// subsequent untagged whole-GM acquire `system.cacheinvalid()` clears a
+// previously fenced `DCACHE_BYPASS` write.
+void VerifyScalarStaleReads(const StmtPtr& body, const AcquireBarrierPredicate& is_acquire_barrier = {});
 
 }  // namespace pypto::ir::pass
 

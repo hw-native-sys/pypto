@@ -181,7 +181,7 @@ class TestMakeCacheKey:
             ("buffer_ir_version", 0),
             ("gather_compare_scratch_version", 2),
             ("enable_software_pipeline", False),
-            ("allow_reg_spill", True),
+            ("allow_reg_spill", False),
         )
 
     def test_tensor_shape_in_key(self):
@@ -290,6 +290,20 @@ class TestMakeCacheKey:
             tensor_dtypes={"a": DataType.FP32},
         )
         assert k1 != k2
+
+    def test_tensor_array_extents_split_local_and_persistent_keys(self):
+        options: dict[str, Any] = {
+            "source_hash": "host",
+            "param_names": ["x"],
+            "tensor_shapes": {"x": (8, 8)},
+            "tensor_dtypes": {"x": DataType.FP32},
+            "dynamic_dims": set(),
+        }
+        keys = [
+            make_cache_key(**options, tensor_array_extents=extents) for extents in (None, {"x": 1}, {"x": 2})
+        ]
+        assert len(set(keys)) == 3
+        assert len({_specialization_digest(key) for key in keys}) == 3
 
     def test_different_tensor_layouts_cause_miss(self):
         """A layout can reach the annotation through a variable, leaving the
@@ -1564,8 +1578,8 @@ def test_reg_spill_policy_splits_cache():
         source_hash="spill-case", param_names=[], tensor_shapes={}, tensor_dtypes={}, dynamic_dims=set()
     )
     default_key = make_cache_key(**kwargs)
-    assert default_key == make_cache_key(**kwargs, allow_reg_spill=True)
-    assert default_key != make_cache_key(**kwargs, allow_reg_spill=False)
+    assert default_key == make_cache_key(**kwargs, allow_reg_spill=False)
+    assert default_key != make_cache_key(**kwargs, allow_reg_spill=True)
 
 
 def test_structural_analysis_reuses_definition_across_dependency_lookups(monkeypatch):

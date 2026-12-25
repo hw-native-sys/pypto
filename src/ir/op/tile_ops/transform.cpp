@@ -39,9 +39,12 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/tile_layout_inference.h"
 
 namespace pypto {
 namespace ir {
+
+using tile_view_semantics::TileLayoutSpec;
 
 namespace {
 // ============================================================================
@@ -239,30 +242,13 @@ TypePtr DeduceTileSliceType(const std::vector<ExprPtr>& args,
         << "this geometry is reserved for a K-packed GEMV vector";
   }
 
-  // Slice produces a window over the source tile.  PTO's pto.subview semantics
-  // require the result tile_buf to share dtype, memory space, and the five
-  // tile-config fields (blayout, slayout, fractal, pad, compact) with the source.
-  // Inherit only those fields from the source TileView; recompute the
-  // window-specific fields (valid_shape and physical stride/start_offset are
-  // inherent to the slice itself, not the parent buffer).  Tiles without an
-  // explicit TileView fall back to inferring layout from shape (covers
-  // intermediate IR built before backend-level allocation).
+  // A subview shares the parent's tile configuration but has its own window.
   TileView tile_view;
-  if (tile_type->tile_view_.has_value()) {
-    const auto& src_v = *tile_type->tile_view_;
-    tile_view.blayout = src_v.blayout;
-    tile_view.slayout = src_v.slayout;
-    tile_view.fractal = src_v.fractal;
-    tile_view.pad = src_v.pad;
-    tile_view.compact = src_v.compact;
-  } else if (tile_type->dtype_.IsPackedFp4() || tile_type->memory_space_ == MemorySpace::Left ||
-             tile_type->memory_space_ == MemorySpace::Right) {
-    // A view preserves its L0 operand's physical layout and the packing axis
-    // of a packed column, even when that layout is implicit on the source.
-    tile_view_semantics::SetTileLayout(
-        tile_view, tile_view_semantics::GetImplicitTileLayout(tile_type->shape_, tile_type->memory_space_));
-  } else {
-    tile_view.blayout = tile_view_semantics::InferImplicitTileLayoutFromShape(new_shape);
+  tile_view_semantics::SetTileLayout(tile_view,
+                                     tile_layout_inference::InferSliceLayout(*tile_type, new_shape));
+  if (tile_type->tile_view_) {
+    tile_view.pad = tile_type->tile_view_->pad;
+    tile_view.compact = tile_type->tile_view_->compact;
   }
   tile_view.valid_shape = valid_shape;
 
@@ -364,7 +350,7 @@ TypePtr DeduceTileReshapeType(const std::vector<ExprPtr>& args,
                                       tile_type->GetMemorySpace());
   }
 
-  tile_view.blayout = tile_view_semantics::InferImplicitTileLayoutFromShape(new_shape);
+  tile_view_semantics::SetTileLayout(tile_view, tile_view_semantics::GetImplicitTileLayout(new_shape));
 
   return std::make_shared<TileType>(new_shape, tile_type->dtype_, std::nullopt, tile_view);
 }
@@ -383,11 +369,8 @@ TypePtr DeduceTileReinterpretViewType(const std::vector<ExprPtr>& args,
 
   const DataType target_dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
-  const bool complete_mx_scale_layout =
-      (source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::row_major) ||
-      (source_view.blayout == TileLayout::col_major && source_view.slayout == TileLayout::col_major);
   const bool mx_scale_byte_alias =
-      source_view.fractal == tile_view_semantics::kMXScaleFractal && complete_mx_scale_layout &&
+      TileLayoutSpec::From(source_view).IsMxScale() &&
       ((tile_type->dtype_ == DataType::UINT8 && target_dtype == DataType::FP8E8M0) ||
        (tile_type->dtype_ == DataType::FP8E8M0 && target_dtype == DataType::UINT8));
   CHECK_SPAN(source_view.slayout == TileLayout::none_box || mx_scale_byte_alias, args[0]->span_)
@@ -532,29 +515,9 @@ TypePtr DeduceTileTransposeViewType(const std::vector<ExprPtr>& args,
   std::vector<ExprPtr> new_shape = tile_type->shape_;
   std::swap(new_shape[ndim - 2], new_shape[ndim - 1]);
 
-  // The transpose dual flips the major-ness of *each* of blayout and slayout
-  // independently (row_major <-> col_major); none_box (the non-fractal ND/DN
-  // scatter axis) has no major-ness and is left unchanged. This maps each
-  // layout to its transpose dual: NZ<->ZN, NN<->ZZ, ND<->DN. (A plain swap of
-  // the two fields would be correct only for NZ/ZN, and would wrongly leave
-  // NN/ZZ fixed and produce an illegal none_box blayout for ND/DN.) fractal,
-  // pad, and compact mode are byte-level invariants and carry through unchanged.
-  auto flip_major = [](TileLayout l) -> TileLayout {
-    switch (l) {
-      case TileLayout::row_major:
-        return TileLayout::col_major;
-      case TileLayout::col_major:
-        return TileLayout::row_major;
-      case TileLayout::none_box:
-        return TileLayout::none_box;
-    }
-    return l;
-  };
   const TileView src_v = tile_view_semantics::GetEffectiveTileView(*tile_type);
   TileView tile_view;
-  tile_view.blayout = flip_major(src_v.blayout);
-  tile_view.slayout = flip_major(src_v.slayout);
-  tile_view.fractal = src_v.fractal;
+  tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::From(src_v).Transpose());
   tile_view.pad = src_v.pad;
   tile_view.compact = src_v.compact;
   std::vector<ExprPtr> valid_shape = src_v.valid_shape.empty() ? tile_type->shape_ : src_v.valid_shape;
@@ -714,9 +677,7 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
     ValidateFixpipeMatWriteback(source_type, args[3], target_type->dtype_, span, "tile.assemble");
     const auto view = tile_view_semantics::GetEffectiveTileView(*target_type);
     CHECK_SPAN(target_type->GetMemorySpace() == MemorySpace::Mat && target_type->shape_.size() == 2 &&
-                   view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                   view.fractal == tile_view_semantics::GetImplicitFractal(MemorySpace::Mat) &&
-                   view.compact == CompactMode::null,
+                   TileLayoutSpec::From(view) == TileLayoutSpec::NZ() && view.compact == CompactMode::null,
                span)
         << "tile.assemble with a scale tile requires a noncompact, 512-byte NZ Mat target";
     // TINSERT writes the physical Acc rows and rounds its valid columns to an
@@ -743,16 +704,14 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
       << target_type->dtype_.ToString() << " and " << source_type->dtype_.ToString();
 
   if (source_type->dtype_.IsPackedFp4()) {
-    const auto src_view = tile_view_semantics::GetEffectiveTileView(*source_type);
-    const auto dst_view = tile_view_semantics::GetEffectiveTileView(*target_type);
+    const auto src_layout = tile_view_semantics::GetEffectiveTileLayout(*source_type);
+    const auto dst_layout = tile_view_semantics::GetEffectiveTileLayout(*target_type);
     const bool source_vec =
         !source_type->memory_space_.has_value() || source_type->memory_space_ == MemorySpace::Vec;
     const bool target_vec_or_mat = !target_type->memory_space_.has_value() ||
                                    target_type->memory_space_ == MemorySpace::Vec ||
                                    target_type->memory_space_ == MemorySpace::Mat;
-    CHECK_SPAN(source_vec && target_vec_or_mat && src_view.blayout == TileLayout::col_major &&
-                   src_view.slayout == TileLayout::row_major && dst_view.blayout == TileLayout::col_major &&
-                   dst_view.slayout == TileLayout::row_major && src_view.fractal == dst_view.fractal,
+    CHECK_SPAN(source_vec && target_vec_or_mat && src_layout.IsNZ() && src_layout == dst_layout,
                args[0]->span_)
         << "tile.assemble: native packed FP4 insertion requires matching NZ layouts from Vec to Vec/Mat; "
            "the native ND insert uses incorrect packed-byte strides. For ND data, alias to UINT8, "
@@ -972,21 +931,8 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
         << "tile.extract FIXPIPE destination rows must span whole 32-byte blocks";
   }
 
-  tile_view_semantics::SetTileLayout(tile_view,
-                                     tile_view_semantics::GetImplicitTileLayout(dst_shape, target));
-
-  // Override blayout/slayout for L0-resident destinations to match the
-  // architectural layouts the A2/A3 `pto.textract` codegen verifier
-  // expects.  Mat/other targets keep the destination's implicit layout.  These
-  // hardcoded layouts mirror the L0A/L0B formats the hardware imposes on
-  // TEXTRACT outputs (and differ from `tile.move`'s TMOV-side L0 formats).
-  if (target == MemorySpace::Left) {
-    tile_view.blayout = src_type->dtype_.IsPackedFp4() ? TileLayout::col_major : TileLayout::row_major;
-    tile_view.slayout = TileLayout::row_major;
-  } else if (target == MemorySpace::Right) {
-    tile_view.blayout = TileLayout::row_major;
-    tile_view.slayout = TileLayout::col_major;
-  }
+  tile_view_semantics::SetTileLayout(
+      tile_view, tile_layout_inference::InferExtractLayout(dst_shape, target, src_type->dtype_));
 
   if (src_type->dtype_.IsPackedFp4()) {
     const auto src_view = tile_view_semantics::GetEffectiveTileView(*src_type);
@@ -1105,13 +1051,11 @@ TypePtr DeduceTileExtractIntoType(const std::vector<ExprPtr>& args,
   // ColMajor/RowMajor native Tile, so an allocating extract result may be
   // reused. Do not force the A2/A3 logical extract spelling onto A5 views:
   // tile.create/tile.move already describe the native L0A layout correctly.
-  const auto dst_view = tile_view_semantics::GetEffectiveTileView(*dst);
+  const auto layout = tile_view_semantics::GetEffectiveTileLayout(*dst);
   const bool left = dst->memory_space_ == MemorySpace::Left;
-  const bool layout_matches =
-      left ? (dst_view.blayout == TileLayout::col_major || dst_view.blayout == TileLayout::row_major) &&
-                 dst_view.slayout == TileLayout::row_major
-           : dst_view.blayout == TileLayout::row_major && dst_view.slayout == TileLayout::col_major;
-  CHECK(layout_matches && dst_view.fractal == 512)
+  const bool layout_matches = left ? layout == TileLayoutSpec::NZ() || layout == TileLayoutSpec::ZZ()
+                                   : layout == TileLayoutSpec::ZN();
+  CHECK(layout_matches)
       << "tile.extract_into destination must have the native A5 boxed Left or Right TEXTRACT layout";
   CHECK(tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(dst), dst->shape_))
       << "tile.extract_into destination must be fully valid";

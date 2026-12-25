@@ -4,7 +4,7 @@
 
 有些硬件指令会产生多个结果。PTOAS `TGATHER` 的 compare 形式同时写出收集到的索引和每行的匹配计数，`pto.tgather` 把它们写作两个 `outs(...)` 操作数。包装这类指令的算子就是**多输出算子 (multi-output operator)**，PyPTO 用 `TupleType` 表达它的结果。
 
-每个输出都是 `f_deduce_type` 返回的 `TupleType` 中的一个元素。编译器为新 tile 结果分配存储。原地更新已有 GM 张量时，用 `set_tuple_result_alias(result, arg)` 声明元组元素与输入的别名关系。例如 `pld.tensor.get_async_event` 的第 0 项与目标张量共享存储，第 1 项是新 event。
+每个输出都是 `f_deduce_type` 返回的 `TupleType` 中的一个元素。编译器为新 tile 结果分配存储。原地更新已有 GM 张量时，用 `set_tuple_result_alias(result, arg)` 声明元组元素与输入的别名关系。例如 `pld.tensor.get_async_event` 和 `pld.tensor.put_async_event` 的第 0 项与目标张量共享存储，第 1 项是新 event。
 
 参见 [算子系统](05-operators.md) 了解通用注册 API，[类型与示例](02-types.md#tupletype) 了解 `TupleType` 本身。
 
@@ -71,7 +71,7 @@ REGISTER_OP("tile.gather_compare")
 | **暂存空间 (workspace)**——硬件 scratch，不承载任何人读取的结果 | `tile.gather_compare` 的 `tmp`，由 `ConvertTensorToTileOps` 合成 | `set_arg_effect(i, ArgEffect::Write)` + `set_workspace_arg(i)` |
 | **新分配的目标** | 收集的索引和每行的计数 | 每个结果作为元组元素返回 |
 | **已有目标** | GET 的本地目标或 PUT 的远端窗口 | 声明写入效果，并用 `set_tuple_result_alias(result, arg)` 指定别名 |
-| **可变 session** | Tile PUT 与 GET 共用的提交队列 | `set_mutable_session_arg(i)` 将 `AsyncSession` 参数声明为可读写 |
+| **可变 session** | Tensor PUT 与 GET 共用的提交队列 | `set_mutable_session_arg(i)` 将 `AsyncSession` 参数声明为可读写 |
 
 这个区分不是修辞。暂存空间由合成它的 pass 分配且从不被读取，因此不需要 SSA 结果；目的地则是程序后续要使用的值。
 
@@ -169,5 +169,5 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op,
 - [算子系统](05-operators.md) —— 通用注册 API 与参数效应
 - [类型与示例](02-types.md) —— `TupleType` 及其余类型系统
 - [参数方向](08-param-directions.md) —— 一处未声明的写是如何丢掉它的依赖边的
-- [InitMemRef](../passes/38-init_memref.md) —— 拥有 tile 分配职责的 pass
-- [MemoryReuse](../passes/40-memory_reuse.md) —— 跨 tuple 元素的生命周期复用
+- [InitMemRef](../passes/44-init_memref.md) —— 拥有 tile 分配职责的 pass
+- [MemoryReuse](../passes/46-memory_reuse.md) —— 跨 tuple 元素的生命周期复用

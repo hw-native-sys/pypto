@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast, overload
+from dataclasses import KW_ONLY, dataclass
+from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, Union, cast, overload
 
 if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
     from pypto.language.typing import Array, Tensor, Tile
     from pypto.pypto_core import ir
 
@@ -928,12 +931,14 @@ class SpmdContext:
         allow_early_resolve: bool = False,
         predicate: Any = None,
         dumps: list[Any] | None = None,
+        resource_deps: list[Any] | None = None,
     ) -> None:
         self.core_num = core_num
         self.sync_start = sync_start
         self.name_hint = name_hint
         self.optimizations = optimizations
         self.deps = deps
+        self.resource_deps = resource_deps
         self.dumps = dumps
         self.allow_early_resolve = allow_early_resolve
         self.predicate = predicate
@@ -972,6 +977,7 @@ def spmd(
     name_hint: str = "",
     optimizations: list[Optimization] | None = None,
     deps: list[Any] | None = None,
+    resource_deps: list[Any] | None = None,
     allow_early_resolve: bool = False,
     predicate: Any = None,
     dumps: list[Any] | None = None,
@@ -990,8 +996,8 @@ def spmd(
     | `for i in pl.spmd(n):` | Loop-style; `i` = per-block index, body is auto-outlined to InCore. |
     | `with pl.spmd(n) as tid:` | Same body as form 1, plus the dispatch TaskId in `tid`. |
 
-    ``deps=[...]`` works on all three: capturing the TaskId is only needed when a
-    *later* task must wait on this one.
+    All three forms accept ``deps=[...]`` and ``resource_deps=[...]``. Capture the
+    TaskId when a later task needs to reference this dispatch.
 
     Usage forms:
 
@@ -1009,7 +1015,7 @@ def spmd(
        the ``pl.spmd(...)`` line. Captures no producer TaskId (use form 3 for
        that), but still accepts ``deps=``. Can stand alone (implicit cluster) or
        nest inside ``pl.cluster()`` — but only a scope carrying no Submit-only
-       metadata may nest: ``deps=`` / ``allow_early_resolve=`` / ``predicate=``
+       metadata may nest. ``deps=``, ``resource_deps=``, ``allow_early_resolve=`` and ``predicate=``
        require the standalone form (a cluster-nested pl.spmd is unwrapped into
        the Group function and never produces the ``Submit`` that carries them).
 
@@ -1058,6 +1064,8 @@ def spmd(
             the (unused) producer TaskId Var that shape needs. Rejected on a
             ``pl.cluster()``-nested ``pl.spmd``, which is unwrapped into the Group
             function and never produces a Submit.
+        resource_deps: Optional placement-only TaskIds. The A5 Host Calendar protects
+            these tasks from core starvation. This does not wait for completion.
         allow_early_resolve: Opt the grid dispatch in as a speculative
             early-dispatch producer (simpler#1065). Same hint as
             ``pl.submit(..., allow_early_resolve=True)`` / ``pl.at(...,
@@ -1166,6 +1174,7 @@ def spmd(
         name_hint=name_hint,
         optimizations=optimizations,
         deps=deps,
+        resource_deps=resource_deps,
         allow_early_resolve=allow_early_resolve,
         predicate=predicate,
         dumps=dumps,
@@ -1398,6 +1407,15 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
     return SplitAivContext(n=n, mode=mode)
 
 
+class _AtTaskArgs(TypedDict, total=False):
+    """Optional lists attached to the dispatch produced by pl.at."""
+
+    deps: list[Any] | None
+    no_dep_args: list[Any] | None
+    dumps: list[Any] | None
+
+
+@dataclass(eq=False, repr=False)
 class AtContext:
     """Context manager for hierarchy-level scope.
 
@@ -1408,30 +1426,18 @@ class AtContext:
     - ScopeStmt(Hierarchy) for all other levels
     """
 
-    def __init__(
-        self,
-        level: ir.Level,
-        role: ir.Role | None = None,
-        *,
-        optimizations: list[Optimization] | None = None,
-        deps: list[Any] | None = None,
-        no_dep_args: list[Any] | None = None,
-        dumps: list[Any] | None = None,
-        allow_early_resolve: bool = False,
-        predicate: Any = None,
-        name_hint: str = "",
-        windowize: bool = False,
-    ) -> None:
-        self.level = level
-        self.role = role
-        self.optimizations = optimizations
-        self.deps = deps
-        self.no_dep_args = no_dep_args
-        self.dumps = dumps
-        self.allow_early_resolve = allow_early_resolve
-        self.predicate = predicate
-        self.name_hint = name_hint
-        self.windowize = windowize
+    level: ir.Level
+    role: ir.Role | None = None
+    _: KW_ONLY
+    worker: int | Scalar | _ir.Expr | None = None
+    optimizations: list[Optimization] | None = None
+    deps: list[Any] | None = None
+    no_dep_args: list[Any] | None = None
+    dumps: list[Any] | None = None
+    allow_early_resolve: bool = False
+    predicate: Any = None
+    name_hint: str = ""
+    windowize: bool = False
 
     def __enter__(self) -> Any:
         # The parser intercepts the ``with pl.at(...) [as tid]:`` pattern and
@@ -1450,14 +1456,13 @@ def at(
     level: ir.Level,
     role: ir.Role | None = None,
     *,
+    worker: int | Scalar | _ir.Expr | None = None,
     optimizations: list[Optimization] | None = None,
-    deps: list[Any] | None = None,
-    no_dep_args: list[Any] | None = None,
-    dumps: list[Any] | None = None,
     allow_early_resolve: bool = False,
     predicate: Any = None,
     name_hint: str = "",
     windowize: bool = False,
+    **task_args: Unpack[_AtTaskArgs],
 ) -> AtContext:
     """Mark a region of code for execution at a specific hierarchy level.
 
@@ -1472,40 +1477,12 @@ def at(
     Args:
         level: Target hierarchy level (e.g. pl.Level.HOST, pl.Level.CORE_GROUP).
         role: Function role (Orchestrator or Worker). Default: None.
+        worker: Logical chip worker index. Required for a CHIP Orchestrator
+            scope inside HOST orchestration. Omit for other scope kinds.
         optimizations: Optional list literal of optimization entries. Each
             entry must be ``pl.split(mode)`` — written inline at the call
             site, since the DSL parser inspects the AST and does not accept
             dynamically built variables here.
-        deps: Optional explicit producer-edge list (TaskId Vars and/or
-            ``None`` sentinels). Lowered to the resulting Call's
-            ``manual_dep_edges`` attr, which codegen packs into a
-            ``set_dependencies(...)`` invocation. Operates at the *TaskId*
-            level — orthogonal to ``no_dep_args=``, which operates at the
-            *arg-slot* level on captured tensors.
-        no_dep_args: Optional list literal of outer-scope tensor names
-            captured by the scope body. Each entry must be a bare tensor
-            name; the parser resolves it to a Var, the outliner translates
-            the Var list into positional indices into the synthesised
-            Call's args, and ``DeriveCallDirections`` overwrites those
-            slots to ``ArgDirection.NoDep``. Equivalent to wrapping the
-            same tensor with ``pl.no_dep(t)`` at an explicit kernel call
-            site — use this form when the kernel call is synthesised by
-            the ``pl.at`` outliner and there is no syntactic call-arg slot
-            to wrap. Legal for both read-only captures and captures that
-            the scope body mutates via ``pl.assemble`` / ``pl.store`` (the
-            outliner classifies the latter as ``InOut`` on the synthesised
-            kernel, and ``NoDep`` overrides ``InOut`` just as it overrides
-            ``Input``); the user is asserting that sibling fan-outs touch
-            disjoint regions of the tensor and therefore do not need
-            OverlapMap dep tracking. Note: ``deps=`` takes TaskIds, while
-            ``no_dep_args=`` takes tensors — they describe different things.
-        dumps: Optional list literal of outer-scope tensor names to mark for
-            selective tensor dump on the synthesised kernel dispatch. The
-            scope-level selective-dump surface, symmetric with ``deps=``: the
-            outliner translates the captured-tensor entries into the dispatch's
-            ``dump_vars`` by Var identity. Equivalent to declaring the same
-            tensors with ``pl.dump_tag(t)`` before the scope; use ``dumps=``
-            when you want the dump targets listed explicitly at the scope.
         allow_early_resolve: Opt the outlined dispatch in as a speculative
             early-dispatch producer (simpler#1065). Same hint as
             ``pl.submit(..., allow_early_resolve=True)``: the scheduler may
@@ -1545,6 +1522,38 @@ def at(
         windowize: Explicitly allow local windowization for the outlined InCore
             kernel. The default is False.
 
+    Keyword Args:
+        deps (list[Any] | None): Optional explicit producer-edge list (TaskId Vars and/or
+            ``None`` sentinels). Lowered to the resulting Call's
+            ``manual_dep_edges`` attr, which codegen packs into a
+            ``set_dependencies(...)`` invocation. Operates at the *TaskId*
+            level — orthogonal to ``no_dep_args=``, which operates at the
+            *arg-slot* level on captured tensors.
+        no_dep_args (list[Any] | None): Optional list literal of outer-scope tensor names
+            captured by the scope body. Each entry must be a bare tensor
+            name; the parser resolves it to a Var, the outliner translates
+            the Var list into positional indices into the synthesised
+            Call's args, and ``DeriveCallDirections`` overwrites those
+            slots to ``ArgDirection.NoDep``. Equivalent to wrapping the
+            same tensor with ``pl.no_dep(t)`` at an explicit kernel call
+            site — use this form when the kernel call is synthesised by
+            the ``pl.at`` outliner and there is no syntactic call-arg slot
+            to wrap. Legal for both read-only captures and captures that
+            the scope body mutates via ``pl.assemble`` / ``pl.store`` (the
+            outliner classifies the latter as ``InOut`` on the synthesised
+            kernel, and ``NoDep`` overrides ``InOut`` just as it overrides
+            ``Input``); the user is asserting that sibling fan-outs touch
+            disjoint regions of the tensor and therefore do not need
+            OverlapMap dep tracking. Note: ``deps=`` takes TaskIds, while
+            ``no_dep_args=`` takes tensors — they describe different things.
+        dumps (list[Any] | None): Optional list literal of outer-scope tensor names to mark for
+            selective tensor dump on the synthesised kernel dispatch. The
+            scope-level selective-dump surface, symmetric with ``deps=``: the
+            outliner translates the captured-tensor entries into the dispatch's
+            ``dump_vars`` by Var identity. Equivalent to declaring the same
+            tensors with ``pl.dump_tag(t)`` before the scope; use ``dumps=``
+            when you want the dump targets listed explicitly at the scope.
+
     Returns:
         Context manager for the appropriate scope.
 
@@ -1558,9 +1567,10 @@ def at(
         ...            optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
         ...     y = pl.ops.add(x, x)
 
-        >>> # Hierarchy scope (unchanged behavior):
-        >>> with pl.at(level=pl.Level.HOST, role=pl.Role.SubWorker):
-        ...     y = pl.add(x, x)
+        >>> # Inline CHIP dispatch from the HOST orchestrator:
+        >>> with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):
+        ...     with pl.at(level=pl.Level.CORE_GROUP):
+        ...         y = pl.add(x, x)
 
         >>> # Conditionally dispatched InCore scope — the scheduler reads
         >>> # rc[0, 0] at the dispatch point and skips the task when it is 0:
@@ -1573,14 +1583,13 @@ def at(
     return AtContext(
         level,
         role,
+        worker=worker,
         optimizations=optimizations,
-        deps=deps,
-        no_dep_args=no_dep_args,
-        dumps=dumps,
         allow_early_resolve=allow_early_resolve,
         predicate=predicate,
         name_hint=name_hint,
         windowize=windowize,
+        **task_args,
     )
 
 

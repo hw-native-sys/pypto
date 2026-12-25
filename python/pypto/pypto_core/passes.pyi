@@ -113,7 +113,7 @@ class VerificationMode(Enum):
     BEFORE_AND_AFTER = ...
 
 class VerificationLevel(Enum):
-    """Controls automatic verification in PassPipeline."""
+    """Controls automatic pass and pipeline verification."""
 
     NONE = ...
     BASIC = ...
@@ -846,27 +846,28 @@ def materialize_comm_domain_scopes() -> Pass:
     :class:`CommDomainScopeStmt` nodes (one per inferred comm domain,
     outer = first declared, inner = last).
 
-    Runs late in the default pipeline after
-    :func:`synthesize_allreduce_signals` and before
-    :func:`lower_host_tensor_collectives`, while the host dispatch chain is
-    still intact.
+    Runs after :func:`synthesize_allreduce_signals` and before
+    :func:`materialize_async_sessions` while the HOST dispatch chain is intact.
     """
 
 def materialize_async_sessions() -> Pass:
-    """Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+    """Reuse dominating URMA sessions and bind waits to their submitting sessions.
 
-    Keys a session by ``(engine, originating window)`` -- the distributed tensor
-    its communication context was queried from, not the context value. Keeps the
-    first call per key visible in a region as the anchor and redirects every
-    dominated duplicate's result onto it, dropping the duplicate statement where
-    its enclosing block allows. Never hoists or moves a call across a loop,
-    branch, or ``ScopeStmt`` boundary.
+    L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven
+    group can share a visible ``pld.system.make_session`` result on the same AIV.
+    Without HOST bindings, reuse requires the same originating window. Configured
+    URMA sessions share a queue with a warning and keep their own policies. RDMA sessions
+    stay separate.
 
-    Also stamps each tile submission's completion mode and gives an event-only
+    Branches and loops may reuse outer sessions. Sessions created inside stay
+    local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both
+    directions. The pass never hoists a constructor.
+
+    Also stamps each submission's completion mode and gives an event-only
     ``pld.system.wait_event`` the session its transfer was issued on.
 
     Runs after :func:`materialize_comm_domain_scopes` and before
-    :func:`lower_host_tensor_collectives`.
+    :func:`init_mem_ref` so storage planning sees the specialized kernels.
     """
 
 def lower_host_tensor_collectives() -> Pass:
@@ -898,6 +899,7 @@ def lower_l2_tensor_collectives() -> Pass:
 
     Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.
+    ``pld.tensor.all_to_all`` uses one AIV block for FP32 payloads and returns the target window.
     ``pld.tensor.indexed_all_to_all_v`` also lowers on this rail (A5 URMA only),
     with six tensor operands and a positive core_num. All AIVs
     share local copies between remote submission and CQ waits without sharing
@@ -992,30 +994,17 @@ def classify_iter_arg_carry() -> Pass:
     """
 
 def insert_comm_fence() -> Pass:
-    """Insert the ptoas data-before-signal markers (all via ``system.cacheinvalid``).
+    """Order GM payloads across communication, task and cross-core boundaries.
 
-    The ``pld.system.notify`` itself needs no marker:
+    Publish window writes with a GM fence and any required cache maintenance.
+    Remote writes and bypass scalar window writes need only the fence. Opaque
+    writes require whole-GM maintenance. Release pending GM writes before syncall.
 
-    * After each **local** publishing write — a ``tile.store`` or ``tensor.write``
-      into a window-bound ``DistributedTensor`` (a peer can ``remote_load`` it), or
-      a ``get`` into a window-bound local destination — a region
-      ``system.cacheinvalid`` of the written region immediately followed by a GM
-      ``system.fence``.
-    * After each **remote** publishing write (``remote_store`` / ``put``) — only a
-      GM ``system.fence``. Its peer-offset address is not yet expressible in the IR,
-      so the peer-region cacheinvalid is emitted by the op's codegen as a workaround;
-      the release fence is always an explicit ``system.fence`` op inserted here.
-    * After each **opaque** publishing write — a ``Submit`` or a call to an
-      unregistered user function (no single addressable region) — a conservative
-      whole-GM ``system.cacheinvalid`` + ``system.fence``.
-    * Signal waits acquire local GM. Completed GETs share one whole-GM invalidate
-      before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
-      also acquires at entry to kernels using the scalar D-cache.
+    A5 HOST_BUILD_GRAPH entry, signal waits, GET completions and syncall share
+    one whole-GM invalidate before the next potentially cached payload access.
+    DMA-only paths need no consumer invalidate.
 
-    The pass is idempotent.
-
-    Runs last in the Default pipeline, after all statement-reordering passes, so the
-    inserted markers stay adjacent through codegen.
+    The pass is idempotent and runs after statement reordering.
     """
 
 class NestedCallErrorType(Enum):

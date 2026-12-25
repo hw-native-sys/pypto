@@ -34,8 +34,8 @@ out of that, at the cost of everything the compiler could have concluded from kn
 
 ## Register annotations (IR infrastructure)
 
-`pl.Reg[L, dtype]` describes a register value with a static positive logical lane
-count `L`. The optional third parameter is `pl.RegKind.VecReg` (the default) or
+`pl.Reg[L, dtype]` describes a register value with a static lane count `L`
+of 1, 2, 4, 8, 64, 128 or 256. The optional third parameter is `pl.RegKind.VecReg` (the default) or
 `pl.RegKind.MaskReg`. MaskReg requires `pl.BOOL`; VecReg forbids it. For example,
 `pl.Reg[64, pl.FP32]` and `pl.Reg[64, pl.BOOL, pl.RegKind.MaskReg]` are valid
 annotations. `pl.reg` provides P0 register operations inside `pl.reg_scope()`;
@@ -225,15 +225,22 @@ their explicit operations.
 | `pl.Tensor[[shape], dtype]` | DDR | `x: pl.Tensor[[64, 128], pl.FP32]` |
 | `pl.Tile[[shape], dtype]` | On-chip buffer (Vec by default) | `t: pl.Tile[[64, 64], pl.FP32]` |
 | `pl.Scalar[dtype]` | Value, not a buffer | `s: pl.Scalar[pl.FP32]` |
-| `pl.Array[extent, dtype]` | On-core array | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, dtype]` | On-core scalar array | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, pl.Tensor[...]]` | HOST array of Tensor references | `shards: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]` |
 | `pl.Tuple[T1, T2]` | — | Multi-value return annotation |
 
 `pl.TaskId` is a convenience alias for `pl.Scalar[pl.TASK_ID]`.
 
-`pl.Array` is normally created rather than annotated — arrays do not cross function
-boundaries, so the annotation form is rare. The update is functional — it produces a new
-array value and rebinds the name, so an array assignment inside a loop is a carried value
-like any other.
+A HOST orchestrator can receive a fixed number of independently bound Tensors.
+The extent must be a positive compile-time integer. All elements share the same
+shape, dtype and layout. `shards[i]` or `pl.array.get_element(shards, i)` selects
+the original Tensor for `0 <= i < extent`. The selected Tensor keeps its own
+storage and rank. Use `pl.Out` or `pl.InOut` around the array to let the CHIP call
+write preallocated elements. Replacing an element with `shards[i] = value` is
+invalid. See [HOST group dispatch](../distributed/00-model.md#host-group-dispatch).
+
+Scalar arrays remain local to a function. A scalar update produces a new array
+value and rebinds the name, so an array assignment inside a loop is a carried value.
 
 ```python
 arr = pl.array.create(16, pl.INT32)
@@ -377,8 +384,8 @@ With the default FP8 dtype, tensor quantization returns `[M,K]` data and
 scales for axis0 input `[N,K]`. Selecting `dtype=pl.fp4e2m1x2` halves the
 payload's final extent; scales are unchanged. FP4 requires FP16/BF16 input,
 full validity, `K%64==0`, axis1 `M%16==0`, and axis0 `N%64==0`.
-OCP is the default; NV FP16/BF16 is limited to axis0. E1M2 quantization is
-unsupported. PYPTO/DSA_RP static allocation is required for packed output.
+OCP is the default. For FP4E2M1X2 output, NV works on both axes.
+E1M2 quantization is unsupported. PYPTO/DSA_RP static allocation is required for packed output.
 `pl.tile.quant_mx_raw` exposes raw UINT8 exponents and explicit workspaces.
 Tensor `pl.matmul_mx` accepts all four FP8E4M3FN/FP8E5M2 pairs or two packed FP4 operands
 with FP8E8M0 scales and returns a 2-D FP32 tensor. Valid K must be a positive

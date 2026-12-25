@@ -17,13 +17,14 @@ from collections.abc import Sequence
 from typing import TypeGuard
 
 from pypto.ir.op.distributed import tile_ops as _ir_tile
-from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
-from pypto.language.typing.tensor import Tensor, TensorT
+from pypto.language.op._utils import _tile_read_cache_policy
+from pypto.language.typing import IntLike, Tile
+from pypto.language.typing.tensor import Tensor
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
+from pypto.pypto_core.ir import AtomicType, CachePolicy, Call, Expr
 
 from ..typing.distributed_tensor import DistributedTensor
-from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
+from ._utils import _normalize_intlike, _unwrap
 
 
 def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
@@ -41,97 +42,14 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
     return isinstance(x, (list, tuple))
 
 
-def put_async(
-    dst: DistributedTensor,
-    peer: IntLike,
-    src: Tensor,
-    session: AsyncSession,
-    *,
-    cqe_policy: UrmaCqePolicy | None = None,
-    submit_mode: AsyncSubmitMode | None = None,
-    batch_size: int | None = None,
-) -> tuple[DistributedTensor, AsyncEvent]:
-    """Build a single-peer PUT from a dense local GM view to a remote window.
-
-    On A5, use ``pld.system.wait_event(event)`` to wait in the issuing kernel. A successful
-    wait allows reuse of ``src``. With ``pld.system.defer_wait_event(event)``, keep ``src``
-    unchanged until the task retires. Both operations accept the submitting session
-    as an optional second argument.
-
-    src may be ordinary device GM or a locally readable window in any communication domain.
-    The session is created from the destination window's communication context.
-
-    Args:
-        dst: Window-bound destination on the remote rank.
-        peer: Rank receiving the transfer.
-        src: Local GM source with the same shape and dtype as dst.
-        session: AIV-local URMA session created by pld.system.make_session.
-        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
-        submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
-
-    Returns:
-        The destination alias and its completion event. Complete the event exactly once.
-    """
-    (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
-    call = _ir_tile.put_async(
-        dst_expr,
-        _unwrap(peer),
-        _unwrap(src),
-        _unwrap(session),
-        cqe_policy=cqe_policy,
-        submit_mode=submit_mode,
-        batch_size=batch_size,
-    )
-    return _wrap_async_transfer_result(dst, call)
-
-
-def get_async(
-    dst: TensorT,
-    peer: IntLike,
-    src: DistributedTensor,
-    session: AsyncSession,
-    *,
-    cqe_policy: UrmaCqePolicy | None = None,
-    submit_mode: AsyncSubmitMode | None = None,
-    batch_size: int | None = None,
-) -> tuple[TensorT, AsyncEvent]:
-    """Submit a single-peer GET from a remote window into a dense local GM view.
-
-    dst may be ordinary device memory or a window in any communication domain.
-    The full src range must lie in the peer's registered memory region for this session.
-
-    Args:
-        dst: Local GM destination with the same shape and dtype as src.
-        peer: Rank supplying the data.
-        src: Window-bound source on the remote rank.
-        session: AIV-local URMA session created by pld.system.make_session.
-        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
-        submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
-
-    Returns:
-        The destination alias and event. Wait on a covering Final before using NoCqe results.
-    """
-    (src_expr,) = _unwrap_distributed_tensors("pld.tile.get_async", src=src)
-    call = _ir_tile.get_async(
-        _unwrap(dst),
-        _unwrap(peer),
-        src_expr,
-        _unwrap(session),
-        cqe_policy=cqe_policy,
-        submit_mode=submit_mode,
-        batch_size=batch_size,
-    )
-    return _wrap_async_transfer_result(dst, call)
-
-
 def remote_load(
     target: DistributedTensor,
     peer: IntLike,
     offsets: Sequence[IntLike],
     shape: Sequence[IntLike],
     valid_shape: Sequence[IntLike] | None = None,
+    *,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Load a region of ``peer`` rank's slice of a DistributedTensor into a local tile.
 
@@ -147,9 +65,8 @@ def remote_load(
            data, peer=peer, offsets=[0, 0], shape=[1, SIZE]
        )
 
-    All arguments are positional-or-keyword (mirroring :func:`pl.tile.load`),
-    so the printed IR — which emits them positionally — round-trips through
-    the parser. Callers may still pass them by keyword for readability.
+    The first five arguments accept positional or keyword syntax. The printed
+    IR keeps them positional and preserves the keyword-only ``cache`` attribute.
 
     Args:
         target: A window-bound :class:`pld.DistributedTensor` (any rank, any
@@ -166,6 +83,10 @@ def remote_load(
             inference must be runtime-bound by a kernel scalar, loop variable,
             or physical tensor-shape parameter; a type-metadata-only symbol is
             rejected during PTO codegen.
+        cache: On A2/A3, omit this argument or use ``CachePolicy.DEFAULT``.
+            On A5, ``CachePolicy.NOT_ALLOC_KEEP`` streams peer data without
+            allocating L2 lines. ``CachePolicy.BYPASS`` selects the same A5 mode.
+
     Returns:
         A local :class:`pl.Tile` of the requested shape, dtype equal to
         ``target.dtype``.
@@ -186,6 +107,7 @@ def remote_load(
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         normalized_valid_shape,
+        cache=_tile_read_cache_policy(cache, "pld.tile.remote_load"),
     )
     return Tile(expr=call)
 
@@ -399,4 +321,4 @@ def get(
     return _ir_tile.get(dst_expr, _unwrap(peer), src_expr, stage_expr, stage2=stage2_expr)
 
 
-__all__ = ["get", "get_async", "put_async", "remote_load", "remote_store", "put"]
+__all__ = ["get", "remote_load", "remote_store", "put"]

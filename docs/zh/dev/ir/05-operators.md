@@ -387,9 +387,10 @@ tensor `pl.quant_mx` 的完整有效 scale 返回值保留 GM 中的 `MX_A_ZZ` �
 FP4 结果需通过受支持的 Mat 和 Left/Right 放置路径供 tile 矩阵乘使用。量化对齐与内存规划器要求见 [FP4](../fp4.md)。
 
 `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` 支持物理列数大于有效列数的
-FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT8 指数 tile 的有效形状为
-`[valid_rows, valid_cols/32]`，行步长按 32 字节对齐。两个 FP32 工作区均需连续存储有效元素，
-可使用无列填充的对齐多行，或对齐的单行。省略该参数时，指数仍采用 `[1, valid_rows*valid_cols/32]` 扁平形状。
+FP16、BF16 和 FP32 源 tile。二维 UINT8 指数 tile 的有效形状为 `[valid_rows, valid_cols/32]`，
+行跨度按 32 字节对齐。有效行数至少为 2，有效列数须为 32 的倍数。物理行数为 1 或使用默认的
+`canonical_axis1=False` 时，指数采用 `[1, valid_rows*valid_cols/32]` 扁平形状，源 tile 不能有列填充。
+详见 [MX 工作区容量](../fp4.md#mx-quantization)。
 
 指令维度、存储对齐与 reshape 有效范围见 [Ascend950 MX 存储要求](05-tensor-tile-ops.md#ascend950-mx-storage)。
 
@@ -710,10 +711,12 @@ Torch 参考实现也按 `id` 隔离各管道的队列。
 
 | 操作 | 参数 | 描述 | Kwargs |
 | ---- | ---- | ---- | ------ |
-| `system.reserve_buffer` | 0 | 预留跨核通信命名缓冲区（消费者侧） | `name`, `size`, `base`* |
-| `system.import_peer_buffer` | 0 | 从同组对等函数导入缓冲区（生产者侧） | `name`, `peer_func` |
+| `system.reserve_buffer` | 0 | 预留跨核通信命名缓冲区（消费者侧） | `name`, `size`, `base`*, `as_ptr`* |
+| `system.import_peer_buffer` | 0 | 从同组对等函数导入缓冲区（生产者侧） | `name`, `peer_func`, `as_ptr`* |
+| `tile.bind_reserved_mat` | 3 | 将预留区的 Ptr、物理形状和字节偏移绑定为 A5 借用 Mat 视图。DSL 入口为 `pl.tile.from_buffer`。 | `dtype` |
 
-\* `base` 默认为 `AUTO (-1)`，由编译器自动分配地址。
+\* `base` 默认为 `AUTO (-1)`，由编译器自动分配地址。内部属性 `as_ptr` 记录直接赋值的 `pl.Ptr` 注解，
+省略时保留 INT32 FIFO 句柄。旧版 i32 IR 中零偏移的双操作数 `tile.bind_reserved_mat` 仍可回读。
 
 在显式 JIT Group 中，符号 `peer_func` 名称可穿过包裹 Group 成员调用的内联辅助函数解析，
 也支持嵌套的内联初始化辅助函数（inline initializer）。
@@ -751,16 +754,25 @@ class CrossCoreExample:
 
 参阅 [TPUSH/TPOP ISA 参考](../../reference/pto-isa/01-tpush_tpop.md) 和[缓冲区管理](../../reference/pto-isa/02-buffer_management.md)了解硬件细节。
 
+## HOST SPMD 操作
+
+| IR 操作 | DSL | 结果和适用范围 |
+| ------- | --- | -------------- |
+| `tensor_array.get_element(a, i)` | `a[i]` 或 `pl.array.get_element(a, i)` | 直接引用对应 Tensor，不复制数据。要求整数索引属于 `[0, a.extent)`。常量在编译时检查，动态索引在读取前检查。 |
+| `dist.rank_idx()` | `pld.rank_idx()` | 当前 HOST SPMD 启动内的 `INDEX` 标量。由 Worker 映射决定实际放置。 |
+
 ## 分布式 PUT 和 GET 的完成操作
 
 | 算子 | 返回值 |
 | ---- | ------ |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | 本地目标张量的别名与完成事件组成的二元组 |
-| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
-| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 等价于 `s.set_config(...)`，原地替换 URMA 策略，不发布暂存请求。 |
+| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
+| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
 | `pld.system.wait_event(event[, session])` | 发起传输的核等待完成后获得的 BOOL 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将事件登记到发起传输的 task，由该 task 负责完成的语句 |
+
+A5 URMA 支持上述本地 GM 视图和提交控制参数。A3 RDMA 要求两个窗口都注册在同一个仅支持 RDMA 的 DEVICE 域中，并使用 `defer_wait_event`。调用 `make_session` 时可将 `pl.tile.create` 的直接结果作为 scratch 传入，省略时编译器为每个 RDMA session 分配 512 字节 UB。仅 URMA session 支持 `set_session_config`。
 
 ## PrefetchOp：GM→L2 异步预取
 
@@ -816,22 +828,12 @@ class PrefetchExample:
 声明了 `CoreAffinity::VECTOR`，因此在混合 kernel 中 `ExpandMixedKernel` 会把它们留在
 向量侧——既不会放到 cube 侧，也不会被复制到 cube 侧。
 
-**Runtime 所有权与支持范围**：普通的单次执行 (one-shot execution) 会读取
-生成 artifact 中的 SDMA 需求，并自动创建已启用 SDMA 的 worker。user、
-orchestration 和 runtime tensor signature 中都不会出现 workspace。显式复用
-L2 worker 时，需在构造时启用该能力：
+### Runtime 所有权与支持范围
 
-```python
-with ChipWorker(
-    config=RunConfig(platform="a2a3", device_id=0), enable_sdma=True
-):
-    compiled(a, out, config=cfg)
-```
-
-当前由 runtime 提供 workspace 的执行路径仅在 onboard a2a3 上覆盖。在模拟器、
-a5 或不提供 SDMA provider 的 runtime 上，启用该能力的 worker 会在 runtime
-初始化时失败。PyPTO 不会分配后备 workspace，也不会把请求的 prefetch
-静默降级为 no-op。onboard a2a3 ST 参见 `tests/st/runtime/ops/test_prefetch_async.py`。
+Simpler 在 A2/A3 和 A5 上为自行初始化设备的程序 worker 按设备提供一个 SDMA
+工作区。预取程序和普通程序可以按任意顺序复用同一个 `ChipWorker`。
+工作区不出现在程序的张量签名中。模拟器仅提供用于地址注入的临时空间。
+A2/A3 上板测试见 `tests/st/runtime/ops/test_prefetch_async.py`。
 
 ## 文件组织
 
@@ -944,4 +946,4 @@ Warp 内协作操作包括 `vote_all/any/uni`、`vote_ballot`、
 仅供编译器使用。Ptr 必须可追溯到存活 `CommDomainScopeStmt` 中的
 `alloc_window_buffer`，`callee` 必须解析为 `FunctionType.CCU` 声明，`chip_callee` 指定消费它的 CHIP callable。
 注册具有可观察的资源/失败效果，DCE 保留该操作。必填 `worker` Expr attr 选定域内的
-一个设备；返回该设备的本地注册，不启动 mission，消费者必须在同一 device 提交。参见 [CCU lowering](../passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
+一个设备；返回该设备的本地注册，不启动 mission，消费者必须在同一 device 提交。参见 [CCU lowering](../passes/39-lower_l2_tensor_collectives.md#ccu-allgather)。

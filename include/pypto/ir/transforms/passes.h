@@ -232,11 +232,9 @@ Pass SynthesizeAllReduceSignals();
 /**
  * @brief Materialise comm-domain scope statements for distributed window-buffer allocations.
  *
- * Runs at the end of the pipeline, just before the final Simplify. None of
- * the intervening passes touches the host_orch alloc/window/dispatch chain
- * (host_orch is never tile-lowered and L2 orch is never inlined into L3),
- * so the ``host_orch → chip_orch → InCore`` dispatch chain is still
- * discoverable here.
+ * Runs after CHIP collective lowering and HOST signal synthesis, before
+ * MaterializeAsyncSessions and InitMemRef. The HOST dispatch chain identifies
+ * which windows use the same communication workspace.
  *
  * For each ``@pl.program`` host_orch function:
  *
@@ -267,27 +265,22 @@ Pass SynthesizeAllReduceSignals();
 Pass MaterializeCommDomainScopes();
 
 /**
- * @brief Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+ * @brief Reuse dominating URMA sessions and bind waits to their submitting sessions.
  *
- * Keys a session by ``(engine, originating window)`` — the distributed tensor its communication
- * context was queried from, not the context value. Two ``make_session`` calls with an equal key
- * construct interchangeable sessions, since a session is peer-independent, carries no
- * per-query state, and is reused across every submission issued on it. Runs right after
- * ``MaterializeCommDomainScopes``: keeps the first call per key per anchor-visible region as
- * the anchor and redirects every dominated duplicate's result onto it, dropping the duplicate
- * statement where its enclosing block allows. Never moves a call, so this is redundant-call
- * elimination only, not a hoist.
+ * After ``MaterializeCommDomainScopes``, the pass specializes dispatches by workspace layout.
+ * It keys L3 reuse by URMA workspace group and epoch. Distinct windows in a proven group
+ * can share the first visible ``pld.system.make_session`` result on the same AIV. A discarded
+ * or unresolved L3 constructor starts a new epoch because it may take over the queue.
+ * Without HOST bindings, reuse requires the same originating window. Configured URMA
+ * sessions share a queue with a warning and keep their own policies. RDMA sessions stay separate.
  *
- * The branch and loop boundary is **one-way**: an anchor established before a conditionally
- * executed region dominates it and is reused inside, but an anchor the region constructs
- * itself does not escape to code after it or to a sibling arm, since the region is not proven
- * to run. A ``ScopeStmt`` boundary blocks both directions, because a scope may be dispatched
- * on a different physical lane. Declining to merge is always correct, so both rules err that
- * way. See ``materialize_async_sessions_pass.cpp`` for the exact anchor-visibility rules.
+ * The pass redirects dominated duplicates to the visible anchor without hoisting any call.
+ * Branches and loops can reuse an outer anchor, but their own anchors cannot escape to a
+ * sibling arm or subsequent code. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse
+ * in both directions because the executing lane may change.
  *
- * A second stage then stamps each tile submission's completion mode and gives an event-only
- * ``pld.system.wait_event`` the session its transfer was issued on. Both are IR-visible
- * rewrites, so a caller running this pass gets more than duplicate removal.
+ * A second stage stamps each submission's completion mode and gives an event-only
+ * ``pld.system.wait_event`` the session its transfer was issued on.
  */
 Pass MaterializeAsyncSessions();
 
@@ -314,6 +307,7 @@ Pass LowerHostTensorCollectives();
  * Ring supports FP32 Sum with one group of P signal columns per block in
  * each of ``2*(P-1)+1`` rows for P ranks.
  *
+ * ``pld.tensor.all_to_all`` uses one AIV block for FP32 payloads.
  * ``pld.tensor.all_to_all_v`` is supported with either a compile-time or a
  * runtime ``core_num``. The first signal dimension must equal the destination
  * communicator's rank count. Literal limits fold during lowering.
@@ -958,7 +952,7 @@ Pass NormalizeReturnOrder();
  * This enables the orchestration codegen to emit .view() directly.
  *
  * Requirements:
- * - Must run after AllocateMemoryAddr (pipeline final position)
+ * - Runs after outlining and before LowerL2TensorCollectives in the default pipeline
  * - Only processes Orchestration functions
  */
 Pass FuseCreateAssembleToSlice();
@@ -1102,26 +1096,15 @@ Pass ClassifyIterArgCarry();
 Pass StampTfreeSplit();
 
 /**
- * @brief Insert the ptoas data-before-signal markers around cross-rank publish
- *        and consume points (all via `system.cacheinvalid`).
+ * @brief Order GM payloads across communication, task and cross-core boundaries.
  *
- * The `pld.system.notify` itself needs no marker:
- *   - after each **local** publishing write (`tile.store` or `tensor.write` into
- *     a window-bound destination, or `get` into a window-bound local
- *     destination): a region `system.cacheinvalid` of the written region
- *     immediately followed by a GM `system.fence`;
- *   - after each **remote** publishing write (`remote_store` / `put`): only a GM
- *     `system.fence`. Its data lands at a peer-offset address whose offset is not
- *     yet expressible in the IR, so the peer-region `pto.cmo.cacheinvalid` is
- *     emitted by the op's codegen as a workaround; the release fence is always an
- *     explicit `system.fence` op inserted here (codegen must not embed it);
- *   - after each **opaque** publishing write (a `Submit`, or a call to an
- *     unregistered user function whose body is not analysed here, so it has no
- *     single addressable region): a conservative no-arg (whole-GM)
- *     `system.cacheinvalid` followed by a GM `system.fence`;
- *   - after signal waits: a whole-GM acquire. Completed GETs share one
- *     whole-GM invalidate before the next possibly cached payload access. A5 HBG
- *     kernels using the scalar D-cache also acquire at entry.
+ * Publish window writes with a GM fence and any required cache maintenance.
+ * Remote writes and bypass scalar window writes need only the fence. Opaque
+ * writes require whole-GM maintenance. Release pending GM writes before syncall.
+ *
+ * A5 HOST_BUILD_GRAPH entry, signal waits, GET completions and syncall share
+ * one whole-GM invalidate before the next potentially cached payload access.
+ * DMA-only paths need no consumer invalidate.
  *
  * Idempotent. Runs after statement reordering to preserve cache/fence placement.
  */

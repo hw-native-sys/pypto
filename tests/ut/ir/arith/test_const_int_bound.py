@@ -77,6 +77,27 @@ class TestConstIntBoundBasics:
         assert b.min_value == ConstIntBound.kNegInf
         assert b.max_value == ConstIntBound.kPosInf
 
+    @pytest.mark.parametrize("prefix", ["tensor", "tile", "buffer"])
+    @pytest.mark.parametrize(
+        ("op_name", "expected_min"),
+        [
+            ("get_block_idx", 0),
+            ("get_subblock_idx", 0),
+            ("get_block_num", 1),
+        ],
+    )
+    def test_spmd_identity_queries_keep_lower_bounds_across_ir_forms(self, prefix, op_name, expected_min):
+        """SPMD identity queries preserve semantic lower bounds after lowering to Buffer IR.
+
+        LowerTileToBuffer rewrites `tile.*` queries to `buffer.*`; omitting the
+        Buffer spellings leaves Buffer IR analyses with `[-inf, +inf]` even
+        though hardware indices are non-negative and block counts are positive.
+        """
+        call = ir.Call(ir.get_op(f"{prefix}.{op_name}"), [], S)
+        b = analyzer(call)
+        assert b.min_value == expected_min
+        assert b.max_value == ConstIntBound.kPosInf
+
     def test_bound_var(self):
         analyzer.bind(x, 0, 8)  # [0, 8) = [0, 7]
         b = analyzer(x)

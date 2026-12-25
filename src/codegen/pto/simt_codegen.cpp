@@ -38,6 +38,7 @@
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/simt_emitter.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 #include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto::codegen {
@@ -415,15 +416,16 @@ void SimtEmitter::EmitLaunch(const ir::SimtLaunchStmtPtr& launch) {
         // Address-based allocation can give a local alias its own SSA handle.
         // Follow IR provenance as well, compressing paths so repeated launches
         // over long alias chains do not repeatedly traverse the same suffix.
+        const auto& tile_aliases = cg_.tile_storage_emitter_->TileAliases();
         while (var) {
-          const auto alias = cg_.fs_->tile.tile_aliases.find(var.get());
-          if (alias == cg_.fs_->tile.tile_aliases.end()) break;
+          const auto alias = tile_aliases.find(var.get());
+          if (alias == tile_aliases.end()) break;
           aliases.push_back(var.get());
-          INTERNAL_CHECK_SPAN(aliases.size() <= cg_.fs_->tile.tile_aliases.size(), launch->span_)
+          INTERNAL_CHECK_SPAN(aliases.size() <= tile_aliases.size(), launch->span_)
               << "Internal error: cyclic SIMT Tile alias";
           var = alias->second;
         }
-        for (const auto* alias : aliases) cg_.fs_->tile.tile_aliases[alias] = var;
+        for (const auto* alias : aliases) cg_.tile_storage_emitter_->RecordTileAlias(alias, var);
         if (var) source = cg_.GetExprAsCode(var);
       }
       // A pto.subview retains its parent's pitch, but the specialized slice

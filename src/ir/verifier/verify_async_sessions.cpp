@@ -30,15 +30,17 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/dist_tensor_alias_utils.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
+#include "src/ir/transforms/utils/urma_workspaces.h"
 
 namespace pypto {
 namespace ir {
 namespace {
 
 // Session-operand position for the completion ops, which take the session as an optional second
-// positional argument (args[1]), present only for an explicit-session tile transfer; see
+// positional argument (args[1]), when the session is specified; see
 // async_session.cpp's CheckCompletionOperands. These are listed by name because they *reference*
 // a session without mutating it, so the registry's mutable-session declaration does not cover
 // them -- a submission's operand is found through that declaration instead, in SessionOperand.
@@ -52,12 +54,16 @@ constexpr SessionConsumer kCompletionConsumers[] = {
     {"pld.system.defer_wait_event", 1},
 };
 
-/// Index of `op`'s session operand, whether it is a submission or a completion.
+/// Index of `op`'s session operand, for configuration, submission and completion.
 ///
 /// A submission is resolved through `set_mutable_session_arg`, the same registry declaration
 /// MaterializeAsyncSessions keys on, so the pass and this verifier cannot disagree about which
 /// operand is the session.
 [[nodiscard]] std::optional<size_t> SessionOperand(const CallPtr& op) {
+  if (!op->args_.empty() &&
+      (IsOp(op, "pld.system.set_session_config") || IsOp(op, "pld.system.session_view"))) {
+    return 0;
+  }
   if (auto index = SubmissionSessionIndex(op->op_, op->args_.size())) return index;
   for (const auto& consumer : kCompletionConsumers) {
     if (IsOp(op, consumer.op_name) && consumer.session_arg_index < op->args_.size()) {
@@ -69,13 +75,14 @@ constexpr SessionConsumer kCompletionConsumers[] = {
 
 /// Checks the four things `MaterializeAsyncSessions` guarantees about async sessions:
 ///
-///  1. every session-typed operand of a tile-level async transfer or event completion op
+///  1. every session-typed operand of an event-returning transfer or event completion op
 ///     resolves to a `pld.system.make_session` result defined earlier in the same function,
 ///     directly or through a chain of `Var`-to-`Var` aliases;
-///  2. every tile submission carries a completion mode, and it agrees with the consumer of
+///  2. every event-returning submission carries a completion mode, and it agrees with the consumer of
 ///     that submission's event;
-///  3. a wait on a tile transfer names the session that transfer was submitted on;
-///  4. a transfer's remote endpoint and its session resolve to the same distributed tensor.
+///  3. a wait on an async transfer names the session that transfer was submitted on;
+///  4. the remote PUT destination or GET source satisfies the URMA session's domain rules.
+///     The RDMA submission helper checks registered windows at runtime.
 ///
 /// (2) and (3) only become true once the pass has run, which is why
 /// `AsyncSessionsMaterialized` is **not** in `GetDefaultVerifyProperties()`: an explicit
@@ -86,7 +93,7 @@ constexpr SessionConsumer kCompletionConsumers[] = {
 ///
 /// The event/consumer classification reuses the walk the pass stamps from, so pass and verifier
 /// cannot disagree about which consumer owns an event. It is reached through
-/// `ClassifyTileTransfers` rather than `CollectDeferredTileTransfers` because the latter
+/// `ClassifyEventTransfers` rather than `CollectDeferredEventTransfers` because the latter
 /// *raises* on a handle defect: convenient for the pass, which runs once `AsyncHandleProvenance`
 /// has been verified, but wrong here — one property verifier that throws would suppress every
 /// diagnostic the others meant to report.
@@ -103,12 +110,13 @@ class AsyncSessionsChecker : public IRVisitor {
   /// `aliases` must outlive this object and have already walked `body`.
   AsyncSessionsChecker(std::vector<Diagnostic>& diagnostics, const std::string& func_name,
                        const StmtPtr& body, const dist_tensor_alias::DistParamAliasCollector& aliases,
-                       bool windows_resolved)
+                       bool windows_resolved, UrmaWorkspaces* workspaces)
       : windows_resolved_(windows_resolved),
+        workspaces_(workspaces),
         diagnostics_(diagnostics),
         func_name_(func_name),
         definitions_(body),
-        transfers_(ClassifyTileTransfers(body)),
+        transfers_(ClassifyEventTransfers(body)),
         aliases_(&aliases),
         origins_(&definitions_, [&aliases](const ExprPtr& arg) { return aliases.ResolveCtx(arg); }) {}
 
@@ -150,7 +158,7 @@ class AsyncSessionsChecker : public IRVisitor {
     const auto index = SessionOperand(op);
     if (!index || op->args_.size() <= *index) return;
     const auto& session_arg = op->args_[*index];
-    if (!session_arg) return;  // optional session arg omitted (implicit tensor-level completion)
+    if (!session_arg) return;  // optional session omitted on an event consumer
     auto var = AsVarLike(session_arg);
     if (!var || known_sessions_.count(var.get()) == 0) {
       Report(op, "takes a session operand " + Describe(session_arg) +
@@ -175,7 +183,7 @@ class AsyncSessionsChecker : public IRVisitor {
     if (!transfers_.provenance_ok) return;
 
     auto attr = std::find_if(op->attrs_.begin(), op->attrs_.end(), [](const auto& entry) {
-      return entry.first == kAttrTileTransferCompletionMode;
+      return entry.first == kAttrAsyncTransferCompletionMode;
     });
     if (attr == op->attrs_.end()) {
       Report(op,
@@ -200,28 +208,14 @@ class AsyncSessionsChecker : public IRVisitor {
     }
   }
 
-  /// A transfer's remote endpoint and its session must come from the same window.
-  ///
-  /// GET reads its remote *source* (arg 2); PUT writes its remote *destination* (arg 0). Either
-  /// is addressed through the window's communication domain, so a session built from another
-  /// window would describe the wrong peers. Views, writebacks, tuple elements and callee
-  /// returns all resolve through the same alias walk, so `pl.tensor.view(w, ...)` agrees with
-  /// `w`.
-  ///
-  /// This is the guard on the reuse key `MaterializeAsyncSessions` now uses. The pass merges
-  /// exactly when two sessions resolve to one window, so a merge cannot create a mismatch --
-  /// and if it ever did, this reports it immediately, in window terms, instead of surfacing two
-  /// passes later as a context-identity failure inside `MaterializeDistTensorCtx`.
-  ///
-  /// Weaker than that later check by design: an origin this walk cannot determine is skipped
-  /// rather than rejected, the same "decline, never assert" rule the key follows.
+  /// Compare the PUT destination or GET source with the original session
+  /// window. L3 domain identity can cover multiple window parameters. Missing
+  /// local lineage is checked later when explicit contexts are available.
   void CheckRemoteEndpointMatchesSession(const CallPtr& op) {
     if (!windows_resolved_) return;  // the alias walk bailed; see Verify
-    const bool is_put = IsOp(op, "pld.tile.put_async");
-    if (!is_put && !IsOp(op, "pld.tile.get_async")) return;
-    // Both ops are arity-4 by their deducers, so this only guards malformed IR a verifier may
-    // still be handed. The implicit-session form is a different op (pld.tensor.get_async_event),
-    // not a short spelling of these two.
+    const bool is_put = IsAsyncTransferPut(op);
+    if (!is_put && !IsAsyncTransferGet(op)) return;
+    // Guard against malformed IR even though the registered ops require four operands.
     if (op->args_.size() < 4) return;
     auto endpoint = aliases_->ResolveCtx(op->args_[is_put ? 0 : 2]);
     if (!endpoint) return;
@@ -233,20 +227,32 @@ class AsyncSessionsChecker : public IRVisitor {
     auto session = origins_.Of(op->args_[*session_index]);
     if (!session) return;
     if (endpoint.get() != session.get()) {
+      // RDMA may use distinct registered windows in one domain. The submission
+      // helper checks the actual endpoint contexts against the session domain.
+      const auto builder = definitions_.SessionBuilder(op->args_[*session_index]);
+      if (IsOp(builder, "pld.system.make_session") &&
+          builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+        return;
+      }
+      const auto relation = workspaces_->Compare(func_name_, session.get(), endpoint.get());
+      if (relation == UrmaRelation::Same || relation == UrmaRelation::External) return;
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
-                     Describe(endpoint) + ", but its session was built from " + Describe(session));
+                     Describe(endpoint) + ", but its session was built from " + Describe(session) + " (" +
+                     definitions_.DescribeSession(op->args_[*session_index]) + ")" +
+                     (relation == UrmaRelation::Different ? ". The windows belong to different URMA domains"
+                                                          : ""));
     }
   }
 
-  /// A wait on a tile transfer must name the session that transfer was submitted on.
+  /// A wait on an async transfer must name the session that transfer was submitted on.
   ///
   /// The two halves of this check have different jobs, and only the first is new:
   ///
   ///  - **Missing binding.** The authored form is one-operand, and the pass supplies the
   ///    session by resolving the event to its producer. `AsyncHandleProvenance` deliberately
   ///    accepts the one-operand form -- it is legal input -- so after the pass this is the
-  ///    only check that a tile wait was actually completed.
+  ///    only check that a wait was actually completed.
   ///  - **Wrong session.** `AsyncHandleProvenance` already rejects a two-operand wait naming
   ///    a session other than its submission's ("requires the same session that submitted the
   ///    transfer", type_check_pass.cpp), and it runs before this pass deduplicates, which is
@@ -255,9 +261,6 @@ class AsyncSessionsChecker : public IRVisitor {
   ///    therefore catches a *pass* defect, not an authored one -- a binding that named a
   ///    session the submission does not use.
   ///
-  /// A tensor-level `get_async_event` owns its session internally and never appears in
-  /// `submitting_sessions_`, so its one-operand wait resolves to no submission here and is
-  /// correctly left alone.
   void CheckWaitNamesItsSession(const CallPtr& op) {
     if (!IsOp(op, "pld.system.wait_event") || op->args_.empty()) return;
     auto submission = AsVarLike(definitions_.EventProducer(op->args_[0]).identity);
@@ -271,7 +274,7 @@ class AsyncSessionsChecker : public IRVisitor {
       // reporting it here would blame this pass for a defect AsyncHandleProvenance owns.
       if (transfers_.provenance_ok) {
         Report(op,
-               "waits on a tile transfer without naming the session it was submitted on; "
+               "waits on an async transfer without naming the session it was submitted on; "
                "MaterializeAsyncSessions binds that operand");
       }
       return;
@@ -306,7 +309,8 @@ class AsyncSessionsChecker : public IRVisitor {
   /// codegen) already follows such aliases. Without it this verifier would be the only layer
   /// rejecting a kernel the rest of the pipeline compiles.
   [[nodiscard]] bool DefinesKnownSession(const ExprPtr& value) const {
-    if (auto call = As<Call>(value); call && IsOp(call, "pld.system.make_session")) {
+    if (auto call = As<Call>(value);
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view")) {
       return true;
     }
     auto alias = AsVarLike(value);
@@ -315,10 +319,11 @@ class AsyncSessionsChecker : public IRVisitor {
 
   /// False when DistParamAliasCollector raised on this body, so no window identity is known.
   bool windows_resolved_;
+  UrmaWorkspaces* workspaces_;
   std::vector<Diagnostic>& diagnostics_;
   const std::string& func_name_;
   AsyncHandleDefinitions definitions_;
-  TileTransferClassification transfers_;
+  EventTransferClassification transfers_;
   std::unordered_set<const Var*> known_sessions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
   const dist_tensor_alias::DistParamAliasCollector* aliases_;
@@ -340,6 +345,7 @@ class AsyncSessionsMaterializedPropertyVerifier : public PropertyVerifier {
     // per-expression recursion is bounded by nesting depth, which that property pins to one;
     // run standalone on un-flattened IR it is merely deeper, not unbounded.
     const auto plans = BuildWindowIdentityPlans(program);
+    UrmaWorkspaces workspaces(program, plans);
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
       auto plan = plans.find(func->name_);
@@ -351,7 +357,7 @@ class AsyncSessionsMaterializedPropertyVerifier : public PropertyVerifier {
       // windows, not to this property: PropertyVerifierRegistry does not catch, so letting the
       // throw escape would discard every diagnostic the other verifiers in the same run meant
       // to report. That is the same reasoning that routes the handle walk through the
-      // non-throwing ClassifyTileTransfers. The program is still rejected -- the pass runs this
+      // non-throwing ClassifyEventTransfers. The program is still rejected -- the pass runs this
       // walk too, and MaterializeDistTensorCtx checks the same shapes -- so skipping the
       // window-dependent checks for this function loses no coverage.
       bool windows_resolved = true;
@@ -360,7 +366,8 @@ class AsyncSessionsMaterializedPropertyVerifier : public PropertyVerifier {
       } catch (const pypto::ValueError&) {
         windows_resolved = false;
       }
-      AsyncSessionsChecker checker(diagnostics, func->name_, func->body_, aliases, windows_resolved);
+      AsyncSessionsChecker checker(diagnostics, func->name_, func->body_, aliases, windows_resolved,
+                                   &workspaces);
       checker.VisitStmt(func->body_);
     }
   }

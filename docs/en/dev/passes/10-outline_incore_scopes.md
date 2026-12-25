@@ -259,7 +259,7 @@ approximation. The direction propagates into
 argument from the *callee's* direction, so a false `InOut` turns disjoint
 per-rank slices of one `pl.Out` tensor into a cross-rank write dependency
 (issue #2415). Ordering a write-only parameter genuinely needs is not lost:
-[`DeriveCallDirections`](46-derive_call_directions.md) re-derives the
+[`DeriveCallDirections`](49-derive_call_directions.md) re-derives the
 *call-site* direction and promotes a callee `Out` back to `InOut` under a
 sequential ancestor, behind a prior writer of the same root, or when the root is
 an enclosing `InOut` parameter.

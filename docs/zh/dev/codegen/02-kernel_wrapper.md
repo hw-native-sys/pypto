@@ -58,7 +58,7 @@ Simpler `#3262` 之前，`HOST_BUILD_GRAPH_EXPERIMENTAL` 在 A5 上选择名为
 
 对于 #3262 之前生成的 A5 `GENERATED` 制品，记录的 `percounter` 名称对应的头文件
 路径已无法解析，需要删除制品后重新编译。记录的 `host_build_graph` 名称仍可解析，
-加载器会用当前实现从源码重新构建。`_BINARY_SCHEMA = 3` 会在构造任何 callable 前
+加载器会用当前实现从源码重新构建。从 schema 3 开始，加载器会在构造任何 callable 前
 拒绝所有 schema-2 `BINARY_READY` 清单，包括记录了任一 A5 HBG 名称的制品，因为仅凭
 `host_build_graph` 这个名称无法区分原始调度器和当前调度器的二进制文件。
 
@@ -131,15 +131,16 @@ device 构建会把 lane 传给显式重载，而 CPU simulation 和 in-core cos
 PTO-ISA 的普通双实参端点，因为这些实现已经对 lane context 建模，且不提供仅用于
 device 的显式 lane 重载。
 
-**检测范围。** 两层各自基于函数体独立检测 SPMD usage:
+**检测范围。** 两层共用同一套函数级 ABI 分析。
 
-- `MemRefCollectorVisitor::UsesSpmdBlockOps` / `UsesSubblockOp`(C++，位于
-  `src/codegen/pto/pto_codegen.cpp`)决定 PTOCodegen 是否给该函数签名追加
-  block / subblock 形参。
-- `_uses_spmd_block_ops` / `_uses_dynamic_subblock_id`(Python，位于
-  `python/pypto/backend/pto_backend.py`)决定 wrapper 是否把相应局部变量追加到
-  对内函数调用末尾。split `TPUSH` / `TPOP` 端点还由
-  `_runtime_split_fifo_endpoint_counts` 检测；它们复用该 subblock 实参，或请求上述
+- `PTOCodegen::EmitFunctionSignature` 读取 `backend::AnalyzeAscendKernelAbi`
+  返回的 `uses_spmd_block_ops` 和 `uses_subblock_param`，决定追加哪些
+  block 和 subblock 形参。
+- `_generate_kernel_wrapper`（Python，位于 `python/pypto/backend/pto_backend.py`）
+  直接读取 `abi.uses_spmd_block_ops` 来决定是否在内部函数调用末尾追加
+  block 实参，并依据 `abi.uses_subblock_param`（经由 `_uses_dynamic_subblock_id`）
+  或 split-FIFO 桥接结果（由 `_runtime_split_fifo_endpoint_counts` 检测）来决定是否追加
+  subblock 实参。split `TPUSH` / `TPOP` 端点复用该 subblock 实参，或请求上述
   私有形参。
 
 对于 SPMD 组内自身不调用 `tile.get_block_*` 的 sibling 函数

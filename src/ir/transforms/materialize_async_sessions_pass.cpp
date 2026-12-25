@@ -13,31 +13,23 @@
  * @file materialize_async_sessions_pass.cpp
  * @brief Collapse redundant ``pld.system.make_session`` calls so one physical
  *        URMA session serves every submission that reuses the same engine and
- *        communication context.
+ *        proven workspace.
  *
- * A session is keyed by ``(engine, originating window)`` only — peer, direction,
- * address and size are not part of it, since a session is peer-independent and reused
- * across every submission issued on it. Two ``make_session`` calls with
- * equal keys are reuse candidates: this pass keeps the first (the "anchor")
- * and redirects every use of a later, dominated duplicate's result onto it,
- * dropping the duplicate call where it can (inside a ``SeqStmts``).
+ * L3 dispatches identify which remote windows share a workspace. Each
+ * submission keeps its own address, peer, direction and event.
+ * This pass redirects uses of a dominated duplicate to the first constructor
+ * (the "anchor") while that constructor still owns the physical queue.
  *
- * ## Scope of this first cut
+ * ## Constructor lifetime
  *
- * This pass performs **redundant-call elimination only** — it never moves a
- * ``make_session`` call's textual position. In particular, a call written
- * inside a loop body is *not* hoisted above the loop even when its key is
- * loop-invariant. Hoisting is permitted in principle, but a follow-up pass would
- * first have to show the construction executes on every path that reaches the
- * loop and that nothing in the body invalidates the key. A duplicate is
- * eliminated only when an
- * anchor is found in the *exact* same straight-line region, or in a strictly
- * enclosing straight-line/branch/loop position that executes unconditionally
- * before it. Declining to merge is always correct — a kept duplicate just
- * means "two sessions where one would do" (RFC: "two sessions is correct,
- * just less optimal"). The converse does not hold unconditionally: a session
- * carries mutable state, so merging is behaviour-preserving only where that
- * state is not observable. See the submission-control carve-out below.
+ * Specialize calls with different internal domain layouts before merging
+ * constructors in their respective bodies. Within a body, construction
+ * sites stay in place, including inside loops. A second URMA construction
+ * on the same AIV and workspace can take ownership of the physical queue
+ * and invalidate earlier waits. A duplicate is removed only when the
+ * earlier owner dominates it and remains valid along all paths. An explicit
+ * policy write triggers a warning and keeps each logical configuration
+ * separate from the shared queue cursor and pending batch.
  *
  * ## Where an anchor's visibility ends: the ScopeStmt boundary
  *
@@ -72,16 +64,17 @@
  * so these module-level ``Op`` references cannot be a target in the first place
  * — true, but not the property this code leans on.)
  *
- * ``ControlledSessionCollector`` does route ``Submit`` as well, deliberately: it
- * is the one place where silently skipping a call-like node would *widen* a
- * merge rather than decline one, so it is defensive there and nowhere else.
- * See ``pass-submit-awareness.md``.
+ * A setter is a standalone intrinsic Call. Coalesce overwritten writes
+ * before merging queues. Both a function Call and a Submit can pass an
+ * opaque handle to a callee, so neither permits eliminating across it.
  *
  * ## The two stages
  *
  * The pass owns the whole session lifetime, in this order:
  *
- *  1. ``SessionMaterializer`` merges equal-keyed constructions.
+ *  1. Classify completion on the original definitions, then let ``SessionMaterializer``
+ *     merge equal-keyed constructions. A configured group has one physical constructor
+ *     and a policy view at each original site that needs independent settings.
  *  2. ``SessionConsumerBinder`` stamps each submission's completion mode and gives an
  *     event-only ``wait_event`` the session its transfer was issued on. It runs last so a
  *     binding names the session that survived stage 1, never one just dropped.
@@ -94,20 +87,18 @@
  * here instead of this pass assuming it. A standalone caller that starts from nested DSL
  * text runs ``flatten_call_expr()`` first, exactly as the pipeline does.
  *
- * ``MaterializeDistTensorCtx`` keeps the check that a submission's session and its remote
- * window come from the same ``DistributedTensor`` parameter. That check needs the
- * *materialized* ctx plan — the ``CommCtx`` ``Var``s that pass synthesizes — which is why it
- * stays there. This pass builds its own plan, in which a window parameter is its own
- * identity, and the two share only the walk between them.
+ * ``MaterializeDistTensorCtx`` checks the workspace relation again with
+ * its materialized CommCtx identities. The individual transfers retain
+ * each remote window's own context, address and offset.
  *
  * ## What a candidate is keyed by
  *
- * ``(engine, originating window)``. Not the context *value*: ``FlattenCallExpr`` mints a fresh
- * temporary per extracted call and does no CSE, so ``make_session(ctx)`` and
+ * A proven workspace, or the original window for a standalone body.
+ * ``FlattenCallExpr`` mints a fresh temporary per extracted call and does
+ * no CSE, so ``make_session(ctx)`` and
  * ``make_session(get_comm_ctx(w))`` with ``ctx = get_comm_ctx(w)`` arrive on two distinct ctx
  * ``Var``s even though both name one domain — and on Ascend950 that is the difference between
- * one ``pto.comm.build_urma_session`` and two. A session is peer-independent and carries no
- * per-query state, so two sessions on one window are interchangeable by construction.
+ * one ``pto.comm.build_urma_session`` and two.
  *
  * The window behind a session is resolved by ``SessionOrigins`` (session_origin.h), shared
  * with ``MaterializeDistTensorCtx``. What the two share is the walk; they differ in the
@@ -115,29 +106,12 @@
  * there — and in how each builds its plan. A null origin means *not determined* — the walk
  * cannot see it, or two windows reach the value on different paths — and is always read as
  * "decline to merge", never as a match.
- *
- * Two things to keep in view when changing any of this:
- *
- * - ``KeyOf`` reads the context operand (through ``SessionOrigins``) and the ``engine`` kwarg
- *   only. Submission controls that arrive as ``Op`` *attributes* cannot shift an operand
- *   index, so they are safe. A new *positional* operand on ``make_session`` would not be: if
- *   it distinguishes two otherwise identical calls, ``KeyOf`` must read it or this pass will
- *   merge sessions that are not interchangeable, and the verifier's per-consumer session
- *   operand index needs revisiting too.
- * - Merging is not unconditionally behaviour-preserving: a session carries mutable
- *   state, so a submission carrying explicit controls excludes its session from merging.
- *   Owning the completion mode does not lift that: the mode says which route a submission
- *   takes, while the carve-out is about the state the controls leave behind on the session
- *   the next submission reuses. The carve-out is computed over the same body the merge
- *   walks, so every candidate's consumer is seen before any construction is dropped.
- *   See ``ControlledSessionCollector`` for why.
  */
 
 #include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -162,6 +136,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
+#include "src/ir/transforms/utils/urma_workspaces.h"
 
 namespace pypto {
 namespace ir {
@@ -169,144 +144,201 @@ namespace pass {
 
 namespace {
 
-// Identifies which (engine, originating window) pair a `pld.system.make_session`
-// call constructs. Two calls with equal keys construct semantically interchangeable
-// sessions: the key omits peer, direction, address and size entirely, since a
-// session is peer-independent and reused across every submission on it.
+// Keep one anchor per proven L3 group. For distinct external parameters the
+// caller must share a handle if worker.submit binds them to the same domain.
+// Standalone InCore functions keep their window-specific reuse rule.
 struct SessionKey {
-  int engine;
-  const Var* window;  // identity of the originating distributed tensor; see SessionOrigins
+  size_t epoch;
+  size_t group;
+  const Var* window;
 
-  bool operator==(const SessionKey& other) const { return engine == other.engine && window == other.window; }
-};
-
-struct SessionKeyHash {
-  size_t operator()(const SessionKey& k) const {
-    return std::hash<int>()(k.engine) ^ (std::hash<const void*>()(k.window) << 1);
+  bool operator==(const SessionKey& other) const {
+    return epoch == other.epoch && group == other.group && window == other.window;
   }
 };
 
-// The call-and-defined-Var pair for an AssignStmt binding the result of a
-// `pld.system.make_session` call. An EvalStmt form (session discarded) is not
-// an anchor candidate and not a mergeable duplicate: with no result Var,
-// nothing downstream can reference it either way, so there is nothing to
-// redirect and nothing it could be a redundant copy of.
-struct SessionCall {
-  VarPtr result;
-  CallPtr call;
+struct SessionKeyHash {
+  size_t operator()(const SessionKey& key) const {
+    return std::hash<size_t>()(key.epoch) ^ (std::hash<size_t>()(key.group) << 1) ^
+           (std::hash<const void*>()(key.window) << 2);
+  }
 };
 
-std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
-  auto assign = As<AssignStmt>(stmt);
-  if (!assign) return std::nullopt;
-  auto call = As<Call>(assign->value_);
-  if (!call || !IsOp(call, "pld.system.make_session")) return std::nullopt;
-  return SessionCall{assign->var_, call};
-}
+struct SessionSite {
+  VarPtr result;  // A discarded constructor can take ownership without producing an anchor.
+  const Var* window;
+  size_t group;
+};
 
-/// Session Vars read by a submission that carries explicit controls.
-///
-/// The controls are *session state*, not per-call arguments: PTOAS writes them onto the
-/// session (`ptoas_urma_prepare`) and never restores them, and codegen binds that session
-/// as `pto::comm::AsyncSession&` so every submission shares one instance. `can_submit`,
-/// the runtime's guard on the deferred path, admits a session only while `submitMode`,
-/// `cfg.urma.cqePolicy` and `rt.urma.batchWqeCount` hold their defaults.
-///
-/// Two of those three are neutralised downstream, which is why this is a conservative
-/// exclusion rather than a fix for a live defect: `pypto_urma_gather_put` resets
-/// `cqePolicy`, `submitMode` and `batchSize` before every deferred submission
-/// (`pypto_urma_set_deferred_defaults`), and a merged controlled/deferred pair passes on
-/// hardware. What it does *not* reset is `rt.urma.batchWqeCount` -- correctly, since
-/// dropping a pending batch count would lose submissions -- so that accumulator is the one
-/// piece of state a merge can still carry across. Declining to merge keeps this independent
-/// of an adapter detail that is not a contract.
-///
-/// Both halves of the test come from the operator registry rather than a hard-coded name:
-///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change — declared today by `pld.tile.get_async` and `pld.tile.put_async`.
-///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
-///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
-///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
-///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
-///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
-///     enough to make `can_submit` reject the session.
-/// A submission op added later is covered without editing this pass, and an op carrying an
-/// unrelated kwarg is merely excluded — declining to merge is always correct.
-class ControlledSessionCollector : public IRVisitor {
+/// Validate constructor scratch and record where a new owner can take the queue.
+class SessionMergeAnalysis : public IRVisitor {
  public:
+  SessionMergeAnalysis(SessionOrigins& origins, UrmaWorkspaces& workspaces, const std::string& function,
+                       AsyncHandleDefinitions& definitions)
+      : origins_(origins), workspaces_(workspaces), function_(function), definitions_(definitions) {}
+
+  std::unordered_map<const Stmt*, SessionSite> sites;
+  std::unordered_set<const Stmt*> loops_with_barriers;
+  std::unordered_set<const Stmt*> overwritten_configs;
+  bool has_domains = false;
+
+  bool IsConfigured(const VarPtr& session) const { return configured_.count(session.get()) != 0; }
+  const std::string& FunctionName() const { return function_; }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    // A barrier late in a loop can invalidate the first use on its next
+    // iteration. Count it once and mark every enclosing loop on return.
+    const auto before = barriers_;
+    const bool scope = IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt);
+    if (scope) ++barriers_;
+
+    // An early exit can bypass the next setter. A loop's last write may
+    // also feed a submission at the top of its next iteration.
+    const auto reads = policy_reads_;
+    if (scope || IsA<BreakStmt>(stmt) || IsA<ContinueStmt>(stmt) || IsA<ReturnStmt>(stmt)) {
+      config_barrier_ = next_write_;
+    }
+    IRVisitor::VisitStmt(stmt);
+    if (scope || (IsA<LoopStmt>(stmt) && reads != policy_reads_)) config_barrier_ = next_write_;
+    if (barriers_ != before && IsA<LoopStmt>(stmt)) loops_with_barriers.insert(stmt.get());
+  }
+
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    // A conditional write cannot supersede an incoming one. After the
+    // join, an unconditional write can supersede both if neither was read.
+    const auto outer = std::exchange(region_start_, next_write_);
+    IRVisitor::VisitControlFlowBody(body);
+    region_start_ = outer;
+  }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
-    // A session operand may be an alias rather than the construction's own result:
-    // inlining a helper that returns `make_session` splices `s = s_inline`, and a plain
-    // `alias = s` survives ConvertToSSA and Simplify (which folds only scalars).
-    //
-    // Var-to-Var links are enough here, although the rest of the pass resolves sessions
-    // through AsyncHandleDefinitions, which also models if-joins and IterArg carries.
-    // AsyncHandleChecker::CheckAsyncOperands rejects a tile submission whose session does not
-    // resolve to a single-valued make_session chain, and AsyncHandleProvenance is verified one
-    // pipeline slot earlier -- so a multi-valued chain never reaches this collector. Relaxing
-    // that property would make this walk miss a controlled session and widen a merge; switch
-    // to AsyncHandleDefinitions::Resolve(...).identity if it ever is relaxed.
-    if (op->var_) {
-      if (auto rhs = AsVarLike(op->value_)) alias_of_[op->var_.get()] = rhs.get();
+    auto call = As<Call>(op->value_);
+    RecordConstruction(op.get(), op->var_, call);
+    if (IsOp(call, "tile.create")) tile_creates_.insert(op->var_.get());
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const EvalStmtPtr& op) override {
+    const auto call = As<Call>(op->expr_);
+    RecordConstruction(op.get(), nullptr, call);
+    if (IsOp(call, "pld.system.set_session_config") && !call->args_.empty()) {
+      // Every setter replaces all fields. Resolve the original logical handle
+      // before queue sharing so aliases coalesce but separate policies never do.
+      if (auto handle = AsVarLike(definitions_.Resolve(call->args_[0]).identity)) {
+        configured_.insert(handle.get());
+        auto& writes = pending_[handle.get()];
+        const auto start = std::max(region_start_, config_barrier_);
+        // Each write is pushed and removed at most once, even with nested branches.
+        while (!writes.empty() && writes.back().index >= start) {
+          overwritten_configs.insert(writes.back().stmt);
+          writes.pop_back();
+        }
+        writes.push_back({next_write_++, op.get()});
+      }
     }
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitExpr_(const CallPtr& op) override {
-    Record(op->op_, op->args_, !op->kwargs_.empty());
-    IRVisitor::VisitExpr_(op);
-  }
-
-  // A Submit calls a function, whose GlobalVar `LookupOpEntry` rejects, so `Record` finds
-  // no mutable session arg on one today. It is routed here anyway so this pass does not
-  // silently skip a call-like node if a submission op ever becomes launchable
-  // (`.claude/rules/pass-submit-awareness.md`).
   void VisitExpr_(const SubmitPtr& op) override {
-    Record(op->op_, op->args_, !op->kwargs_.empty());
+    ObserveOpaqueCall();
     IRVisitor::VisitExpr_(op);
   }
 
-  /// Every `Var` on an alias chain from a controlled operand back to its definition.
-  ///
-  /// `KeyOf` tests the `make_session` result, so excluding only the operand would miss an
-  /// aliased session and merge it anyway. Excluding the whole chain makes the two agree
-  /// whichever `Var` the binding happens to use.
-  [[nodiscard]] std::unordered_set<const Var*> Resolve() const {
-    std::unordered_set<const Var*> excluded;
-    for (const auto* operand : operands_) {
-      // `excluded` doubles as the visited set, so a loop-carried alias cycle terminates
-      // and a shared chain prefix is walked once.
-      for (const auto* var = operand; var != nullptr && excluded.insert(var).second;) {
-        auto next = alias_of_.find(var);
-        var = next == alias_of_.end() ? nullptr : next->second;
+  void VisitExpr_(const CallPtr& op) override {
+    if (IsA<GlobalVar>(op->op_)) ObserveOpaqueCall();
+    if (auto index = SubmissionSessionIndex(op->op_, op->args_.size())) {
+      ++policy_reads_;
+      // Only a post reads the policy. Waits consume already-issued events.
+      if (auto handle = AsVarLike(definitions_.Resolve(op->args_[*index]).identity)) {
+        pending_.erase(handle.get());
       }
     }
-    return excluded;
+    if (IsOp(op, "pld.system.make_session") && op->args_.size() == 2) {
+      // CanonicalizeTileSlice can turn one slice into a separate extract at
+      // each use. Only a direct allocation keeps the constructor's UB live
+      // through the last submission. Do not follow scratch aliases here.
+      const auto scratch = AsVarLike(op->args_[1]);
+      CHECK_SPAN(scratch && tile_creates_.count(scratch.get()), op->span_)
+          << "pld.system.make_session scratch must come directly from pl.tile.create. "
+             "Omit scratch to let the compiler allocate it.";
+    }
+    IRVisitor::VisitExpr_(op);
   }
 
  private:
-  /// Note the session operand of `op` when it is a submission carrying explicit controls.
-  void Record(const OpPtr& op, const std::vector<ExprPtr>& args, bool has_controls) {
-    if (!has_controls) return;
-    const auto index = SubmissionSessionIndex(op, args.size());
-    if (!index) return;
-    if (auto session = AsVarLike(args[*index])) operands_.push_back(session.get());
+  void ObserveOpaqueCall() {
+    // An unknown callee may read the handle, including on the next iteration.
+    ++policy_reads_;
+    config_barrier_ = next_write_;
   }
 
-  std::vector<const Var*> operands_;
-  std::unordered_map<const Var*, const Var*> alias_of_;
+  void RecordConstruction(const Stmt* stmt, const VarPtr& result, const CallPtr& call) {
+    // A3 RDMA sessions own separate scratch and never claim an URMA queue.
+    constexpr int urma = static_cast<int>(CommEngine::kURMA);
+    if (!IsOp(call, "pld.system.make_session") || call->GetKwarg<int>("engine", urma) != urma) {
+      return;
+    }
+    auto window = origins_.Of(call);
+    const size_t group = window ? workspaces_.ClassOf(function_, window.get()) : 0;
+    has_domains = has_domains || group != 0;
+    sites.emplace(stmt, SessionSite{result, window.get(), group});
+    if (!result || !group) ++barriers_;
+  }
+
+  SessionOrigins& origins_;
+  UrmaWorkspaces& workspaces_;
+  const std::string& function_;
+  AsyncHandleDefinitions& definitions_;
+  struct PendingConfig {
+    size_t index;
+    const EvalStmt* stmt;
+  };
+  size_t next_write_ = 0;
+  size_t region_start_ = 0;
+  size_t config_barrier_ = 0;
+  size_t policy_reads_ = 0;
+  std::unordered_map<const Var*, std::vector<PendingConfig>> pending_;
+  std::unordered_set<const Var*> configured_;
+  size_t barriers_ = 0;
+  std::unordered_set<const Var*> tile_creates_;
 };
 
-std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<const Var*>& controlled,
-                                SessionOrigins* origins) {
-  if (sc.call->args_.empty()) return std::nullopt;
-  if (sc.result && controlled.count(sc.result.get()) != 0) return std::nullopt;
-  // Null covers both "cannot see the origin" and "two windows reach this on different paths".
-  // Either way the two sessions are not proven interchangeable, so no key means no merge.
-  auto window = origins->Of(sc.call);
-  if (!window) return std::nullopt;
-  return SessionKey{sc.call->GetKwarg<int>("engine", -1), window.get()};
-}
+/// Split the first construction into one queue and a logical policy. Later
+/// constructors initialize their own policy at their original control-flow
+/// position. A loop-local view therefore starts fresh on each iteration.
+class SessionViews : public IRMutator {
+ public:
+  void Share(const VarPtr& owner, const VarPtr& duplicate, const std::string& function) {
+    auto [it, inserted] = queues_.try_emplace(owner.get());
+    if (inserted) {
+      it->second = std::make_shared<Var>(owner->name_hint_ + "_queue", owner->GetType(), owner->span_);
+      LOG_WARN << "MaterializeAsyncSessions: merging configured URMA sessions '" << duplicate->name_hint_
+               << "' and '" << owner->name_hint_ << "' in '" << function
+               << "'. Each handle keeps its own configuration, but the queue cursor and pending batch "
+                  "are shared.";
+    }
+    duplicates_.emplace(duplicate.get(), it->second);
+  }
+
+  StmtPtr Apply(const StmtPtr& body) { return queues_.empty() ? body : VisitStmt(body); }
+
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto owner = queues_.find(op->var_.get());
+    auto duplicate = duplicates_.find(op->var_.get());
+    if (owner == queues_.end() && duplicate == duplicates_.end()) return op;
+    const auto& queue = owner != queues_.end() ? owner->second : duplicate->second;
+    auto view = OpRegistry::GetInstance().CreateInternal("pld.system.session_view", {queue}, op->span_);
+    auto bind = std::make_shared<AssignStmt>(op->var_, view, op->span_, op->leading_comments_);
+    if (owner == queues_.end()) return bind;
+    auto build = std::make_shared<AssignStmt>(queue, op->value_, op->span_);
+    return SeqStmts::Flatten({build, bind}, op->span_);
+  }
+
+ private:
+  std::unordered_map<const Var*, VarPtr> queues_;
+  std::unordered_map<const Var*, VarPtr> duplicates_;
+};
 
 /**
  * @brief Per-function rewrite: collapses each later same-key
@@ -331,9 +363,10 @@ std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<
  */
 class SessionMaterializer : public IRMutator {
  public:
-  SessionMaterializer(std::unordered_map<const Var*, VarPtr>* subst,
-                      const std::unordered_set<const Var*>* controlled, SessionOrigins* origins)
-      : subst_(subst), controlled_(controlled), origins_(origins) {}
+  SessionMaterializer(std::unordered_map<const Var*, VarPtr>* subst, const SessionMergeAnalysis& analysis)
+      : subst_(subst), analysis_(analysis) {}
+
+  StmtPtr Materialize(const StmtPtr& body) { return views_.Apply(VisitStmt(body)); }
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
@@ -341,17 +374,13 @@ class SessionMaterializer : public IRMutator {
     out.reserve(op->stmts_.size());
     bool changed = false;
     for (const auto& child : op->stmts_) {
-      if (auto sc = AsSessionCall(child)) {
-        if (auto key = KeyOf(*sc, *controlled_, origins_)) {
-          auto it = anchors_.find(*key);
-          if (it != anchors_.end()) {
-            (*subst_)[sc->result.get()] = it->second;  // dominated duplicate: drop, redirect
-            changed = true;
-            continue;
-          }
-          if (anchors_.emplace(*key, sc->result).second) added_keys_.push_back(*key);
-        }
-        out.push_back(child);
+      if (analysis_.overwritten_configs.count(child.get())) {
+        changed = true;
+        continue;
+      }
+      auto site = analysis_.sites.find(child.get());
+      if (site != analysis_.sites.end() && Merge(site->second)) {
+        changed = true;
         continue;
       }
       auto visited = VisitStmt(child);
@@ -362,43 +391,6 @@ class SessionMaterializer : public IRMutator {
     return SeqStmts::Flatten(std::move(out), op->span_);
   }
 
-  // A bare session call not wrapped in a SeqStmts: eligible to be *registered*
-  // as an anchor, and nothing more. Unlike the SeqStmts case above, this visitor
-  // cannot remove its own statement from its parent, so redirecting a duplicate
-  // onto an anchor here is not merely suboptimal but wrong — see the handler
-  // below, which enforces that no anchor can be visible at this point rather
-  // than narrating it.
-  //
-  // Only `Function::body_` and `ScopeStmt::body_` can still hold a bare
-  // statement. An `if`/`for`/`while` region is a `ControlFlowBody`, whose
-  // `stmts_` is always a `SeqStmts` even for one statement, so a duplicate in
-  // a branch or loop arm reaches the SeqStmts case above and is removed.
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    if (auto sc = AsSessionCall(op)) {
-      if (auto key = KeyOf(*sc, *controlled_, origins_)) {
-        auto it = anchors_.find(*key);
-        if (it != anchors_.end()) {
-          // Unreachable, and enforced rather than narrated. This arm sees only a *bare*
-          // AssignStmt -- `Function::body_` or a `ScopeStmt::body_` holding one statement --
-          // and neither can have a visible anchor: nothing precedes a function body, and
-          // WithResetAnchors has just cleared the map for a scope body. (A branch or loop arm
-          // is a ControlFlowBody, whose stmts_ is always a SeqStmts, so it takes the path
-          // above.) It matters because recording a substitution here without dropping the
-          // statement would be a defect, not a no-op: Substitute rewrites an AssignStmt's
-          // *definition* as well as its uses, turning the kept statement into a second
-          // construction bound to the anchor's name -- an SSA violation and exactly the clone
-          // `make_session`'s set_no_duplicate() forbids.
-          INTERNAL_CHECK_SPAN(false, op->span_)
-              << "MaterializeAsyncSessions: a dominating anchor reached a bare AssignStmt, where "
-                 "no anchor can be visible";
-        }
-        if (anchors_.emplace(*key, sc->result).second) added_keys_.push_back(*key);
-      }
-      return op;
-    }
-    return IRMutator::VisitStmt_(op);
-  }
-
   // Both arms inherit the anchors already in scope: an anchor established
   // before the `if` dominates both arms, and both run on the same lane. An
   // anchor an arm constructs itself is rolled back when that arm's visit ends,
@@ -406,11 +398,13 @@ class SessionMaterializer : public IRMutator {
   // an insertion log, not a per-branch copy of the map (see
   // WithIsolatedAnchors).
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    const auto incoming = epoch_;
     auto new_then = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->then_body_); });
-    // An omitted else is an empty ControlFlowBody rather than a missing one, so
-    // it is visited unconditionally; visiting it adds no anchor and returns the
-    // same node, leaving `else_changed` false.
+    const auto left = std::exchange(epoch_, incoming);
     auto new_else = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->else_body_); });
+    // A branch-local owner cannot escape its arm. An old owner can survive
+    // the join only when neither arm may have taken the queue.
+    if (left != incoming || epoch_ != incoming) ++epoch_;
     const bool then_changed = new_then.get() != op->then_body_.get();
     const bool else_changed = new_else.get() != op->else_body_.get();
     if (!then_changed && !else_changed) return op;
@@ -420,12 +414,8 @@ class SessionMaterializer : public IRMutator {
     return result;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
-  }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
-  }
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op); }
 
   // Every ScopeStmt kind resets to no visible anchors — see the file comment.
   StmtPtr VisitStmt_(const InCoreScopeStmtPtr& op) override {
@@ -471,23 +461,49 @@ class SessionMaterializer : public IRMutator {
     return result;
   }
 
+  // Rolling back insertions costs O(number of anchors), including deeply
+  // nested control flow. Incrementing epoch_ invalidates all anchors in constant time.
   template <typename Fn>
   auto WithResetAnchors(Fn&& fn) -> std::invoke_result_t<Fn> {
-    auto saved = std::move(anchors_);
-    auto saved_added_keys = std::move(added_keys_);
-    anchors_.clear();
-    added_keys_.clear();
-    auto result = fn();
-    anchors_ = std::move(saved);
-    added_keys_ = std::move(saved_added_keys);
+    const auto incoming = epoch_++;
+    auto result = WithIsolatedAnchors(std::forward<Fn>(fn));
+    // A constructor inside the region may have run on this same AIV.
+    if (!analysis_.has_domains) epoch_ = incoming;
     return result;
   }
 
+  template <typename Loop>
+  StmtPtr VisitLoop(const Loop& op) {
+    if (analysis_.has_domains && analysis_.loops_with_barriers.count(op.get())) ++epoch_;
+    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
+  }
+
+  bool Merge(const SessionSite& site) {
+    if (!site.result || !site.window || (!site.group && analysis_.has_domains)) {
+      if (analysis_.has_domains) ++epoch_;
+      return false;
+    }
+    SessionKey key{epoch_, site.group, site.group ? nullptr : site.window};
+    auto [anchor, inserted] = anchors_.emplace(key, site.result);
+    if (inserted) {
+      added_keys_.push_back(key);
+      return false;
+    }
+    const auto& owner = anchor->second;
+    if (analysis_.IsConfigured(owner) || analysis_.IsConfigured(site.result)) {
+      views_.Share(owner, site.result, analysis_.FunctionName());
+      return false;  // Replace both sites with policy views after the full walk.
+    }
+    subst_->emplace(site.result.get(), owner);
+    return true;
+  }
+
+  size_t epoch_ = 0;
   std::unordered_map<SessionKey, VarPtr, SessionKeyHash> anchors_;
   std::vector<SessionKey> added_keys_;
+  SessionViews views_;
   std::unordered_map<const Var*, VarPtr>* subst_;
-  const std::unordered_set<const Var*>* controlled_;
-  SessionOrigins* origins_;
+  const SessionMergeAnalysis& analysis_;
 };
 
 /**
@@ -497,8 +513,8 @@ class SessionMaterializer : public IRMutator {
  * must see the session that *survived* the merge:
  *
  *  - **Completion mode.** `pto_ops_distributed.cpp` picks the native PTOAS route or the Simpler
- *    adapter route from `kAttrTileTransferCompletionMode` and `INTERNAL_CHECK`s when it is
- *    absent, so every `pld.tile.{get,put}_async` an InCore body issues must carry it. The mode
+ *    adapter route from `kAttrAsyncTransferCompletionMode` and `INTERNAL_CHECK`s when it is
+ *    absent, so every event-returning transfer in an InCore body must carry it. The mode
  *    records whether the event is consumed by `defer_wait_event` — the adapter accumulates and
  *    registers on the shared `pto::comm::AsyncSession&` — or by `wait_event`, where PTOAS
  *    submits natively and the per-call controls apply.
@@ -509,14 +525,14 @@ class SessionMaterializer : public IRMutator {
  * Both are session state, which is why they belong here rather than in
  * `MaterializeDistTensorCtx`, where they first landed alongside the context-identity check.
  *
- * The classification comes from `CollectDeferredTileTransfers`, which runs the verifier's own
+ * The classification comes from `CollectDeferredEventTransfers`, which runs the verifier's own
  * `AsyncHandleChecker` — so this pass and `AsyncHandleProvenance` cannot disagree about which
  * consumer owns an event. That property is declared `required` for the same reason.
  */
 class SessionConsumerBinder : public IRMutator {
  public:
-  explicit SessionConsumerBinder(const StmtPtr& body)
-      : definitions_(body), deferred_(CollectDeferredTileTransfers(body)) {}
+  SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred)
+      : definitions_(body), deferred_(deferred) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -539,7 +555,7 @@ class SessionConsumerBinder : public IRMutator {
 
   // A Submit's callee is a GlobalVar, which LookupOpEntry rejects on kind, so neither Stamp nor
   // BindWait could apply and the base mutator already descends into args_ and deps_. Routed
-  // explicitly all the same: ControlledSessionCollector carries the mirror arm, and a future
+  // explicitly all the same: SessionMergeAnalysis carries the mirror arm, and a future
   // submission op launchable through Submit must fail loudly here rather than be left
   // unstamped -- an absent completion mode surfaces as an INTERNAL_CHECK in the emitter, two
   // layers away (.claude/rules/pass-submit-awareness.md, rule 1).
@@ -556,12 +572,13 @@ class SessionConsumerBinder : public IRMutator {
     // and a null `current_lhs_` classifies as "wait" by the same lookup.
     const std::string mode = deferred_.count(current_lhs_) != 0 ? kCompletionModeDefer : kCompletionModeWait;
     auto attrs = call->attrs_;
-    auto entry = std::find_if(attrs.begin(), attrs.end(),
-                              [](const auto& attr) { return attr.first == kAttrTileTransferCompletionMode; });
+    auto entry = std::find_if(attrs.begin(), attrs.end(), [](const auto& attr) {
+      return attr.first == kAttrAsyncTransferCompletionMode;
+    });
     if (entry != attrs.end()) {
       entry->second = mode;
     } else {
-      attrs.emplace_back(kAttrTileTransferCompletionMode, mode);
+      attrs.emplace_back(kAttrAsyncTransferCompletionMode, mode);
     }
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
                                   call->span_);
@@ -571,8 +588,6 @@ class SessionConsumerBinder : public IRMutator {
   ///
   /// `original` is the pre-rewrite node on purpose: `definitions_` indexes the body this
   /// mutator was constructed over, so the event operand must be looked up as it appears there.
-  /// A tensor-level `get_async_event` keeps the one-operand form — its session is implicit and
-  /// never appears in the IR — so an unresolved producer leaves the call untouched.
   ExprPtr BindWait(const CallPtr& original, const CallPtr& call) {
     if (!IsOp(call, "pld.system.wait_event") || call->args_.size() != 1) return call;
     auto producer = definitions_.EventProducer(original->args_[0]);
@@ -587,57 +602,67 @@ class SessionConsumerBinder : public IRMutator {
   const Var* current_lhs_ = nullptr;
   AsyncHandleDefinitions definitions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
-  std::unordered_set<const Var*> deferred_;
+  const std::unordered_set<const Var*>& deferred_;
 };
 
 }  // namespace
 
 Pass MaterializeAsyncSessions() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
-    auto result = MutableCopy(program);
-    // Window identities are program-wide (a callee's return lineage reaches its caller's
-    // windows), so the plans are built once and the per-function alias walk reuses them.
-    //
-    // The return-lineage cache that keeps this linear lives inside BuildWindowIdentityPlans,
-    // scoped to it. Holding one open across the loop below would be worse than redundant:
-    // ScopedTraceCache memoizes on raw `const Function*` and its contract is to end "before
-    // changing callee bodies", which is exactly what the loop does when it swaps in
-    // MutableCopy'd functions. Nothing here queries lineage after the plans are built, and a
-    // freed Function address could be recycled by a later MutableCopy.
-    const auto plans = BuildWindowIdentityPlans(result);
+    // Specializing a callee changes the parameter identities used by the
+    // alias collector. Rebuild the plans before accessing the new graph.
+    auto plans = BuildWindowIdentityPlans(program);
+    UrmaWorkspaces workspaces(program, plans);
+    const auto input = workspaces.Specialize();
+    if (input != program) plans = BuildWindowIdentityPlans(input);
+    workspaces.WarnExternalBindings();
+    auto result = MutableCopy(input);
+    if (LoggerManager::GetLevel() <= LogLevel::DEBUG) {
+      for (const auto& [gv, func] : input->functions_) {
+        if (!func) continue;
+        auto plan = plans.find(func->name_);
+        if (plan == plans.end()) continue;
+        for (size_t index : plan->second.dist_param_indices) {
+          const auto& window = func->params_[index];
+          LOG_DEBUG << "MaterializeAsyncSessions: " << func->name_ << "." << window->name_hint_
+                    << " URMA workspace class " << workspaces.ClassOf(func->name_, window.get());
+        }
+      }
+    }
     for (auto& [gvar, func] : result->functions_) {
       if (!func || !func->body_) continue;
-      // Only an InCore body issues tile submissions. An orchestration function can still hold
+      // Only an InCore body issues explicit-session transfers. An orchestration function can still hold
       // make_session calls to merge, so stage 2 -- which exists for submissions -- is skipped
       // there rather than the whole pass.
       const bool has_submissions = IsInCoreType(func->func_type_);
 
-      // Stage 1: collapse equal-keyed constructions. The carve-out is computed on the same
-      // body, because a session is excluded from merging by what its consumer carries.
-      auto body = func->body_;
-      ControlledSessionCollector collector;
-      collector.VisitStmt(body);
-      const auto controlled = collector.Resolve();
+      // Check the authored handles first, even without pass verification.
+      // Substitution could otherwise turn wait_event(e, wrong) into a valid pair.
+      std::unordered_set<const Var*> deferred;
+      if (has_submissions) deferred = CollectDeferredEventTransfers(func->body_);
 
+      auto body = func->body_;
       // Resolve each session to the window it was built from. Aliases, views, writebacks,
       // tuple elements and callee returns are handled by the shared DistParamAliasCollector;
       // the session/context hop on top of it is shared with MaterializeDistTensorCtx.
       auto plan = plans.find(func->name_);
-      dist_tensor_alias::DistParamAliasCollector aliases(result, &plans,
+      dist_tensor_alias::DistParamAliasCollector aliases(input, &plans,
                                                          plan == plans.end() ? nullptr : &plan->second);
       aliases.VisitStmt(body);
       AsyncHandleDefinitions definitions(body);
       SessionOrigins origins(&definitions,
                              [&aliases](const ExprPtr& arg) { return aliases.ResolveCtx(arg); });
 
+      SessionMergeAnalysis collector(origins, workspaces, func->name_, definitions);
+      collector.VisitStmt(body);
       std::unordered_map<const Var*, VarPtr> subst;
-      SessionMaterializer materializer(&subst, &controlled, &origins);
-      body = materializer.VisitStmt(body);
+      SessionMaterializer materializer(&subst, collector);
+      body = materializer.Materialize(body);
       if (!subst.empty()) body = transform_utils::Substitute(body, subst);
 
       // Stage 2: bind consumers to the sessions that survived stage 1.
       if (has_submissions) {
-        SessionConsumerBinder consumers(body);
+        SessionConsumerBinder consumers(body, deferred);
         body = consumers.VisitStmt(body);
       }
 

@@ -65,7 +65,7 @@ and the existing parameter/return contracts.
 | `TensorViewCanonical` | TensorView canonicality verified (weak: empty stride ok; strict: requires materialization, RFC #1300 §2.2) |
 | `ArrayNotEscaped` | ArrayType never appears as a function parameter or return type |
 | `CommDomainScopesMaterialized` | Host_orch bodies wrapped in CommDomainScopeStmts, `pld.tensor.window` result types carry `DistributedTensorType::window_buffer_` back-references |
-| `AsyncSessionsMaterialized` | Explicit async transfer and completion session operands refer to an earlier `make_session` result in the same function; after `MaterializeAsyncSessions`, submissions also carry a completion mode matching their event's consumer, tile waits name their submitting session, and a transfer's remote endpoint matches its session's window |
+| `AsyncSessionsMaterialized` | Explicit async transfer and completion session operands refer to an earlier `make_session` result in the same function; after `MaterializeAsyncSessions`, submissions also carry a completion mode matching their event's consumer, waits name their submitting session, and the remote endpoint satisfies the [URMA domain rules](43-materialize_async_sessions.md) |
 | `DistTensorCtxMaterialized` | No `pld.system.get_comm_ctx` survives outside host orchestration; every chip-orchestration / device communication context is an explicit CommCtxType SSA value traceable to a parameter |
 | `RuntimeScopesMaterialized` | Orchestration functions carry explicit RuntimeScopeStmt nodes, so codegen emits no implicit `SIMPLER_SCOPE()` wrappers |
 | `AssignTypeSymmetry` | Every singly-defined Var has `structural_equal(var->GetType(), value->GetType())` on its defining AssignStmt (memref excluded as an allocation detail; a pre-SSA rebind has no single defining value) |
@@ -152,6 +152,12 @@ struct PassProperties {
 | MaterializeTensorStrides | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, TensorViewCanonical | — |
 | MaterializeSimtOutputs | SSAForm, TileMemoryInferred | SimtOutputsMaterialized | HasMemRefs, AllocatedMemoryAddr |
 | SpecializeSimtHelpers | SSAForm | SimtSpecialized | — |
+| FuseCreateAssembleToSlice | SplitIncoreOrch | — | — |
+| LowerL2TensorCollectives | NoNestedCalls, ReturnParamsExplicit | — | — |
+| LegalizeSpmdLaunches | NoNestedCalls, ReturnParamsExplicit | NoNestedCalls, NormalizedStmtStructure | CallDirectionsResolved, RuntimeScopesMaterialized, IterArgCarryClassified |
+| SynthesizeAllReduceSignals | — | — | — |
+| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
+| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, SimtOutputsMaterialized | HasMemRefs, NormalizedStmtStructure | SSAForm |
 | MaterializeSemanticAliases | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | MemoryReuse | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
@@ -159,14 +165,9 @@ struct PassProperties {
 | AllocateMemoryAddr | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D | AllocatedMemoryAddr | — |
 | VerifyTileStorageAllocated | — | TileStorageAllocated | — |
 | FoldNoOpReshape | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D | — | — |
-| FuseCreateAssembleToSlice | SplitIncoreOrch | — | — |
-| LegalizeSpmdLaunches | SSAForm, NoNestedCalls, ReturnParamsExplicit | SSAForm, NoNestedCalls, NormalizedStmtStructure | CallDirectionsResolved, RuntimeScopesMaterialized, IterArgCarryClassified |
 | DeriveCallDirections | SplitIncoreOrch | CallDirectionsResolved | — |
 | AutoDeriveTaskDependencies | SplitIncoreOrch, CallDirectionsResolved | CallDirectionsResolved | — |
 | ExpandManualPhaseFence | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | — |
-| SynthesizeAllReduceSignals | — | — | — |
-| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
-| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | LowerHostTensorCollectives | CommDomainScopesMaterialized | CommDomainScopesMaterialized | — |
 | MaterializeDistTensorCtx | CommDomainScopesMaterialized, ReturnParamsExplicit | CommDomainScopesMaterialized, DistTensorCtxMaterialized | — |
 | MaterializeRuntimeScopes | SplitIncoreOrch, CallDirectionsResolved | RuntimeScopesMaterialized | — |
@@ -528,20 +529,20 @@ The PTO-oriented tile stage of `Default` is:
 21. [`MaterializeTensorStrides`](35-materialize_tensor_strides.md) — wired into the default pipeline starting from RFC #1300 P6
 22. [`MaterializeSimtOutputs`](36-materialize_simt_outputs.md)
 23. [`SpecializeSimtHelpers`](37-specialize_simt_helpers.md)
-24. `InitMemRef`
-25. [`MaterializeSemanticAliases`](39-materialize_semantic_aliases.md) (semantics-required must-alias: loop-carry / in-place; always runs)
-26. `MemoryReuse`
-27. `AllocateMemoryAddr`
-28. [`FoldNoOpReshape`](42-fold_no_op_reshape.md)
-29. [`FuseCreateAssembleToSlice`](43-fuse_create_assemble_to_slice.md)
-30. [`LowerL2TensorCollectives`](44-lower_l2_tensor_collectives.md) (distributed: a managed collective written in a CHIP orchestration body -> one local builtin AIV task; runs here so the emitted call gets its argument directions and TensorMap task edges derived like any kernel call)
-31. [`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md)
-32. [`DeriveCallDirections`](46-derive_call_directions.md)
-33. [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md) (compiler deps for runtime scopes; AUTO-scope analysis is opt-in)
-34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md) (manual-scope phase-fence TaskId dep compression)
-35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md) (distributed: host allreduce optional signal -> explicit internal signal IR)
-36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) (distributed: WindowBuffer + CommDomainScopeStmt wrappers in each host_orch body; no-op for comm-less programs)
-37. [`MaterializeAsyncSessions`](51-materialize_async_sessions.md) (reuses same-key sessions without moving construction sites)
+24. [`FuseCreateAssembleToSlice`](38-fuse_create_assemble_to_slice.md)
+25. [`LowerL2TensorCollectives`](39-lower_l2_tensor_collectives.md) exposes CHIP collective wrappers for domain grouping.
+26. [`LegalizeSpmdLaunches`](40-legalize_spmd_launches.md)
+27. [`SynthesizeAllReduceSignals`](41-synthesize_allreduce_signals.md) (distributed: host allreduce optional signal -> explicit internal signal IR)
+28. [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) (distributed: WindowBuffer + CommDomainScopeStmt wrappers in each host_orch body; no-op for comm-less programs)
+29. [`MaterializeAsyncSessions`](43-materialize_async_sessions.md) specializes kernels by workspace layout, merges sessions and binds waits before storage planning.
+30. [`InitMemRef`](44-init_memref.md)
+31. [`MaterializeSemanticAliases`](45-materialize_semantic_aliases.md) (semantics-required must-alias: loop-carry / in-place; always runs)
+32. [`MemoryReuse`](46-memory_reuse.md) runs only for the PyPTO planner.
+33. [`AllocateMemoryAddr`](47-allocate_memory_addr.md) runs for PyPTO and DSA-RP.
+34. [`FoldNoOpReshape`](48-fold_no_op_reshape.md)
+35. [`DeriveCallDirections`](49-derive_call_directions.md)
+36. [`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md) (compiler deps for runtime scopes; AUTO-scope analysis is opt-in)
+37. [`ExpandManualPhaseFence`](51-expand_manual_phase_fence.md) (manual-scope phase-fence TaskId dep compression)
 38. [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) (host-level tensor collectives -> internal builtin chip dispatches)
 39. [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md) (explicit CommCtx params/args for DistributedTensor params)
 40. `Simplify`

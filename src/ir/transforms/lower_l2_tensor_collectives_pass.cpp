@@ -24,6 +24,10 @@
  * signal occupy args[0..1], followed by their CommContext pointers. The
  * operation and element type select the same kernel variant as on HOST.
  *
+ * Fixed-size all_to_all launches one AIV block. Its local input, target
+ * and signal occupy args[0..2], followed by the target and signal contexts.
+ * The kernel writes both windows and the public call yields the target.
+ *
  * For variable-size exchange, this pass rewrites
  *
  *     target = pld.tensor.all_to_all_v(input, target, signal,
@@ -62,8 +66,8 @@
  * pass. The HOST rail therefore drops that scalar too, and the two argument
  * layouts coincide.
  *
- * Runs immediately before ``DeriveCallDirections`` so the emitted call gets its
- * argument directions and task dependencies derived like any other kernel call.
+ * Runs before domain grouping so the generated wrappers expose their engine
+ * requirements. DeriveCallDirections later handles the emitted kernel calls.
  */
 
 #include <any>
@@ -113,6 +117,7 @@ namespace {
 using op_predicates::IsManagedTensorCollective;
 
 constexpr const char* kAllReduce = "pld.tensor.allreduce";
+constexpr const char* kAllToAll = "pld.tensor.all_to_all";
 constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
 
 /// A CHIP/L2 orchestration body. HOST orchestrators are excluded by level —
@@ -351,12 +356,14 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
 
  private:
   [[nodiscard]] static bool IsManagedCollective(const CallPtr& call) {
-    return IsOp(call, kAllReduce) || IsOp(call, kAllToAllV) || IsOp(call, "pld.tensor.indexed_all_to_all_v");
+    return IsOp(call, kAllReduce) || IsOp(call, kAllToAll) || IsOp(call, kAllToAllV) ||
+           IsOp(call, "pld.tensor.indexed_all_to_all_v");
   }
 
   CallPtr LowerKernel(const CallPtr& call) override {
     if (!IsManagedCollective(call)) return nullptr;
     if (IsOp(call, kAllReduce)) return LowerAllReduce(call);
+    if (IsOp(call, kAllToAll)) return LowerFixedAllToAll(call);
     return LowerExchange(call);
   }
 
@@ -410,6 +417,53 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
          {"signal", call->args_[1], ParamDirection::InOut, true}},
     };
     return EmitKernelCall(call, spec, width);
+  }
+
+  [[nodiscard]] CallPtr LowerFixedAllToAll(const CallPtr& call) {
+    const auto& args = call->args_;
+    INTERNAL_CHECK_SPAN(args.size() == 3, call->span_) << kAllToAll << " expects input, target and signal";
+    const auto target = As<DistributedTensorType>(args[1]->GetType());
+    INTERNAL_CHECK_SPAN(target && target->shape_.size() == 2, call->span_) << "Expected a 2D target window";
+    CHECK_SPAN(target->dtype_ == DataType::FP32, call->span_)
+        << "CHIP " << kAllToAll << " supports only FP32, got " << target->dtype_.ToString();
+    const auto& package = OpRegistry::GetInstance().GetEntry("builtin.tensor.all_to_all").GetTemplateDir();
+    INTERNAL_CHECK_SPAN(package, call->span_) << "builtin.tensor.all_to_all declares no template_dir";
+    // Even a window source is read locally. Only target and signal contribute
+    // contexts, matching the HOST entry and the two writable tuple slots.
+    BuiltinKernelSpec spec{
+        "__builtin_all_to_all__fp32",
+        *package,
+        EncodeTemplateVars({{"dtype_cpp", target->dtype_.ToCTypeString()}}),
+        {{"input", args[0], ParamDirection::In, false},
+         {"target", args[1], ParamDirection::InOut, true},
+         {"signal", args[2], ParamDirection::InOut, true}},
+    };
+    // Matches kMaxSupportedRanks in all_to_all/templates/kernel.cpp.in.
+    constexpr int64_t kMaxSupportedRanks = 16;
+    std::optional<int64_t> known_ranks;
+    for (const auto& operand : spec.operands) {
+      auto type = AsTensorTypeLike(operand.value->GetType());
+      INTERNAL_CHECK_SPAN(type && !type->shape_.empty(), call->span_) << "Expected a ranked tensor operand";
+      if (auto nr = As<ConstInt>(type->shape_[0])) {
+        CHECK_SPAN(nr->value_ >= 1 && nr->value_ <= kMaxSupportedRanks, call->span_)
+            << "CHIP " << kAllToAll << " " << operand.name << " rank count must be in [1, "
+            << kMaxSupportedRanks << "], got " << nr->value_;
+        // The public deducer compares each window to input. When input has
+        // dynamic NR, the two windows may still have conflicting static sizes.
+        CHECK_SPAN(!known_ranks || *known_ranks == nr->value_, call->span_)
+            << "CHIP " << kAllToAll << " rank count mismatch for " << operand.name << ": expected "
+            << *known_ranks << ", got " << nr->value_;
+        known_ranks = nr->value_;
+      }
+      // Tensor types canonicalize a full valid_shape to an empty vector.
+      CHECK_SPAN(!type->tensor_view_ || type->tensor_view_->valid_shape.empty(), call->span_)
+          << "CHIP " << kAllToAll << " " << operand.name << " requires a full valid_shape";
+    }
+    if (auto width = As<ConstInt>(target->shape_[1])) {
+      CHECK_SPAN(width->value_ > 0, call->span_)
+          << "CHIP " << kAllToAll << " row width must be positive, got " << width->value_;
+    }
+    return EmitKernelCall(call, spec, std::make_shared<ConstInt>(1, DataType::INDEX, call->span_));
   }
 
   [[nodiscard]] CallPtr LowerExchange(const CallPtr& call) {
@@ -701,7 +755,7 @@ class ResidualCollectiveChecker : public IRVisitor {
     if (op && IsManagedTensorCollective(op->op_)) {
       CHECK_SPAN(false, op->span_)
           << op->op_->name_ << " in function '" << func_name_
-          << "' was not lowered. CHIP/L2 supports allreduce, all_to_all_v, indexed_all_to_all_v "
+          << "' was not lowered. CHIP/L2 supports allreduce, all_to_all, all_to_all_v, indexed_all_to_all_v "
              "and CCU allgather. Write other collectives in a HOST orchestrator or InCore function";
     }
     IRVisitor::VisitExpr_(op);

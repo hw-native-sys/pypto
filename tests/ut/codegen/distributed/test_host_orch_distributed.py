@@ -17,17 +17,7 @@ Covers four orthogonal pieces of the host_orch emit:
 3. Explicit CommCtx scalar:
    ``add_scalar(__comm_d0[<r>].device_ctx)`` placed AFTER all tensor adds,
    in IR-arg order (matching the materialized incore function signature).
-4. dispatch ``device=`` attr → ``_submit_chip(orch, ..., config, <r>)`` (the
-   rank-pinned wrapper that namespaces per-rank DFX ``output_prefix``).
-
-Plus regressions:
-
-* ``pld.system.world_size()`` lowers to the ``world_size`` kwarg in any expr
-  context (e.g. ``pl.range(...)``).
-* Comm-less L3 dispatch (no ``device=``) routes through
-  ``_submit_chip(orch, ..., config, None)`` — the ``None`` defers chip placement
-  to dispatch time — without a ``worker=`` kwarg AND without an
-  ``allocate_domain`` wrapper.
+4. Each CHIP dispatch forwards its explicit logical worker to orch.submit_next_level.
 """
 
 import ast
@@ -49,7 +39,6 @@ from pypto.backend import BackendType, pto_backend
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import passes  # match the import path used by ut/conftest.py
 from pypto.runtime import ExecutionMode
-from pypto.runtime.tensor_arg import check_window_capacity
 
 SIZE = 64
 
@@ -73,7 +62,7 @@ def pass_verification_context(ascend_backend):
         yield
 
 
-def _lower(program, convert_to_ssa=False) -> str:
+def _lower(program, convert_to_ssa=False, *, use_calendar=False) -> str:
     """Apply the late host-distributed pipeline, then run distributed codegen directly."""
     if convert_to_ssa:
         program = passes.convert_to_ssa()(program)
@@ -81,16 +70,16 @@ def _lower(program, convert_to_ssa=False) -> str:
     program = passes.materialize_comm_domain_scopes()(program)
     program = passes.materialize_dist_tensor_ctx()(program)
     cg = codegen.DistributedCodegen()
-    return cg.generate(program)
+    return cg.generate(program, use_calendar=use_calendar)
 
 
-def _lower_host_collectives(program):
+def _lower_host_collectives(program, *, use_calendar=False):
     program = passes.synthesize_allreduce_signals()(program)
     program = passes.materialize_comm_domain_scopes()(program)
     program = passes.lower_host_tensor_collectives()(program)
     program = passes.materialize_dist_tensor_ctx()(program)
     cg = codegen.DistributedCodegen()
-    code = cg.generate(program)
+    code = cg.generate(program, use_calendar=use_calendar)
     return code, cg
 
 
@@ -99,10 +88,54 @@ def _lower_host_collectives(program):
 # ---------------------------------------------------------------------------
 
 
-def test_host_orch_reads_cpu_input_metadata():
-    import torch  # noqa: PLC0415
-    from pypto.runtime.distributed_args import read_host_scalar  # noqa: PLC0415
+def test_host_orch_rejects_create_tensor_in_while():
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            pass
 
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            for (count,) in pl.while_(init_values=(0,)):
+                pl.cond(count < 0)
+                _tmp = pl.create_tensor([4], dtype=pl.FP32)
+                _result = pl.yield_(count + 1)
+            # Even an unreachable yield would turn the entire callback into a generator.
+            self.chip(x, worker=0)
+
+    with pytest.raises(ValueError, match="top-level.*while-loop"):
+        _lower(Prog, convert_to_ssa=True)
+
+
+def test_host_orch_subworker_returns_caller_output(tmp_path):
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
+        def copy(
+            x: pl.Tensor[[M, 4], pl.FP32], dst: pl.Out[pl.Tensor[[M, 4], pl.FP32]]
+        ) -> pl.Tensor[[M, 4], pl.FP32]:
+            dst[:] = x
+            return dst
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            w: pld.DistributedTensor[[4], pl.FP32],
+            x: pl.Tensor[[M, 4], pl.FP32],
+            dst: pl.Out[pl.Tensor[[M, 4], pl.FP32]],
+        ) -> pl.Tensor[[M, 4], pl.FP32]:
+            result = self.copy(x, dst)
+            return result
+
+    compiled = ir.compile(Prog, output_dir=str(tmp_path), dump_passes=False, skip_ptoas=True)
+    code = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
+    assert code.count(".add_tensor(") == 2
+    assert '.add_tensor(tensors["dst__ssa_v0"], TensorArgType.OUTPUT_EXISTING)' in code
+    assert 'tensors["result__ssa_v0"] = tensors["dst__ssa_v0"]' in code
+
+
+def test_host_orch_reads_cpu_input_metadata():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -112,11 +145,10 @@ def test_host_orch_reads_cpu_input_metadata():
                 _step = token + 1
 
     code = _lower(Prog, convert_to_ssa=True)
-    assert 'read_host_scalar(tensors["lengths__ssa_v0"], 1, 2)' in code
+    assert '__host_view(tensors["lengths__ssa_v0"], torch.int32)[(1, 2)].item()' in code
     compile(code, "<host_orch>", "exec")
-    assert read_host_scalar(torch.arange(6).reshape(2, 3), 1, 2) == 5
-    with pytest.raises(TypeError, match="CPU tensor"):
-        read_host_scalar(torch.empty(3, device="meta"), 0)
+    assert code.count("ImportRegistry(ImportContext(") == 1
+    assert "pypto.runtime" not in code and "simpler_setup" not in code
 
 
 def test_host_orch_rejects_scalar_read_from_writable_tensor():
@@ -143,10 +175,9 @@ def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert re.search(
-        r'tensors\["out__ssa_v0"\]\[3:3 \+ 4, 7:7 \+ 16\] = '
-        r'tensors\["tmp__ssa_v0"\]\[0:4, 0:16\]',
-        code,
+    assert (
+        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[3:3 + 4, 7:7 + 16] = '
+        '__host_view(tensors["tmp__ssa_v0"], torch.float32)[0:4, 0:16]' in code
     ), code
     assert re.search(r'tensors\["out__ssa_v1"\] = tensors\["out__ssa_v0"\]', code), code
     assert "tensor.assemble(" not in code
@@ -164,10 +195,9 @@ def test_host_orch_tensor_assemble_right_aligns_lower_rank_source():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert re.search(
-        r'tensors\["out__ssa_v0"\]\[1:1 \+ 1, 3:3 \+ 4, 7:7 \+ 16\] = '
-        r'tensors\["tmp__ssa_v0"\]\[0:4, 0:16\]',
-        code,
+    assert (
+        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[1:1 + 1, 3:3 + 4, 7:7 + 16] = '
+        '__host_view(tensors["tmp__ssa_v0"], torch.float32)[0:4, 0:16]' in code
     ), code
     compile(code, "<host_orch>", "exec")
 
@@ -184,10 +214,9 @@ def test_host_orch_tensor_assemble_uses_source_valid_shape():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert re.search(
-        r'tensors\["out__ssa_v0"\]\[2:2 \+ 3, 5:5 \+ 9\] = '
-        r'tensors\["narrowed__ssa_v0"\]\[0:3, 0:9\]',
-        code,
+    assert (
+        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[2:2 + 3, 5:5 + 9] = '
+        '__host_view(tensors["narrowed__ssa_v0"], torch.float32)[0:3, 0:9]' in code
     ), code
     compile(code, "<host_orch>", "exec")
 
@@ -268,11 +297,12 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
     # the Buffer.tensor above.
     assert re.search(r"\.add_scalar\(__comm_d0\[\w+\]\.device_ctx\)", code), code
     assert "pld.system.get_comm_ctx" not in code, code
-    # ``device=r`` → rank-pinned dispatch routes through ``_submit_chip`` (which
-    # namespaces the per-rank DFX ``output_prefix``), passing the rank last.
-    assert re.search(r"_submit_chip\(orch, callables\[\"chip_orch\"\],.*config, \w+\)", code), code
+    # Forward the rank to Simpler as the worker keyword argument.
+    assert re.search(r"orch\.submit_next_level\(callables\[\"chip_orch\"\],.*config, worker=\w+\)", code), (
+        code
+    )
     # Static, fitting views keep the direct wire-tensor form; no host guard call.
-    assert "check_window_capacity(" not in code, code
+    assert "__view_shape = " not in code, code
 
 
 def test_host_slice_rejects_distributed_window():
@@ -298,8 +328,12 @@ def test_host_slice_rejects_distributed_window():
         codegen.DistributedCodegen().generate(program)
 
 
-def test_symbolic_window_slot_emits_capacity_guard():
+@pytest.mark.parametrize("dim_name", ["rows", "min", "builtins", "ValueError"])
+def test_symbolic_window_slot_emits_capacity_guard(dim_name):
     """A symbolic slot size is checked at the window declaration, before the loop."""
+
+    # Symbolic dimensions keep their source names through SSA.
+    rows = pl.dynamic(dim_name)
 
     @pl.program
     class Prog:
@@ -314,8 +348,8 @@ def test_symbolic_window_slot_emits_capacity_guard():
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
             self,
-            outputs: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[2, SIZE], pl.FP32]:
+            outputs: pl.Out[pl.Tensor[[rows, SIZE], pl.FP32]],
+        ) -> pl.Tensor[[rows, SIZE], pl.FP32]:
             data_buf = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
@@ -323,27 +357,24 @@ def test_symbolic_window_slot_emits_capacity_guard():
                 self.chip_orch(data, out_r, device=r)
             return outputs
 
-    code = _lower(Prog)
-    assert "check_window_capacity(" in code, code
-    assert code.count("check_window_capacity(") == 1, code
-    # The check is outside the dispatch loop and does not create a Tensor.
+    code = _lower(Prog, convert_to_ssa=True)
+    assert code.count("__view_shape = ") == 1
     tree = ast.parse(code)
-    check = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "check_window_capacity"
+    host = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name != "_intermediate_specs")
+    start = next(
+        i
+        for i, n in enumerate(host.body)
+        if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__view_shape"
     )
+    imports = [stmt for stmt in host.body[:start] if isinstance(stmt, ast.Import)]
+    guard = imports + host.body[start : start + 4]
     loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
-    assert check.lineno < loop.lineno
-    assert {kw.arg for kw in check.keywords} == {"name", "shapes", "element_bytes", "slot_nbytes"}
-
-    # Execute the actual generated expression with an undersized dynamic slot.
+    assert guard[-1].lineno < loop.lineno
+    check = compile(ast.Module(guard, []), "<window-check>", "exec")
+    exec(check, {"world_size": 1, dim_name: 2})
     with pytest.raises(ValueError, match="exceeds its backing window slot"):
-        eval(
-            compile(ast.Expression(check), "<window-check>", "eval"),
-            {"check_window_capacity": check_window_capacity, "world_size": 0},
-        )
-    assert re.search(r"slot_nbytes=\([^\n]*world_size[^\n]*\)", code), code
+        exec(check, {"world_size": 0, dim_name: 2})
+    assert re.search(r"__slot_bytes = .*world_size", code), code
     compile(code, "<host_orch>", "exec")
 
 
@@ -374,7 +405,7 @@ def test_symbolic_window_guard_is_emitted_once_for_multiple_dispatches():
             return outputs
 
     code = _lower(Prog)
-    assert code.count("check_window_capacity(") == 1, code
+    assert code.count("__view_shape = ") == 1, code
     assert code.count('.buffers["data_buf"].tensor(') == 2, code
     compile(code, "<host_orch>", "exec")
 
@@ -449,7 +480,7 @@ def test_wrapper_forwards_explicit_comm_ctx_param_as_scalar_name():
 
 def test_const_device_kwarg_renders_literal_worker():
     """``device=0`` (ConstInt) lowers to the literal rank ``0`` — both the
-    trailing ``_submit_chip(..., config, 0)`` arg AND the ``__comm_d0[0]`` subscript.
+    trailing ``orch.submit_next_level(..., config, worker=0)`` arg AND the ``__comm_d0[0]`` subscript.
 
     The dispatch call is in an ``AssignStmt`` (rather than the outer ``return``)
     because DistributedCodegen routes chip-orch dispatches through
@@ -475,7 +506,7 @@ def test_const_device_kwarg_renders_literal_worker():
             return result
 
     code = _lower(Prog)
-    assert re.search(r"_submit_chip\(orch, callables\[\"chip_orch\"\],.*config, 0\)", code), code
+    assert re.search(r"orch\.submit_next_level\(callables\[\"chip_orch\"\],.*config, worker=0\)", code), code
     assert "__comm_d0[0].buffers" in code, code
     assert "__comm_d0[0].device_ctx" in code, code
 
@@ -714,12 +745,8 @@ def test_comm_signal_and_counts_do_not_share_cache_lines(nr, stride):
 # ---------------------------------------------------------------------------
 
 
-def test_comm_less_dispatch_routes_through_submit_chip_unplaced():
-    """Comm-less L3 dispatch (no ``device=`` attr) routes through
-    ``_submit_chip(orch, ..., config, None)``. The chip count is a run-time
-    property, so the ``None`` defers placement to ``_resolve_chip_worker``
-    rather than baking a chip id here. No trailing ``worker=`` kwarg and no
-    ``allocate_domain`` wrapper."""
+def test_comm_less_dispatch_forwards_worker():
+    """A CHIP call without communication windows still selects its worker explicitly."""
 
     @pl.program
     class Prog:
@@ -741,15 +768,12 @@ def test_comm_less_dispatch_routes_through_submit_chip_unplaced():
         def host_orch(
             self, x: pl.Tensor[[SIZE], pl.FP32], out: pl.Out[pl.Tensor[[SIZE], pl.FP32]]
         ) -> pl.Tensor[[SIZE], pl.FP32]:
-            y: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(x, out)
+            y: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(x, out, worker=1)
             return y
 
     code = _lower(Prog)
-    # The dispatch shape stays intact; the comm-less path routes through
-    # ``_submit_chip(..., None)`` and emits no wrapper, no ctx-scalar /
-    # Buffer.tensor / handle subscript, and no ``worker=`` kwarg.
-    assert re.search(r"_submit_chip\(orch, callables\[\"chip_orch\"\],.*config, None\)", code), code
-    assert "worker=" not in code, code
+    assert 'orch.submit_next_level(callables["chip_orch"], _ta_0, config, worker=1)' in code
+    assert "__next_worker" not in code
     assert ".buffers[" not in code, code
     assert "__comm_d0[" not in code, code
     assert "allocate_domain" not in code, code
@@ -973,10 +997,10 @@ def test_host_submit_deps_lower_to_l3_add_dep_wait():
 
     generated = _lower(Prog)
 
-    assert "_ta_0_handle = _submit_chip(" in generated, generated
+    assert "_ta_0_handle = orch.submit_next_level(" in generated, generated
     assert "producer_task = _ta_0_handle" in generated, generated
     assert "_ta_1.add_dep_wait(producer_task)" in generated, generated
-    assert "_ta_1_handle = _submit_chip(" in generated, generated
+    assert "_ta_1_handle = orch.submit_next_level(" in generated, generated
     assert "_consumer_task = _ta_1_handle" in generated, generated
     assert "_last_task" not in generated, generated
     # The unpacked DistributedTensor results alias comm windows, which resolve
@@ -984,6 +1008,29 @@ def test_host_submit_deps_lower_to_l3_add_dep_wait():
     assert 'tensors["_produced"]' not in generated, generated
     assert 'tensors["_consumed"]' not in generated, generated
     compile(generated, "<host_orch>", "exec")
+
+
+def test_host_submit_rejects_local_resource_edges():
+    """L3 TaskHandles do not describe a shared local execution calendar."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_orch(
+            self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]
+        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+            _out, tid = pl.submit(self.chip_orch, data, worker=0)
+            _out2, _tid2 = pl.submit(self.chip_orch, data, worker=1, resource_deps=[tid])
+            return 0
+
+    with pytest.raises(ValueError, match="resource_deps"):
+        _lower(Prog)
 
 
 def test_dist_tensor_result_never_aliases_through_tensors_dict():
@@ -1006,7 +1053,7 @@ def test_dist_tensor_result_never_aliases_through_tensors_dict():
 
     generated = _lower(Prog)
 
-    assert "_submit_chip(" in generated, generated
+    assert "orch.submit_next_level(" in generated, generated
     assert 'tensors["_result"]' not in generated, generated
     compile(generated, "<host_orch>", "exec")
 
@@ -1076,7 +1123,8 @@ def test_host_submit_rejects_nested_tuple_return():
         _lower(Prog)
 
 
-def test_host_allreduce_builtin_codegen_uses_submit_chip_with_callable_key():
+@pytest.mark.parametrize("use_calendar", [False, True])
+def test_host_allreduce_builtin_codegen_submits_with_callable_key(use_calendar):
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1095,18 +1143,16 @@ def test_host_allreduce_builtin_codegen_uses_submit_chip_with_callable_key():
             self.chip_orch(data, device=0)
             return 0
 
-    generated, cg = _lower_host_collectives(Prog)
+    generated, cg = _lower_host_collectives(Prog, use_calendar=use_calendar)
 
-    assert 'callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
-    # The builtin collective must go through _submit_chip with the full run
-    # config, not a fresh CallConfig(): that wrapper is what carries the DFX
-    # output_prefix and stamps the per-dispatch program marker (plan 135).
-    assert (
-        '_submit_chip(orch, callables["builtin.tensor.allreduce__sum__fp32"], _ta_1, config,' in generated
-    ), generated
+    # Builtins and explicit CHIP calls must share the same per-dispatch policy.
+    submit = "_submit_chip(orch, " if use_calendar else "orch.submit_next_level("
+    assert f'{submit}callables["builtin.tensor.allreduce__sum__fp32"], _ta_1, config,' in generated
+    assert f'{submit}callables["chip_orch"], _ta_0, config,' in generated
+    assert ("def _submit_chip(" in generated) == use_calendar
     assert "_keep.append(_ta_1)" in generated, generated
     assert "CallConfig()" not in generated, generated
-    assert "orch.submit_next_level" not in generated, generated
+    assert "pypto.runtime" not in generated, generated
     assert ".add_scalar(__comm_d0[" in generated and "].domain_size)" in generated, generated
     assert ".add_scalar((64))" not in generated, generated
     assert "distributed_collectives" not in generated, generated
@@ -1292,7 +1338,7 @@ def test_implicit_host_allreduce_builtin_codegen_materializes_signal():
     assert 'buffers["__allreduce_signal_buf_0"]' in generated, generated
     assert 'buffers["data_buf"]' in generated, generated
     assert 'buffers["signal_buf"]' not in generated, generated
-    assert '_submit_chip(orch, callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
+    assert 'orch.submit_next_level(callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
     assert ".add_scalar(__comm_d0[" in generated and "].domain_size)" in generated, generated
     assert "data = data" not in generated, generated
 
@@ -1507,7 +1553,9 @@ def test_host_allreduce_ring_builtin_codegen_uses_ring_next_level_callable_key()
     generated, cg = _lower_host_collectives(Prog)
 
     assert 'callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated, generated
-    assert '_submit_chip(orch, callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated, generated
+    assert 'orch.submit_next_level(callables["builtin.tensor.allreduce_ring__sum__fp32"]' in generated, (
+        generated
+    )
     assert "distributed_collectives" not in generated, generated
 
     specs = cg.get_builtin_next_level_specs()
@@ -1574,7 +1622,7 @@ def test_backend_materializes_ring_allreduce_builtin_next_level_files(tmp_path):
 
 def test_host_orch_binds_bare_dynamic_dims_from_shape():
     """Bare dynamic dims (``M``, ``N``) carried by a per-rank-sliced param are
-    recovered from ``tensors["x"].shape[<i>]`` before the loop references them."""
+    recovered from ``tensors["x"].shapes[<i>]`` before the loop references them."""
 
     @pl.program
     class Prog:
@@ -1595,7 +1643,7 @@ def test_host_orch_binds_bare_dynamic_dims_from_shape():
             for r in pl.range(NRANKS):
                 # Manually hoist the per-rank slices into AssignStmt position
                 # (FlattenCallExpr does this in the full pipeline) so the slice
-                # bounds ``0:M, 0:N`` land in the emitted host_orch body.
+                # bounds can be matched against the symbolic source extents.
                 x_r = x[r]
                 y_r = y[r]
                 self.chip(x_r, y_r, device=r)
@@ -1604,17 +1652,15 @@ def test_host_orch_binds_bare_dynamic_dims_from_shape():
 
     # Each dim is recovered from the first param that exposes it (``x``),
     # at the matching shape index.
-    assert re.search(r'^\s*M = tensors\["x"\]\.shape\[1\]\s*$', code, re.M), code
-    assert re.search(r'^\s*N = tensors\["x"\]\.shape\[2\]\s*$', code, re.M), code
-    # The per-rank slice that uses the symbols must come AFTER the bindings —
-    # i.e. ``M`` / ``N`` are no longer free names at the point of use.
-    assert "0:M, 0:N]" in code, code
-    assert code.index('M = tensors["x"].shape[1]') < code.index("0:M, 0:N]"), code
+    assert re.search(r'^\s*M = tensors\["x"\]\.shapes\[1\]\s*$', code, re.M), code
+    assert re.search(r'^\s*N = tensors\["x"\]\.shapes\[2\]\s*$', code, re.M), code
+    assert 'tensors["x"][r]' in code
+    assert code.index('M = tensors["x"].shapes[1]') < code.index('tensors["x"][r]')
 
 
 def test_host_orch_binds_composite_dynamic_dim_from_shape():
     """A composite dim ``NR * 64`` in a per-rank-sliced param is recovered by
-    inverting the affine form to ``NR = (tensors["outputs"].shape[2] // 64)``
+    inverting the affine form to ``NR = (tensors["outputs"].shapes[2] // 64)``
     (regression for #1803). Integer ``//`` keeps the slice bound int-typed."""
 
     @pl.program
@@ -1631,10 +1677,9 @@ def test_host_orch_binds_composite_dynamic_dim_from_shape():
 
     code = _lower(Prog)
 
-    assert re.search(r'^\s*NR = \(tensors\["outputs"\]\.shape\[2\] // 64\)\s*$', code, re.M), code
-    # The raw symbol is bound before the composite slice bound consumes it.
-    assert "0:(NR * 64)" in code, code
-    assert code.index("NR = (tensors") < code.index("0:(NR * 64)"), code
+    assert re.search(r'^\s*NR = \(tensors\["outputs"\]\.shapes\[2\] // 64\)\s*$', code, re.M), code
+    assert 'tensors["outputs"][r]' in code
+    assert code.index("NR = (tensors") < code.index('tensors["outputs"][r]')
 
 
 def test_backend_materializes_barrier_next_level_files(tmp_path):
@@ -2385,8 +2430,8 @@ def test_if_cross_branch_phi_yields_tensors() -> None:
                 if r == 0:
                     boundary = zero
                 else:
-                    boundary = self.chip_run(x)
-                self.chip_run(boundary)
+                    boundary = self.chip_run(x, worker=r)
+                self.chip_run(boundary, worker=r)
 
     code = _lower(Prog, convert_to_ssa=True)
 
@@ -2485,9 +2530,10 @@ def test_host_window_initializer_is_only_a_runtime_binding(key, monkeypatch):
         and any(ast.unparse(target) == "host._window_source_keys" for target in stmt.targets)
     ]
     assert source_keys == [(key,)]
-    assert "initializer=make_window_initializer(_window_sources," in code
+    assert 'initializer=_window_sources["comm_d0"]' in code
+    assert "host._window_bindings" in code
     assert '"buf",' in code
-    assert ", 68)," in code
+    assert "count=68," in code
     assert "open(" not in code
 
 
@@ -2743,11 +2789,13 @@ def _primitive_engine_program(
                     _session = pld.system.make_session(ctx)
                 elif gather_put:
                     session = pld.system.make_session(ctx)
-                    _, event = pld.tile.put_async(async_window, async_peer, mte_window, session)
+                    _, event = pld.tensor.put_async_event(async_window, async_peer, mte_window, session)
                     pld.system.defer_wait_event(event, session)
                 elif scatter_get:
                     session = pld.system.make_session(ctx)
-                    mte_window, event = pld.tile.get_async(mte_window, async_peer, async_window, session)
+                    mte_window, event = pld.tensor.get_async_event(
+                        mte_window, async_peer, async_window, session
+                    )
                     pld.system.defer_wait_event(event, session)
                 elif async_get:
                     if window_local:
@@ -2877,9 +2925,9 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
             ctx = pld.get_comm_ctx(src)
             peer = 1 - pld.rank(ctx)
             session = pld.system.make_session(ctx)
-            after, event = pld.tile.get_async(dst, peer, src, session)
+            after, event = pld.tensor.get_async_event(dst, peer, src, session)
             pld.system.defer_wait_event(event)
-            external, external_event = pld.tile.get_async(external_dst, peer, src, session)
+            external, external_event = pld.tensor.get_async_event(external_dst, peer, src, session)
             pld.system.defer_wait_event(external_event)
             pld.system.notify(signal, peer=peer, offsets=[0], value=1, op=pld.NotifyOp.Set)
             return after, external, signal
@@ -3067,6 +3115,451 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_bac
     assert ("host._requires_sdma = True" in code) == needs_sdma
     assert code.count("orch.get_or_allocate_domain(") == 2
     assert code.count('workspace_engines=("urma",)') == 1
+
+
+def _host_spmd_source(program, *, use_calendar=False):
+    """Exercise the wrapper transformations before the distributed late passes."""
+    program = passes.convert_to_ssa()(program)
+    program = passes.flatten_call_expr()(program)
+    program = passes.outline_cluster_scopes()(program)
+    program = passes.derive_call_directions()(program)
+    ir.assert_structural_equal(program, ir.deserialize(ir.serialize(program)))
+    ir.assert_structural_equal(program, pl.parse(ir.python_print(program, format=False)))
+    source = _lower(program, use_calendar=use_calendar)
+    compile(source, "host_spmd.py", "exec")
+    assert "make_tensor_arg" not in source and "torch" not in source and "pypto.runtime" not in source
+    return source
+
+
+def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
+    width = pl.dynamic("width")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[width, 4], pl.FP32], out: pl.Out[pl.Tensor[[width, 4], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[2, width, 4], pl.FP32],
+            out: pl.Out[pl.Tensor[[2, width, 4], pl.FP32]],
+        ):
+            with pld.spmd([1, 0]):
+                r = pld.rank_idx()
+                self.chip(x[r], out[r])
+
+    source = _host_spmd_source(Program)
+    assert ".shapes[1]" in source
+    assert source.count(".add_tensor(") == 2
+    assert source.count(".shapes[1:]") == 2
+    assert source.count(".strides[1:]") == 2
+    assert source.count(".strides[0] * 4") == 2
+    assert "view_fields(" not in source
+    assert source.count("orch.submit_next_level_group(") == 1
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.BF16], w: pl.Tensor[[8], pl.BF16]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[2, 8], pl.BF16], w: pl.Array[2, pl.Tensor[[8], pl.BF16]]):
+            with pld.spmd([1, 0]):
+                r = pld.rank_idx()
+                self.chip(x[r], w[r])
+
+    namespace = {}
+    exec(_host_spmd_source(Program), namespace)
+    plan = Mock()
+    monkeypatch.setattr(interface, "SpmdTaskArgs", lambda: plan)
+    dense = SimpleNamespace(shapes=(2, 8), strides=(16, 1))
+    weights = container((object(), object()))
+
+    def invoke():
+        namespace["host"](
+            Mock(),
+            None,
+            None,
+            tensors={"x__ssa_v0": dense, "w__ssa_v0": weights},
+            callables={"chip": object()},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+
+    invoke()
+    row, array = plan.add_tensor.call_args_list
+    assert row.args[0] is dense
+    assert row.kwargs["shape"] == (8,)
+    assert row.kwargs["strides"] == (1,)
+    assert row.kwargs["rank_stride_bytes"] == 32
+    assert array.args[0] is weights
+    assert array.kwargs == {"name": "w__ssa_v0"}
+    dense.shapes = (1, 8)
+    with pytest.raises(ValueError, match="requires 2 rows"):
+        invoke()
+
+
+def test_host_spmd_array_binding_through_if_and_loop():
+    """Aliases, branch results and loop carries must all reference the same HOST dictionary."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+            y: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+            n: pl.Scalar[pl.INDEX],
+        ):
+            selected = x
+            if n > 0:
+                selected = y
+            for i in pl.range(1, n):
+                selected = x
+            with pld.spmd(2):
+                self.chip(selected[pld.rank_idx()])
+
+    source = _host_spmd_source(Program)
+    # Bare names would read unbound locals before the group sees its descriptor tuple.
+    assert not any(
+        isinstance(node, ast.Name) and node.id.startswith("selected__")
+        for node in ast.walk(ast.parse(source))
+    )
+    assert 'tensors["selected__phi_' in source
+    assert 'tensors["selected__iter_' in source
+
+
+def test_host_spmd_mixed_dispatch_uses_signature_for_binding():
+    """Only the entry's requirement for the group API depends on its body."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            other: pl.Tensor[[2, 8], pl.FP32],
+            x: pl.Tensor[[2, 8], pl.FP32],
+            w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+        ):
+            self.chip(other[0], worker=0)
+            alias = x
+            with pld.spmd(2) as first:
+                self.chip(alias[pld.rank_idx()])
+            with pld.spmd(2, deps=[first]):
+                self.chip(w[pld.rank_idx()])
+
+    source = _host_spmd_source(Program)
+    assert "host._requires_spmd = True" in source
+    assert "_spmd_tensor_params" not in source
+    assert "orch.submit_next_level(" in source
+    assert source.count("orch.submit_next_level_group(") == 2
+
+
+def test_host_spmd_six_dimensional_source_passes_five_dimensional_view():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[3, 2, 4, 1, 8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[2, 3, 2, 4, 1, 8], pl.FP32]):
+            with pld.spmd(2):
+                self.chip(x[pld.rank_idx()])
+
+    source = _host_spmd_source(Program)
+    assert source.count(".add_tensor(") == 1
+    assert "shape=_ta_0_t0.shapes[1:], strides=_ta_0_t0.strides[1:]" in source
+    assert "rank_stride_bytes=_ta_0_t0.strides[0] * 4" in source
+    assert "view_fields(" not in source
+
+
+def test_host_spmd_reversed_bool_rows_use_storage_width():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, mask: pl.Tensor[[8], pl.BOOL]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, mask: pl.Tensor[[2, 8], pl.BOOL]):
+            with pld.spmd(2):
+                r = pld.rank_idx()
+                self.chip(mask[1 - r])
+
+    source = _host_spmd_source(Program)
+    # Simpler's affine offset calculation expects bits per storage element.
+    assert 'view_fields(_ta_0_t0, _ta_0_workers, "mask__ssa_v0", 8,' in source
+    assert "((1, 8), (1, 0), (-1, 0), (0,))" in source
+
+
+def test_host_spmd_builds_one_template_in_logical_rank_order():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            w: pl.Tensor[[8], pl.FP32],
+            y: pl.Out[pl.Tensor[[8], pl.FP32]],
+            r: pl.Scalar[pl.INDEX],
+        ):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[4, 8], pl.FP32],
+            w: pl.Array[4, pl.Tensor[[8], pl.FP32]],
+            y: pl.Out[pl.Array[4, pl.Tensor[[8], pl.FP32]]],
+        ):
+            with pld.spmd([2, 0, 6, 4]):
+                r = pld.rank_idx()
+                alias = w[r]
+                self.chip(x[3 - r], alias, y[r], r)
+
+    source = _host_spmd_source(Program)
+    assert source.count(" = SpmdTaskArgs()") == 1
+    assert source.count("orch.submit_next_level_group(") == 1
+    assert source.count(".add_tensor(") == 3
+    assert source.count(".add_scalar((0, 1, 2, 3))") == 1
+    assert "_workers = [2, 0, 6, 4]" in source
+    assert "TensorArgType.OUTPUT_EXISTING" in source
+    assert "((1, 8), (3, 0), (-1, 0), (0,))" in source
+    assert not any(isinstance(node, (ast.For, ast.comprehension)) for node in ast.walk(ast.parse(source)))
+
+
+@pytest.mark.parametrize("workers", [[3], [3, 1], [2, 0, 6, 4]])
+def test_host_spmd_rank_scalar_expands_in_submission_order(workers):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    pytest.importorskip("simpler.task_interface")
+    from simpler.callable_identity import CallableHandle  # noqa: PLC0415
+    from simpler.orchestrator import Orchestrator  # noqa: PLC0415
+
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, n: pl.Scalar[pl.INDEX], rank: pl.Scalar[pl.INDEX]):
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, n: pl.Scalar[pl.INDEX]):
+        with pld.spmd({workers}):
+            self.chip(n, pld.rank_idx())
+""")
+    namespace = {}
+    exec(_host_spmd_source(program), namespace)
+    sink = Mock()
+    chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
+    namespace["host"](
+        Orchestrator(sink),
+        None,
+        None,
+        tensors={"n__ssa_v0": 17},
+        callables={"chip": chip},
+        sub_ids={},
+        _keep=[],
+        world_size=8,
+    )
+    sink.submit_next_level_group.assert_called_once()
+    _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
+    assert targets == workers
+    assert [m.scalar_count() for m in members] == [2] * len(workers)
+    assert [(m.scalar(0), m.scalar(1)) for m in members] == [(17, r) for r in range(len(workers))]
+
+
+@pytest.mark.parametrize(
+    ("use_calendar", "default", "expected"),
+    [
+        (True, 15, [42, 0, 2**64 - 1, 15]),
+        (True, None, [42, 0, 2**64 - 1, 0]),
+        (False, 15, [15] * 4),
+        (False, None, [None] * 4),
+    ],
+)
+def test_host_spmd_calendar_bucket_is_scoped_to_one_group(use_calendar, default, expected):
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, rank: pl.Scalar[pl.INDEX]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, bucket: pl.Scalar[pl.INDEX]):
+            with pld.spmd([1, 0]) as _done:
+                key = bucket + 1
+                self.chip(pld.rank_idx(), outer_calendar_hash=key)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx(), outer_calendar_hash=0)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx(), outer_calendar_hash=0xFFFFFFFFFFFFFFFF)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx())
+
+    namespace = {}
+    exec(_host_spmd_source(Program, use_calendar=use_calendar), namespace)
+    seen = []
+
+    def submit(chip, args, config, *, workers):
+        # Snapshot the bucket before the HOST restores the shared CallConfig.
+        assert workers == ([1, 0] if not seen else [0, 1])
+        seen.append(config.outer_calendar_hash)
+
+    orch = SimpleNamespace(submit_next_level_group=submit)
+
+    def invoke(config):
+        namespace["host"](
+            orch,
+            None,
+            config,
+            tensors={"bucket__ssa_v0": 41},
+            callables={"chip": object()},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+
+    config = interface.CallConfig()
+    config.outer_calendar_hash = default
+    invoke(config)
+    assert seen == expected
+    assert config.outer_calendar_hash == default
+
+    orch.submit_next_level_group = Mock(side_effect=RuntimeError("rejected"))
+    with pytest.raises(RuntimeError, match="rejected"):
+        invoke(config)
+    assert config.outer_calendar_hash == default
+
+
+@pytest.mark.parametrize("key", ["r", "r + 1", "r % 2"])
+def test_host_spmd_rejects_rank_dependent_calendar_bucket(key):
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, rank: pl.Scalar[pl.INDEX]):
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self):
+        with pld.spmd(2):
+            r = pld.rank_idx()
+            self.chip(r, outer_calendar_hash={key})
+""")
+    with pytest.raises(ValueError, match="rank-independent outer_calendar_hash"):
+        _host_spmd_source(program, use_calendar=True)
+
+
+def test_host_spmd_submit_dep_and_output_chain():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def write(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]]):
+            with pld.spmd(2) as first:
+                r = pld.rank_idx()
+                self.write(out[r])
+            with pld.spmd([1, 0], deps=[first]):
+                r = pld.rank_idx()
+                self.write(out[r])
+
+    source = _host_spmd_source(Program)
+    assert source.count("orch.submit_next_level_group(") == 2
+    assert "_workers = [0, 1]" in source and "_workers = [1, 0]" in source
+    assert "first__ssa_v0 = _ta_0_handle" in source
+    assert "_ta_1.add_dep_wait(first__ssa_v0)" in source
+    assert "_ta_0_t0, TensorArgType.OUTPUT_EXISTING" in source
+    assert "_ta_1_t0, TensorArgType.INOUT" in source
+
+
+@pytest.mark.parametrize(
+    ("view", "error"),
+    [
+        ("x[(r + 1) % 2]", "affine"),
+        ("x[r * r]", "affine"),
+        ("w[1 - r]", "logical rank"),
+        ("short[r]", "extent"),
+    ],
+)
+def test_host_spmd_rejects_unrepresentable_template(view, error):
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, x: pl.Tensor[[8], pl.FP32]):
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, x: pl.Tensor[[2, 8], pl.FP32], w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+             short: pl.Array[1, pl.Tensor[[8], pl.FP32]]):
+        with pld.spmd(2):
+            r = pld.rank_idx()
+            self.chip({view})
+""")
+    with pytest.raises(ValueError, match=error):
+        _host_spmd_source(program)
+
+
+def test_host_spmd_cannot_write_through_read_only_capture():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, weights: pl.Array[2, pl.Tensor[[8], pl.FP32]]):
+            with pld.spmd(2):
+                r = pld.rank_idx()
+                self.chip(weights[r])
+
+    with pytest.raises(ValueError, match="Cannot write input tensor array"):
+        _host_spmd_source(Program)
+
+
+def test_host_spmd_dynamic_array_index_without_group():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, weights: pl.Array[2, pl.Tensor[[8], pl.FP32]]):
+            for i in pl.range(2):
+                self.chip(weights[(i + 1) % 2], worker=i)
+
+    source = _host_spmd_source(Program)
+    assert "array_element(tensors[" in source and "% 2" in source
+    assert "SpmdTaskArgs" not in source
+    assert "orch.submit_next_level(" in source
 
 
 if __name__ == "__main__":

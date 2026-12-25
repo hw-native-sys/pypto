@@ -96,6 +96,11 @@ struct TileStoragePlan {
   bool emit_tile_addr = false;
   bool has_software_pipeline_slots = false;
   std::set<const ir::Var*> parameter_backed_tile_bases;
+  std::set<const ir::Var*> reserved_mat_bases;
+
+  [[nodiscard]] bool IsReservedMat(const ir::TileTypePtr& tile) const {
+    return tile && tile->memref_ && reserved_mat_bases.count((*tile->memref_)->base_.get());
+  }
   std::map<const ir::Var*, TileAllocSpec> param_tile_allocs;
   std::vector<TileVarAllocEntry> tile_var_allocs;
   std::unordered_map<const ir::Var*, size_t> var_to_alloc_index;

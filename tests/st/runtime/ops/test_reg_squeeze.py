@@ -72,6 +72,71 @@ def _stream_entry(bits, trips=7, destination_2d=False):
     return entry
 
 
+def _paired_stream_case(bits):
+    """Exercise the offset-7 example from PTOAS #1785 and a second guarded UB stream."""
+    dtype = pl.UINT16 if bits == 16 else pl.UINT32
+    carrier = pl.INT16 if bits == 16 else pl.INT32
+    predicate_dtype = pl.FP16 if bits == 16 else pl.FP32
+    lanes = 2048 // bits
+
+    @pl.jit(auto_scope=False)
+    def entry(
+        src: pl.Tensor[[2, lanes], carrier],
+        flags: pl.Tensor[[2, lanes], predicate_dtype],
+        out: pl.Out[pl.Tensor[[2, lanes], carrier]],
+    ):
+        with pl.spmd(1):
+            worker = pl.tile.get_block_idx()
+            raw = pl.load(src, [worker * 2, 0], [2, lanes], target_memory=pl.Mem.Vec)
+            source = pl.reinterpret_view(pl.reshape(raw, [2 * lanes]), dtype)
+            predicates = pl.reshape(
+                pl.load(flags, [worker * 2, 0], [2, lanes], target_memory=pl.Mem.Vec), [2 * lanes]
+            )
+            left = pl.tile.full([lanes], dtype=carrier, value=123)
+            right = pl.tile.full([lanes], dtype=carrier, value=456)
+            first = pl.reinterpret_view(left, dtype)
+            second = pl.reinterpret_view(right, dtype)
+            with pl.reg_scope():
+                initial = pl.reg.squeeze_store_init(first, offset=7)
+                for chunk, (current,) in pl.range(0, 2, init_values=(initial,)):
+                    value = pl.reg.load(source, offset=chunk * lanes, lanes=lanes)
+                    flag = pl.reg.load(predicates, offset=chunk * lanes, lanes=lanes)
+                    seed = pl.reg.full_mask(lanes=lanes)
+                    keep = pl.reg.compares(flag, 0.0, seed, predicate="ne")
+                    updated = pl.reg.squeeze_store_step(current, first, value, keep)
+                    final = pl.yield_(updated)
+                _first = pl.reg.squeeze_store_flush(final, first)
+                # Reset AR only after the previous flush. Even if the two loads
+                # fold together, each append must still produce its own SQZN.
+                state = pl.reg.squeeze_store_init(second, offset=3)
+                three = pl.reg.active_mask(3, lanes=lanes)
+                a = pl.reg.load(source, lanes=lanes)
+                b = pl.reg.load(source, lanes=lanes)
+                state = pl.reg.squeeze_store_step(state, second, a, three)
+                state = pl.reg.squeeze_store_step(state, second, b, three)
+                _second = pl.reg.squeeze_store_flush(state, second)
+            out = pl.store(pl.reshape(left, [1, lanes]), [0, 0], out)
+            out = pl.store(pl.reshape(right, [1, lanes]), [1, 0], out)
+        return out
+
+    def inputs():
+        indices = torch.arange(lanes, dtype=torch.int16 if bits == 16 else torch.int32)
+        src = torch.stack((indices + 10, indices + 20))
+        flags = torch.zeros((2, lanes), dtype=torch.float16 if bits == 16 else torch.float32)
+        flags[0, [0, 2]] = 1
+        flags[1, [0, 3, 5]] = 1
+        return {"src": src, "flags": flags, "out": torch.empty_like(src)}
+
+    def golden(tensors):
+        expected = torch.full_like(tensors["out"], 123)
+        expected[0, 7:12] = torch.tensor([10, 12, 20, 23, 25])
+        expected[1].fill_(456)
+        expected[1, 3:9] = torch.tensor([10, 11, 12, 10, 11, 12])
+        return {"out": expected}
+
+    return st.case(entry, inputs=inputs, name=f"squeeze_paired_u{bits}", golden=golden, rtol=0, atol=0)
+
+
 def _append_entry(bits):
     """Mix whole and prefix writes, including runtime, zero and full counts."""
     dtype = pl.UINT16 if bits == 16 else pl.UINT32
@@ -308,6 +373,7 @@ def _golden(tensors, stream, trips=7):
 
 def _cases():
     for bits in (16, 32):
+        yield _paired_stream_case(bits)
         lanes = 2048 // bits
         carrier = torch.int16 if bits == 16 else torch.int32
         yield st.case(

@@ -136,6 +136,28 @@ REGISTER_OP("array.create")
       return DeduceArrayCreateType(args, kwargs);
     });
 
+REGISTER_OP("tensor_array.get_element")
+    .set_op_category("ArrayOp")
+    .set_description("Select a HOST tensor reference by logical index without copying its storage")
+    .add_argument("array", "Source TensorArrayType")
+    .add_argument("index", "Integer element index")
+    // Like tensor.slice this is an alias. Track the whole array as the
+    // conservative root until the runtime has selected a concrete binding.
+    .set_output_memory_inherit_input()
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) -> TypePtr {
+      CHECK(args.size() == 2 && kwargs.empty()) << "tensor_array.get_element expects array and index";
+      auto array = As<TensorArrayType>(args[0]->GetType());
+      CHECK_SPAN(array, args[0]->span_) << "Expected a TensorArrayType";
+      auto index = As<ScalarType>(args[1]->GetType());
+      CHECK_SPAN(index && index->dtype_.IsInt(), args[1]->span_) << "Tensor array index must be an integer";
+      if (auto i = As<ConstInt>(args[1])) {
+        CHECK_SPAN(i->value_ >= 0 && i->value_ < array->extent_, i->span_)
+            << "Tensor array index " << i->value_ << " out of bounds for extent " << array->extent_;
+      }
+      return array->element_type_;
+    });
+
 REGISTER_OP("array.get_element")
     .set_op_category("ArrayOp")
     .set_description("Read an element from an array at the given index")

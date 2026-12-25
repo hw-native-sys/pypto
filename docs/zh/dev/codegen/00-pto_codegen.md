@@ -2,7 +2,7 @@
 
 PTO 代码生成 (CodeGen) (`PTOCodegen`) 从 PyPTO 中间表示 (IR) 生成 PTO-ISA 方言的 MLIR 代码。它将高层 PyPTO 程序转换为适合加速器执行的低层 PTO 指令。
 
-PyPTO 要求 PTOAS v0.80 或更新版本。Tile 与 Buffer 代码生成均为 `div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`；Python API 与 `log`/`recip` 的属性保持不变。Runtime `ec5dd4f` 通过 `runtime/pto_isa.pin` 固定 PTO-ISA `45435c06`，提供 PTOAS v0.74 为 A2/A3 行收集操作生成的 `pto::GatherSync::Async`。
+PyPTO 要求 PTOAS v0.85 或更新版本。Tile 与 Buffer 代码生成均为 `div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`；Python API 与 `log`/`recip` 的属性保持不变。Runtime `dc6cb31` 通过 `runtime/pto_isa.pin` 固定 PTO-ISA `0beeffdd`，提供 PTOAS v0.74 为 A2/A3 行收集操作生成的 `pto::GatherSync::Async`。
 
 在 A5 上，有效行列数均为正静态值时，Vec 中带分形布局的 E8M0 缩放因子可通过一条保留 E8M0 类型的 `pto.treshape` 转置。两种布局共享同一份打包数据。
 
@@ -57,12 +57,18 @@ Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若�
 设置 `ptoas_plan_memory=True`，则由 PTOAS 通过 `--pto-level=level2`
 负责片上内存规划。
 
+启用自动 Buffer-ID 同步后，PTOAS v0.85 会在内核退出前等待 AIC 的 `TPUSH`、
+AIV 的 `TSTORE` 等异步操作完成。退出屏障由 PTOAS 插入，手写 `pto.barrier`
+会与自动 Buffer-ID 同步冲突。退出屏障无法保证内核内部各次访存的先后顺序。
+在 BUFID 下，PyPTO 在同步 `put` 和 `get` 之前插入 GM 栅栏，并在 `get` 之后
+再次插入，确保本地使用方读到完整结果。
+连续传输时，PYPTO 和 DSA_RP 为各次传输分配独立暂存区。
+PTOAS v0.85 自主规划时可能复用同一地址，触发 `get_buf` 嵌套错误。
+
 在 Buffer-ID 同步模式下，只要函数内出现显式 `get_buf` 或 `rls_buf`，该函数
 就对自己的 ID 负责，作者需补全所有必要的流水交接。如果组内所有内核都使用手动
-令牌，则编译时关闭自动同步插入。同组还有内核需要自动分配 ID 时，PTOAS 必须跳过
-手动管理 ID 的函数。PTOAS 0.79 能跳过含静态令牌的函数，却可能在一对动态令牌
-之间插入静态 ID 0；若动态 ID 取 0 就会重复获取同一令牌。PyPTO 在受影响的后端上
-会报告该组合。[手动令牌约定](../../api/system.md#a5-manual-buffer-tokens)
+令牌，则编译时关闭自动同步插入。PTOAS v0.85 禁止在含手动令牌的模块中自动分配 ID。
+PyPTO 在编译及重编编辑后的 PTO 文件时都会检查静态和动态令牌。[手动令牌约定](../../api/system.md#a5-manual-buffer-tokens)
 
 ### 生成顺序
 
@@ -160,7 +166,8 @@ class PTOCodegen : public CodegenBase {
   PTOCodegen();
   explicit PTOCodegen(const backend::Backend* backend);
 
-  std::string Generate(const ir::ProgramPtr& program);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
+                       bool emit_source_loc = true);
 
   // CodegenBase interface
   std::string GetCurrentResultTarget() const override;
@@ -174,7 +181,7 @@ class PTOCodegen : public CodegenBase {
   std::string GetOrEmitConstant(int64_t value, DataType dt);   // int/index 重载
   std::string GetOrEmitConstant(double value, DataType dt);    // float 重载
   std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
-  std::string GetTileBufTypeString(const ir::MemRef* memref) const;
+  std::string GetTileBufTypeString(const ir::Var* base_ptr) const;
   std::string GetExprTypeAnnotation(const ir::ExprPtr& expr);
   std::string GetCurrentResultTileBufTypeString() const;
 };
@@ -184,13 +191,15 @@ class PTOCodegen : public CodegenBase {
 
 ### 实现组件
 
-**文件**: `src/codegen/pto/pto_codegen.cpp`
+实现位于 `src/codegen/pto/`。
 
 | 组件 | 用途 |
 | ---- | ---- |
 | `PTOCodegen` | 主访问者类 (继承 `CodegenBase`), 用于 IR 遍历 |
 | `PrepareTileStorage` | 构建 `TileStoragePlan`，记录 MemRef 标识、Tile 分配规格和共享存储组 |
-| 辅助函数 | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
+| `TileStorageEmitter` | 将存储计划绑定到 SSA 句柄，并在每个函数内跟踪分配、视图、别名和目标缓冲区 |
+| `CrossCoreEmitter` | 在模块内共享 GM 槽位偏移量，并在每个函数内跟踪管道绑定和 C2V 接收记录 |
+| 辅助函数 | `DataTypeToMLIR()`, `MemorySpaceToMLIR()` |
 
 ## Python API
 
@@ -514,7 +523,8 @@ Tile 与 Buffer 路径共用入口视图准备逻辑。准备阶段筛选函数�
 
 ### 分配生成
 
-基于附加到 TileType 变量的 MemRef 对象。代码生成器从关联的 TileType 推导 Tile 维度和数据类型:
+对于普通的固定地址分配，`TileStorageEmitter` 可为共享同一 MemRef 的变量发射不同的
+`pto.alloc_tile` 描述符。下例中，两个描述符的地址相同，形状不同。
 
 ```mlir
 %mi_tile = pto.alloc_tile addr = %c8320_i64 : !pto.tile_buf<loc=vec, dtype=f32, rows=16, cols=1,
@@ -529,8 +539,7 @@ Tile 与 Buffer 路径共用入口视图准备逻辑。准备阶段筛选函数�
 
 - 内存空间 (`TileType.memory_space_`) 映射到 `loc` 属性 (使用 PTO 地址空间名)
 - Tile 数据类型和维度从每个变量自身的 TileType 元数据推导
-- 每个 Tile 变量对应一次分配 (不是每个唯一 MemRef)
-- `addr` 属性来自 `MemRef.addr_`，输出为 `arith.constant ... : i64`
+- `addr` 属性来自 `MemRef.byte_offset_`：常量偏移输出为 `arith.constant ... : i64`，运行时偏移表达式则求值并按需转换为 `i64` SSA 值
 - 共享同一 MemRef 的变量共享相同的 `addr` SSA 值
 
 #### 由谁规划内存：`compile(memory_planner=...)`

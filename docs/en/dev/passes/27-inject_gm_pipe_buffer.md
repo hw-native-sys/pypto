@@ -25,6 +25,9 @@ Non-void functions append the workspace parameter itself to their returns. Calle
 only the results they used before. For example, a `Submit` returning `(out, tid)` now returns
 `(out, scratch, tid)`, and the caller reads slots 0 and 2. Void functions stay void.
 
+For A3 RDMA, the pass checks that the session runs in an InCore function and that
+its UB tile resolves to Vec. `ConvertTensorToTileOps` already bound that tile.
+
 **Requirements**:
 
 - Input IR must have AIC/AIV split with cross-core pipe setup already in place (run `ExpandMixedKernel` first).

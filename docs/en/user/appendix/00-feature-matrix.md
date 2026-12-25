@@ -39,6 +39,7 @@ diagnostics = ir.check_backend_support(program, target)
 ```
 
 `pld.tensor.indexed_all_to_all_v` requires URMA.
+`pld.tensor.put_async_event` and `pld.tensor.get_async_event` require an explicit session for A5 URMA or A3 RDMA (defer only).
 
 | Capability ID | Ascend910 | Ascend950 |
 | ------------- | --------- | --------- |
@@ -51,6 +52,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ir.row_quant` | No | Yes |
 | `ir.hardware_loop` | No | Yes |
 | `ascend.urma_async` | No | Yes |
+| `ascend.rdma_async` | Yes | No |
 | `ascend.ccu_collective` | No | Yes |
 | `ascend.manual_buffer_token` | No | Yes |
 | `ascend.direct_peer_push` | No | Yes |

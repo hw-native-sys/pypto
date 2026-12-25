@@ -215,7 +215,7 @@ def test_execute_batch_runs_all_in_one_worker(tmp_path, capsys, stub_compile_and
     cw.assert_called_once()  # ONE ChipWorker for the whole batch
     assert cw.call_args.kwargs["config"].platform == platform
     assert cw.call_args.kwargs["config"].device_id == 3
-    assert cw.call_args.kwargs["enable_sdma"] is False
+    assert "enable_sdma" not in cw.call_args.kwargs
     chipworker.__enter__.assert_called_once()
     assert on_dev.call_count == 2  # one device run per artifact, reusing the worker
     assert all(call.kwargs["enable_sdma"] is False for call in on_dev.call_args_list)
@@ -224,7 +224,7 @@ def test_execute_batch_runs_all_in_one_worker(tmp_path, capsys, stub_compile_and
     assert f"PYPTO_EXEC_RESULT=PASS work_dir={wd2} device=3" in out
 
 
-def test_execute_batch_enables_sdma_worker_for_prefetch_artifact(
+def test_execute_batch_preserves_prefetch_metadata_without_worker_flag(
     tmp_path,
     stub_compile_and_assemble,
 ):
@@ -243,7 +243,7 @@ def test_execute_batch_enables_sdma_worker_for_prefetch_artifact(
         all_ok = execute_batch_manifest(manifest, 3, validate=False)
 
     assert all_ok is True
-    assert worker_cls.call_args.kwargs["enable_sdma"] is True
+    assert "enable_sdma" not in worker_cls.call_args.kwargs
     assert on_dev.call_args.kwargs["enable_sdma"] is True
 
 
@@ -260,7 +260,7 @@ def test_execute_batch_mixed_sdma_capability_is_order_independent(
     stub_compile_and_assemble,
     runtime_configs,
 ):
-    """Any same-binding SDMA artifact enables the shared worker, independent of manifest order."""
+    """Ordinary and prefetch artifacts share the same worker in either order."""
     wd1, wd2 = tmp_path / "a", tmp_path / "b"
     manifest = _manifest(tmp_path, wd1, wd2)
     configs_by_work_dir = dict(zip((wd1, wd2), runtime_configs, strict=True))
@@ -276,7 +276,7 @@ def test_execute_batch_mixed_sdma_capability_is_order_independent(
         all_ok = execute_batch_manifest(manifest, 3, validate=False)
 
     assert all_ok is True
-    assert worker_cls.call_args.kwargs["enable_sdma"] is True
+    assert "enable_sdma" not in worker_cls.call_args.kwargs
     assert [call.kwargs["enable_sdma"] for call in on_dev.call_args_list] == [
         bool(config.get("enable_sdma", False)) for config in runtime_configs
     ]
@@ -337,7 +337,7 @@ def test_execute_batch_ignores_fallback_artifact_for_shared_sdma_capability(
         all_ok = execute_batch_manifest(manifest, 3, validate=False)
 
     assert all_ok is True
-    assert worker_cls.call_args.kwargs["enable_sdma"] is False
+    assert "enable_sdma" not in worker_cls.call_args.kwargs
     assert [call.kwargs["enable_sdma"] for call in on_dev.call_args_list] == [False, True]
     markers = [line for line in capsys.readouterr().out.splitlines() if line.startswith("PYPTO_EXEC_RESULT=")]
     assert markers == [

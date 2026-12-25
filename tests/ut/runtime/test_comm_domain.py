@@ -17,6 +17,24 @@ import pytest
 from pypto import DataType
 from pypto.runtime import DomainBufferSpec, DomainTensor
 from pypto.runtime.comm_domain import DomainState, allocate_external_domain, build_domain_layout
+from pypto.runtime.rdma_config import project_rdma_config
+
+
+def test_rdma_resource_projection_preserves_other_domains():
+    config = object()
+    rdma = {"workspace_engines": ("rdma",), "memory_source": "device", "workers": (0, 1)}
+    result = project_rdma_config(rdma, config)
+    assert result["workspace_engines"] == {"rdma": config}
+    assert result["workers"] == (0, 1)
+    assert rdma["workspace_engines"] == ("rdma",)
+    mapped = {"workspace_engines": ("sdma",), "memory_source": "device"}
+    assert project_rdma_config(mapped, config) is mapped
+
+
+@pytest.mark.parametrize("engines,memory", [(("rdma", "sdma"), "device"), (("rdma",), "host")])
+def test_rdma_resource_projection_rejects_incompatible_window(engines, memory):
+    with pytest.raises(ValueError, match="dedicated|DEVICE"):
+        project_rdma_config({"workspace_engines": engines, "memory_source": memory}, None)
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
@@ -30,6 +31,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
@@ -65,6 +67,20 @@ inline std::optional<int64_t> FixedMultiBufferBase(const MemRefPtr& memref) {
   auto base = As<ConstInt>(address->left_);
   if (!base || base->value_ < 0 || !matches_slot_offset(address->right_)) return std::nullopt;
   return base->value_;
+}
+
+// Storage facts derived from resolved IR. Each caller still checks these facts
+// against its own native descriptor and alias constraints.
+struct TileSlotGeometry {
+  std::optional<int64_t> origin;
+  uint64_t stride;
+  uint64_t count;
+  std::optional<std::pair<int64_t, int64_t>> valid_extents;
+};
+
+inline TileSlotGeometry GetTileSlotGeometry(const TileTypePtr& tile, const MemRefPtr& memory) {
+  return {FixedMultiBufferBase(memory), memory->size_, memory->slot_count_,
+          tile ? StaticSlotValidExtents(tile) : std::nullopt};
 }
 
 // Before and after Buffer lowering, a ring may have only one distinct slot

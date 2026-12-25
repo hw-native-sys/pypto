@@ -9,7 +9,9 @@
 // Static validation fixture: one common UB base preserves every displacement.
 // Caller buffers start at base + 0, base + 4096 and base + 8192 bytes.
 module attributes {pto.target_arch = "a5", pto.backend = "vpto"} {
-  func.func @run_vf(%base: !pto.ptr<f32, ub>, %n: i32) attributes {pto.aiv} {
+  func.func @run_vf(%arg: !pto.ptr<f32, ub>, %n: i32) attributes {pto.aiv} {
+    // caller.pto passes UB byte address 4096. All vector offsets preserve this alignment.
+    %base = pto.assume_divisible %arg, 32 : !pto.ptr<f32, ub>
     %rhs_offset = arith.constant 1024 : index
     %out_offset = arith.constant 2048 : index
     %rhs = pto.addptr %base, %rhs_offset : <f32, ub>, index -> <f32, ub>

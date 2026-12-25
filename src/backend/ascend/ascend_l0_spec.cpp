@@ -11,57 +11,141 @@
 
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+
 #include "pypto/core/dtype.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/memory_space.h"
 
 namespace pypto::backend {
 
 namespace {
 
-// a5 roofline cost-model constants -- FULLY a5-sim-CALIBRATED (all 7; raw work-cycle fit;
-// no a5 device, so a5-sim is the ground truth). Recipe (a5_cost_model_device_task.md): fit
-// each from an a5-sim forced-tile sweep via WORK-CYCLE extraction by instruction source
-// (excluding WAIT_FLAG/BAR stalls) on the cube / MTE1 (LOAD_2Dv2) / FIXP lanes -- that
-// method reproduces the shipped a2a3 *device* model within ~15% on the load/cube lanes
-// (so fit RAW, no transfer correction), though NOT on the drain lane (see bw_drain caveat
-// below). The form (per-M-row max(floor,throughput) + oddPart) is arch-general; only the
-// magnitudes + the fp32 cube pass count vary. Single-tile roofline ranking validated on
-// a5-sim (Spearman ~0.9); multi-tile wall validation is blocked by broken a5-sim span
-// tooling (a follow-up).
+// Ascend950DT_9582. Isolated operations at 1.65 GHz, with the matched
+// empty fence removed from the 32/128 repetition slope.
+// See the AutoTileMatmulL0 guide for the measured range and holdout.
 AscendL0CostModel Make950CostModel() {
-  AscendL0CostModel m{};
-  // FULL a5-sim calibration (raw work-cycle fit; no a5 device, so a5-sim is ground truth).
-  // Load bandwidths (analytic bytes / LOAD_2Dv2 work-cycles): a5 L0 ports are faster than
-  // a2a3 (bw_l0a 129.7->206, bw_l0b 85.4->224 -- note a5 L0B is not the slower port).
-  m.bw_l0a = 206.3;  // a5-sim MTE1 (LOAD_2Dv2), analytic-bytes fit (a2a3: 129.7)
-  m.bw_l0b = 223.8;  // a5-sim MTE1 (a2a3: 85.4)
-  // Drain (FIX_L0C_TO_DST work-cycles): fits the a5-sim FIXP sweep to <1%. a5 drain is
-  // ~4x costlier than a2a3 (118) -> the FIXP lane dominates a5 GEMM (Exp-C trace: FIXP
-  // 44-52% of the wall, cube util below pto-isa's >50% target -- drain-bound, not an emit
-  // defect).
-  // ⚠ bw_drain=30 carries a known ~4x SIM-vs-DEVICE gap (a2a3-sim drain is likewise ~4x
-  // a2a3-device's 118), so it OVER-predicts absolute a5 walls ~34%. But this does NOT
-  // mis-pick: the a5-sim VALIDATION (full candidate sweep + reconstructed multi-tile walls)
-  // showed the chooser's tile is the sim's #2-#3, within ~1-2% of the measured-lane best on
-  // all tested shapes -- the over-prediction is uniform enough to preserve the ranking.
-  // Making dbC=2 the a5 DEFAULT does NOT fix it and was REFUTED (Exp B): dbC=2's full-K
-  // constraint forces tiny fp32 tiles -> more drains -> a ~40% LOSS for fp32 (bf16 only
-  // ~1.25x). The real absolute-accuracy lever is a5-DEVICE drain data or tail-accurate
-  // drain-hidden pricing, not a schedule flip or a bw_drain hand-edit.
-  m.bw_drain = 30.0;              // a5-sim FIXP throughput (a2a3: 118; see warning above)
-  m.drain_fixed_cycles = 343.4;   // a5-sim per-drain fixed (a2a3: 164)
-  m.drain_row_cycles = 4.59;      // a5-sim narrow-N floor (a2a3: 4.45; ~arch-invariant)
-  m.drain_penalty_cycles = 0.26;  // a5-sim misalignment (a2a3: 2.6) -- a5 is much MILDER
-  m.drain_c0_bytes = 32;          // ISA NZ-fractal C0; a5-invariant
-  m.mad_k_fractal_bytes = 32;     // ISA cube K-fractal; a5-invariant
-  // Cube: a5-sim MEASURED (the primary, highest-confidence calibration).
-  m.mad_head_cycles = 25;  // a5-sim: intercept of fp32 AND bf16 k-sweeps (a2a3: 21)
-  m.mad_fp32_passes = 8;   // a5-sim CONFIRMED: full fp32 MMAD ~4x a2a3/fractal (a2a3=2;
-                           // mmad = 25 + 8*fractals, R^2=1). bf16 stays 1 pass -- the 8x
-                           // is fp32-only, as intended.
-  return m;
+  AscendL0CostModel model;
+  model.profile = AscendL0CostModel::Profile::A5;
+  model.bw_l0a = 256;
+  model.bw_l0b = 256;
+  model.move_head_cycles = 28;
+  model.bw_drain = 128;
+  model.drain_fixed_cycles = 200;
+  model.drain_row_cycles = 0;
+  model.drain_penalty_cycles = 0;
+  model.mad_head_cycles = 97;
+  model.mad_fp32_passes = 8;
+  model.mad_min_long_side = 3;
+  return model;
 }
 
 }  // namespace
+
+std::optional<double> AscendL0CostModel::GmTransferCycles(ir::MemorySpace source, ir::MemorySpace destination,
+                                                          uint64_t bytes, int64_t rows) const {
+  using ir::MemorySpace;
+  const bool a5 = profile == Profile::A5;
+  const double payload = static_cast<double>(bytes);
+  const auto cycles = [payload](double startup, double bandwidth) {
+    return payload == 0 ? 0.0 : startup + payload / bandwidth;
+  };
+  if (source == MemorySpace::DDR && destination == MemorySpace::Mat) {
+    return a5 ? cycles(223, 105) : cycles(196, 110);
+  }
+  if (source == MemorySpace::DDR && destination == MemorySpace::Vec) {
+    if (bytes == 0) return 0.0;
+    if (rows <= 0) return std::nullopt;
+    if (a5) return cycles(153, 104);
+    // At fixed payload, short rows on 910 incur extra setup. The measured
+    // excess saturates around eight rows and vanishes for wide transfers.
+    const double height = static_cast<double>(rows);
+    const double row_bytes = std::max(64.0, payload / height);
+    const double narrow = std::max(0.0, 34000 / row_bytes - 40);
+    return cycles(185, 110) + narrow * std::min(1.0, (height - 1) / 7);
+  }
+  if (source == MemorySpace::Vec && destination == MemorySpace::DDR) {
+    return a5 ? cycles(147, 159) : cycles(231, 138);
+  }
+  if (!a5 && source == MemorySpace::Mat && destination == MemorySpace::DDR) return cycles(248, 120);
+  return std::nullopt;
+}
+
+std::optional<double> AscendL0CostModel::VectorCycles(VectorOp op, int64_t rows, int64_t cols,
+                                                      DataType dtype) const {
+  const auto bits = dtype.GetBit();
+  if ((bits != 16 && bits != 32) || rows < 0 || cols < 0) return std::nullopt;
+  if (rows == 0 || cols == 0) return 0.0;
+  const double height = static_cast<double>(rows);
+  const double width = static_cast<double>(cols) * (bits == 16 ? 2 : 4);
+  const double repeats = std::ceil(height * width / 256);
+  const bool a5 = profile == Profile::A5;
+  // TADD, TEXP and TROWSUM are the measured representatives of these classes.
+  switch (op) {
+    case VectorOp::Elementwise:
+      if (!a5) return 27 + std::max(height, repeats);
+      return std::max(65 + repeats, 44 + 2.125 * repeats);
+    case VectorOp::Special:
+      return (a5 ? 72 : 32) + (bits == 16 ? 4 : 2) * repeats;
+    case VectorOp::Reduction: {
+      if (!a5) return 60 + 7 * height + std::max(0.0, width / 256 - 1) * (21 + height);
+      const double groups = std::ceil(static_cast<double>(cols) / 64);
+      if (bits == 16) return std::max(86 + 6 * height, 93 + height * (1 + 3 * groups));
+      return 81 + height * (cols < 64 ? 4 : 5 + groups);
+    }
+  }
+  return std::nullopt;
+}
+
+double AscendL0CostModel::MoveCycles(ir::MemorySpace destination, double bytes, int64_t count) const {
+  INTERNAL_CHECK(destination == ir::MemorySpace::Left || destination == ir::MemorySpace::Right)
+      << "MTE1 move requires an L0A or L0B destination";
+  const double bandwidth = destination == ir::MemorySpace::Left ? bw_l0a : bw_l0b;
+  return bytes / bandwidth + static_cast<double>(count) * move_head_cycles;
+}
+
+int64_t AscendL0CostModel::MadCycles(int64_t m, int64_t k, int64_t n, int64_t input_bits) const {
+  INTERNAL_CHECK(m > 0 && n > 0 && k > 0 && input_bits > 0) << "MAD requires positive tile geometry";
+  const auto mt = 1 + (m - 1) / 16;
+  const auto nt = 1 + (n - 1) / 16;
+  const auto kt = std::max<int64_t>(1, static_cast<int64_t>(mad_k_fractal_bytes) * 8 / input_bits);
+  const auto passes = input_bits == 32 ? std::max(1, mad_fp32_passes) : 1;
+  const auto work = std::min(mt, nt) * std::max<int64_t>({mt, nt, mad_min_long_side});
+  return mad_head_cycles + work * (1 + (k - 1) / kt) * passes;
+}
+
+double AscendL0CostModel::DrainCycles(int64_t m, int64_t n, int64_t accumulator_bytes,
+                                      DrainTarget target) const {
+  INTERNAL_CHECK(m > 0 && n > 0 && accumulator_bytes > 0) << "FIXPIPE requires positive tile geometry";
+  const double rows = static_cast<double>(m);
+  const double width = static_cast<double>(n) * static_cast<double>(accumulator_bytes);
+  // NZ writes stream the blocked accumulator. Equal byte counts have
+  // comparable costs across aspect ratios on both devices.
+  if (target == DrainTarget::Nz) {
+    const int startup = profile == Profile::A5 ? 180 : 240;
+    return startup + rows * width / bw_drain;
+  }
+  if (profile == Profile::A5) {
+    if (target == DrainTarget::Mat) return 39 + rows * width / 256;
+    // The ND fit depends on whether a wide row ends on a 128-byte boundary.
+    if (width > 256 && std::fmod(width, 128.0) != 0) {
+      return 350 + rows * (1 + width / 80);
+    }
+    const double row_bytes = width <= 128 ? width : 256 * std::ceil(width / 256);
+    return drain_fixed_cycles + rows * row_bytes / bw_drain;
+  }
+  // In the A2/A3 direct ND and Mat scratch sweep the number of
+  // serialized passes follows the odd part of the N-fractal count.
+  const auto n0 = std::max<int64_t>(1, drain_c0_bytes / accumulator_bytes);
+  auto bursts = 1 + (n - 1) / n0;
+  while ((bursts & 1) == 0) bursts /= 2;
+  const double per_row =
+      std::max(drain_row_cycles, width / bw_drain) + drain_penalty_cycles * static_cast<double>(bursts - 1);
+  return drain_fixed_cycles + rows * per_row;
+}
 
 bool AscendL0Spec::SupportsMatToBiasMove(const DataType& source_dtype, const DataType& bias_dtype) const {
   return (source_dtype == DataType::INT32 && bias_dtype == DataType::INT32) ||
@@ -82,22 +166,7 @@ const AscendL0Spec& GetAscend910L0Spec() {
       /*requires_low_precision_mat_scratch=*/true,
       /*acc_to_nz_gm_store_max_cols=*/(1 << 12) - 1,
       /*supports_bf16_mat_to_bias=*/false,
-      /*cost_model=*/
-      {
-          /*bw_l0a=*/129.7,
-          /*bw_l0b=*/85.4,
-          /*bw_drain=*/118.0,
-          /*drain_fixed_cycles=*/164.0,
-          /*drain_row_cycles=*/4.45,
-          /*drain_penalty_cycles=*/2.6,
-          /*drain_c0_bytes=*/32,
-          /*mad_head_cycles=*/21,
-          /*mad_k_fractal_bytes=*/32,
-          /*mad_fp32_passes=*/2,
-          /*bw_drain_nz=*/AscendL0CostModel::kInitialNzDrainBytesPerCycle,
-          /*drain_penalty_cycles_nz=*/0.65,
-          /*price_direct_store_edges=*/true,
-      },
+      /*cost_model=*/{},
   };
   return spec;
 }

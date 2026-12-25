@@ -4,8 +4,9 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 
 ## 文档编号
 
-下表是当前的 pass 文档索引。请通过 pass manager 实现
-（`python/pypto/ir/pass_manager.py`）核对执行顺序，以及可选或依赖后端的 pass 的运行条件。
+[Pass manager](../../../../python/pypto/ir/pass_manager.py) 构建前端流水线，随后由所选后端
+添加特定于目标的 pass。内存和通信 pass 的执行顺序与启用条件见
+[Ascend 流水线](../../../../src/backend/ascend/ascend_lowering_passes.cpp)。
 
 - `00` 用于 pass manager 概述。
 - `01`–`89` 预留给流水线 pass 页面，按默认流水线的顺序排列。
@@ -67,26 +68,26 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 35 | [MaterializeTensorStrides](35-materialize_tensor_strides.md) | 为每个尚无 stride 的 tensor view 填入紧致规范 stride |
 | 36 | [MaterializeSimtOutputs](36-materialize_simt_outputs.md) | 为可写 Tile 复制独立的已初始化存储，保留 GM 引用语义 |
 | 37 | [SpecializeSimtHelpers](37-specialize_simt_helpers.md) | 根据块维度、存储元数据和目标特化辅助函数，推导资源限制 |
-| 38 | [InitMemRef](38-init_memref.md) | 初始化 MemRef 并创建地址未分配的 alloc 操作 |
-| 39 | [SelectBufferIRFunctions / MaterializeSemanticAliases](39-materialize_semantic_aliases.md) | 强制语义要求同一分配的缓冲区真正共用一块（循环携带、原地更新） |
-| 40 | [MemoryReuse](40-memory_reuse.md) | 基于生命周期分析复用缓冲区并删除冗余 alloc；`memory_planner=DSA_RP` 或 `PTOAS` 时跳过 |
-| 41 | [AllocateMemoryAddr](41-allocate_memory_addr.md) | 为已有 alloc 操作分配真实地址；`memory_planner=PTOAS` 时跳过 |
-| 42 | [FoldNoOpReshape](42-fold_no_op_reshape.md) | 折叠既不改变物理形状也不改变分配的 `tile.reshape` |
-| 43 | [FuseCreateAssembleToSlice](43-fuse_create_assemble_to_slice.md) | 把 `tensor.create` + `tensor.assemble` 融合为单个 `tensor.slice` 视图 |
-| 44 | [LowerL2TensorCollectives](44-lower_l2_tensor_collectives.md) | 把写在 CHIP orchestration 函数体里的托管集合通信改写成一个本地 builtin AIV task，不按设备扇出，也不产生嵌套 L2 dispatch |
-| 45 | [LegalizeSpmdLaunches](45-legalize_spmd_launches.md) | 为可能为空的 SPMD launch 添加保护 |
-| 46 | [DeriveCallDirections](46-derive_call_directions.md) | 先物化包装函数的 `ParamDirection`，再为每个调用逐实参推导 `ArgDirection` |
-| 47 | [AutoDeriveTaskDependencies](47-auto_derive_task_dependencies.md) | 推导保守的任务间依赖边 |
-| 48 | [ExpandManualPhaseFence](48-expand_manual_phase_fence.md) | 压缩 manual scope 中收益明确的全数组 `TaskId` 依赖 |
-| 49 | [SynthesizeAllReduceSignals](49-synthesize_allreduce_signals.md) | 把 host allreduce 的可选 signal 转为显式的内部 signal IR |
-| 50 | [MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md) | 在每个 host 编排函数体内装配 `WindowBuffer` 与 `CommDomainScopeStmt` 包装 |
-| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | 复用支配区域中 engine 与来源 window 相同的 `make_session` 结果，包括复用到 `if` 分支和循环体内 |
+| 38 | [FuseCreateAssembleToSlice](38-fuse_create_assemble_to_slice.md) | 把 `tensor.create` + `tensor.assemble` 融合为单个 `tensor.slice` 视图 |
+| 39 | [LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) | 把写在 CHIP orchestration 函数体里的托管集合通信改写成一个本地 builtin AIV task，不按设备扇出，也不产生嵌套 L2 dispatch |
+| 40 | [LegalizeSpmdLaunches](40-legalize_spmd_launches.md) | 为可能为空的 SPMD launch 添加保护 |
+| 41 | [SynthesizeAllReduceSignals](41-synthesize_allreduce_signals.md) | 把 host allreduce 的可选 signal 转为显式的内部 signal IR |
+| 42 | [MaterializeCommDomainScopes](42-materialize_comm_domain_scopes.md) | 在每个 host 编排函数体内装配 `WindowBuffer` 与 `CommDomainScopeStmt` 包装 |
+| 43 | [MaterializeAsyncSessions](43-materialize_async_sessions.md) | 在同一 AIV 上合并共享 URMA 工作区的 session，检查通信域兼容性并绑定事件等待操作 |
+| 44 | [InitMemRef](44-init_memref.md) | 初始化 MemRef 并创建地址未分配的 alloc 操作 |
+| 45 | [SelectBufferIRFunctions / MaterializeSemanticAliases](45-materialize_semantic_aliases.md) | 强制语义要求同一分配的缓冲区真正共用一块（循环携带、原地更新） |
+| 46 | [MemoryReuse](46-memory_reuse.md) | 基于生命周期分析复用缓冲区并删除冗余 alloc；`memory_planner=DSA_RP` 或 `PTOAS` 时跳过 |
+| 47 | [AllocateMemoryAddr](47-allocate_memory_addr.md) | 为已有 alloc 操作分配真实地址；`memory_planner=PTOAS` 时跳过 |
+| 48 | [FoldNoOpReshape](48-fold_no_op_reshape.md) | 折叠既不改变物理形状也不改变分配的 `tile.reshape` |
+| 49 | [DeriveCallDirections](49-derive_call_directions.md) | 先物化包装函数的 `ParamDirection`，再为每个调用逐实参推导 `ArgDirection` |
+| 50 | [AutoDeriveTaskDependencies](50-auto_derive_task_dependencies.md) | 推导保守的任务间依赖边 |
+| 51 | [ExpandManualPhaseFence](51-expand_manual_phase_fence.md) | 压缩 manual scope 中收益明确的全数组 `TaskId` 依赖 |
 | 52 | [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md) | 把 host 级 tensor 集合通信改写为内部 builtin chip 派发 |
 | 53 | [MaterializeDistTensorCtx](53-materialize_dist_tensor_ctx.md) | 为每个 `DistributedTensor` 物化显式的 `CommCtx` 参数与实参 |
 | 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | 把 `Graph` 函数体内派生的边界标量外提到调用点，并拒绝 `host_build_graph` runtime 无法录制的边界 |
 | 55 | [MaterializeRuntimeScopes](55-materialize_runtime_scopes.md) | 插入 AUTO `RuntimeScopeStmt` 使编排 codegen 能 1:1 发射 `SIMPLER_SCOPE` |
 | 56 | [ClassifyIterArgCarry](56-classify_iter_arg_carry.md) | 把编排层 `ForStmt` 的每个 iter_arg 分类为平凡别名或需物化的重绑定携带 |
-| 57 | [InsertCommFence](57-insert_comm_fence.md) | 为每个发布性写入打标记（本地：region `system.cacheinvalid` + `system.fence`；远端写：仅 fence；opaque 写：whole-GM），并为每个 wait 插入 whole-GM `system.cacheinvalid`；notify 本身不加任何标记 |
+| 57 | [InsertCommFence](57-insert_comm_fence.md) | 发布窗口写入，并在 `syncall` 前发布尚未完成的 GM 写入。A5 HBG 内核入口、信号等待、GET 完成和 `syncall` 触发的全 GM 缓存失效推迟到首次经缓存访问载荷之前。仅通过 DMA 读取载荷时，消费侧无需执行失效。 |
 | 58 | [MaterializeValidShapeSymbols](58-materialize_valid_shape_symbols.md) | 将设备 kernel 中无法绑定的 `valid_shape` 符号转换为前置的 `Scalar[INDEX]` 参数，并传入调用方的实际有效范围 |
 | 59 | [LowerTileToBuffer](59-lower_tile_to_buffer.md) | 默认将选中 kernel 的已规划 Tile 存储转换为显式 Buffer 操作，其余 kernel 保留 Tile |
 

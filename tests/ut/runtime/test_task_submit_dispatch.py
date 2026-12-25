@@ -24,10 +24,14 @@ import importlib
 import json
 import os
 import queue
+import shlex
 import subprocess
 import sys
+import threading
+import time
 import weakref
 import xml.etree.ElementTree as ET
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -38,14 +42,18 @@ from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
 
-from tests.ci import run_suite
+from tests.ci import native_stream, progress, run_suite, streaming
 from tests.ci.suites import SUITES
+from tests.st import execute_ready
 
 _ST_DIR = Path(__file__).resolve().parents[2] / "st"
 if str(_ST_DIR) not in sys.path:
     sys.path.insert(0, str(_ST_DIR))
 
 test_runner = importlib.import_module("harness.core.test_runner")
+# The lease module saves the original dispatch function at import time.
+# Load it before prepared-case tests patch execute_artifact_dir.
+worker_lease = importlib.import_module("harness.worker_lease")
 
 
 @pytest.fixture(autouse=True)
@@ -515,6 +523,85 @@ def test_device_workers_submit_once_and_bind_real_xdist_workers(
     assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
 
 
+def test_stream_validation_and_native_deferred_pass(tmp_path, monkeypatch, fake_device_queue, capsys):
+    """Host validation and the real xdist tail must partition all IDs, retaining skips in one JUnit."""
+    test = tmp_path / "test_stream.py"
+    test.write_text(
+        "import os, pytest\n"
+        "@pytest.mark.parametrize('value', range(4))\n"
+        "def test_case(value, worker_id):\n"
+        "    if value in (1, 2):\n"
+        "        assert not os.environ.get('TASK_DEVICE') and worker_id == 'master'\n"
+        "    else:\n"
+        "        assert os.environ['TASK_DEVICE'] == '7' and worker_id == 'gw0'\n"
+        "    if value == 3:\n"
+        "        pytest.skip('deferred skip')\n"
+        "    if value == 0:\n"
+        "        pytest.xfail('expected failure')\n"
+    )
+    ids = [f"{test.name}::test_case[{i}]" for i in range(4)]
+    # An extra selector remains in argv when the native pass replaces the suite
+    # targets. It must not replay a case already assigned to host validation.
+    extra = tmp_path / "test_extra.py"
+    extra.write_text(
+        "import os\n"
+        "def test_host_only(worker_id):\n"
+        "    assert not os.environ.get('TASK_DEVICE') and worker_id == 'master'\n"
+    )
+    ids.append(f"{extra.name}::test_host_only")
+    directory = tmp_path / "prepared_cases"
+    directory.mkdir()
+    (directory / "stream-items.json").write_text(json.dumps(ids))
+    (directory / "prepared.json").write_text('["key"]')
+    deferred = [ids[0], ids[3]]
+    meta = {"session": "current", "deferred": deferred, "devices": {"key": 6}}
+    (directory / "stream-results.json").write_text(json.dumps(meta))
+    monkeypatch.delenv("TASK_DEVICE", raising=False)
+    monkeypatch.setenv("IDS", "7")
+    suite = dataclasses.replace(SUITES["st-a2a3-shard-b"], targets=(test.name,))
+    plan = run_suite.build_suite_plan(
+        suite, tmp_path, stream_batch_size=64, extra_pytest_args=["-p", "st.conftest", extra.name]
+    )
+    env = run_suite._build_subprocess_env(plan["env"])
+    stream = streaming.Stream(directory, suite, "auto", 64, 4)
+    reporter = streaming.StreamProgress(time.monotonic())
+    reporter.begin(ids, suite)
+    capsys.readouterr()
+    checks = (stream, plan["commands"][-1]["cmd"], "current", deferred, env, tmp_path, reporter)
+    code, output = run_suite._run_stream_checks(*checks)
+    assert code == 0, output
+    assert len(fake_device_queue.read_text().splitlines()) == 1
+    report = ET.parse(tmp_path / "junit.xml")
+    assert sorted(c.attrib["name"] for c in report.iter("testcase")) == [
+        *(f"test_case[{i}]" for i in range(4)),
+        "test_host_only",
+    ]
+    assert len(list(report.iter("skipped"))) == 2
+    assert {entry.get("type") for entry in report.iter("skipped")} == {"pytest.skip", "pytest.xfail"}
+    live = capsys.readouterr().out
+    assert "PYPTO_PROGRESS=" not in live and "100%" not in live
+    cases = progress.read_cases(tmp_path / "stream-logs")
+    assert cases == dict(zip(ids, ["xfail", "pass", "pass", "skip", "pass"], strict=True))
+    reporter.finish(cases, tmp_path / "junit.xml", 30)
+    summary = capsys.readouterr().out
+    assert "pass=3 fail=0 skip=1 xfail=1" in summary and "(pytest=" in summary
+    for phase in ("validation", "deferred"):
+        assert "test session starts" in (tmp_path / "stream-logs" / f"{phase}.log").read_text()
+
+    # Replay the same reports without another queue request. Keep the host results
+    # and fail even if the interrupted device process returned success.
+    def replay(phase, *args, **kwargs):
+        return (status if phase == "deferred" else 0), "", 0.0
+
+    (directory / "deferred.xml").write_bytes(b"<testsuite><testcase")
+    for status in (23, 0):
+        with patch.object(run_suite, "_run_logged_phase", replay):
+            assert run_suite._run_stream_checks(*checks)[0] == (status or 1)
+        merged = ET.parse(tmp_path / "junit.xml")
+        assert len(list(merged.iter("testcase"))) == 4
+        assert "deferred.xml" in (merged.findtext(".//error") or "")
+
+
 def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkeypatch, fake_device_queue):
     """Multi-card slicing gives each xdist worker K cards and forwards --task-submit-device."""
     workers = importlib.import_module("harness.device_workers")
@@ -591,7 +678,7 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
 ):
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
-    job = workflow["jobs"]["onboard-tests-a5"]
+    job = workflow["jobs"]["st-a5-onboard"]
     (suite_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
     assert suite_step["with"]["suite"] == "st-a5-onboard"
     assert suite_step["with"]["task-submit-device"] == "auto"
@@ -654,13 +741,91 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     assert failure is not None and "injected register failure" in failure.attrib["message"]
 
 
+@pytest.mark.parametrize(("workers", "width", "queued"), [(4, 1, True), (2, 2, False), (1, 1, False)])
+def test_native_stream_preserves_card_slices_and_isolation(
+    tmp_path, monkeypatch, fake_device_queue, workers, width, queued, capsys
+):
+    """Run real pytest/xdist on a synthetic queue with an early and an isolated selection."""
+    devices = ["7", "2", "5", "0"][: workers * width]
+    monkeypatch.setenv("TASK_DEVICE", "")
+    monkeypatch.setenv("IDS", ",".join(devices))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
+    monkeypatch.setenv(
+        "PATH",
+        str(tmp_path) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+    )
+    (tmp_path / "test_native.py").write_text(
+        "import os, pytest\nfrom pathlib import Path\n"
+        "parent = os.getpid()\n"
+        "@pytest.mark.parametrize('i', range(8))\n"
+        "def test_ready(i, device_ids, worker_id):\n"
+        "    assert os.getpid() == parent\n"
+        "    assert device_ids == [int(x) for x in os.environ['TASK_DEVICE'].split(',')]\n"
+        "    Path(f'ran-{i}').open('x').write(worker_id)\n"
+        "    Path(worker_id).write_text(os.environ['TASK_DEVICE'])\n"
+        "def test_late(): assert Path('out/prepared_cases/prepared.json').exists()\n"
+        "@pytest.mark.isolated_process(reason='must fork')\n"
+        "def test_iso(): assert os.getpid() != parent\n"
+    )
+    suite = dataclasses.replace(
+        SUITES["st-a2a3-shard-a"],
+        targets=("test_native.py",),
+        exclude_targets=(),
+        deselect_targets=(),
+        device_workers=workers,
+        cards_per_worker=width,
+    )
+    out = tmp_path / "out"
+    directory = out / "prepared_cases"
+    ids = [f"test_native.py::test_ready[{i}]" for i in range(8)]
+    all_ids = [*ids, "test_native.py::test_late", "test_native.py::test_iso"]
+
+    def produce(*args, **kwargs):
+        directory.mkdir(parents=True)
+        (directory / "stream-items.json").write_text(json.dumps(all_ids))
+        (directory / "native-items.json").write_text(json.dumps([all_ids[-1]]))
+        (directory / "key").mkdir()
+        test_runner.ReadyBatches(directory, 1, {"key": ids}, native=True).publish(("a2a3", "tmr"), ["key"])
+        if not queued:
+            # Release Stage 1 only after the first allocation has returned. Neither
+            # worker may wait for prepared.json, and no case can run twice.
+            for _ in range(1200):
+                if (directory / "allocation-0.json").exists() or (directory / "stop").exists():
+                    break
+                threading.Event().wait(0.05)
+            assert (directory / "allocation-0.json").exists()
+        (directory / "prepared.json").write_text('["key"]')
+        return 0, "", 1.0
+
+    monkeypatch.setattr(run_suite, "_prepare_stream", produce)
+    status = run_suite.execute_suite(suite, out, task_submit_device="0-7", cwd=tmp_path, stream_batch_size=1)
+    assert status == 0, (out / "junit.xml").read_text()
+    submissions = fake_device_queue.read_text().splitlines()
+    assert len(submissions) == (1 if queued else 2)
+    assert all(f"--device 0-7 --device-num {workers * width} " in line for line in submissions)
+    for i in range(workers):
+        assert (tmp_path / f"gw{i}").read_text().split(",") == devices[i * width : (i + 1) * width]
+    assert len(list(ET.parse(out / "junit.xml").iter("testcase"))) == len(all_ids)
+    assert progress.read_cases(out / "stream-logs") == dict.fromkeys(all_ids, "pass")
+    live, summary = capsys.readouterr().out.split("grouped test progress summary")
+    assert live.count("100%") == 1 and "100%  complete" in live
+    assert "PYPTO_PROGRESS=" not in live and "(pytest=" in summary
+    metrics = json.loads((out / "timings.json").read_text())["streaming"]
+    assert metrics["keys_executed_before_manifest"] == int(not queued)
+    assert metrics["batch_allocations"] == len(submissions)
+    assert metrics["device_workers"] == workers and metrics["cards_per_worker"] == width
+
+
 @pytest.mark.parametrize("compile_error", [None, "bad kernel"])
-def test_prepare_only_publishes_complete_cases_without_device(tmp_path, monkeypatch, compile_error):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_prepare_only_publishes_complete_cases_without_device(
+    tmp_path, monkeypatch, compile_error, streaming
+):
     case = _planner_case()
     case.get_platform = lambda: "a5"
     case.bind_platform = lambda _platform: None
     key = test_runner._cache_key(case, "a5")
-    artifact = test_runner.CompileArtifact(tmp_path / key, "a5", error=compile_error)
+    artifact = test_runner.CompileArtifact(tmp_path / key, "a5", error=compile_error, runtime_name="hbg")
     monkeypatch.setattr(test_runner, "_compile_futures", {})
     with (
         patch("pypto.runtime.ensure_pto_isa_root"),
@@ -679,15 +844,18 @@ def test_prepare_only_publishes_complete_cases_without_device(tmp_path, monkeypa
                 compile_workers=1,
                 device_pool=queue.Queue(),
                 execute_mode="prepare-only",
+                ready_batches=test_runner.ReadyBatches(tmp_path, 32, {key: ["item"]}) if streaming else None,
             )
             manifest = tmp_path / "prepared.json"
             if compile_error:
                 with pytest.raises(pytest.UsageError, match=compile_error):
                     test_runner.start_pipeline(**kwargs)
                 assert not manifest.exists()
+                assert (tmp_path / "stream-aborted").exists() == streaming
             else:
                 test_runner.start_pipeline(**kwargs)
                 assert json.loads(manifest.read_text()) == [key]
+            assert (tmp_path / "ready-0.json").exists() == (streaming and not compile_error)
             execute.assert_not_called()
         finally:
             test_runner.shutdown_pipeline()
@@ -753,8 +921,10 @@ def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, mon
                 device_pool=queue.Queue(),
                 execute_mode="prepare-only",
                 xfail_only_keys={key},
+                ready_batches=test_runner.ReadyBatches(tmp_path, 32, {}),
             )
             assert json.loads((tmp_path / "prepared.json").read_text()) == [key]
+            assert not (tmp_path / "ready-0.json").exists()
             assert (work_dir / ".compile_error").read_text() == "ValueError: unsupported split"
         finally:
             test_runner.shutdown_pipeline()
@@ -871,8 +1041,8 @@ def test_batch_submitter_never_mixes_runtimes_within_a_batch(tmp_path):
     assert sorted(len(b) for b in submitted) == [2, 2]
 
 
-def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
-    """An ordinary worker cannot safely host a later SDMA-required artifact."""
+def test_batch_submitter_groups_ordinary_and_prefetch_artifacts(tmp_path):
+    """Prefetch uses the same device workspace throughout a batch."""
     from concurrent.futures import Future  # noqa: PLC0415
 
     compile_futures: dict[str, Future] = {}
@@ -908,8 +1078,292 @@ def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
         test_runner._batch_submitter(batch_size=10, cache_dir=tmp_path)
 
     assert test_runner._batches_ready.is_set()
-    assert len(submitted) == 2
-    assert all(len(batch) == 1 for batch in submitted)
+    assert len(submitted) == 1
+    assert {path.name for path, _ in submitted[0]} == {"plain@a2a3", "prefetch@a2a3"}
+
+
+def test_native_batches_publish_distributed_handles_without_using_the_l2_executor(tmp_path):
+    futures = {key: Future() for key in ("ranks", "handle", "codegen")}
+    for key, future in futures.items():
+        future.set_result(
+            test_runner.CompileArtifact(
+                tmp_path / key,
+                "a2a3",
+                is_distributed=key == "ranks",
+                stage1_only=True,
+                runtime_name="tmr" if key == "handle" else None,
+                codegen_only=key == "codegen",
+            )
+        )
+    items = {key: [f"test_{key}"] for key in futures}
+    test_runner.ReadyBatches(tmp_path, 64, items).drain(futures, set())
+    assert not list(tmp_path.glob("ready-*.json"))
+    test_runner.ReadyBatches(tmp_path, 64, items, native=True).drain(futures, set())
+    ready = [streaming.ReadyBatch.read(tmp_path, i, 64) for i in range(2)]
+    assert {b.runtime: b.keys for b in ready} == {"distributed": ["ranks"], "tmr": ["handle"]}
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "isolated", "aborted", "test_failed", "missing_device"])
+def test_native_allocation_rejects_invalid_work_before_dispatch(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv("TASK_DEVICE", "" if failure == "missing_device" else "5,7")
+    previous = ["k"] if failure == "duplicate" else []
+    (tmp_path / "request-1.json").write_text(
+        json.dumps(
+            {
+                "size": 1,
+                "pending": ["case"],
+                "previous_keys": previous,
+                "limit": 4,
+                "targets": 1,
+            }
+        )
+    )
+    (tmp_path / "native-items.json").write_text('["case"]' if failure == "isolated" else "[]")
+    test_runner.ReadyBatches(tmp_path, 1, {"k": ["case"]}, native=True).publish(("a2a3", "tmr"), ["k"])
+    (tmp_path / "ready-0.json").rename(tmp_path / "ready-1.json")
+    if failure == "aborted":
+        (tmp_path / "stream-aborted").touch()
+    with patch.object(native_stream, "_run_pass", return_value=1) as run_pass:
+        if failure == "test_failed":
+            assert native_stream._execute(tmp_path, 1, []) == 1
+            run_pass.assert_called_once()
+        else:
+            with pytest.raises((RuntimeError, ValueError)):
+                native_stream._execute(tmp_path, 1, [])
+            run_pass.assert_not_called()
+    assert not (tmp_path / "allocation-1.json").exists()
+
+
+def test_ready_batches_stream_before_last_compile_and_separate_runtimes(tmp_path):
+    """A stalled first compile must not block other runtimes or expose its own unfinished directory."""
+    ready = importlib.import_module("harness.ready_batches")
+    keys = ("slow", "hbg1", "tmr", "hbg2", "compile_only")
+    futures = {key: Future() for key in keys}
+    items = {key: [f"test_{key}"] for key in keys}
+    items["hbg2"].append("test_shared")
+    publisher = ready.ReadyBatches(tmp_path, 2, items, max_wait=5)
+    publisher.record_time("compile_worker_sec", 3.0)
+    publisher.record_time("compile_worker_sec", 1.25)
+    publisher.record_time("golden_worker_sec", 0.125)
+    emitted = threading.Event()
+    original = publisher.publish
+
+    def record(*args):
+        original(*args)
+        emitted.set()
+
+    publisher.publish = record
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(publisher.drain, futures, set())
+        for key in keys[1:]:
+            runtime = "tmr" if key == "tmr" else "hbg"
+            futures[key].set_result(
+                test_runner.CompileArtifact(
+                    tmp_path / key, "a2a3", runtime_name=runtime, stage1_only=key == "compile_only"
+                )
+            )
+        try:
+            assert emitted.wait(3)
+            assert not task.done()
+            assert json.loads((tmp_path / "ready-0.json").read_text())["keys"] == ["hbg1", "hbg2"]
+            assert not (tmp_path / "ready-1.json").exists()
+        finally:
+            futures["slow"].set_result(
+                test_runner.CompileArtifact(tmp_path / "slow", "a2a3", runtime_name="hbg")
+            )
+        task.result(timeout=5)
+    batches = [json.loads(path.read_text()) for path in sorted(tmp_path.glob("ready-*.json"))]
+    assert [b["keys"] for b in batches] == [["hbg1", "hbg2"], ["tmr"], ["slow"]]
+    assert batches[0]["nodeids"] == ["test_hbg1", "test_hbg2", "test_shared"]
+    assert json.loads((tmp_path / "prepare-times.json").read_text()) == {
+        "compile_worker_sec": 4.25,
+        "golden_worker_sec": 0.125,
+    }
+
+
+def test_ready_batch_deadline_releases_short_group_before_final_manifest(tmp_path):
+    ready = importlib.import_module("harness.ready_batches")
+    publisher = ready.ReadyBatches(tmp_path, 32, {"first": ["case"]}, max_wait=0.02)
+    futures = {key: Future() for key in ("first", "last")}
+    futures["first"].set_result(test_runner.CompileArtifact(tmp_path, "a2a3", runtime_name="hbg"))
+    emitted = threading.Event()
+    publisher.publish = lambda *args: emitted.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(publisher.drain, futures, set())
+        try:
+            assert emitted.wait(3)
+            assert not result.done()
+        finally:
+            futures["last"].set_result(test_runner.CompileArtifact(tmp_path, "a2a3", error="late failure"))
+        with pytest.raises(pytest.UsageError, match="late failure"):
+            result.result(timeout=5)
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_dynamic_allocations_pick_up_ready_work_and_release_at_each_boundary(
+    tmp_path, monkeypatch, capsys, defer
+):
+    """Publish during the first call, then hit the cap, a runtime change and an empty queue."""
+    directory = tmp_path / "prepared cases"
+    directory.mkdir()
+    keys = [f"k{i}" for i in range(8)]
+    items = {key: [f"test_{key}"] for key in keys}
+    items["k0"].append("shared")
+    ids = [nodeid for group in items.values() for nodeid in group]
+    (directory / "stream-items.json").write_text(json.dumps(ids + (["deferred"] if defer else [])))
+    publisher = test_runner.ReadyBatches(directory, 1, items)
+    for key in keys:
+        (directory / key).mkdir()
+    publisher.publish(("a2a3", "tmr"), ["k0"])
+    submitted = []
+    executed = []
+
+    def device_call(manifest, device, *, validate):
+        assert not validate
+        (entry,) = json.loads(manifest.read_text())
+        work = Path(entry["work_dir"])
+        executed.append((work.name, device))
+        if work.name == "k0":
+            # The next three batches were absent at submission. The fifth must
+            # still wait for another allocation even though it is already ready.
+            for key in keys[1:5]:
+                publisher.publish(("a2a3", "tmr"), [key])
+            publisher.publish(("a2a3", "hbg"), ["k5"])
+        actual = work / "data/actual"
+        actual.mkdir(parents=True)
+        (actual / "out.pt").touch()
+        return True
+
+    def submit(argv, **kwargs):
+        assert argv[:9] == [
+            "task-submit",
+            "--device",
+            "6,7",
+            "--device-num",
+            "1",
+            "--timeout",
+            "3600",
+            "--max-time",
+            "1800",
+        ]
+        assert argv[9] == "--run" and "\n" not in argv[10]
+        args = shlex.split(argv[10].split(" && exec ")[-1])
+        assert args[:3] == [sys.executable, "-m", "tests.st.execute_ready"]
+        target, index, size, limit, session = args[3:]
+        assert target == str(directory) and size == "1" and limit == "4"
+        submitted.append(int(index))
+        with monkeypatch.context() as ctx:
+            ctx.setenv("TASK_DEVICE", "6" if len(submitted) % 2 else "7")
+            execute_ready.run(Path(target), int(index), int(size), int(limit), session)
+        if index == "5":
+            # These appear only after the child has given up the card.
+            for key in keys[6:]:
+                publisher.publish(("a2a3", "hbg"), [key])
+            (directory / "prepared.json").write_text(json.dumps(keys))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(execute_ready, "execute_batch_manifest", device_call)
+    monkeypatch.setattr(subprocess, "run", submit)
+    stream = streaming.Stream(directory, SUITES["st-a2a3-shard-b"], "6,7", 1, 4)
+    session, tail = stream.dispatch({}, streaming.StreamProgress(0.0))
+    assert submitted == ([0, 4, 5] if defer else [0, 4, 5, 6])
+    assert tail == (["test_k6", "test_k7", "deferred"] if defer else [])
+    expected = list(zip(keys, [6, 6, 6, 6, 7, 6, 7, 7], strict=True))
+    assert executed == (expected[:6] if defer else expected)
+    results = json.loads((directory / "stream-results.json").read_text())
+    metrics = results.pop("metrics")
+    console = capsys.readouterr().out
+    assert console.count("test session starts") == 1 and console.count("running...") == 1
+    assert ("executed=5/10" if defer else "executed=5/9") in console
+    assert "100%" not in console and "card=" not in console and "pass=" not in console
+    assert metrics["keys_executed_before_manifest"] == 6
+    assert metrics["streamed_keys"] == len(executed) and metrics["deferred_items"] == len(tail)
+    assert metrics["batches_in_native_pass"] == (2 if defer else 0)
+    assert metrics["batch_submit_sec"] >= metrics["batch_execute_sec"] >= 0
+    assert results == {"session": session, "devices": dict(executed), "deferred": tail}
+
+
+def test_final_batches_only_share_bounded_native_pass_after_preparation(tmp_path):
+    publisher = test_runner.ReadyBatches(tmp_path, 1, {"first": ["a"], "last": ["b"]})
+    for key in ("first", "last"):
+        publisher.publish(("a2a3", "hbg"), [key])
+    stream = streaming.Stream(tmp_path, SUITES["st-a2a3-shard-b"], "auto", 1, 2)
+    args = (1, {"b", "native"}, {"first": 5})
+    assert stream._native_tail(*args) == 0
+    manifest = tmp_path / "prepared.json"
+    manifest.write_text('["first", "last"]')
+    assert stream._native_tail(*args) == 1
+    assert stream._native_tail(1, {"b", "native", "extra"}, {"first": 5}) == 0
+    assert dataclasses.replace(stream, size=2, max_batches=1)._native_tail(*args) == 0
+    with pytest.raises(ValueError, match="Overlapping"):
+        stream._native_tail(1, {"b", "native"}, {"last": 5})
+    manifest.write_text('["first"]')
+    with pytest.raises(ValueError, match="missing"):
+        stream._native_tail(*args)
+
+
+@pytest.mark.parametrize("condition", ["abort", "timeout", "nested", "queue_error", "no_receipt"])
+def test_stream_dispatch_never_retries_a_failed_allocation(tmp_path, condition):
+    (tmp_path / "stream-items.json").write_text('["test_one"]')
+    suite = dataclasses.replace(SUITES["st-a2a3-shard-b"], max_time_sec=0)
+    stream = streaming.Stream(tmp_path, suite, "auto", 1, 4)
+    if condition == "abort":
+        (tmp_path / "stream-aborted").touch()
+    elif condition != "timeout":
+        (tmp_path / "ready-0.json").write_text("{}")
+    env = {"TASK_DEVICE": "7"} if condition == "nested" else {}
+    code = 1 if condition == "queue_error" else 0
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code)) as submit:
+        with pytest.raises(RuntimeError, match="preparation failed|Timed out|outside|Batch 0 failed"):
+            stream.dispatch(env, streaming.StreamProgress(0.0))
+        assert submit.call_count == int(condition in ("queue_error", "no_receipt"))
+    assert not (tmp_path / "stream-results.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["bad_device", "missing_output", "device_error", "duplicate", "aborted"])
+def test_stream_device_fails_closed_without_receipt(tmp_path, monkeypatch, failure):
+    publisher = test_runner.ReadyBatches(tmp_path, 1, {"key": ["node"]})
+    publisher.publish(("a2a3", "hbg"), ["key"])
+    (tmp_path / "key").mkdir()
+    if failure == "duplicate":
+        (tmp_path / "key/.executed.session").write_text("stale")
+    if failure == "aborted":
+        (tmp_path / "stream-aborted").touch()
+    monkeypatch.setenv("TASK_DEVICE", "1,2" if failure == "bad_device" else "2")
+    with patch.object(execute_ready, "execute_batch_manifest", return_value=failure != "device_error") as run:
+        with pytest.raises((RuntimeError, ValueError, FileNotFoundError)):
+            execute_ready.run(tmp_path, 0, 1, 4, "now")
+        assert run.call_count == int(failure in ("missing_output", "device_error"))
+    assert not (tmp_path / "allocation-0.json").exists()
+
+
+def test_streamed_output_validation_never_replays_on_the_host(tmp_path):
+    case = _planner_case()
+    case.get_platform = lambda: "a2a3"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a2a3")
+    work = tmp_path / key
+    outputs = work / "data/actual"
+    outputs.mkdir(parents=True)
+    (outputs / "output.pt").touch()
+    (tmp_path / "prepared.json").write_text(json.dumps([key]))
+    (tmp_path / "stream-results.json").write_text(json.dumps({"session": "now", "devices": {key: 7}}))
+    with pytest.raises(pytest.UsageError, match="Invalid device results"):
+        test_runner.configure_prepared_cases(tmp_path, None, stream_validation="old")
+    test_runner.configure_prepared_cases(tmp_path, None, stream_validation="now")
+    runner = test_runner.TestRunner(RunConfig(platform="a2a3"))
+    with (
+        patch.object(worker_lease, "execute_artifact_with_lease") as execute,
+        patch.object(test_runner, "validate_persisted_outputs") as validate,
+    ):
+        assert not runner.run(case).passed
+        (work / ".executed.session").write_text("now")
+        assert runner.run(case).passed
+        assert test_runner._last_device["value"] == 7
+        validate.assert_called_once_with(work, case.config.rtol, case.config.atol)
+        (outputs / "output.pt").unlink()
+        assert not runner.run(case).passed
+        execute.assert_not_called()
 
 
 def test_marker_value():
@@ -955,11 +1409,10 @@ class TestSessionWorkerLease:
 
     @pytest.fixture
     def lease_mod(self):
-        mod = importlib.import_module("harness.worker_lease")
         try:
-            yield mod
+            yield worker_lease
         finally:
-            mod.shutdown_worker_lease()
+            worker_lease.shutdown_worker_lease()
 
     @staticmethod
     def _compiled_case(platform: str) -> SimpleNamespace:
@@ -1098,25 +1551,25 @@ class TestSessionWorkerLease:
             lease_mod.finish_item_worker_lease()
             assert len(impls) == 2 and impls[1].state["inits"] == 1
 
-            # 3) SDMA upgrade (False -> True) rotates cleanly without raising RuntimeError.
+            # 3) A prefetch artifact uses the existing device workspace.
             next_sdma = True
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 3 and impls[1].state["closes"] == 1
-            assert impls[2].kwargs["enable_sdma"] is True
+            assert len(impls) == 2 and impls[1].state == {"inits": 1, "closes": 0, "runs": 2}
+            assert "enable_sdma" not in impls[1].kwargs
 
             # 4) Runtime switch rotates cleanly on the same card.
             next_runtime = "host_build_graph"
             next_sdma = False
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 4 and impls[2].state["closes"] == 1
-            assert impls[3].kwargs["runtime"] == "host_build_graph"
+            assert len(impls) == 3 and impls[1].state["closes"] == 1
+            assert impls[2].kwargs["runtime"] == "host_build_graph"
 
             # 5) Execution failure immediately evicts the poisoned worker and pops _ACTIVE_WORKERS.
             should_fail = True
             with pytest.raises(RuntimeError, match="507901"):
                 lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
             should_fail = False
-            assert mgr.active_worker is None and impls[3].state["closes"] == 1
+            assert mgr.active_worker is None and impls[2].state["closes"] == 1
             assert (
                 ChipWorker.current(
                     level=2,
@@ -1129,9 +1582,9 @@ class TestSessionWorkerLease:
 
             # 6) Suppressed items (non-runner / multi_card / DFX) evict before item setup.
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 5 and mgr.active_worker is not None
+            assert len(impls) == 4 and mgr.active_worker is not None
             lease_mod.prepare_item_worker_lease(suppress_lease=True)
-            assert mgr.active_worker is None and impls[4].state["closes"] == 1
+            assert mgr.active_worker is None and impls[3].state["closes"] == 1
             assert (
                 ChipWorker.current(
                     level=2,
@@ -1189,7 +1642,7 @@ class TestSessionWorkerLease:
                 )
                 lease_mod.finish_item_worker_lease()
                 assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
-                assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
+                assert len(impls) == 5 and impls[4].state == {"inits": 1, "closes": 0, "runs": 2}
 
 
 def test_vpto_onboard_device_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:

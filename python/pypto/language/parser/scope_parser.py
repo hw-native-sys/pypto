@@ -28,7 +28,7 @@ from .diagnostics import (
     ParserTypeError,
     UnsupportedFeatureError,
 )
-from .dispatch_semantics import DispatchSemantics
+from .dispatch_semantics import DispatchSemantics, is_host_to_chip_dispatch
 from .enum_utils import (
     CACHE_POLICY_MAP,
     CACHE_POLICY_NAMES,
@@ -45,7 +45,9 @@ from .syntax_helpers import (
     is_cache_policy_marker,
     is_dep_var_type,
     is_pl_call,
+    is_pld_call,
     is_self_method_call,
+    references_ir_binding,
     spmd_body_calls,
     spmd_body_has_call,
 )
@@ -112,6 +114,7 @@ SPMD_KWARGS = frozenset(
         "name_hint",
         "optimizations",
         "deps",
+        "resource_deps",
         "dumps",
         "allow_early_resolve",
         "predicate",
@@ -146,6 +149,7 @@ class AtKwargState:
     # ``Submit`` by the outliner (mirrors ``pl.submit(..., allow_early_resolve=)``).
     allow_early_resolve: bool = False
     split_mode: "ir.SplitMode | None" = None
+    worker_kw: ast.keyword | None = None
     # Optional cross-core pipe slot count from ``pl.cross_core_slot(slot_num=N)``
     # (or the deprecated ``pl.split(mode, slot_num=N)`` spelling). Stored on the
     # scope attrs and propagated to the outlined function attr.
@@ -182,11 +186,10 @@ SPMD_SCOPE_NAME_SUFFIX = "_spmd"
 
 
 # ``pl.at()`` kwargs whose AST node is stashed verbatim on ``AtKwargState`` for
-# later resolution: ``deps`` / ``no_dep_args`` / ``dumps`` are duplicate-checked
-# then resolved by ``_parse_at_meta``, and ``predicate`` by
-# ``_parse_at_predicate``.
-# Maps the kwarg name to its ``AtKwargState`` field.
+# later resolution. Check the scope level and role before parsing the worker
+# expression, which is evaluated in the caller.
 AT_STASH_KWARGS = {
+    "worker": "worker_kw",
     "deps": "deps_kw",
     "no_dep_args": "no_dep_args_kw",
     "dumps": "dumps_kw",
@@ -489,21 +492,20 @@ class ScopeParser:
             raise ParserSyntaxError(
                 "Unsupported **kwargs in pl.at()",
                 span=self.services.span_tracker.get_span(kw),
-                hint="Use pl.at(level=pl.Level.HOST, role=pl.Role.SubWorker)",
+                hint="Use explicit keywords such as pl.at(level=pl.Level.CORE_GROUP)",
             )
         else:
             raise ParserSyntaxError(
                 f"Unknown keyword argument '{kw.arg}' in pl.at()",
                 span=self.services.span_tracker.get_span(kw),
                 hint=(
-                    "Supported arguments: level, role, optimizations, deps, no_dep_args, dumps, "
+                    "Supported arguments: level, role, worker, optimizations, deps, no_dep_args, dumps, "
                     "allow_early_resolve, predicate, name_hint, windowize"
                 ),
             )
 
     def stash_at_kwarg(self, kw: ast.keyword, state: "AtKwargState") -> None:
-        """Stash a verbatim-kept ``pl.at()`` kwarg (``deps`` / ``no_dep_args`` /
-        ``dumps``) onto ``state``, rejecting a duplicate."""
+        """Save a ``pl.at()`` keyword for later resolution, rejecting duplicates."""
         assert kw.arg is not None  # caller dispatches here only for _AT_STASH_KWARGS keys
         attr = AT_STASH_KWARGS[kw.arg]
         if getattr(state, attr) is not None:
@@ -955,7 +957,7 @@ class ScopeParser:
             f"pl.spmd() got unexpected keyword argument '{kw.arg}'",
             span=self.services.span_tracker.get_span(anchor),
             hint="Supported keywords: 'sync_start', 'name_hint', 'optimizations', 'deps', "
-            "'allow_early_resolve', 'predicate'",
+            "'resource_deps', 'allow_early_resolve', 'predicate'",
         )
 
     def parse_spmd_kwargs(
@@ -971,6 +973,7 @@ class ScopeParser:
         "ir.SplitMode | None",
         "CrossCoreSlot | None",
         "list[ir.Var]",
+        "list[ir.Var]",
         bool,
         "ir.Expr | None",
         "list[ir.Var]",
@@ -981,7 +984,7 @@ class ScopeParser:
         hint), ``predicate=`` (the dispatch predicate) and ``dumps=`` (selective
         tensor dump). The first positional argument is ``core_num`` (range-like).
         Returns ``(core_num, sync_start, name_hint, split_mode, cross_core_slots,
-        dep_vars, allow_early_resolve, predicate, dump_vars)`` with
+        dep_vars, resource_deps, allow_early_resolve, predicate, dump_vars)`` with
         ``sync_start`` / ``allow_early_resolve`` defaulting to ``False``,
         ``split_mode`` / ``cross_core_slots`` / ``predicate`` to ``None``, and
         ``dep_vars`` / ``dump_vars`` to ``[]``.
@@ -1034,7 +1037,6 @@ class ScopeParser:
         name_hint = ""
         split_mode: ir.SplitMode | None = None
         cross_core_slots: CrossCoreSlot | None = None
-        deps_kw: ast.keyword | None = None
         dump_vars: list[ir.Var] = []
         seen_dumps = False
         allow_early_resolve: bool = False
@@ -1055,8 +1057,6 @@ class ScopeParser:
                 sync_start = self.dispatch.parse_spmd_bool_literal_kwarg(kw, usage_hint)
             elif kw.arg == "optimizations":
                 split_mode, cross_core_slots = self.parse_spmd_optimizations_list(kw.value)
-            elif kw.arg == "deps":
-                deps_kw = kw
             elif kw.arg == "dumps":
                 dump_vars = self.parse_scope_dumps_once(kw, "pl.spmd", seen_dumps)
                 seen_dumps = True
@@ -1072,19 +1072,18 @@ class ScopeParser:
                 span=self.services.span_tracker.get_span(anchor),
                 hint=usage_hint,
             )
-        dep_vars: list[ir.Var] = []
-        if deps_kw is not None:
-            anchor_span = self.services.span_tracker.get_span(anchor)
-            dep_vars = self.dispatch.parse_submit_deps_kwarg("pl.spmd()", [deps_kw], anchor_span)
+        anchor_span = self.services.span_tracker.get_span(anchor)
+        dep_vars = self.dispatch.parse_submit_deps_kwarg("pl.spmd()", call.keywords, anchor_span)
+        resource_deps = self.dispatch.parse_submit_deps_kwarg(
+            "pl.spmd()", call.keywords, anchor_span, key="resource_deps"
+        )
         # Producer-in-deps contract, checked once dep_vars is known. Same
         # best-effort spot check as pl.spmd_submit: the scheduler reads the
         # operand at the dispatch point, so its producing task must be a
         # dependency or the read may observe a stale value. Every pl.spmd form
         # accepts deps=, so the remediation hint is always "add the producer".
         if predicate is not None:
-            self.dispatch.validate_predicate_deps(
-                "pl.spmd()", predicate, dep_vars, self.services.span_tracker.get_span(anchor)
-            )
+            self.dispatch.validate_predicate_deps("pl.spmd()", predicate, dep_vars, anchor_span)
         return (
             core_num,
             sync_start,
@@ -1092,6 +1091,7 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            resource_deps,
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1100,6 +1100,7 @@ class ScopeParser:
     @staticmethod
     def build_spmd_scope_attrs(
         dep_vars: "list[ir.Var]",
+        resource_deps: "list[ir.Var]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         task_id_var: "ir.Var | None" = None,
@@ -1108,7 +1109,7 @@ class ScopeParser:
         """Build a ``SpmdScopeStmt``'s attr list in canonical order.
 
         The single source of the ordering shared by all three ``pl.spmd`` forms:
-        ``manual_dep_edges``, ``dump_vars``, ``task_id_var`` (``as tid`` only),
+        ``manual_dep_edges``, ``resource_deps``, ``dump_vars``, ``task_id_var`` (``as tid`` only),
         then ``allow_early_resolve``, then ``predicate`` — mirroring
         :meth:`ScopeParser.parse_at_meta` for ``pl.at`` scopes and the printer's emission
         order in ``python_printer.cpp``. ``structural_equal`` matches attrs by
@@ -1123,6 +1124,8 @@ class ScopeParser:
         attrs: list[tuple[str, Any]] = []
         if dep_vars:
             attrs.append(("manual_dep_edges", dep_vars))
+        if resource_deps:
+            attrs.append(("resource_deps", resource_deps))
         if dump_vars:
             attrs.append(("dump_vars", dump_vars))
         if task_id_var is not None:
@@ -1387,6 +1390,103 @@ class ScopeParser:
                 bindings = self.services.scope_manager.exit_scope(leak_vars=True)
         self.remember_graph_dispatch_tensor(scope_attrs, bindings)
 
+    def _host_spmd_workers(self, node: ast.expr) -> list[int]:
+        """Evaluate placement without substituting a shadowed closure variable."""
+        span = self.services.span_tracker.get_span(node)
+        if references_ir_binding(node, self.services.scope_manager.lookup_var):
+            raise ParserTypeError("pld.spmd() workers must be compile-time constants", span=span)
+        success, value = self.services.expr_evaluator.try_eval_expr(node)
+        if success and type(value) is int and 0 < value <= 2**31 - 1:
+            return list(range(value))
+        if not success or not isinstance(value, list) or not value:
+            raise ParserTypeError(
+                "pld.spmd() requires a positive worker count or a non-empty list of worker IDs",
+                span=span,
+            )
+        workers = cast(list[int], value)
+        if any(type(worker) is not int or not 0 <= worker < 2**31 for worker in workers):
+            raise ParserTypeError("pld.spmd() worker IDs must be non-negative int32 values", span=span)
+        if len(set(workers)) != len(workers):
+            raise ParserTypeError("pld.spmd() worker IDs must be distinct", span=span)
+        return workers
+
+    def parse_host_spmd_scope(self, stmt: ast.With, call: ast.Call) -> None:
+        """Build one HOST group template, keeping all member bindings lexical."""
+        span = self.services.span_tracker.get_span(stmt)
+        if (
+            self.regions.effective_level != ir.Level.HOST
+            or (
+                not self.regions.is_inside_scope(ir.ScopeKind.Hierarchy)
+                and self.function.func_role != ir.Role.Orchestrator
+            )
+            or any(
+                self.regions.is_inside_scope(kind)
+                for kind in (ir.ScopeKind.InCore, ir.ScopeKind.Spmd, ir.ScopeKind.Cluster, ir.ScopeKind.Graph)
+            )
+        ):
+            raise ParserSyntaxError("pld.spmd() requires a HOST orchestrator outside any launch", span=span)
+        if len(call.args) > 1:
+            raise ParserSyntaxError("pld.spmd() takes one worker count or list", span=span)
+        workers_node = call.args[0] if call.args else None
+        deps_kw = None
+        for kw in call.keywords:
+            if kw.arg == "workers" and workers_node is None:
+                workers_node = kw.value
+            elif kw.arg == "deps" and deps_kw is None:
+                deps_kw = kw
+            else:
+                raise ParserSyntaxError(
+                    f"pld.spmd() got unexpected or repeated keyword '{kw.arg or '**kwargs'}'",
+                    span=self.services.span_tracker.get_span(kw),
+                )
+        if workers_node is None:
+            raise ParserSyntaxError("pld.spmd() requires a worker count or list", span=span)
+        workers = self._host_spmd_workers(workers_node)
+
+        for child in stmt.body:
+            if not isinstance(child, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                raise ParserSyntaxError(
+                    "pld.spmd() only permits argument expressions and one CHIP call",
+                    span=self.services.span_tracker.get_span(child),
+                )
+        nested = next(
+            spmd_body_calls(
+                stmt.body, lambda node: is_pl_call(node, "submit") or is_pl_call(node, "spmd_submit")
+            ),
+            None,
+        )
+        if nested is not None:
+            raise ParserSyntaxError(
+                "A pld.spmd() group cannot contain a nested submit",
+                span=self.services.span_tracker.get_span(nested),
+                hint="Use deps= and an optional task ID capture on the group.",
+            )
+        if self.spmd_body_kernel_dispatch_count(stmt.body) != 1:
+            raise ParserSyntaxError("pld.spmd() requires exactly one CHIP call", span=span)
+
+        capture = stmt.items[0].optional_vars
+        attrs = (
+            self.parse_at_meta(deps_kw, None, None, capture, False, None, span, construct="pld.spmd") or []
+        )
+        attrs.append(("workers", workers))
+        tid = self.emit_scope_task_id_placeholder(attrs, span)
+        # The worker order belongs to the dispatch. Reuse the Spmd scope
+        # carrier without inferring an InCore region or exporting its locals.
+        with (
+            self.services.builder.scope(ir.ScopeKind.Spmd, span, core_num=len(workers), attrs=attrs),
+            self.regions.scope_kind_context(ir.ScopeKind.Spmd),
+        ):
+            self.services.scope_manager.enter_scope("host_spmd")
+            try:
+                self.callbacks.body(stmt.body)
+                self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
+            finally:
+                self.services.scope_manager.exit_scope()
+        if tid is not None and isinstance(capture, ast.Name):
+            previous = self._previous_dispatch_capture(capture.id)
+            tid = self._finalize_dispatch_capture(capture.id, tid, previous, span)
+            self.bind_dispatch_capture(capture.id, tid, span)
+
     def parse_spmd_scope(
         self,
         stmt: ast.With,
@@ -1427,6 +1527,7 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            resource_deps,
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1445,6 +1546,7 @@ class ScopeParser:
                 split_mode,
                 cross_core_slots,
                 dep_vars,
+                resource_deps,
                 allow_early_resolve,
                 predicate,
                 dump_vars,
@@ -1460,12 +1562,12 @@ class ScopeParser:
         # of them would be silently dropped — reject them here (mirrors the
         # ``as tid`` cluster rejection in _parse_spmd_scope_with_tid).
         self.dispatch.reject_spmd_submit_only_kwargs_in_cluster(
-            dep_vars, allow_early_resolve, predicate, span
+            dep_vars, resource_deps, allow_early_resolve, predicate, span
         )
         # No task_id_var — this form captures none; the rest of the canonical
         # order is shared with the other two forms.
         spmd_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+            dep_vars, resource_deps, allow_early_resolve, predicate, dump_vars=dump_vars
         )
 
         # No ``as tid``: the plain with-form. Any ``deps=`` rides on the scope as
@@ -1496,6 +1598,7 @@ class ScopeParser:
         split_mode: "ir.SplitMode | None",
         cross_core_slots: "CrossCoreSlot | None",
         dep_vars: "list[ir.Var]",
+        resource_deps: "list[ir.Var]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         dump_vars: "list[ir.Var]",
@@ -1546,7 +1649,7 @@ class ScopeParser:
         tid_var = self.services.builder.var(optional_vars.id, ir.ScalarType(DataType.TASK_ID), span=span)
         self.bind_dispatch_capture(optional_vars.id, tid_var, span)
         scope_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, tid_var, dump_vars=dump_vars
+            dep_vars, resource_deps, allow_early_resolve, predicate, tid_var, dump_vars=dump_vars
         )
 
         # Emit the transient ``AssignStmt(tid, system.task_invalid())`` placeholder
@@ -1585,6 +1688,14 @@ class ScopeParser:
         direct access to the block index without a separate kernel
         declaration.
         """
+        # The generic iterator classifier only sees the final attribute.
+        # Do not silently turn a HOST group into a device block launch.
+        if is_pld_call(iter_call, "spmd"):
+            raise ParserSyntaxError(
+                "pld.spmd() requires HOST scope syntax",
+                span=self.services.span_tracker.get_span(iter_call),
+                hint="Use 'with pld.spmd(workers):' and bind 'r = pld.rank_idx()' inside.",
+            )
         spmd_hint = (
             "Use 'for i in pl.spmd(4):' — the loop variable is bound to the "
             "per-block index (equivalent to pl.tile.get_block_idx())."
@@ -1619,6 +1730,7 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            resource_deps,
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1631,11 +1743,11 @@ class ScopeParser:
         # A cluster-nested pl.spmd is unwrapped into the Group and never produces
         # a Submit, so reject them there (mirrors the with-form / as-tid guards).
         self.dispatch.reject_spmd_submit_only_kwargs_in_cluster(
-            dep_vars, allow_early_resolve, predicate, span
+            dep_vars, resource_deps, allow_early_resolve, predicate, span
         )
         # No task_id_var — the for-form captures none (see the with-form).
         spmd_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+            dep_vars, resource_deps, allow_early_resolve, predicate, dump_vars=dump_vars
         )
         # Merge forward-sticky pl.dump_tag tensors onto the auto-outlined InCore
         # scope — the kernel the loop body lowers to. The with-form (pl.at /
@@ -2206,6 +2318,12 @@ class ScopeParser:
         span = self.services.span_tracker.get_span(stmt)
 
         is_core_group = level == ir.Level.CORE_GROUP
+        # An inline CHIP orchestrator becomes a Call or Submit during outlining.
+        chip_dispatch = is_host_to_chip_dispatch(self.regions.effective_level, level, role)
+        if chip_dispatch and state.worker_kw is None:
+            raise ParserTypeError("HOST-to-CHIP pl.at() requires an explicit worker= argument", span=span)
+        if not chip_dispatch and state.worker_kw is not None:
+            raise ParserTypeError("pl.at(worker=...) requires a HOST-to-CHIP Orchestrator scope", span=span)
 
         # Both optimizations= entries lower onto the InCore scope: pl.split(...)
         # into split_, pl.cross_core_slot(...) into the slot_num attr. Neither
@@ -2237,6 +2355,9 @@ class ScopeParser:
             deps_kw, no_dep_args_kw, dumps_kw, optional_vars, state.allow_early_resolve, predicate, span
         )
         scope_attrs = self.append_cross_core_slots_attr(scope_attrs, state.cross_core_slots)
+        if state.worker_kw is not None:
+            scope_attrs = list(scope_attrs or [])
+            scope_attrs.append(("worker", self.callbacks.expression(state.worker_kw.value)))
         if state.windowize:
             scope_attrs = list(scope_attrs or [])
             scope_attrs.append(("windowize", True))
@@ -2766,6 +2887,14 @@ class ScopeParser:
 
         if _is_dump_call(context_expr, "comm_domain"):
             self.parse_comm_domain_scope(stmt, context_expr)
+            return
+
+        if (
+            is_pld_call(context_expr, "spmd")
+            and isinstance(context_expr.func, ast.Attribute)
+            and isinstance(context_expr.func.value, ast.Name)
+        ):
+            self.parse_host_spmd_scope(stmt, context_expr)
             return
 
         # Map DSL function names to ScopeKind values

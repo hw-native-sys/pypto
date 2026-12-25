@@ -25,7 +25,7 @@ float_type = ir.ScalarType(DataType.FP32)
 
 `RegType` inherits directly from `Type`. Its three kinds are `VecReg`, `MaskReg`,
 and `UReg`. For VecReg and MaskReg, the `RegType(shape, dtype, kind)` constructor
-takes a positive logical lane count independent of the physical vector width.
+accepts 1, 2, 4, 8, 64, 128 or 256 logical lanes, matching the VMI type system.
 `lanes` aliases that integer. `RegKind.VecReg` rejects `BOOL` and
 `RegKind.MaskReg` requires `BOOL`. Invalid shapes, unknown dtypes, and unknown
 kinds fail at construction or deserialization.
@@ -64,9 +64,10 @@ the UReg state. The first possible write to Tile storage occurs at `step` or
 `flush`. Every operation names the destination Tile so memory effects and
 aliases remain visible; the frontend does not expose a pointer. A step consumes
 the current loop-carried UReg value and returns its successor;
-`pl.range(..., init_values=...)` carries it through sequential loops. It lowers
-to `!pto.align`, cannot cross a RegScope/function boundary or be duplicated, and
-must be flushed exactly once, including when no step ran or a loop was empty.
+`pl.range(..., init_values=...)` carries it through sequential loops. In VMI, each
+`pto.vmi.compress_store` returns the next typed UB pointer. PTOAS manages the
+physical alignment state. A UReg cannot cross a RegScope or function boundary
+or be duplicated. It must be flushed exactly once, including when no step ran or a loop was empty.
 The current AR-based lowering permits one live chain; closing it permits another
 in the same region. This is distinct from the hardware unalign-register limit.
 Compiler-generated linear renames, such as an
@@ -589,6 +590,26 @@ producing a tile in a known space **must pass that space** — deducing against
 twice, against two different implicit layouts, making the result depend on
 whether the view happened to collapse (i.e. on `valid_shape` and `pad`).
 
+The Python parser and tracer call `implicit_tile_view_defaults` to fill omitted
+layout fields. It delegates to C++ `tile_view_semantics::GetImplicitTileLayout`,
+using the physical tile shape and memory space. An explicit field still takes
+precedence, even when it equals the bare `TileView()` default.
+
+In C++, use `tile_view_semantics::GetEffectiveTileLayout(tile)` when only the
+layout matters. It resolves implicit defaults without copying view extents.
+For an existing view, `TileLayoutSpec::From(view)` reads the same three fields
+that `SetTileLayout(view, layout)` writes. `SameOrder()` and predicates such as
+`IsNZ()` compare only `blayout` and `slayout`. Use
+`layout == TileLayoutSpec::NZ(kAccFractal)` to also require the accumulator's
+1024-byte box. `Transpose()` interchanges ND/DN, NZ/ZN and ZZ/NN while
+preserving `fractal`.
+
+Operator-specific rules live in `src/ir/op/tile_layout_inference.h`. For
+example, both `tile.move` and `tile.extract` default to ZN for a Right column
+vector. For Left, a move defaults to NZ and an extract uses ZZ unless the
+source is packed FP4. Each operator validates the operands and sets the
+result's valid shape, padding and compact mode separately.
+
 ### ArrayType
 
 On-core fixed-size homogeneous 1-D array. Lives on the scalar register file /
@@ -637,6 +658,25 @@ x = arr[i]          # desugars to: x = pl.array.get_element(arr, i)
 
 The parser rebinds the LHS variable on `arr[i] = v` so subsequent reads see the
 updated array — same idiom as the Tensor/Tile subscript-write sugar.
+
+### TensorArrayType
+
+`pl.Array[N, pl.Tensor[shape, dtype]]` declares a fixed-length collection of
+independently bound tensor references. In C++ use `TensorArrayType(extent, element_type)`.
+The positive integer extent and the complete element type participate in equality,
+hashing and serialization. Each element keeps its own buffer identity and view.
+The container has no shared MemRef. A selection has exactly the element rank.
+
+HOST branches and loop carries can select an entire array by reference. The
+generated HOST code keeps these aliases in the same tensor dictionary as the
+parameters. For NZ elements, blocking and stride materialization apply to the
+element type and its selections. The array extent stays independent of the
+blocked batch dimension.
+
+Only HOST orchestrators and their outlined HOST SPMD wrappers can accept the
+array. `pl.Out` and `pl.InOut` refer to existing element storage. Element rebinding,
+window elements, nested arrays and returning a whole array are unsupported.
+See [HOST dispatch](../passes/11-outline_cluster_scopes.md) for rank selection.
 
 ### TupleType
 

@@ -253,9 +253,8 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
       is_gemv ? std::make_shared<ConstInt>(kAccFractalRows, DataType::INDEX, m_phys->span_) : m_phys;
   std::vector<ExprPtr> output_shape = {acc_rows, n_phys};
   TileView tile_view;
-  tile_view.blayout = TileLayout::col_major;
-  tile_view.slayout = TileLayout::row_major;
-  tile_view.fractal = 1024;
+  tile_view_semantics::SetTileLayout(
+      tile_view, tile_view_semantics::GetImplicitTileLayout(output_shape, MemorySpace::Acc));
   tile_view.valid_shape = {m_valid, n_valid};
   if (!is_gemv) StampCompactForNarrowedAccRows(tile_view, output_shape);
   return std::make_shared<TileType>(output_shape, DataType::FP32, std::nullopt, tile_view);

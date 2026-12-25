@@ -69,6 +69,42 @@ class TestManualScopeCodegen:
         assert code.count("params_t0.dump(ext_x);") == 1
         assert "params_t1.dump(" not in code
 
+    def test_submit_returned_view_preserves_offset_and_dependency(self):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        rows = pl.dynamic("rows")
+
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIV)
+            def produce(
+                self,
+                scratch: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+                dest: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                return dest
+
+            @pl.function(type=pl.FunctionType.AIV)
+            def consume(self, data: pl.Tensor[[16, 16], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, base: pl.InOut[pl.Tensor[[rows, 16], pl.FP32]]):
+                scratch = pl.create_tensor([16, 16], dtype=pl.FP32)
+                window = pl.slice(base, [16, 16], [8, 0])
+                with pl.manual_scope():
+                    result, tid = pl.submit(self.produce, scratch, window)
+                    _ = pl.submit(self.consume, result, deps=[tid])
+
+        code = _generate_orch_code(Program)
+        assert "window_offsets[2] = {8, 0};" in code
+        assert "Tensor window = ext_base.view(window_shapes, window_offsets);" in code
+        assert "params_t0.add_output(window);" in code
+        assert "params_t1.add_input(window);" in code
+        assert "TaskId tid = task_0_outs.task_id();" in code
+        assert "params_t1_deps[params_t1_deps_count++] = tid;" in code
+        assert "params_t1.set_dependencies(params_t1_deps, params_t1_deps_count);" in code
+
     def test_submit_out_before_materialized_comm_ctx_aliases_argument(self):
         """A materialized CommCtx follows the caller-provided output."""
         backend.reset_for_testing()

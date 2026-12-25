@@ -37,36 +37,67 @@ Typical use sites for ``world_size``:
 from collections.abc import Sequence
 
 from pypto.ir.op.distributed import system_ops as _ir_system
-from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar
-from pypto.pypto_core.ir import Call, CommEngine, NotifyOp, WaitCmp
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar, Tile
+from pypto.pypto_core.ir import AsyncSubmitMode, Call, CommEngine, NotifyOp, UrmaCqePolicy, WaitCmp
 
 from ..typing.comm_ctx import CommCtx
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap
 
 
-def make_session(comm_ctx: CommCtx, *, engine: CommEngine = CommEngine.URMA) -> AsyncSession:
+def make_session(
+    comm_ctx: CommCtx, scratch: Tile | None = None, *, engine: CommEngine = CommEngine.URMA
+) -> AsyncSession:
     """Create an AIV-local communication session that PUT and GET can reuse across peers.
 
     Args:
         comm_ctx: Communication context identifying the workspace.
-        engine: Communication engine. Currently only URMA is supported.
+        engine: URMA on A5, or RDMA on A3.
+        scratch: Optional UINT8 Vec tile of shape [1, 512] for RDMA. Pass the direct result of
+            ``pl.tile.create`` or omit it to let the compiler allocate one per session. Omit for URMA.
 
     Returns:
         An async session shared by submissions from this AIV.
     """
-    return AsyncSession(expr=_ir_system.make_session(_unwrap(comm_ctx), engine=engine))
+    return AsyncSession(expr=_ir_system.make_session(_unwrap(comm_ctx), _unwrap(scratch), engine=engine))
+
+
+def set_session_config(
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+) -> Call:
+    """Replace the URMA session policy in place without posting or flushing requests.
+
+    Omitted fields take their construction defaults. All aliases see the new policy.
+    A wait preserves the policy. Events keep the policy in effect at submission.
+
+    Args:
+        session: AIV-local URMA session.
+        cqe_policy: Completion policy. Defaults to OneCqe.
+        submit_mode: Publication policy. Defaults to Immediate.
+        batch_size: Threshold in [0, INT32_MAX], positive for deferred modes. Defaults to UINT32_MAX.
+
+    Returns:
+        A statement call that updates the existing session.
+    """
+    return _ir_system.set_session_config(
+        _unwrap(session), cqe_policy=cqe_policy, submit_mode=submit_mode, batch_size=batch_size
+    )
 
 
 def wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> Scalar:
     """Wait in the issuing kernel for a distributed PUT or GET to complete.
 
+    RDMA currently supports defer_wait_event only; native waiting is not exposed.
     This IR operation requires a synchronous event-wait lowering. Query
     ``pl.capabilities.is_supported("pld.system.wait_event", backend)`` before use.
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
 
     Returns:
         A BOOL scalar indicating success. After success the kernel can read the GET destination or
@@ -80,7 +111,7 @@ def defer_wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> 
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
 
     Returns:
         A statement call that registers the event. Dependent tasks can use the data after task
@@ -89,12 +120,17 @@ def defer_wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> 
     return _ir_system.defer_wait_event(_unwrap(event), _unwrap(session))
 
 
+def rank_idx() -> Scalar:
+    """Return the logical INDEX of this member in the current ``pld.spmd`` worker list."""
+    return Scalar(expr=_ir_system.rank_idx())
+
+
 def num_workers() -> Scalar:
     """Return the immediate-child count as an INT64 Scalar.
 
     HOST orchestrators count local devices; CLUSTER_0 orchestrators count
     nodes. This is independent of a global communication domain's rank count.
-    Callable only in an orchestration context, outside InCore/SPMD scopes.
+    Callable only in an orchestration context, including HOST group templates.
     CLUSTER_0 parsing is supported; executable cluster lowering is not yet
     available. In HOST codegen the value uses the existing world_size binding.
     """
@@ -111,7 +147,7 @@ def world_size() -> Scalar:
     .. warning::
 
        The parser accepts this call in HOST and CLUSTER_0 orchestration,
-       outside nested InCore and SPMD scopes.
+       including HOST group templates, outside nested device scopes.
 
     .. seealso::
 
@@ -269,6 +305,8 @@ __all__ = [
     "nranks",
     "num_workers",
     "rank",
+    "rank_idx",
+    "set_session_config",
     "wait",
     "wait_event",
     "world_size",

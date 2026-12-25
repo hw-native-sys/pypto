@@ -72,8 +72,7 @@ TypePtr DeduceFlatGatherType(const std::vector<ExprPtr>& args, const std::string
   if (auto tile = As<TileType>(args[1]->GetType())) {
     CHECK_SPAN(!tile->memory_space_ || *tile->memory_space_ == MemorySpace::Vec, args[1]->span_)
         << op_name << " flat form requires indices in Vec; move the index tile to Vec first";
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box, args[1]->span_)
+    CHECK_SPAN(tile_view_semantics::GetEffectiveTileLayout(*tile).IsND(), args[1]->span_)
         << op_name << " flat form requires indices with an unboxed row-major layout";
   }
   if (auto tensor = AsTensorTypeLike(args[0]->GetType()); tensor && tensor->tensor_view_) {

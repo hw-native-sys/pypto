@@ -172,6 +172,22 @@ class TestSubmitSerialization:
         assert restored.sync_start is False
         assert len(restored.deps) == 1
 
+    def test_serialize_resource_deps(self):
+        span = ir.Span.unknown()
+        tid_type = ir.ScalarType(DataType.TASK_ID)
+        ready = ir.Var("ready", tid_type, span)
+        mesh = ir.Var("mesh", tid_type, span)
+        submit = ir.Submit(
+            ir.GlobalVar("kernel"), [], [ready], self._submit_ret_ty(), span, resource_deps=[mesh, ready]
+        )
+        restored = cast("ir.Submit", ir.deserialize(ir.serialize(submit)))
+        ir.assert_structural_equal(submit, restored, enable_auto_mapping=True)
+        assert "resource_deps" not in restored.attrs
+        assert len(restored.deps) == 1
+        assert len(restored.resource_deps) == 2
+        assert restored.resource_deps[1].same_as(restored.deps[0])
+        assert not restored.resource_deps[0].same_as(restored.deps[0])
+
     def test_serialize_spmd_submit_launch_spec(self):
         """pl.spmd_submit: the SPMD launch spec (core_num + sync_start) survives
         the msgpack round-trip on the Submit's first-class fields."""

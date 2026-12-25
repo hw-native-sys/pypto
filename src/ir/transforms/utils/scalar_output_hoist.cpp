@@ -20,6 +20,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -75,6 +76,31 @@ bool CollectCallerComputable(const ExprPtr& expr, const std::unordered_set<const
   return false;
 }
 
+/// A dispatch wrapper only forwards arguments. Build the slice descriptor in
+/// its caller so the launch receives the selected region, including any rank
+/// reduction. Only tensor.slice itself is allowed here. Its shape, offsets,
+/// valid shape and dropped axes must pass the usual scalar availability test.
+bool CollectDispatchSlice(const AssignStmtPtr& assign, const std::unordered_set<const Var*>& avail,
+                          const std::unordered_set<const Var*>& local_defs, std::vector<const Var*>* refs) {
+  auto slice = As<Call>(assign->value_);
+  if (!IsOp(slice, "tensor.slice") || slice->args_.empty()) return false;
+  auto source = AsVarLike(slice->args_[0]);
+  if (!source || !avail.count(source.get())) return false;
+  refs->push_back(source.get());
+  for (size_t i = 1; i < slice->args_.size(); ++i) {
+    auto tuple = As<MakeTuple>(slice->args_[i]);
+    if (!tuple) return false;
+    for (const auto& element : tuple->elements_) {
+      if (!CollectCallerComputable(element, avail, refs)) return false;
+    }
+  }
+  // A stride or extent can also refer to a local binding only through the type.
+  for (const Var* var : var_collectors::CollectTypeVars(assign->var_->GetType())) {
+    if (local_defs.count(var) && !avail.count(var)) return false;
+  }
+  return true;
+}
+
 /// The top-level statements of @p body, in order.
 ///
 /// A non-SeqStmts body is a single statement and is treated as a one-element
@@ -88,7 +114,7 @@ std::vector<StmtPtr> TopLevelStmts(const StmtPtr& body) {
 
 ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<const Var*>& live_in,
                                       const std::unordered_set<const Var*>& used_after,
-                                      bool hoist_local_scalars) {
+                                      bool hoist_dispatch_args) {
   ScalarHoistPlan plan;
   plan.new_body = body;
   if (!body) return plan;
@@ -97,15 +123,15 @@ ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<con
   // diagnostic and the hoisted statement order are both deterministic.
   var_collectors::VarDefUseCollector defs;
   defs.VisitStmt(body);
-  std::vector<const Var*> scalar_outputs;
+  std::vector<const Var*> worklist;
   for (const Var* var : defs.var_defs_ordered) {
     if (used_after.count(var) > 0 && IsTransportableScalar(var)) {
-      scalar_outputs.push_back(var);
+      worklist.push_back(var);
     }
   }
-  if (scalar_outputs.empty() && !hoist_local_scalars) return plan;
+  if (worklist.empty() && !hoist_dispatch_args) return plan;
 
-  // Forward scan: a top-level scalar AssignStmt whose value the caller can
+  // Forward scan: a top-level AssignStmt whose value the caller can
   // evaluate becomes a candidate and extends the available set for the
   // statements after it. ``avail`` grows only on success, so a scalar produced
   // by a device-dependent statement can never make a later one look hoistable.
@@ -115,22 +141,24 @@ ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<con
   std::unordered_map<size_t, std::vector<const Var*>> candidate_refs;
   for (size_t i = 0; i < stmts.size(); ++i) {
     auto assign = As<AssignStmt>(stmts[i]);
-    if (!assign || !IsTransportableScalar(assign->var_.get())) continue;
+    if (!assign) continue;
     std::vector<const Var*> refs;
-    if (!CollectCallerComputable(assign->value_, avail, &refs)) continue;
+    if (IsTransportableScalar(assign->var_.get())) {
+      if (!CollectCallerComputable(assign->value_, avail, &refs)) continue;
+    } else if (!hoist_dispatch_args || !CollectDispatchSlice(assign, avail, defs.var_defs, &refs)) {
+      continue;
+    }
     candidate_index[assign->var_.get()] = i;
     candidate_refs[i] = std::move(refs);
     avail.insert(assign->var_.get());
     // Group/Spmd wrappers are dispatch metadata: codegen forwards their
-    // parameters but does not execute these scalar assignments. Compute them
-    // in the caller using the same availability proof as scalar live-outs.
-    if (hoist_local_scalars) scalar_outputs.push_back(assign->var_.get());
+    // parameters but does not execute these assignments.
+    if (hoist_dispatch_args) worklist.push_back(assign->var_.get());
   }
 
-  // Transitive closure: hoist a candidate only when a scalar output actually
-  // needs it, so the body gains no scalar parameter it would not otherwise use.
+  // Follow the dependencies of scalar live-outs. For dispatch wrappers the
+  // worklist already includes every assignment the caller can compute.
   std::unordered_set<size_t> needed;
-  std::vector<const Var*> worklist = scalar_outputs;
   while (!worklist.empty()) {
     const Var* var = worklist.back();
     worklist.pop_back();

@@ -12,7 +12,20 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from _task_interface import TaskHandle
+
+from .task_interface import CallConfig, SpmdTaskArgs, TaskArgs
+
 class Orchestrator:
+    def submit_next_level_group(
+        self,
+        callable_handle: Any,
+        args_list: list[TaskArgs] | SpmdTaskArgs,
+        config: CallConfig | None = None,
+        *,
+        workers: list[int],
+        ccu_bindings: Any = None,
+    ) -> TaskHandle: ...
     def allocate_domain(
         self,
         *,

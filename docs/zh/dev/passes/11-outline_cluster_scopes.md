@@ -30,9 +30,14 @@ program_outlined = outline_pass(program)
 
 ## 算法
 
-提取作用域前，复用共享的标量外提分析，将调用方可计算的标量赋值（包括实参转换）
-移到派发作用域之前。嵌套派发作用域从内向外处理，使 Group/Spmd 包装函数通过标量
-形参接收结果，运行时可以直接转发。依赖设备执行的操作保留在原作用域内。
+Group 和 Spmd 包装函数负责转发启动参数。提取作用域前，该 Pass 将调用方可计算的
+顶层标量赋值（包括实参转换）和 `tensor.slice` 视图描述符移到派发作用域之前。
+嵌套派发作用域从内向外处理，并保留定义顺序。依赖作用域内设备数据读取或
+块索引的切片仍保留在原作用域内。
+
+例如，若 `with pl.spmd(1)` 内的内核调用使用 `w[layer]`，且 `layer` 来自外层循环，
+调用方会在每次迭代中构造视图。包装函数接收选中层的视图，保留其偏移、形状和步长。
+切片与 `w` 共享存储，无需复制数据。
 
 1. **扫描 Cluster 作用域**：在 Opaque/Orchestration 函数中查找所有 `ClusterScopeStmt` 节点
 2. **提取 Cluster 作用域**：将每个 Cluster 作用域体提取为 `Function(func_type=Group)`
@@ -165,6 +170,21 @@ Group 情形多一步：其规格是从被调用方*内部*提取的，其中的
 
 Orchestration 代码生成通过 `EffectiveLaunchSpec` 读取该规格：优先取调度点自身的 attrs；
 启动函数回退路径保留，用于手写或反序列化 IR 中仍在函数上写常量 `core_num` 的情形。
+
+## HOST SPMD 下发
+
+`pld.spmd` 用带有序 `workers` 属性的 `SpmdScopeStmt` 表示，作用域计数记录成员个数。
+提取时仅把 Worker 列表作为放置属性移到外层 Call 或 Submit，并在 Spmd 函数上设置
+`dispatch_level="HOST"`。Block 启动相关 Pass 跳过该包装函数。
+
+包装函数捕获完整的 Tensor 数组和输入视图。由 HOST 提供全部操作数的窗口声明移到分配所在层。
+逻辑 Rank、元素选择和切片留在域内。分布式代码生成沿 SSA 绑定找到唯一的 CHIP 调用，
+生成一份 `SpmdTaskArgs` 并调用一次 `submit_next_level_group`。捕获的 TaskId 在所有成员完成后才就绪。
+
+编译器化简切片起点并证明它可表示为 `b + a*r`。绑定时检查首尾 Rank 在各维的边界。
+嵌套切片按当前视图的元素步长累加相对偏移，再删除长度为一的索引维度。
+原始字节偏移保留在源描述符中。反向选取可产生负的 Rank 步长。
+HOST/H2D 要求所选视图连续。
 
 ## 实现
 

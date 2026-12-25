@@ -894,6 +894,7 @@ class JitKernel:
         """Check if ``entry.specialize(**constexpr_kwargs)`` can run without meta tensors."""
         from pypto.jit._arguments import constexpr_params, resolve_annotation  # noqa: PLC0415
         from pypto.jit.specializer import func_name_lookup  # noqa: PLC0415
+        from pypto.language.typing.array import Array  # noqa: PLC0415
         from pypto.language.typing.constexpr import ConstexprMarker  # noqa: PLC0415
         from pypto.language.typing.dynamic import DynVar  # noqa: PLC0415
         from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
@@ -912,6 +913,9 @@ class JitKernel:
                     constexpr_kwargs[name] = bound[name]
                 elif param.default is inspect.Parameter.empty:
                     return False, {}
+                continue
+            if isinstance(ann, Array) and isinstance(ann.dtype, Tensor):
+                # HOST arrays carry their full element specification in the signature.
                 continue
             if isinstance(ann, Tensor):
                 if ann.shape is None or ann.dtype is None:
@@ -1081,7 +1085,7 @@ class JitKernel:
         parts = [self.entry.__name__]
         if callable(self.inputs):
             parts.append(_callable_cache_tag(self.inputs))
-            return "__".join(parts)
+            return _bound_cache_id("__".join(parts))
         bound = self._static_param_map(self.inputs)
         for name in self.entry.param_names:
             if name not in bound:
@@ -1093,10 +1097,24 @@ class JitKernel:
                 key=lambda tk: ",".join(tk),
             ):
                 parts.append(f"{'_'.join(key)}_{_callable_cache_tag(self.inputs[key])}")
-        return "__".join(parts)
+        return _bound_cache_id("__".join(parts))
 
     def __repr__(self) -> str:
         return f"JitKernel({self.entry.__name__})"
+
+
+_MAX_CACHE_ID_BYTES = 140
+
+
+def _bound_cache_id(raw: str, *, max_bytes: int = _MAX_CACHE_ID_BYTES) -> str:
+    """Keep auto-derived cache IDs well below filesystem ``NAME_MAX`` (255 bytes)."""
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw
+    digest = hashlib.blake2s(encoded, digest_size=8).hexdigest()
+    prefix_budget = max_bytes - len(digest) - 2
+    prefix = encoded[:prefix_budget].decode("utf-8", errors="ignore").rstrip("_")
+    return f"{prefix}__{digest}"
 
 
 class ProgramKernel:

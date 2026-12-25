@@ -136,7 +136,7 @@ class TestQuantMxTypes:
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (64, 64), pl.BF16),
             _tile("max", (2, 64), pl.BF16),
-            _tile("scaling", (2, 64), pl.BF16),
+            _tile("scaling", (3, 64), pl.BF16),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
             quant_scale_alg="nv",
@@ -151,7 +151,7 @@ class TestQuantMxTypes:
     def test_fp4_raw_axis1_accepts_small_rows(self, rows):
         quant, exp = pl.tile.quant_mx_raw(
             pl.Tile(expr=_tile("src", (4, 64), pl.BF16, valid_shape=[rows, 64])),
-            pl.Tile(expr=_tile("max", (1, 16), pl.BF16, valid_shape=[1, rows * 2])),
+            pl.Tile(expr=_tile("max", (1, 128), pl.BF16, valid_shape=[1, rows * 2])),
             pl.Tile(expr=_tile("scaling", (1, 128), pl.BF16, valid_shape=[1, rows * 2])),
             group_axis=1,
             dtype=pl.FP4E2M1X2,
@@ -209,8 +209,8 @@ class TestQuantMxTypes:
     def test_fp4_raw_axis0_preserves_padded_row_stride(self):
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (64, 64), pl.BF16, valid_shape=[32, 32]),
-            _tile("max", (1, 64), pl.BF16, valid_shape=[1, 32]),
-            _tile("scaling", (1, 64), pl.BF16, valid_shape=[1, 32]),
+            _tile("max", (1, 128), pl.BF16, valid_shape=[1, 32]),
+            _tile("scaling", (1, 128), pl.BF16, valid_shape=[1, 32]),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
         )
@@ -226,8 +226,8 @@ class TestQuantMxTypes:
     def test_fp4_raw_interleaved_exponent_shape(self):
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (128, 64), pl.BF16),
-            _tile("max", (4, 64), pl.BF16),
-            _tile("scaling", (4, 64), pl.BF16),
+            _tile("max", (5, 64), pl.BF16),
+            _tile("scaling", (5, 64), pl.BF16),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
             interleave=True,
@@ -269,7 +269,7 @@ class TestQuantMxTypes:
         src = _tile("src", (16, 64), pl.FP16)
         call = ir.op.tile.tquant_mx_raw(
             src,
-            _tile("max", (1, 32), pl.FP16),
+            _tile("max", (1, 128), pl.FP16),
             _tile("scaling", (1, 128), pl.FP16, valid_shape=[1, 32]),
             dtype=pl.FP8E4M3FN,
             group_axis=1,
@@ -279,23 +279,78 @@ class TestQuantMxTypes:
         assert isinstance(dst, ir.TileType) and dst.dtype == pl.INT8
         assert isinstance(exp, ir.TileType) and exp.dtype == pl.UINT8
 
-    def test_raw_rejects_wrong_scratch_size(self):
-        with pytest.raises(ValueError, match="max scratch capacity for 32 elements"):
-            ir.op.tile.tquant_mx_raw(
-                _tile("src", (16, 64), pl.FP16),
-                _tile("max", (1, 31), pl.FP16),
-                _tile("scaling", (1, 128), pl.FP16, valid_shape=[1, 32]),
-                group_axis=1,
+    @pytest.mark.parametrize(
+        ("dtype", "shape", "valid", "axis", "algorithm", "canonical", "max_size", "scale_size"),
+        [
+            # Flat B16 OCP loads scales in groups of eight. NV reads half a vector of maxima.
+            (pl.FP16, (16, 64), [16, 64], 1, "ocp", False, 128, 32),
+            (pl.BF16, (16, 64), [16, 64], 1, "ocp", False, 128, 32),
+            (pl.FP16, (16, 64), [16, 64], 1, "nv", False, 64, 128),
+            (pl.BF16, (16, 64), [16, 64], 1, "nv", False, 64, 128),
+            (pl.BF16, (65, 64), [65, 64], 1, "nv", False, 192, 256),
+            (pl.FP32, (16, 64), [16, 64], 1, "ocp", False, 64, 64),
+            # FP32 unroll depends on the physical footprint and the valid rows.
+            (pl.FP32, (32, 64), [20, 64], 1, "ocp", False, 64, 128),
+            (pl.FP32, (32, 64), [25, 64], 1, "nv", False, 64, 64),
+            # A raw buffer can end at the last vector boundary, partway through a row of pitch 96.
+            (pl.BF16, (64, 96), [64, 32], 0, "ocp", False, 224, 224),
+            (pl.BF16, (64, 96), [64, 32], 0, "nv", False, 192, 224),
+            (pl.FP32, (64, 96), [64, 96], 0, "ocp", False, 224, 224),
+            # Canonical FP32 needs one extra element for the final pair of an odd-width group row.
+            (pl.FP32, (8, 128), [8, 96], 1, "ocp", True, 25, 25),
+            # Canonical B16 max padding follows the valid width, independent of pitch.
+            (pl.FP16, (16, 128), [16, 64], 1, "nv", True, 32, 32),
+            (pl.FP16, (3, 320), [3, 256], 1, "nv", True, 32, 24),
+            (pl.BF16, (2, 320), [2, 288], 1, "ocp", True, 18, 18),
+            # A one-row exponent still selects the flat instruction variant.
+            (pl.BF16, (1, 64), [1, 64], 1, "ocp", True, 128, 8),
+            (pl.BF16, (1, 64), [1, 64], 1, "nv", True, 64, 128),
+        ],
+    )
+    def test_raw_workspace_capacity(
+        self, dtype, shape, valid, axis, algorithm, canonical, max_size, scale_size
+    ):
+        src = _tile("src", shape, dtype, valid_shape=valid)
+
+        def quantize(maximum, scaling):
+            return ir.op.tile.tquant_mx_raw(
+                src,
+                _tile("max", (1, maximum), dtype),
+                _tile("scaling", (1, scaling), dtype),
+                group_axis=axis,
+                quant_scale_alg=algorithm,
+                canonical_axis1=canonical,
             )
 
-    @pytest.mark.parametrize("source_dtype", [pl.FP16, pl.BF16, pl.FP32])
-    def test_raw_checks_scaling_storage(self, source_dtype):
-        src = _tile("src", (16, 64), source_dtype)
-        amax = _tile("amax", (1, 32), source_dtype)
-        with pytest.raises(ValueError, match="scaling scratch capacity for 32 elements"):
-            ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, 16), source_dtype), group_axis=1)
-        call = ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, 32), source_dtype), group_axis=1)
-        assert isinstance(call.type, ir.TupleType)
+        assert isinstance(quantize(max_size, scale_size).type, ir.TupleType)
+        with pytest.raises(ValueError, match=f"max scratch capacity for {max_size} elements"):
+            quantize(max_size - 1, scale_size)
+        with pytest.raises(ValueError, match=f"scaling scratch capacity for {scale_size} elements"):
+            quantize(max_size, scale_size - 1)
+
+    def test_canonical_axis1_rejects_one_valid_row_in_a_multirow_tile(self):
+        with pytest.raises(ValueError, match="at least two valid rows"):
+            ir.op.tile.tquant_mx_raw(
+                _tile("src", (2, 64), pl.BF16, valid_shape=[1, 64]),
+                _tile("max", (1, 128), pl.BF16),
+                _tile("scaling", (1, 128), pl.BF16),
+                canonical_axis1=True,
+            )
+
+    @pytest.mark.parametrize("source", [pl.FP16, pl.BF16])
+    def test_canonical_axis1_padded_rows_must_fill_final_vector(self, source):
+        def quantize(rows):
+            return ir.op.tile.tquant_mx_raw(
+                _tile("src", (4, 64), source, valid_shape=[rows, 32]),
+                _tile("max", (1, 16), source),
+                _tile("scaling", (1, 16), source),
+                group_axis=1,
+                canonical_axis1=True,
+            )
+
+        with pytest.raises(ValueError, match="valid rows divisible by 2"):
+            quantize(3)
+        quantize(4)
 
     def test_raw_requires_doubled_scaling_for_unrolled_fp32(self):
         """A large FP32 source takes the unrolled path, which doubles the scaling buffer."""
@@ -318,7 +373,7 @@ class TestQuantMxTypes:
         operands = []
         for name, shape, valid in [
             ("src", [16, 64], [16, 64]),
-            ("max", [1, 32], [1, 32]),
+            ("max", [1, 128], [1, 32]),
             ("scaling", [1, 128], [1, 32]),
         ]:
             view = ir.TileView(valid_shape=valid)
@@ -341,7 +396,7 @@ class TestQuantMxTypes:
         with pytest.raises(ValueError, match="max scratch valid extents to fit its physical shape"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (16, 64), pl.BF16),
-                _tile("max", (2, 16), pl.BF16, valid_shape=[1, 32]),
+                _tile("max", (8, 16), pl.BF16, valid_shape=[1, 32]),
                 _tile("scaling", (1, 128), pl.BF16, valid_shape=[1, 32]),
                 group_axis=1,
             )
@@ -350,18 +405,21 @@ class TestQuantMxTypes:
         with pytest.raises(ValueError, match="scaling scratch capacity overflows int64 in bytes"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (16, 64), pl.FP16),
-                _tile("max", (1, 32), pl.FP16),
+                _tile("max", (1, 128), pl.FP16),
                 _tile("scaling", (1, 1 << 62), pl.FP16),
                 group_axis=1,
             )
 
-    @pytest.mark.parametrize("max_shape", [(1, 64), (2, 32)])
-    def test_raw_axis0_checks_source_pitch_capacity(self, max_shape):
-        with pytest.raises(ValueError, match="max scratch capacity for 128 elements"):
+    @pytest.mark.parametrize(
+        ("pitch", "max_shape", "capacity"),
+        [(64, (1, 191), 192), (64, (2, 64), 192), (160, (1, 64), 320), (160, (2, 32), 320)],
+    )
+    def test_raw_axis0_checks_source_pitch_capacity(self, pitch, max_shape, capacity):
+        with pytest.raises(ValueError, match=f"max scratch capacity for {capacity} elements"):
             ir.op.tile.tquant_mx_raw(
-                _tile("src", (64, 64), pl.BF16, valid_shape=[64, 32]),
+                _tile("src", (64, pitch), pl.BF16, valid_shape=[64, 32]),
                 _tile("max", max_shape, pl.BF16),
-                _tile("scaling", (2, 64), pl.BF16, valid_shape=[2, 32]),
+                _tile("scaling", (capacity // pitch, pitch), pl.BF16, valid_shape=[2, 32]),
                 group_axis=0,
             )
 

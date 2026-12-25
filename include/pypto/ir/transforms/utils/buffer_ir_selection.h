@@ -44,7 +44,8 @@ class BufferIRFunctionScope {
                  outer_ ? outer_->GetRuntime() : kDefaultRuntimeKind,
                  (outer_ ? outer_->GetEnableBufferIR() : function->HasAttr(kAttrBufferIrSelected)) &&
                      IsInCoreType(function->func_type_) && IsBufferIRSelected(function),
-                 outer_ && outer_->GetEnableSoftwarePipeline()) {
+                 outer_ && outer_->GetEnableSoftwarePipeline(), outer_ && outer_->GetReportHardwareLoops(),
+                 outer_ ? outer_->GetSyncStrategy() : AutoSyncStrategy::Event) {
     context_.EnterContext();
   }
   ~BufferIRFunctionScope() { context_.ExitContext(); }

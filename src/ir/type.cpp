@@ -37,9 +37,15 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 RegType::RegType(int64_t shape, DataType dtype, RegKind kind) : shape_(shape), dtype_(dtype), kind_(kind) {
   CHECK(kind != RegKind::UReg) << "Create UReg with the factory; it has no shape or dtype";
   CHECK(shape > 0) << "RegType shape must be a positive integer";
+  // Check the final shape here so inferred results and deserialized registers
+  // obey the same VMI contract as explicit vector and mask declarations.
+  CHECK(shape == 1 || shape == 2 || shape == 4 || shape == 8 || shape == 64 || shape == 128 || shape == 256)
+      << "Unsupported register lane count " << shape << ". Expected 1, 2, 4, 8, 64, 128 or 256";
   CHECK(DataTypeToString(dtype) != "UnknownType") << "RegType requires a known dtype";
   CHECK(kind == RegKind::VecReg || kind == RegKind::MaskReg) << "Unknown RegKind";
   CHECK(kind != RegKind::MaskReg || dtype == DataType::BOOL) << "MaskReg requires BOOL dtype";
@@ -143,7 +149,7 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
   const auto& view = *tile_view;
   CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
         (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
-        view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
+        TileLayoutSpec::From(view) == TileLayoutSpec::NZ())
       << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
   // The native NZ descriptor derives its padded panel pitch from the tile shape.
   CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
@@ -170,8 +176,8 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
 bool operator==(const TileView& lhs, const TileView& rhs) {
   return AreExprVectorsEqual(lhs.valid_shape, rhs.valid_shape) &&
          AreExprVectorsEqual(lhs.stride, rhs.stride) && AreExprsEqual(lhs.start_offset, rhs.start_offset) &&
-         lhs.blayout == rhs.blayout && lhs.slayout == rhs.slayout && lhs.fractal == rhs.fractal &&
-         lhs.pad == rhs.pad && lhs.compact == rhs.compact;
+         TileLayoutSpec::From(lhs) == TileLayoutSpec::From(rhs) && lhs.pad == rhs.pad &&
+         lhs.compact == rhs.compact;
 }
 
 bool operator!=(const TileView& lhs, const TileView& rhs) { return !(lhs == rhs); }
@@ -533,6 +539,13 @@ void ValidateArrayExtent(const ExprPtr& extent) {
 }
 
 }  // namespace
+
+TensorArrayType::TensorArrayType(int64_t extent, TensorTypePtr element_type)
+    : extent_(extent), element_type_(std::move(element_type)) {
+  CHECK(extent > 0) << "TensorArrayType extent must be positive, got " << extent;
+  // A distributed window has its own domain binding, outside the array ABI.
+  CHECK(IsA<TensorType>(element_type_)) << "TensorArrayType requires a plain Tensor element";
+}
 
 ArrayType::ArrayType(DataType dtype, ExprPtr extent)
     : ShapedType(dtype, std::vector<ExprPtr>{std::move(extent)}) {

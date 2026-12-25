@@ -56,6 +56,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/op/quant_mx_workspace.h"
 
 namespace pypto {
 namespace backend {
@@ -68,6 +69,7 @@ using ir::ExprPtr;
 using ir::ScalarType;
 using ir::TensorType;
 using ir::Var;
+using ir::tile_view_semantics::TileLayoutSpec;
 
 using pto_ops_detail::AsPto;
 using pto_ops_detail::CheckSubviewTileCompat;
@@ -141,9 +143,8 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   const bool padded_mat_insert =
       a5_nz_mat_insert && target_tile_type->dtype_ == source_tile_type->dtype_ &&
       source_view.compact == ir::CompactMode::row_plus_one && target_view.compact == ir::CompactMode::null &&
-      target_view.blayout == source_view.blayout && target_view.slayout == source_view.slayout &&
-      target_view.fractal == source_view.fractal && target_view.pad == ir::PadValue::null &&
-      source_view.pad == ir::PadValue::null;
+      TileLayoutSpec::From(target_view) == TileLayoutSpec::From(source_view) &&
+      target_view.pad == ir::PadValue::null && source_view.pad == ir::PadValue::null;
   // TINSERT copies NZ panels with independent source/destination pitches.
   // Unlike a subview, the padded Vec source need not share Mat's compact mode.
   if (!cross_space_acc_to_mat && !padded_mat_insert) {
@@ -316,9 +317,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     // Both architectures write the physical Acc rows and a whole number of
     // 32-byte NZ channel blocks. A partial block could overwrite neighboring
     // values in the destination even when the logical window fits.
-    CHECK_SPAN(target_view.blayout == ir::TileLayout::col_major &&
-                   target_view.slayout == ir::TileLayout::row_major &&
-                   target_view.fractal == ir::tile_view_semantics::GetImplicitFractal(ir::MemorySpace::Mat) &&
+    CHECK_SPAN(TileLayoutSpec::From(target_view) == TileLayoutSpec::NZ() &&
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
         << "tile.assemble with pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
@@ -406,8 +405,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   const auto dtype = source_tile_type->dtype_;
   const bool vec_insert = source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
                           result_tile_type->memory_space_ == ir::MemorySpace::Vec &&
-                          source_view.blayout == ir::TileLayout::row_major &&
-                          source_view.slayout == ir::TileLayout::none_box &&
+                          TileLayoutSpec::From(source_view).IsND() &&
                           (dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16);
   if (vec_insert && pto_target == AscendPtoTarget::kA2A3) {
     // The A2/A3 ISA checks this at runtime. Reject a known-invalid offset here
@@ -448,7 +446,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       const auto rows = codegen.NewTemp();
       const auto cols = codegen.NewTemp();
       codegen.Emit(rows + ", " + cols + " = pto.get_validshape " + src + " : " + src_type);
-      pto_ops_detail::BeginNonEmptyRegion({}, codegen, {rows, cols});
+      pto_ops_detail::BeginNonEmptyRegion(nullptr, {}, codegen, {rows, cols});
     }
     codegen.Emit(tins.str());
     pto_ops_detail::EndNonEmptyRegion(guard_nz_insert, codegen);
@@ -739,7 +737,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // Shared descriptors must dominate later uses even when this window is
   // empty at runtime. Guard both the destination subview and the source DMA.
   const auto src_view = transpose ? std::string{} : codegen.GetOrCreateTensorView(src);
-  const bool guarded = pto_ops_detail::BeginNonEmptyRegion(xfer_elems, codegen, xfer_codes);
+  const bool guarded = pto_ops_detail::BeginNonEmptyRegion(op, xfer_elems, codegen, xfer_codes);
   std::string dst_view = codegen.NewNamedTemp("gather_row_view");
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
@@ -765,7 +763,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // correct on either arch; tests/st/runtime/ops/test_gather_row_dynamic_valid_shape.py
   // is the on-device sentinel guarding it.
   std::string dtype_str = codegen.GetTypeString(src_tensor_type->dtype_);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get());
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get(), src_view);
   std::string partition_type = MakePartitionTensorViewType(GetDimStrings(xfer_elems), dtype_str);
   const auto& soff_elems = src_off->elements_;
 
@@ -779,6 +777,8 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     // a column, mirroring the matmul b_trans load (which loads a DN view into an
     // NZ tile). Without this the straight ND2NZ tload scrambles in the fractal
     // layout (wrong results / AICore 507018 at scale).
+    CHECK_SPAN(!codegen.IsFifoEntry(src), op->span_)
+        << "tile.gather_row with transpose=True cannot read a GM FIFO entry; use transpose=False";
     INTERNAL_CHECK_SPAN(src_tensor_type->shape_.size() == 2, op->span_)
         << "tile.gather_row transpose requires a 2D src";
     const auto& view = src_tensor_type->tensor_view_;
@@ -1395,16 +1395,72 @@ static StaticValidTileView EmitStaticValidTileView(codegen::PTOCodegen& codegen,
   return {view, static_type};
 }
 
+// A slice MemRef records the dense logical offset, even for boxed Vec tiles.
+// At a whole-box origin, count complete boxes in the parent's storage order.
+static int64_t GetBoxedMxAddress(codegen::PTOCodegen& codegen, const ir::TileTypePtr& tile,
+                                 const std::string& value, const ir::Span& span) {
+  const auto* window = codegen.FindSubviewAncestor(value);
+  const auto& parent = window ? window->source_tile : tile;
+  const auto memref = parent->memref_.value_or(nullptr);
+  const auto base = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+  CHECK_SPAN(base && base->value_ >= 0 && base->value_ % 32 == 0 && !codegen.IsParameterBackedTile(parent) &&
+                 !codegen.UsesSoftwarePipelineViewType(parent) &&
+                 (!window || (window->const_offset && !codegen.IsTileViewName(window->source_ssa))),
+             span)
+      << "Boxed TQUANT scratch requires a static 32-byte aligned local allocation or direct subview";
+  if (!window) return base->value_;
+
+  const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*parent);
+  const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*parent);
+  const auto row = As<ir::ConstInt>(window->row_offset)->value_;
+  const auto col = As<ir::ConstInt>(window->col_offset)->value_;
+  const auto rows = window->source_rows;
+  const auto cols = window->source_cols;
+  const auto bytes = static_cast<int64_t>(parent->dtype_.GetByte());
+  const int64_t panel_padding = layout.compact == ir::CompactMode::row_plus_one ? 1 : 0;
+  CHECK_SPAN(box && rows > 0 && cols > 0 && rows % box->rows == 0 && cols % box->cols == 0 && row >= 0 &&
+                 row % box->rows == 0 && col >= 0 && col % box->cols == 0 &&
+                 window->view_rows <= rows - row && window->view_cols <= cols - col &&
+                 window->view_rows % box->rows == 0 && window->view_cols % box->cols == 0 && bytes > 0 &&
+                 rows <= (std::numeric_limits<int64_t>::max() - base->value_) / bytes / cols - panel_padding,
+             span)
+      << "Boxed TQUANT scratch must cover whole boxes within a static parent";
+  CHECK_SPAN(!panel_padding || window->view_cols == box->cols, span)
+      << "RowPlusOne TQUANT scratch subviews must stay within one NZ panel";
+  const int64_t elements = layout.blayout == ir::TileLayout::col_major
+                               ? col * (rows + panel_padding) + row * box->cols
+                               : row * cols + col * box->rows;
+  return base->value_ + elements * bytes;
+}
+
 // TQUANT addresses its write-only scratch by a flat group index (axis1) or
 // by the source row pitch (axis0). Describe those same bytes to PTOAS.
 static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, const ir::ExprPtr& operand,
-                                               int64_t pitch, int64_t valid_rows, int64_t valid_cols,
-                                               const std::string& name) {
+                                               const ir::MxWorkspaceShape& shape, const std::string& name) {
   const auto tile = As<ir::TileType>(operand->GetType());
-  const auto rows = As<ir::ConstInt>(tile->shape_[0])->value_;
-  const auto cols = As<ir::ConstInt>(tile->shape_[1])->value_;
-  const int64_t elements = rows * cols;
-  if (pitch == 0) pitch = elements;
+  // A singleton vector can have a padded physical pitch. The reshape must
+  // describe all bytes of the emitted allocation, including this padding.
+  const auto physical = codegen::ExtractTileTypeInfo(*tile);
+  const int64_t elements = physical.rows * physical.cols;
+  INTERNAL_CHECK_SPAN(elements >= shape.required_elements, operand->span_)
+      << "Internal error: TQUANT workspace descriptor exceeds its backing tile";
+  int64_t pitch = shape.cols;
+  int64_t valid_rows = shape.valid_rows;
+  int64_t valid_cols = shape.valid_cols;
+  // A partial final pitch may contain the tail of the last vector load.
+  // TQUANT derives its pitch from the source, so expose all available bytes.
+  if (shape.rows == 1 || elements % pitch != 0) {
+    pitch = elements;
+    valid_cols *= valid_rows;
+    valid_rows = 1;
+  }
+  constexpr int64_t kBlockBytes = 32;
+  // TQUANT workspaces have the source element type (FP32, FP16 or BF16).
+  const int64_t element_bytes = tile->dtype_ == DataType::FP32 ? 4 : 2;
+  const int64_t block = kBlockBytes / element_bytes;
+  CHECK_SPAN(pitch % block == 0, operand->span_)
+      << "TQUANT scratch requires a 32-byte aligned physical row width; pad the workspace to a multiple of "
+      << block << " elements";
   auto dim = [&](int64_t value) -> ExprPtr {
     return std::make_shared<ir::ConstInt>(value, DataType::INDEX, operand->span_);
   };
@@ -1417,47 +1473,57 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   const auto target_type = descriptor(elements / pitch, pitch, view);
   auto value = codegen.GetExprAsCode(operand);
   auto type = GetViewSourceType(codegen, operand);
+  const bool unboxed = physical.slayout == ir::TileLayout::none_box;
+  // Flattening can hide an illegal row width in a multi-row allocation.
+  if (unboxed && codegen.IsMutableTileName(value) && !codegen.IsTileViewName(value)) {
+    const auto width = physical.blayout == ir::TileLayout::col_major ? physical.rows : physical.cols;
+    CHECK_SPAN(width % block == 0, operand->span_)
+        << "TQUANT scratch requires a 32-byte aligned contiguous extent in its allocation";
+  }
+  auto backing = tile;
   for (const auto* window = codegen.FindSubviewAncestor(value); window;
        window = codegen.FindSubviewAncestor(window->source_ssa)) {
-    const bool column_major = window->source_type.find("blayout=col_major") != std::string::npos;
-    const bool boxed = window->source_type.find("slayout=none_box") == std::string::npos;
+    backing = window->source_tile;
+    const auto layout = ir::tile_view_semantics::GetEffectiveTileLayout(*window->source_tile);
+    const bool column_major = layout.blayout == ir::TileLayout::col_major;
+    // Column-major slices advance by rows within a block. The logical MemRef
+    // displacement alone cannot establish their physical address. PTOAS checks
+    // symbolic offsets against the original subview chain.
+    if (unboxed && !layout.IsBoxed()) {
+      const auto inner = As<ir::ConstInt>(column_major ? window->row_offset : window->col_offset);
+      CHECK_SPAN(!inner || (inner->value_ % kBlockBytes) * backing->dtype_.GetByte() % kBlockBytes == 0,
+                 operand->span_)
+          << "TQUANT scratch requires a 32-byte aligned subview offset";
+    }
     // Subviews use whole fractals when boxed. One outer group of rows (or
     // columns in DN) occupies consecutive bytes even for a partial-width cut.
-    const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*tile);
-    const int64_t inner_rows = boxed && box ? box->rows : 1;
-    const int64_t inner_cols = boxed && box ? box->cols : 1;
+    const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*window->source_tile);
+    const int64_t inner_rows = box ? box->rows : 1;
+    const int64_t inner_cols = box ? box->cols : 1;
     const bool contiguous = column_major
                                 ? window->view_rows == window->source_rows || window->view_cols == inner_cols
                                 : window->view_cols == window->source_cols || window->view_rows == inner_rows;
     CHECK_SPAN(contiguous, operand->span_)
         << "TQUANT scratch must occupy contiguous storage within its parent tile";
   }
+  if (unboxed && codegen.EmitTileAddr() && !codegen.IsParameterBackedTile(backing)) {
+    const auto memref = backing->memref_.value_or(nullptr);
+    const auto offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+    CHECK_SPAN(!offset || (offset->value_ >= 0 && offset->value_ % kBlockBytes == 0), operand->span_)
+        << "TQUANT scratch requires a 32-byte aligned local base address";
+  }
   if (type == target_type) return {value, type};
   const auto target = codegen.NewNamedTemp(name);
-  if (ir::tile_view_semantics::GetEffectiveTileView(*tile).slayout == ir::TileLayout::none_box) {
-    if (elements % pitch != 0) {
-      const auto flat_type = descriptor(1, elements, {});
-      const auto flat = codegen.NewNamedTemp(name + "_flat");
-      codegen.Emit(flat + " = pto.treshape " + value + " : " + type + " -> " + flat_type);
-      const int64_t prefix = (elements / pitch) * pitch;
-      type = descriptor(1, prefix, {});
-      value = codegen.NewNamedTemp(name + "_prefix");
-      const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-      codegen.Emit(value + " = pto.subview " + flat + "[" + zero + ", " + zero + "] sizes [1, " +
-                   std::to_string(prefix) + "] : " + flat_type + " -> " + type);
-    }
+  if (unboxed) {
     codegen.Emit(target + " = pto.treshape " + value + " : " + type + " -> " + target_type);
   } else {
-    // PTOAS cannot reshape a boxed tile to ND. The actual tile handle includes
-    // any subview offset and selected buffer slot.
+    // Rebinding a boxed tile through tile_buf_addr/castptr loses the base
+    // alignment required by TQUANT. Only use a proven static local address.
     CHECK_SPAN(codegen.EmitTileAddr(), operand->span_)
-        << "PTOAS v0.79 level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or "
-           "DSA_RP planner";
-    const auto pointer_type = "!pto.ptr<" + codegen.GetTypeString(tile->dtype_) + ", ub>";
-    const auto pointer = codegen.NewNamedTemp(name + "_ptr");
-    const auto address = codegen.NewNamedTemp(name + "_addr");
-    codegen.Emit(pointer + " = pto.tile_buf_addr " + value + " : " + type + " -> " + pointer_type);
-    codegen.Emit(address + " = pto.castptr " + pointer + " : " + pointer_type + " -> i64");
+        << "PTOAS level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or DSA_RP "
+           "planner";
+    const auto offset = GetBoxedMxAddress(codegen, tile, value, operand->span_);
+    const auto address = codegen.GetOrEmitConstant(offset, DataType::INT64);
     codegen.Emit(target + " = pto.alloc_tile addr = " + address + " : " + target_type);
   }
   return {target, target_type};
@@ -1486,16 +1552,11 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
   auto src_view = EmitStaticValidTileView(codegen, op->args_[0], "tquant_src_static");
   const int group_axis = op->GetKwarg<int>("group_axis", 1);
   const auto source = As<ir::TileType>(op->args_[0]->GetType());
-  const auto valid = ir::GetValidShape(source);
-  const int64_t rows = As<ir::ConstInt>(valid[0])->value_;
-  const int64_t cols = As<ir::ConstInt>(valid[1])->value_;
-  const int64_t pitch = group_axis == 0 ? As<ir::ConstInt>(source->shape_[1])->value_ : 0;
-  const int64_t scratch_rows = group_axis == 0 ? rows / 32 : 1;
-  const int64_t scratch_cols = group_axis == 0 ? cols : rows * (cols / 32);
-  auto max_view =
-      EmitMxWorkspaceView(codegen, op->args_[1], pitch, scratch_rows, scratch_cols, "tquant_max_static");
-  auto scaling_view =
-      EmitMxWorkspaceView(codegen, op->args_[2], pitch, scratch_rows, scratch_cols, "tquant_scaling_static");
+  const auto algorithm = op->GetKwarg<std::string>("quant_scale_alg", "ocp");
+  const auto geometry = ir::GetMxQuantGeometry(source, group_axis, algorithm,
+                                               op->GetKwarg<bool>("canonical_axis1", false), op->span_);
+  auto max_view = EmitMxWorkspaceView(codegen, op->args_[1], geometry.amax, "tquant_max_static");
+  auto scaling_view = EmitMxWorkspaceView(codegen, op->args_[2], geometry.scaling, "tquant_scaling_static");
   auto dst_view = EmitStaticValidTileView(codegen, outs[0].var, "tquant_dst_static");
   auto scale_view = EmitStaticValidTileView(codegen, outs[1].var, "tquant_exp_static");
 
@@ -1508,7 +1569,7 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
       << ", " << scaling_view.type << ") {quant_type = #pto<quant_type "
       << (dtype == DataType::FP4E2M1X2 ? "MXFP4_E2M1" : "MXFP8") << ">, grpAxis = #pto<mx_group_axis axis"
       << group_axis << ">";
-  if (op->GetKwarg<std::string>("quant_scale_alg", "ocp") == "nv") {
+  if (algorithm == "nv") {
     oss << ", quantScaleAlg = #pto<quant_scale_alg nv>";
   }
   if (op->GetKwarg<bool>("interleave", false)) oss << ", interleave = true";
@@ -1830,6 +1891,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     codegen::PTOCodegen::SubviewMaterializationInfo mat_info;
     mat_info.source_ssa = src;
     mat_info.source_type = src_type;
+    mat_info.source_tile = source_tile_type;
     mat_info.row_off_ssa = offset_codes[0];
     mat_info.col_off_ssa = offset_codes[1];
     mat_info.row_offset = offset_tuple->elements_[0];

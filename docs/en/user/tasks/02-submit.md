@@ -87,16 +87,46 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
 It accepts `deps=`, `predicate=` and `allow_early_resolve=`, which makes it the one inline
 form that carries a dispatch predicate.
 
-All three forms take `deps=`. Binding with `as` is what gives you *this* dispatch's TaskId,
-so you only need it when a later task must wait on this one — `with pl.spmd(4, deps=[...]):`
+All three forms take `deps=` and `resource_deps=`. Binding with `as` is what gives you *this* dispatch's TaskId,
+so you only need it when a later task must reference this one — `with pl.spmd(4, deps=[...]):`
 and `for i in pl.spmd(4, deps=[...]):` declare edges just as well without naming themselves.
+
+### Resource dependencies on A5
+
+With `runtime="host_build_graph"` on A5, use `resource_deps=` on standalone
+`pl.spmd`, `pl.submit` or `pl.spmd_submit` when a task may hold a core while waiting for a peer.
+
+```python
+with pl.spmd(TP_SIZE, name_hint="engram_allgather",
+             deps=[published], resource_deps=[comm_ready]):
+    ...
+```
+
+Gather waits for local publication through `deps=[published]`. It can overlap with
+the previous Mesh named by `comm_ready`. The scheduler lets that Mesh and its
+prerequisites make progress even if Gather blocks. Resource edges add no device
+wait, provide no data visibility guarantee and leave tensor lifetimes unchanged. Keep
+predicate producers in `deps=`.
+
+Both endpoints must be ordinary kernels in the same Calendar phase on the same device.
+Only name earlier tasks. Graph calls, recorded Graph bodies, dummy barriers and L3
+HOST submissions do not support resource edges. When an SPMD launch has zero blocks,
+its completion handle still carries the launch's dependencies. Codegen omits that
+handle from the resource list because the empty launch occupies no cores.
+Empty lists, `None` entries and invalid loop seeds contribute no edges. When no valid
+resource TaskId remains, the task uses ordinary submission. Keep resource edges fixed for
+each [`outer_calendar_hash`](../execution/01-run.md). The model must match sends and
+receives across ranks and reset signals before reuse.
+
+On `pl.submit` and `pl.spmd_submit`, pass any kernel parameter named `resource_deps`
+positionally because the keyword is reserved for dispatch.
 
 ### `pl.submit`
 
 For programs written as a `@pl.program` class with pre-declared kernels:
 
 ```text
-result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], dumps=[...],
+result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], resource_deps=[...], dumps=[...],
                         allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
 
@@ -114,7 +144,7 @@ a, tid = pl.submit(self.k1, x, out)          # result and TaskId
 res    = pl.submit(self.k1, x, out)          # whole flat tuple in one name
 ```
 
-A TaskId reached by indexing that flat tuple cannot feed `deps=` — the dependency must be a
+A TaskId reached by indexing that flat tuple cannot feed `deps=` or `resource_deps=` — the dependency must be a
 TaskId variable or a TASK_ID array element, so bind it by name.
 
 ### `pl.spmd_submit`
@@ -130,7 +160,7 @@ a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises a parser arity error.
 
 `core_num` is a **required keyword** — the positional slots belong to the kernel.
-`sync_start` (default `False`) requires all blocks to launch atomically. `deps=`,
+`sync_start` (default `False`) requires all blocks to launch atomically. `deps=`, `resource_deps=`,
 `allow_early_resolve=`, `timing_slot=` and `predicate=` behave exactly as on `pl.submit`.
 
 ### Device timing slots
@@ -164,14 +194,15 @@ in an order you want pinned explicitly — e.g. a WAIT living in a different dis
 same rank's SEND:
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, device=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, device=rank,
+_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
+_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
                          deps=[send_task])
 ```
 
-HOST submissions also require every argument, including writable tensors.
+HOST-to-CHIP submissions require an explicit logical worker, even on a
+single chip (`worker=0`). Pass every argument, including writable tensors.
 
-- **Only `deps=` is available.** `core_num`, `sync_start`, `allow_early_resolve` and
+- **`deps=` is optional.** `core_num`, `sync_start`, `allow_early_resolve` and
   `predicate=` have no L3 counterpart and are rejected; `pl.spmd_submit` is likewise not
   available at HOST level.
 

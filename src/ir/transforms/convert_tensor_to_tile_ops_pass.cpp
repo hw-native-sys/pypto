@@ -359,8 +359,9 @@ Pass ConvertTensorToTileOps() {
       func = narrow_loop_carry::NarrowAccCarries(func);
     }
 
-    return RebuildDirectionABI(
-        program, std::make_shared<Program>(functions_phase2b, program->name_, program->span_), fixed_entries);
+    return RebuildDirectionABI(program,
+                               std::make_shared<Program>(functions_phase2b, program->name_, program->span_),
+                               fixed_entries, /*materialized=*/true);
   };
 
   return CreateProgramPass(pass_func, "ConvertTensorToTileOps", kConvertTensorToTileOpsProperties);

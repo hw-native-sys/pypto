@@ -12,6 +12,7 @@
 #ifndef SRC_IR_TRANSFORMS_MEMORY_REUSE_INTERNAL_H_
 #define SRC_IR_TRANSFORMS_MEMORY_REUSE_INTERNAL_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -21,6 +22,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
@@ -34,12 +36,29 @@ namespace memory_reuse {
 // may execute; after_first asks whether another iteration may run.
 bool LoopMayExecute(const StmtPtr& statement, bool after_first);
 
+// Isolation and writeback must agree on when shared carries are harmless.
+// Compare each position with its own initializer through immutable full-window
+// aliases only. Equal addresses alone do not imply equal payloads.
+template <typename IdentityRoot>
+bool IsEmptyForwardingLoop(const LoopStmtPtr& loop, const IdentityRoot& identity_root) {
+  const auto& body = loop->body_;
+  if (!body->stmts_->stmts_.empty() || body->yield_values_.size() != loop->iter_args_.size()) return false;
+  for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+    const auto& argument = loop->iter_args_[i];
+    const auto source = AsVarLike(body->yield_values_[i]);
+    if (source == argument) continue;
+    const auto initial = AsVarLike(argument->initValue_);
+    if (!source || !initial || identity_root(source) != identity_root(initial)) return false;
+  }
+  return true;
+}
+
 // Private stage boundaries. The pass entry orders packing and writeback repair;
 // semantic_aliases.cpp also uses writeback repair for planners that skip reuse.
 // Each call owns its analysis/mutator state; no state survives a function pass.
 FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func);
 StmtPtr RefreshStorageTypes(const StmtPtr& body);
-StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_gather_join = nullptr);
+StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_vec_join = nullptr);
 
 // Function-local plan for descriptor selection. Keys are original Tile Vars;
 // indices also maps replacement Tile Vars to the same scalar slot expression.
@@ -92,16 +111,21 @@ StmtPtr ReuseSoftwarePipelineInputs(const StmtPtr& body, const LifetimeAnalysisR
 StmtPtr AlignLoopCarriesToInit(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffersBeforeYieldFixup(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body);
-// Includes any scratch allocations required to reconcile cyclic carry copies.
-struct DsaBranchGatherPlan {
-  // A protected join may use the gather's private allocation as its destination.
-  // Otherwise assign the result an independent allocation for the two copies.
-  std::map<const IfStmt*, bool> protected_joins;
+struct BranchPlan {
+  // Check sibling conflicts after nested joins have their final windows.
+  struct Position {
+    bool preserve_input;
+    bool reuse_gather;
+  };
+  using Positions = std::map<size_t, Position>;
+  std::map<const IfStmt*, Positions> protected_joins;
+  // PYPTO still reconciles other yields after packing in MemoryReuse.
+  bool protect_only = false;
   std::set<StmtPtr> branch_moves;
 };
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage = false, DsaBranchGatherPlan* gather_plan = nullptr);
+                    bool canonical_branch_storage = false, BranchPlan* branch_plan = nullptr);
 StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body, const std::set<const Var*>& used_bases);
 StmtPtr StripPipelineMembership(const StmtPtr& body);
 

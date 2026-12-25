@@ -435,6 +435,8 @@ inline constexpr const char* kAttrArgDirections = "arg_directions";
  * IR construction are normalized without cloning the referenced expression.
  */
 inline constexpr const char* kAttrWorker = "worker";
+/// Ordered logical-rank to child-worker mapping on a HOST Spmd scope or its dispatch.
+inline constexpr const char* kAttrWorkers = "workers";
 // Source compatibility for C++ callers; old wire keys are handled explicitly by normalization.
 inline constexpr const char* kAttrDevice = kAttrWorker;
 
@@ -719,6 +721,9 @@ inline std::vector<std::pair<std::string, std::any>> WithArgDirectionOverridesAt
  */
 inline constexpr const char* kAttrManualDepEdges = "manual_dep_edges";
 
+// Scope and Call view encoding of Submit::resource_deps_.
+inline constexpr const char* kAttrResourceDeps = "resource_deps";
+
 /**
  * @brief Marks a kernel whose task may complete after the kernel returns.
  *
@@ -985,6 +990,14 @@ inline constexpr const char* kAttrTaskTimingSlot = "task_timing_slot";
  */
 inline constexpr const char* kAttrCalendarHash = "calendar_hash";
 
+/// Integer ExprPtr evaluated by the HOST for one CHIP Call or Submit. Omission
+/// inherits the dispatch's outer Calendar bucket, including an explicit zero.
+inline constexpr const char* kAttrOuterCalendarHash = "outer_calendar_hash";
+
+[[nodiscard]] inline bool IsCalendarHashAttr(const std::string& key) {
+  return key == kAttrCalendarHash || key == kAttrOuterCalendarHash;
+}
+
 /// Boolean, per-invocation HBG root-preparation hint on Graph scopes and dispatches.
 inline constexpr const char* kAttrPrestageRoots = "prestage_roots";
 
@@ -1012,7 +1025,7 @@ inline constexpr const char* kAttrPrestageRoots = "prestage_roots";
  * separately because a Var is remapped rather than recursed into.
  */
 [[nodiscard]] inline bool IsExprValuedCallAttr(const std::string& key) {
-  return key == kAttrWorker || key == kAttrCoreNum || key == kAttrCalendarHash;
+  return key == kAttrWorker || key == kAttrCoreNum || IsCalendarHashAttr(key);
 }
 
 /**
@@ -1095,7 +1108,7 @@ inline constexpr const char* kAttrPredicate = "predicate";
  * dependencies passed as ``deps=[tid1, tid2, ...]`` — each entry is an
  * ``ExprPtr`` referencing a ``Scalar[TASK_ID]`` Var or an
  * ``Array[N, TASK_ID]`` Var. Passes that walk variable uses MUST include
- * ``deps_`` (see ``.claude/rules/pass-submit-awareness.md``).
+ * ``deps_`` and ``resource_deps_`` (see ``.claude/rules/pass-submit-awareness.md``).
  *
  * ``attrs_`` / ``kwargs_`` mirror ``Call``'s layout so reserved keys such as
  * ``kAttrArgDirections`` and ``kAttrArgDirectionOverrides`` still apply to
@@ -1110,7 +1123,8 @@ class Submit : public Expr {
   // This includes writable tensor buffers and materialized CommCtx parameters.
   // The result tuple appends the producer TaskId after the callee's returns.
   std::vector<ExprPtr> args_;
-  std::vector<ExprPtr> deps_;  // TaskId dependencies (Scalar[TASK_ID] / Array[N, TASK_ID])
+  std::vector<ExprPtr> deps_;           // TaskId dependencies (Scalar[TASK_ID] / Array[N, TASK_ID])
+  std::vector<ExprPtr> resource_deps_;  // Placement-only TaskId dependencies
   // SPMD launch spec — populated only by ``pl.spmd_submit(...)``.
   // ``core_num_`` is the block count (an INDEX/INT-typed Expr — typically a
   // ConstInt or a closure Var); ``std::nullopt`` marks a plain
@@ -1167,8 +1181,10 @@ class Submit : public Expr {
   /**
    * @brief Create a Submit with the minimum fields.
    */
-  Submit(OpPtr op, std::vector<ExprPtr> args, std::vector<ExprPtr> deps, TypePtr type, Span span)
-      : Submit(std::move(op), std::move(args), std::move(deps), {}, {}, std::move(type), std::move(span)) {}
+  Submit(OpPtr op, std::vector<ExprPtr> args, std::vector<ExprPtr> deps, TypePtr type, Span span,
+         std::vector<ExprPtr> resource_deps = {})
+      : Submit(std::move(op), std::move(args), std::move(deps), {}, {}, std::move(type), std::move(span),
+               std::nullopt, false, false, std::nullopt, std::move(resource_deps)) {}
 
   /**
    * @brief Create a Submit with attrs and kwargs.
@@ -1186,11 +1202,13 @@ class Submit : public Expr {
          std::vector<std::pair<std::string, std::any>> kwargs,
          std::vector<std::pair<std::string, std::any>> attrs, TypePtr type, Span span,
          std::optional<ExprPtr> core_num = std::nullopt, bool sync_start = false,
-         bool allow_early_resolve = false, std::optional<ExprPtr> predicate = std::nullopt)
+         bool allow_early_resolve = false, std::optional<ExprPtr> predicate = std::nullopt,
+         std::vector<ExprPtr> resource_deps = {})
       : Expr(std::move(span), std::move(type)),
         op_(std::move(op)),
         args_(std::move(args)),
         deps_(std::move(deps)),
+        resource_deps_(std::move(resource_deps)),
         core_num_(std::move(core_num)),
         sync_start_(sync_start),
         allow_early_resolve_(allow_early_resolve),
@@ -1201,6 +1219,7 @@ class Submit : public Expr {
     detail::CheckValueType(type_, span_, "Submit result type");
     detail::CheckValueOperands(args_, span_, "Submit argument");
     detail::CheckValueOperands(deps_, span_, "Submit dependency");
+    detail::CheckValueOperands(resource_deps_, span_, "Submit resource dependency");
     detail::CheckValueAttrs(attrs_, span_, "Submit attribute");
     detail::CheckValueAttrs(kwargs_, span_, "Submit keyword argument");
     ValidateArgDirectionsAttr();
@@ -1264,6 +1283,7 @@ class Submit : public Expr {
         std::make_tuple(reflection::UsualField(&Submit::op_, "op"),
                         reflection::UsualField(&Submit::args_, "args"),
                         reflection::UsualField(&Submit::deps_, "deps"),
+                        reflection::UsualField(&Submit::resource_deps_, "resource_deps"),
                         reflection::UsualField(&Submit::core_num_, "core_num"),
                         reflection::UsualField(&Submit::sync_start_, "sync_start"),
                         reflection::UsualField(&Submit::allow_early_resolve_, "allow_early_resolve"),
@@ -1337,8 +1357,8 @@ using SubmitPtr = std::shared_ptr<const Submit>;
 /**
  * @brief Adapter that returns the equivalent augmented-Call view of a Submit.
  *
- * Synthesises a fresh ``Call`` with ``Submit::deps_`` re-encoded as the
- * ``kAttrManualDepEdges`` attr. Used by codegen and other consumers that
+ * Projects the completion and resource dependency fields onto separate
+ * Call attributes. Used by codegen and other consumers that
  * predate the Submit IR kind and still operate on Call: dispatch on
  * ``As<Submit>(expr)`` first, then funnel through this view so the existing
  * Call codepath sees the dep info via the legacy attrs interface.
@@ -1347,13 +1367,8 @@ using SubmitPtr = std::shared_ptr<const Submit>;
  * adapter, not a transformation of the IR.
  */
 inline CallPtr SubmitToCallView(const SubmitPtr& submit) {
-  // Strip any pre-existing kAttrManualDepEdges from submit->attrs_ — the
-  // canonical encoding for Submit deps is the typed deps_ field, so a
-  // stray attr entry would either duplicate the deps (when deps_ is
-  // populated and we re-add the attr below) or survive as a stale stand-in
-  // (when deps_ is empty and the original attr would silently propagate
-  // into the synthesised Call). Filtering here keeps deps_ as the single
-  // source of truth at the view boundary.
+  // Only the typed dependency fields supply edges to the Call view.
+  // Drop stale attributes even when the corresponding field is empty.
   std::vector<std::pair<std::string, std::any>> attrs;
   attrs.reserve(submit->attrs_.size());
   for (const auto& [k, v] : submit->attrs_) {
@@ -1361,17 +1376,18 @@ inline CallPtr SubmitToCallView(const SubmitPtr& submit) {
     // re-emitted below from core_num_ / sync_start_. Drop any stray attr of
     // the same key so the field stays the single source of truth (Call::GetAttr
     // returns the first match, so a stale attr would otherwise shadow it).
-    if (k != kAttrManualDepEdges && k != kAttrCoreNum && k != kAttrSyncStart && k != "allow_early_resolve" &&
-        k != kAttrPredicate) {
+    if (k != kAttrManualDepEdges && k != kAttrResourceDeps && k != kAttrCoreNum && k != kAttrSyncStart &&
+        k != "allow_early_resolve" && k != kAttrPredicate) {
       attrs.emplace_back(k, v);
     }
   }
-  if (!submit->deps_.empty()) {
+  auto append_deps = [&](const char* key, const std::vector<ExprPtr>& deps) {
+    if (deps.empty()) return;
     std::vector<VarPtr> dep_vars;
-    dep_vars.reserve(submit->deps_.size());
-    for (size_t i = 0; i < submit->deps_.size(); ++i) {
-      const auto& d = submit->deps_[i];
-      // Submit::deps_ entries are Var-like by construction (Scalar[TASK_ID]
+    dep_vars.reserve(deps.size());
+    for (size_t i = 0; i < deps.size(); ++i) {
+      const auto& d = deps[i];
+      // Submit dependency entries are Var-like by construction (Scalar[TASK_ID]
       // / Array[N, TASK_ID]) — the parser rejects anything else. Enforce
       // the invariant here so a stray non-Var entry surfaces as a clear
       // failure at the view boundary, rather than silently dropping the
@@ -1390,8 +1406,10 @@ inline CallPtr SubmitToCallView(const SubmitPtr& submit) {
       }
       dep_vars.push_back(std::static_pointer_cast<const Var>(d));
     }
-    attrs = WithManualDepEdgesAttr(std::move(attrs), std::move(dep_vars));
-  }
+    attrs.emplace_back(key, std::move(dep_vars));
+  };
+  append_deps(kAttrManualDepEdges, submit->deps_);
+  append_deps(kAttrResourceDeps, submit->resource_deps_);
   // Carry the SPMD launch spec (pl.spmd_submit) through to the Call view as
   // attrs so orchestration codegen's EmitLaunchSpec reads core_num/sync_start
   // uniformly with the scope-based pl.spmd path (which stores them on the

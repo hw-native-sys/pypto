@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
+from pypto.backend._rdma_adapter import generate_rdma_adapter, uses_rdma
+
 # importlib.resources.abc is new in 3.11; older interpreters expose the same
 # protocol from importlib.abc. The version check keeps the import statically
 # decidable, so pyright resolves the branch matching the configured
@@ -452,17 +454,48 @@ static __aicore__ void pypto_urma_fail(AsyncCtx& ctx, int32_t code) {
 
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
+// A5 ships only .text. Map enum values without indexing a .rodata table.
+struct PyptoUrmaPolicy {
+  using Policy = pto::comm::urma::UrmaCqePolicy;
+  using Mode = pto::comm::AsyncSubmitMode;
+  Policy cqe = Policy::OneCqe;
+  Mode submit = Mode::IMMEDIATE;
+  uint32_t batch = static_cast<uint32_t>(-1);
+};
+
 extern "C" {
-// A native GET can change these policies on the same mutable session. Both
-// Simpler and a waitable Gather PUT need an immediate request with its own CQE.
-static __aicore__ void pypto_urma_set_deferred_defaults(pto::comm::AsyncSession& session) {
-  session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
-  session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
-  session.batchSize = UINT32_MAX;
+static __aicore__ void pypto_urma_set_view_config(
+    PyptoUrmaPolicy& view, uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  using Policy = PyptoUrmaPolicy::Policy;
+  using Mode = PyptoUrmaPolicy::Mode;
+  view.cqe = policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
+  view.submit = mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
+  view.batch = batch_size;
 }
 
-static __aicore__ bool pypto_urma_wait_event(pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
-  return event.Wait(session);
+static __aicore__ void pypto_urma_select_policy(
+    pto::comm::AsyncSession& session, PyptoUrmaPolicy& view) {
+  // Never copy an AsyncSession. The cursor and staged WQEs belong to the physical queue.
+  if (session.cfg.urma.cqePolicy == view.cqe && session.submitMode == view.submit &&
+      session.batchSize == view.batch) return;
+  session.cfg.urma.cqePolicy = view.cqe;
+  session.submitMode = view.submit;
+  session.batchSize = view.batch;
+}
+
+static __aicore__ void pypto_urma_set_session_config(
+    pto::comm::AsyncSession& session, uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  PyptoUrmaPolicy config;
+  pypto_urma_set_view_config(config, policy, mode, batch_size);
+  pypto_urma_select_policy(session, config);
+}
+
+static __aicore__ bool pypto_urma_wait_event(
+    __gm__ int64_t* raw_args, pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
+  // ExternalPoller queues need Simpler to advance their tails. ISA Wait alone
+  // only observes progress. HBG uses the issuing task's context to own the rows.
+  AsyncCtx async = get_async_ctx(raw_args);
+  return simpler::urma::wait_native_event(async, session, event);
 }
 
 static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) {
@@ -491,8 +524,7 @@ static_assert(sizeof(PyptoScatterDescriptors) == 64);
 template <bool Native, typename T>
 static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
-    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
   // The builder already published the error for an invalid session.
   if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
@@ -519,19 +551,11 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   // The one-segment DSL operation maps to this ISA revision's contiguous GET.
   // Only the deferred path registers completion with the enclosing Simpler task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
-    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
-    session.cfg.urma.cqePolicy = policies[policy];
-    session.submitMode = modes[mode];
-    session.batchSize = batch_size;
     auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, source, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     return event;
   }
-  pypto_urma_set_deferred_defaults(session);
   send_request_entry(async, UrmaTget(destination, source, session.contextGm,
                                     static_cast<uint32_t>(peer)), session);
   return {};
@@ -551,8 +575,7 @@ static_assert(sizeof(PyptoGatherDescriptors) == 64);
 template <bool Native = false, typename T>
 static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
-    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
   // The builder already published the error for an invalid session.
   if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
@@ -581,25 +604,13 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
   pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
   dsb(DSB_DDR);
 #endif
-  // Each completion has a single owner. A native wait consumes the ISA event
-  // directly, so it must not also be registered with the task.
+  // The issuing AIV owns native completion. Register only deferred requests with the task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    // Map controls with conditional expressions instead of constexpr lookup
-    // tables: A5 packaging ships .text only, so a table read from .rodata yields
-    // garbage (#3808).
-    session.cfg.urma.cqePolicy =
-        policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
-    session.submitMode =
-        mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
-    session.batchSize = batch_size;
     auto event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, &desc.source, 1, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     return event;
   }
-  pypto_urma_set_deferred_defaults(session);
   send_request_entry(async, UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer)), session);
   return {};
 }
@@ -1021,7 +1032,7 @@ _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
-_URMA_TILE_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
+_URMA_EVENT_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
 
 
 def _function_uses_ops(
@@ -1122,11 +1133,12 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and op.args:
-                if ir_op.name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
+                name = ir_op.name
+                if name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_EVENT_OPS}:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
-                        native = ir_op.name in _URMA_TILE_OPS and op.attrs.get("completion_mode") == "wait"
-                        self.pairs.add((ir_op.name, endpoint.dtype, native))
+                        native = name in _URMA_EVENT_OPS and op.attrs.get("completion_mode") == "wait"
+                        self.pairs.add((name, endpoint.dtype, native))
             super().visit_call(op)
 
     finder = _UrmaFinder()
@@ -1141,8 +1153,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     ``(get, dtype)`` pairs actually present get a C++ definition. The generic
     implementation is shared.
     """
+    rdma_functions = tuple(func for func in functions if uses_rdma(func))
+    functions = tuple(func for func in functions if not uses_rdma(func))
     pairs = {pair for func in functions for pair in _collect_urma_transfer_dtypes(func)}
     parts: list[str] = []
+    if rdma_functions:
+        parts.append(generate_rdma_adapter(*rdma_functions))
     if any(_function_uses_ops(func, frozenset({_URMA_SESSION_OP})) for func in functions):
         parts.append(_URMA_SESSION_ADAPTER)
     wrappers: list[str] = []
@@ -1150,16 +1166,14 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     gather_wrappers: list[str] = []
     for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
         suffix = _codegen_core.data_type_to_mlir(dtype)
-        if name in _URMA_TILE_OPS:
+        if name in _URMA_EVENT_OPS:
             suffix = suffix.removeprefix("!pto.")
         if suffix.startswith("!pto.") or suffix in {"index", "i1"}:
             raise ValueError(f"{name} does not support element type {suffix!r}")
         cpp_type = dtype.to_c_type_string()
-        if name in _URMA_TILE_OPS:
+        if name in _URMA_EVENT_OPS:
             result = "pto::comm::AsyncEvent" if native else "void"
-            options = ", uint32_t policy, uint32_t mode, uint32_t batch_size" if native else ""
             args = "args, comm, session, scratch, dst, src, bytes, peer"
-            args += ", policy, mode, batch_size" if native else ", 0, 0, UINT32_MAX"
             if name == _URMA_GATHER_OP:
                 typed_wrappers = gather_wrappers
                 symbol = "pypto_urma_native_put" if native else "pypto_urma_gather_put"
@@ -1172,7 +1186,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
                 f'extern "C" {{ static __aicore__ {result} {symbol}_{suffix}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
-                f"    int64_t bytes, int64_t peer{options}) {{\n  {helper}({args});\n}} }}"
+                f"    int64_t bytes, int64_t peer) {{\n  {helper}({args});\n}} }}"
             )
             continue
         is_put = name == _URMA_PUT_ASYNC_OP
@@ -1335,6 +1349,55 @@ _SPLIT_FIFO_TEMPLATE_MARKERS = (
 
 _RUNTIME_SPLIT_FIFO_LANE_ARG = "PYPTO_SPLIT_RUNTIME_LANE_ARG"
 
+_A2A3_SPLIT_FIFO_BRIDGE = """\
+#if defined(__CPU_SIM) || defined(__COSTMODEL)
+#define PYPTO_SPLIT_RUNTIME_LANE_ARG(subblock_id)
+#define pypto_runtime_TALLOC TALLOC
+#define pypto_runtime_TPUSH TPUSH
+#define pypto_runtime_TPOP TPOP
+#else
+#define PYPTO_SPLIT_RUNTIME_LANE_ARG(subblock_id) , subblock_id
+
+// A2/A3's native GM acquire/pop read the hardware subblock ID. Acquire the
+// slot base once and select this AIV's rows using the runtime dispatch lane.
+template <TileSplitAxis Split, typename Entry>
+__aicore__ inline void pypto_select_gm_fifo_rows(Entry& entry, int32_t lane) {
+    static_assert(Split == TileSplitAxis::TILE_UP_DOWN, "GM FIFO entries require a row split");
+    constexpr auto rows = Entry::staticShape[GlobalTensorDim::DIM_3];
+    constexpr auto cols = Entry::staticShape[GlobalTensorDim::DIM_4];
+    TASSIGN(entry, entry.data() + lane * rows * cols);
+}
+
+template <typename Pipe, typename Entry, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TALLOC(Pipe& pipe, Entry& entry, int32_t lane) {
+    auto event = TALLOC<Pipe, Entry, TileSplitAxis::TILE_NO_SPLIT>(pipe, entry);
+    pypto_select_gm_fifo_rows<Split>(entry, lane);
+    return event;
+}
+
+template <typename Pipe, typename Data, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TPUSH(Pipe& pipe, Data& data, int32_t lane) {
+    if constexpr (is_global_data_v<Data>) {
+        return TPUSH<Pipe, Data, Split>(pipe, data);
+    } else {
+        return TPUSH<Pipe, Data, Split>(pipe, data, lane);
+    }
+}
+
+template <typename Pipe, typename Data, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TPOP(Pipe& pipe, Data& data, int32_t lane) {
+    if constexpr (is_global_data_v<Data>) {
+        auto event = TPOP<Pipe, Data, TileSplitAxis::TILE_NO_SPLIT>(pipe, data);
+        pypto_select_gm_fifo_rows<Split>(data, lane);
+        return event;
+    } else {
+        return TPOP<Pipe, Data, Split>(pipe, data, lane);
+    }
+}
+#endif
+
+"""
+
 
 def _uses_explicit_aiv_fifo_lane(func: _ir_core.Function) -> bool:
     """Identify authored logical lanes independently of the runtime bridge backend."""
@@ -1375,7 +1438,7 @@ def _second_call_argument_end(code: str, args_start: int, args_end: int, func_na
     if top_level_commas == 2:
         return None
     if top_level_commas != 1:
-        raise RuntimeError(f"{func_name}: expected split TPUSH/TPOP to have pipe, tile and an optional lane")
+        raise RuntimeError(f"{func_name}: expected a split FIFO call with pipe, data and an optional lane")
     return args_end
 
 
@@ -1385,13 +1448,12 @@ def _forward_runtime_lane_to_split_fifo_calls(
     *,
     abi: _backend_core.AscendKernelAbi,
 ) -> tuple[str, bool]:
-    """Pass the runtime AIV lane directly to split PTO-ISA TPUSH/TPOP calls.
+    """Pass the runtime AIV lane to split FIFO operations that use an implicit lane.
 
     The A2A3 runtime dispatch payload has the authoritative lane identity, while
     PTO-ISA's zero-argument ``get_subblockid()`` can remain zero on both lanes.
-    Its explicit TPUSH/TPOP overloads calculate the per-call byte offset from
-    the actual tile type, so this remains correct when one automatic FIFO carries
-    differently sized transfers at different points in a mixed kernel.
+    Tile entries take the explicit lane on push/pop. GM entries use it to
+    select their row band on allocation/pop. Publishing only signals readiness.
     """
 
     if not abi.needs_runtime_split_fifo_bridge:
@@ -1399,9 +1461,10 @@ def _forward_runtime_lane_to_split_fifo_calls(
     expected_pushes, expected_pops = _runtime_split_fifo_endpoint_counts(func, abi=abi)
 
     params_start, params_end, body_start, body_end = _find_ptoas_function(func.name, ptoas_code)
-    call_pattern = re.compile(r"\b(TPUSH|TPOP)\s*(<)")
+    call_pattern = re.compile(r"\b(TALLOC|TPUSH|TPOP)\s*(<)")
+    insertions: list[tuple[int, str]] = []
     lane_positions: list[int] = []
-    rewritten_counts = {"TPUSH": 0, "TPOP": 0}
+    rewritten_counts = {"TALLOC": 0, "TPUSH": 0, "TPOP": 0}
     position = body_start + 1
     while (match := call_pattern.search(ptoas_code, position, body_end)) is not None:
         template_start = match.start(2)
@@ -1423,6 +1486,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
             raise RuntimeError(f"{func.name}: unterminated split {match.group(1)} call")
         insertion_at = _second_call_argument_end(ptoas_code, args_start, args_end, func.name)
         if insertion_at is not None:
+            insertions.append((match.start(1), "pypto_runtime_"))
             lane_positions.append(insertion_at)
         rewritten_counts[match.group(1)] += 1
         position = args_end + 1
@@ -1455,9 +1519,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
                 f"{func.name}: PTOAS function is missing its trailing runtime subblock parameter"
             )
         subblock_param = trailing_param.group(1)
-    insertions = [
-        (position, f" {_RUNTIME_SPLIT_FIFO_LANE_ARG}({subblock_param})") for position in lane_positions
-    ]
+    insertions.extend((end, f" {_RUNTIME_SPLIT_FIFO_LANE_ARG}({subblock_param})") for end in lane_positions)
     if add_runtime_param:
         separator = "" if not ptoas_code[params_start + 1 : params_end].strip() else ", "
         insertions.append((params_end, f"{separator}int32_t {subblock_param}"))
@@ -1478,6 +1540,7 @@ def _generate_kernel_header(
     uses_l2_cache_offset: bool | None = None,
     uses_deferred_completion: bool | None = None,
     uses_urma_transfer: bool | None = None,
+    uses_rdma_transfer: bool | None = None,
 ) -> str:
     """Generate the wrapper header, including split lane overrides when needed."""
     if abi is None:
@@ -1515,7 +1578,15 @@ def _generate_kernel_header(
     needs_intrinsic = uses_spmd or uses_subblock or uses_sdma or uses_l2_cache_offset
     spmd_override = '#include "intrinsic.h"\n' if needs_intrinsic else ""
     deferred_completion_include = _DEFERRED_COMPLETION_INCLUDE if uses_deferred_completion else ""
-    urma_transfer_include = _URMA_TRANSFER_INCLUDE if uses_urma_transfer else ""
+    if uses_rdma_transfer is None:
+        uses_rdma_transfer = uses_rdma(func)
+    urma_transfer_include = (
+        '#include "backend/rdma/rdma_completion_kernel.h"\n'
+        if uses_rdma_transfer
+        else _URMA_TRANSFER_INCLUDE
+        if uses_urma_transfer
+        else ""
+    )
 
     return _KERNEL_HEADER.format(
         func_name=func.name,
@@ -1588,23 +1659,20 @@ def _generate_kernel_wrapper(
         uses_spmd=uses_spmd,
         uses_subblock=wrapper_uses_subblock,
         uses_urma_transfer=bool(module_urma_adapter),
+        # Split wrappers compile the whole module adapter, including RDMA
+        # helpers needed only by the other AIC/AIV member.
+        uses_rdma_transfer="pypto_rdma_make_session" in module_urma_adapter,
     )
     unpacking_code, var_names = _generate_arg_unpacking(func, uses_spmd=uses_spmd)
 
     fifo_lane_arg_bridge = ""
     fifo_lane_arg_cleanup = ""
     if fifo_uses_subblock:
-        # PTO-ISA exposes the explicit runtime-lane TPUSH/TPOP overload only on
-        # A2A3 device code. CPU simulation and the in-core cost model already
-        # model their lane context through the ordinary two-argument endpoint.
-        fifo_lane_arg_bridge = (
-            "#if defined(__CPU_SIM) || defined(__COSTMODEL)\n"
-            f"#define {_RUNTIME_SPLIT_FIFO_LANE_ARG}(subblock_id)\n"
-            "#else\n"
-            f"#define {_RUNTIME_SPLIT_FIFO_LANE_ARG}(subblock_id) , subblock_id\n"
-            "#endif\n\n"
+        fifo_lane_arg_bridge = _A2A3_SPLIT_FIFO_BRIDGE
+        fifo_lane_arg_cleanup = (
+            f"#undef {_RUNTIME_SPLIT_FIFO_LANE_ARG}\n"
+            "#undef pypto_runtime_TALLOC\n#undef pypto_runtime_TPUSH\n#undef pypto_runtime_TPOP\n\n"
         )
-        fifo_lane_arg_cleanup = f"#undef {_RUNTIME_SPLIT_FIFO_LANE_ARG}\n\n"
 
     # Resolve SPMD block identity once from intrinsic.h::get_block_idx(args) /
     # get_block_num(args). Locals are declared whenever any function in the
@@ -1998,7 +2066,7 @@ def _get_extra_ptoas_flags() -> list[str]:
 def _get_urma_descriptor_scratch_bytes() -> int:
     spec = _backend_core.get_ascend_urma_spec()
     if spec is None:
-        raise ValueError("URMA tile transfer adapter requires an Ascend URMA specification")
+        raise ValueError("URMA event transfer adapter requires an Ascend URMA specification")
     return spec.scatter_scratch_bytes
 
 
@@ -2215,6 +2283,13 @@ def _requests_buffer_id_sync(func: _ir_core.Function) -> bool:
     return enabled
 
 
+def _group_buffer_id_sync(members: list[_ir_core.Function]) -> bool:
+    requests = [_requests_buffer_id_sync(func) for func in members]
+    if any(requests) and not all(requests):
+        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
+    return any(requests)
+
+
 def _group_memory_planner(
     members: list[_ir_core.Function], default: _passes.MemoryPlanner
 ) -> _passes.MemoryPlanner:
@@ -2224,6 +2299,41 @@ def _group_memory_planner(
             raise ValueError("Grouped kernels must agree on ptoas_plan_memory")
         return _passes.MemoryPlanner.PTOAS
     return default
+
+
+def _check_reserved_mat_events(members: list[_ir_core.Function], cpp: str) -> None:
+    """Check static intra-block events against the flag bases assigned by PTOAS."""
+    if "TPipe<" not in cpp:
+        return
+    bindings = frozenset({_ir_core.get_op("tile.bind_reserved_mat").name})
+    if not any(_function_uses_ops(func, bindings) for func in members):
+        return
+
+    # Only EmitC has the final flag_base. Ignore uses in template arguments
+    # and ordinary intra-core set_flag/wait_flag, which have a separate namespace.
+    flags: dict[int, int] = {}
+    for base, direction in re.findall(
+        r"^\s*auto \w+ = TPipe<(\d+),\s*Direction::DIR_(C2V|V2C|BOTH),", cpp, re.MULTILINE
+    ):
+        start = int(base)
+        for event in range(start, start + (4 if direction == "BOTH" else 2)):
+            flags[event] = flags[event + 16] = start
+
+    def check_event(op: _ir_core.Call) -> bool:
+        event = op.kwargs.get("event_id")
+        if op.args and isinstance(op.args[0], _ir_core.ConstInt):
+            event = op.args[0].value
+        if event in flags:
+            raise ValueError(
+                f"{op.op.name} event {event} conflicts with TPipe flag_base={flags[event]} at {op.span}"
+            )
+        return False
+
+    events = frozenset(
+        _ir_core.get_op(name).name for name in ("system.set_intra_block", "system.wait_intra_block")
+    )
+    for func in members:
+        _function_uses_ops(func, events, check_event)
 
 
 def _emit_group_output(
@@ -2241,11 +2351,7 @@ def _emit_group_output(
 ) -> None:
     """Emit output files for one grouped MLIR module."""
     memory_planner = _group_memory_planner(members, memory_planner)
-    member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
-    buffer_id_sync = any(member_buffer_id_sync)
-    if buffer_id_sync and not all(member_buffer_id_sync):
-        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
-    if buffer_id_sync:
+    if _group_buffer_id_sync(members):
         sync_strategy = _passes.AutoSyncStrategy.BUFID
         header, newline, body = pto_code.partition("\n")
         if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
@@ -2274,6 +2380,7 @@ def _emit_group_output(
             object_bytes = object_file.read()
         _emit_vpto_object(result_files, os.path.join("kernels", f"{group_name}.o"), object_bytes, output_dir)
         return
+    _check_reserved_mat_events(members, ptoas_cpp)
     group_uses_spmd = any(_uses_spmd_block_ops(f) for f in members)
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.
@@ -2338,7 +2445,7 @@ class _CodegenUnit:
     entry_helpers: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
     entry_uses_reg_saturation: frozenset[str] = frozenset()
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
-    allow_reg_spill: bool = True
+    allow_reg_spill: bool = False
 
     def runtime_sources(self) -> dict[str, list[str]]:
         return {
@@ -2387,7 +2494,7 @@ def _emit_unit(
     if helpers:
         helper_symbols = {h.symbol for h in helpers}
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
-            unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
+            unit.is_group and _group_buffer_id_sync(unit.funcs)
         )
         local_files[f"vpto/{unit.name}/manifest.json"] = (
             json.dumps(
@@ -2593,7 +2700,7 @@ def generate(
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
     kernel_entry_scalar_count: int = 0,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> dict[str, str]:
     """Generate all PTO backend output files (kernels + orchestration + config).
@@ -2697,7 +2804,7 @@ def _generate_with_distributed(
     ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
 ) -> dict[str, str]:
     """Generate artifacts for a distributed (L3+) program.
 
@@ -2715,6 +2822,7 @@ def _generate_with_distributed(
     # CHIP codegen owns callable-local IDs, just as it owns AIV func_ids.
     # Keep its results so HOST generation consumes the exact packaged CCU table.
     chip_results: dict[str, _codegen_core.OrchestrationResult] = {}
+    host_slots: dict[str, list[int]] = {}
     for func in transformed_program.functions.values():
         if func.func_type == _ir_core.FunctionType.Orchestration:
             chip_funcs = _collect_chip_task_functions(func, transformed_program)
@@ -2729,12 +2837,21 @@ def _generate_with_distributed(
                 runtime=runtime,
                 allow_reg_spill=allow_reg_spill,
                 orchestration_results=chip_results,
+                host_slots=host_slots,
             )
             for path, content in chip_files.items():
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
+    # Only A5 HBG consumes per-CHIP Calendar overrides. Keep exported HOST
+    # modules self-contained by emitting the submission helper in host_orch.py.
+    target = _backend_core.get_ascend_target_spec() if _backend_core.is_backend_configured() else None
+    use_calendar = (
+        _passes.is_host_build_graph(runtime) and target is not None and target.pto_target_arch == "a5"
+    )
     cg = _codegen_core.DistributedCodegen()
-    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results)
+    result_files["orchestration/host_orch.py"] = cg.generate(
+        transformed_program, chip_results, host_slots, use_calendar=use_calendar
+    )
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py
@@ -2951,7 +3068,7 @@ def _generate_multi_chip(
     ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
 ) -> dict[str, str]:
     """Generate artifacts for an L2-only program with multiple Orchestrations.
 
@@ -2991,6 +3108,7 @@ def _generate_pto_bundle(
     memory_planner: _passes.MemoryPlanner,
     emit_source_loc: bool,
     is_group: bool = False,
+    buffer_id_sync: bool = False,
 ) -> tuple[str, tuple[_codegen_core.VFHelper, ...], dict[str, list[str]]]:
     """Retain combined diagnostic output; execution consumes structured artifacts."""
     if generator is None:
@@ -3000,7 +3118,11 @@ def _generate_pto_bundle(
     if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
-        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc, diagnostic_only=skip_ptoas
+        program,
+        emit_tile_addr=emit_tile_addr,
+        emit_source_loc=emit_source_loc,
+        diagnostic_only=skip_ptoas,
+        buffer_id_sync=buffer_id_sync,
     )
     if skip_ptoas:
         return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
@@ -3009,6 +3131,8 @@ def _generate_pto_bundle(
         if is_group and any(h.kind == "simt" for h in bundle.helpers):
             raise ValueError("SIMT execution does not yet support grouped functions")
         if any(h.kind == "vf" for h in bundle.helpers):
+            # VFEmitter checks Tile addresses and FIFO borrows, then records the AIV owner.
+            # Only the packaging mode depends on the caller's is_group flag.
             if is_group and (
                 len(entries) != 2
                 or {f.func_type for f in entries}
@@ -3020,8 +3144,6 @@ def _generate_pto_bundle(
                 raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
             if not is_group and len(entries) != 1:
                 raise ValueError("VF execution does not yet support ungrouped peer functions")
-            if memory_planner != _passes.MemoryPlanner.PYPTO:
-                raise ValueError("VF execution requires the PyPTO Tile memory planner")
     return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
 
 
@@ -3062,6 +3184,23 @@ def _validate_external_bridge_runtime(program: _ir_core.Program, runtime: _passe
                 raise ValueError(f"External runtime bridge for {function.name} requires {required}")
 
 
+def _chip_host_tensor_indices(
+    orch_func: _ir_core.Function,
+    runtime: _passes.RuntimeKind,
+    emit_config: bool,
+    host_slots: dict[str, list[int]] | None,
+) -> list[int]:
+    """Share HBG control slots between a CHIP manifest and the L3 dispatcher."""
+    # Standalone L2 skips transfer validation when emitting raw PTO. L3 still
+    # generates the HOST dispatcher in that case and needs the same slot indices.
+    if (not emit_config and host_slots is None) or not _passes.is_host_build_graph(runtime):
+        return []
+    indices = _host_tensor_indices(orch_func)
+    if host_slots is not None and indices:
+        host_slots[orch_func.name] = indices
+    return indices
+
+
 def _generate_single_chip(
     transformed_program: _ir_core.Program,
     output_dir: str,
@@ -3071,8 +3210,9 @@ def _generate_single_chip(
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     kernel_entry_scalar_count: int = 0,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     orchestration_results: dict[str, _codegen_core.OrchestrationResult] | None = None,
+    host_slots: dict[str, list[int]] | None = None,
 ) -> dict[str, str]:
     """Generate artifacts for a single-chip (L0-L2) program.
 
@@ -3165,6 +3305,8 @@ def _generate_single_chip(
                 memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
                 is_group=True,
+                buffer_id_sync=ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID
+                or _group_buffer_id_sync(members),
             )
             ir_record.end = time.perf_counter()
             stage.children.append(ir_record)
@@ -3217,6 +3359,7 @@ def _generate_single_chip(
                 skip_ptoas=skip_ptoas,
                 memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,
+                buffer_id_sync=ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID,
             )
             ir_record.end = time.perf_counter()
             stage.children.append(ir_record)
@@ -3290,8 +3433,9 @@ def _generate_single_chip(
             all_kernels_external = all(
                 r.code_name in codegen_free_kernels for r in orch_result.kernel_registrations
             )
-            if not skip_ptoas or all_kernels_external:
-                host_indices = _host_tensor_indices(orch_func) if _passes.is_host_build_graph(runtime) else []
+            emit_config = not skip_ptoas or all_kernels_external
+            host_indices = _chip_host_tensor_indices(orch_func, runtime, emit_config, host_slots)
+            if emit_config:
                 result_files["kernel_config.py"] = _generate_config_file(
                     orch_func.name,
                     orch_result.kernel_registrations,

@@ -912,6 +912,10 @@ class InlineCallsMutator : public IRMutator {
           var_collectors::CollectTypeVars(call->GetType()).empty()) {
         return call;
       }
+      // tile.create's only operand is a static shape. The base mutator already
+      // remapped the slot index and view expressions in its result type. Inferring
+      // from the shape and kwargs again would lose the declared layout or valid region.
+      if (IsOp(call, "tile.create")) return call;
       type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
     }
     // Some ops infer UnknownType and rely on an explicit result annotation.
@@ -927,7 +931,8 @@ class InlineCallsMutator : public IRMutator {
     if (!type || structural_equal(type, submit->GetType())) return submit;
     return std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
                                     submit->attrs_, type, submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_,
+                                    submit->resource_deps_);
   }
 
   ExprPtr VisitExpr_(const IterArgPtr& op) override {

@@ -69,6 +69,8 @@ def load(
 ) -> Reg:
     """Read initialized elements from a Vec Tile.
 
+    For full NZ views, offset counts physical elements and must be block aligned.
+    All addressed blocks must avoid padding.
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
@@ -102,8 +104,9 @@ def store(
 
     offset is in elements; block_stride is a positive static i16 integer.
     Gaps and inactive lanes retain their previous destination contents.
-    For a BF16 NZ RowPlusOne Tile, offset is a physical BF16 element offset
-    and block_stride must be the logical row count plus one.
+    For full NZ views, offset counts physical elements and must be block aligned.
+    Use block_stride=rows + 1 to write a row across RowPlusOne panels.
+    All addressed blocks must avoid padding.
     """
     if value is None:
         raise TypeError("reg.store requires value")
@@ -182,10 +185,11 @@ def create_group_mask(
     """Activate a prefix in each of num_groups contiguous groups.
 
     Lane i is active when i % group_size < active_elems_per_group. The result
-    has num_groups * group_size lanes. Group geometry must be positive static
-    integers. The INDEX active count may be dynamic; callers must keep it in
-    [0, group_size]. Constant counts are checked at construction. On A5, dynamic
-    counts support 8-, 16-, and 32-bit consumers with power-of-two group sizes.
+    has num_groups * group_size lanes. Both factors must be positive static
+    integers whose product is a supported register width. The INDEX active
+    count may be dynamic. Callers must keep it in [0, group_size]. Constant
+    counts are checked at construction. On A5, dynamic counts support 8-,
+    16-, and 32-bit consumers.
     """
     return Reg(
         _call(

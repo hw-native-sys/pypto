@@ -48,6 +48,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -65,6 +66,9 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
+#include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/call_argument_attrs.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
@@ -82,10 +86,39 @@ struct ScratchSpec {
   const char* prefix;
   int64_t elements;
   DataType dtype;
-  bool (*matches)(const CallPtr&);
+  std::function<bool(const CallPtr&)> matches;
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
-                               op_predicates::IsInitializePipe};
+                               op_predicates::IsTilePipeInitializer};
+
+class AsyncTransferFinder : public IRVisitor {
+ public:
+  AsyncTransferFinder(const FunctionPtr& func, std::unordered_set<const Call*>& calls)
+      : definitions_(func->body_), calls_(calls), incore_(IsInCoreType(func->func_type_)) {}
+
+ private:
+  void VisitExpr_(const CallPtr& op) override {
+    // TensorToTile already bound the UB workspace. Its final placement
+    // becomes available after InferTileMemorySpace.
+    if (IsOp(op, "pld.system.make_session") &&
+        op->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+      CHECK_SPAN(incore_, op->span_) << "RDMA sessions require InCore execution";
+      const auto scratch = op->args_.size() == 2 ? As<TileType>(op->args_[1]->GetType()) : nullptr;
+      CHECK_SPAN(scratch && scratch->GetMemorySpace() == MemorySpace::Vec, op->span_)
+          << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
+    }
+    if (IsAsyncEventTransfer(op)) {
+      const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+      if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kURMA)) {
+        calls_.insert(op.get());
+      }
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+  AsyncHandleDefinitions definitions_;
+  std::unordered_set<const Call*>& calls_;
+  bool incore_;
+};
 
 class ScratchUseFinder : public IRVisitor {
  public:
@@ -259,27 +292,9 @@ class ScratchRewriter : public WritebackRewriter {
     }
     auto args = call ? call->args_ : submit->args_;
     auto attrs = call ? call->attrs_ : submit->attrs_;
-    INTERNAL_CHECK_SPAN(binding.position <= static_cast<std::ptrdiff_t>(args.size()), span)
-        << "Missing arguments for workspace injection into " << gv->name_;
+    call_attrs::InsertArguments(attrs, args.size(), static_cast<size_t>(binding.position), 1,
+                                ArgDirection::OutputExisting, span);
     args.insert(args.begin() + binding.position, workspace);
-    for (auto iter = attrs.begin(); iter != attrs.end();) {
-      auto& [key, attr] = *iter;
-      if (key == kAttrArgDirections) {
-        auto& dirs = std::any_cast<std::vector<ArgDirection>&>(attr);
-        // An explicit empty list requests inference. DeriveCallDirections
-        // only infers directions when the attribute is absent.
-        if (dirs.empty()) {
-          iter = attrs.erase(iter);
-          continue;
-        }
-        dirs.insert(dirs.begin() + binding.position, ArgDirection::OutputExisting);
-      } else if (key == kAttrArgDirectionOverrides) {
-        for (auto& index : std::any_cast<std::vector<int32_t>&>(attr)) {
-          if (index >= binding.position) ++index;
-        }
-      }
-      ++iter;
-    }
 
     auto type = value->GetType();
     if (binding.writeback) {
@@ -299,7 +314,8 @@ class ScratchRewriter : public WritebackRewriter {
     if (submit) {
       return std::make_shared<Submit>(submit->op_, std::move(args), submit->deps_, submit->kwargs_,
                                       std::move(attrs), type, span, submit->core_num_, submit->sync_start_,
-                                      submit->allow_early_resolve_, submit->predicate_);
+                                      submit->allow_early_resolve_, submit->predicate_,
+                                      submit->resource_deps_);
     }
     return std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, std::move(attrs), type, span);
   }
@@ -395,15 +411,18 @@ Pass InjectGMPipeBuffer() {
     const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
     const auto* urma = backend->GetExtension<backend::AscendUrmaSpec>();
     bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
+    std::unordered_set<const Call*> urma_calls;
+    for (const auto& func : functions) {
+      if (func->body_) AsyncTransferFinder(func, urma_calls).VisitStmt(func->body_);
+    }
     const auto bytes = urma ? urma->scatter_scratch_bytes : 0;
     if (bytes > 0) {
       changed |= InjectScratchInPlace(functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_",
-                                                  bytes, DataType::UINT8, [](const CallPtr& op) {
+                                                  bytes, DataType::UINT8, [&urma_calls](const CallPtr& op) {
                                                     // One shared scratch serves both directions: the slot is
                                                     // per physical AIV and a Gather pair fits the same
                                                     // 64-byte line.
-                                                    return IsOp(op, "pld.tile.get_async") ||
-                                                           IsOp(op, "pld.tile.put_async");
+                                                    return urma_calls.count(op.get()) != 0;
                                                   }});
     }
     if (!changed) return program;

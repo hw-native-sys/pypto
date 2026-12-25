@@ -421,7 +421,8 @@ class CallDirectionMutator : public IRMutator {
     auto new_attrs = WithArgDirectionsAttr(submit->attrs_, std::move(*dirs));
     return std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
                                     std::move(new_attrs), submit->GetType(), submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_,
+                                    submit->resource_deps_);
   }
 
   /// Shared core that derives the ArgDirection vector for a Call-shaped node.
@@ -452,6 +453,18 @@ class CallDirectionMutator : public IRMutator {
     if (call->args_.size() != effective.size()) {
       // Safety: leave directions empty so the verify pass surfaces it clearly.
       return std::nullopt;
+    }
+
+    // A selected tensor aliases a HOST array binding. Passing an input-only
+    // array through an outlined wrapper cannot confer write access to it.
+    for (size_t i = 0; i < effective.size(); ++i) {
+      if (effective[i] == ParamDirection::In) continue;
+      const auto* root = ResolveAnyRoot(call->args_[i], buffer_roots_);
+      if (!root || !IsA<TensorArrayType>(root->GetType())) continue;
+      auto param = enclosing_param_dir_by_root_.find(root);
+      CHECK_SPAN(param == enclosing_param_dir_by_root_.end() || param->second != ParamDirection::In,
+                 call->span_)
+          << "Cannot write input tensor array '" << root->name_hint_ << "'. Use pl.Out or pl.InOut";
     }
 
     // Respect explicit call-site directions. The Call constructor's

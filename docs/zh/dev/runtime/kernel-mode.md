@@ -159,7 +159,7 @@ pending ticket 在准备和入队前持有 registration 和每次调用的资源
 Torch、torch_npu、CANN 头文件及库，通过 `-DPYPTO_BUILD_TORCH_NPU=ON` 构建；
 它不链接 Simpler C++ 实现或独立 kernel ABI。默认 core 构建不要求这些可选依赖。
 即使启用 `PYTHONOPTIMIZE`，配置阶段仍会执行 C++11 ABI 检查。
-关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`、`2.10.0.post7`，
+关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`、`2.10.0.post7` 和 `2.10.0.post8`，
 允许构建后缀），在框架拆除前关闭 PyPTO。无法安全清理时通过 native anchor 保留资源
 直至进程退出，避免 context 销毁后运行析构。
 fork 子进程在框架拆除前通过 native anchor 保留继承的状态，不获取继承的锁，也不关闭父进程的 Worker。
@@ -184,6 +184,13 @@ A2/A3 后端，与 A5 Worker 冲突。直接调用拒绝非默认且不匹配的
 和 `op.warmup(...)` 保留 program 语义，不要求 kernel 初始化；同一进程内 program
 与 kernel 执行仍互斥。
 
+在 A5 HBG 上，`op(x, out, outer_calendar_hash=7)` 为本次提交选择顶层 Calendar 桶号。
+JIT 在参数绑定和缓存查找之前取出这个派发专用关键字。同名内核形参必须按位置传入或使用默认值。
+例如，`op(x, 7, outer_calendar_hash=12)` 将 `7` 传给第二个形参，并选择 `12` 号桶。
+启动适配器将用户指定的无符号 64 位整数直接
+写入 `CallConfig.outer_calendar_hash`，默认值为 `0`。仅改变桶号时，编译产物和注册记录都能复用。
+即使已关闭训练，调度不兼容时也需要使用不同桶号。
+
 首次 eager 调用完成 specialization、逻辑签名校验、公共 passes/codegen、产物加载及
 assembly、callable 注册。后续调用复用兼容产物和 handle，runtime Scalar 改变不重编译。
 返回值为调用方 Tensor 的别名，允许重复别名，不分配业务输出。
@@ -207,6 +214,20 @@ Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物�
 INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
 `TaskArgs.add_scalar`，不隐式执行 H2D。
 
+对于固定的 A5 `host_build_graph` 调用，Torch 内部适配器可用
+`pypto.torch.launch.bind_eager(artifact, frame, config, outer_calendar_hash=7)` 绑定固定的桶号、校验过的调用帧、
+输入租约、类型化标量和 TaskArgs。绑定时按产物的 `comm_context_bindings` 逐项核对
+生成的通信标量，确认其指向对应张量所在 SHMEM 窗口的预留上下文槽。两次调用之间
+只允许更新张量内容。每次 `submit()` 都会检查原设备、流、视图、实际 Torch 数据类型
+（含 FP4 的存储类型）和 SHMEM 所有者，申请新的原生提交并返回原始输出别名。
+上次提交仍在途时拒绝复用。图捕获和诊断场景继续使用常规提交路径。
+
+丢弃绑定前调用 `close()`。它会停止接收新提交，若该绑定仍有在途任务，则排空 Worker。
+若注册或排空操作与录图冲突，请在录图结束后重试绑定或关闭。关闭失败后绑定仍拒绝新提交，
+须重试关闭并确认释放成功后才能复用存储。任务退役且租约释放成功后，显式关闭和 Worker
+退出都会清除绑定持有的张量和窗口引用，即使适配器仍保留该句柄。
+跨卡调用方须在进入集合通信内核前确认各卡输入均有效，绑定接口只负责本地提交。
+
 Python pending ticket 在准备和 `RunOpApiV2` 入队前持有 BorrowedArguments、Torch stream、
 配置、Worker 和 callable。调用线程通过 `stream(false)` 获取原生 stream，不排空 host 队列，
 随后调用 `Worker.prepare_submission(..., caller_stream=..., keepalive=...)`。
@@ -224,8 +245,10 @@ capsule 是同构建接口，不提供独立版本化 ABI。
 外层 JIT 返回、原生提交和设备完成是不同阶段。普通 eager ticket 仍需有界 `wait` 观察及
 `safe_to_release` 证明才能释放外部所有者。capture 外回收已销毁 graph 时可能同步历史工作，
 但新调用仍在入队后返回，不等待自身回调。入队抛异常时尝试取消，
-但取消本身不代表清理完成；已消费或清理未完成的 ticket 继续跟踪。显式 shutdown 等待剩余工作，
-Simpler 提交保留原有容量背压。
+但取消本身不代表清理完成；已消费或清理未完成的 ticket 继续跟踪。显式 shutdown 等待剩余工作。
+关闭诊断且张量均为 DEVICE/NONE 时，Simpler 可以轮询可用容量。若仍无法按序入队，
+它会拒绝本次 eager 提交，adapter 将失败报告给 Torch。回调不能重试已消费的令牌。
+在 ticket 确认可安全释放前，必须保留外部所有者。
 
 UT 使用真实初始化状态转换、JIT passes/codegen、公共产物发布/恢复及二进制校验，
 仅模拟外部编译器输出和 native/framework 边界。UT 不证明可选 adapter 真实编译、

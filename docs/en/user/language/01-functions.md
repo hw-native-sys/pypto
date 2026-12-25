@@ -138,13 +138,14 @@ a boolean literal; unsupported topologies retain ordinary scheduling. A5 ignores
 the hint, and TMR drops it when expanding the region. Native kernels that require
 completion suppress speculative preparation.
 
-To share an A5 Graph Calendar online PGO plan across runs with different scalar
-arguments but similar execution cost, pass an integer scalar expression as
+On A5 HBG, replays of a Graph with the same structural configuration share
+Calendar PGO bucket `0` by default. To group runs by execution cost within
+that configuration, pass an integer scalar expression as
 `calendar_hash=` on `pl.graph("layer", calendar_hash=bucket)`,
 `pl.submit(layer, ..., calendar_hash=bucket)`, or a direct Graph call
 `layer(..., calendar_hash=bucket)` (including `0` as an explicit bucket ID).
-Runtimes without A5 Calendar PGO ignore `calendar_hash` (TMR drops it when
-inlining the Graph).
+On A5, the compiler supplies bucket `0` when the hint is absent. The A2/A3
+submit API omits the options argument. TMR drops the hint when inlining the Graph.
 
 For `tensormap_and_ringbuffer`, call the Graph as an ordinary function or use a
 Graph scope without an outer dependency or completion capture. The compiler

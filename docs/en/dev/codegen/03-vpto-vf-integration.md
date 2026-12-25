@@ -59,11 +59,24 @@ the pointer parameter for each capture in `capture_base_indices` (−1 for a
 scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
 view's element origin once at the memory instruction.
 
+For each VF call, PyPTO emits one `pto.assume_divisible` for the shared local
+UB base when its planned byte address is a multiple of 32. Casts and pointer
+offsets reuse the result. If the base is unaligned, the lowest aligned local
+capture can supply the single proof for that address and later addresses.
+Earlier captures keep the original pointer.
+
+For a local C2V FIFO, the slot index can vary at runtime. When the reserved
+UB base and the slot size are both multiples of 32 bytes, every slot starts
+on a 32-byte boundary. PyPTO emits one assumption per distinct receive pointer
+and derives all slices from it. Bases without a proof receive no assumption.
+PTOAS checks the final address of each masked VMI store, including the view
+origin and access offset.
+
 ## Two synchronization boundaries
 
 | Boundary | Information supplied by PyPTO | Work performed by PTOAS |
 | -------- | ----------------------------- | ----------------------- |
-| Caller | Tile operands and `pto.tileop.effects` on a SIMD adapter | Insert MTE2 → V and V → MTE3 events around transfers and the call |
+| Caller | Tile operands and `pto.tileop.effects` on a SIMD adapter | Order transfers and the call with pipeline events or barriers |
 | VF body | Planned and FIFO pointer bases, constant offsets, VMI memory operations and per-scope policy | In automatic mode, insert barriers for overlapping WR, RW and WW accesses |
 
 The caller adapter keeps Tiles visible during dependency analysis. Only its
@@ -73,9 +86,11 @@ scalar captures have `none`. Effects cover the whole captured Tile. Masked
 stores use `readwrite` because they preserve inactive lanes, without implying
 that the hardware reads those lanes.
 
-PyPTO adds no fixed `pipe_barrier(PIPE_ALL)` around the call. The normal kernel
-tail synchronization remains enabled. The boundary contract relies on A5 VF
-completion semantics and is restricted to AIV helpers.
+PyPTO leaves caller synchronization to PTOAS. On A5, PTOAS v0.85 can treat
+the adapter's nested helper call as opaque and emit `pipe_barrier(PIPE_ALL)`
+immediately before and after the adapter. This can limit pipeline overlap.
+The normal kernel tail synchronization remains enabled. The boundary
+contract relies on A5 VF completion semantics and is restricted to AIV helpers.
 
 In the default `pl.reg_scope(auto_sync=True)` mode, PTOAS owns VF dependency
 analysis and barrier placement, including ordering proved by SSA data dependencies.
@@ -135,7 +150,8 @@ is position independent; helpers still have to obey the device-call ABI.
 
 | Property | Current support |
 | -------- | --------------- |
-| Target | A5, AIV, ONBOARD, PyPTO Tile memory planner |
+| Target | A5, AIV, ONBOARD |
+| Tile storage | VF code generation requires physical addresses from `MemoryPlanner.PYPTO` or `MemoryPlanner.DSA_RP`. Delegating address assignment to PTOAS is unsupported. |
 | Grouping | Standalone AIV or a mixed Group with one AIC function and one AIV function; the AIV may execute on one or both vector lanes |
 | Scope | Register operations, signed scalar recurrences, scalar branches and up to four nested hardware loops |
 | Memory | Register loads/stores and indexed accesses supported by the frontend and PTOAS; mixed dtypes and FIFO/local captures |
@@ -203,7 +219,9 @@ and bounds use `index`. For example, `reg.compares` consumes the signed
 A scalar BOOL predicate lowers to `scf.if` within the same `pto.vecscope`.
 This also handles the branch left after folding a single iteration. Arms
 can access existing UB captures and yield scalar, VecReg or MaskReg values.
-Tile and Tensor joins and carries are unsupported. Scopes containing a
+A Tile result must alias the same captured UB view on both paths. A skipped
+store leaves its destination unchanged. Tensor joins and Tile or Tensor loop
+carries are unsupported. Scopes containing a
 squeeze-store stream cannot contain runtime branches.
 
 ## Required hardware loops
@@ -232,7 +250,7 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.80
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.85
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 
@@ -271,9 +289,9 @@ PYPTO_VPTO_TIMEOUT=900 python -m pytest \
   tests/st/runtime/vpto --platform=a5 -k persistent -v
 ```
 
-The `onboard-tests-a5` job runs this suite, operator tests and the prebuilt extended register test in
-one four-card allocation. Four pytest workers share the full test list. Each test runs in a forked
-process on its worker's card. VF tests keep their own persistent Worker lifecycle and per-card diagnostics.
+The `st-a5-onboard` job runs onboard and persistent VPTO cases alongside operator tests with
+four device workers. Cases that require process isolation run separately.
+VF tests keep their own persistent Worker lifecycle and per-card diagnostics.
 The suite checks the selected device model through ACL in a bounded child
 process; it does not require `torch_npu`. Acceptance workers explicitly pass
 their source checkout to `check_runtime_pin(checkout_root=...)`, so wheel-based

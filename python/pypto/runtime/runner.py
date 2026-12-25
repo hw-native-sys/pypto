@@ -37,6 +37,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import operator
 import shlex
 import subprocess
 import sys
@@ -256,7 +257,7 @@ class RunConfig:
             (``NONE`` / ``CONCISE`` / ``EXPLICIT``) or a ``bool``
             (``True`` -> ``CONCISE``, ``False`` -> ``NONE``). ``EXPLICIT`` resolves
             implicit tile layouts and distributed window buffers in the dump.
-        allow_reg_spill: Allow A5 RegScope VF helpers to use spill storage. Defaults to True.
+        allow_reg_spill: Allow A5 RegScope VF helpers to use spill storage. Defaults to False.
         dump_ptoas_passes: If ``True``, dump full-module intermediate IR after
             every ptoas pass under
             ``<output_dir>/ptoas_passes/<codegen-unit>/``. Has no effect when
@@ -360,17 +361,21 @@ class RunConfig:
             data, or specify a new path to persist data to a fixed location.
         aicpu_thread_num: Deprecated. Simpler selects the AICPU thread count
             automatically. Nonzero values are ignored with a deprecation warning.
-        calendar_pgo_mode: Per-dispatch A5 HBG Calendar caching and PGO.
-            ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
-            Graph phases only, and ``"disabled"`` (2) skips caching, sampling
-            and training. Other runtimes ignore the mode.
+        calendar_pgo_mode: A5 HBG Calendar training on a cache miss.
+            ``"default"`` (0) trains both outer and Graph plans, ``"graph_only"``
+            (1) trains Graph plans only, and ``"disabled"`` (2) trains neither.
+            All modes reuse cached plans and cache static plans for untrained
+            scopes. Other runtimes ignore the mode.
+        outer_calendar_hash: Caller-selected uint64 bucket for the A5 HBG outer
+            Calendar, defaulting to zero. Use different buckets for incompatible
+            task schedules. A HOST can override this value per CHIP dispatch.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
             A zero entry selects the runtime default for that ring.
         ring_heap: Worker output heap in bytes per ring. Each size must be
-            a power of two of at least 1024. Accepts the same scalar or
-            four-entry form as ``ring_task_window``.
+            a multiple of 1024 in ``[1024, UINT64_MAX]``. Accepts the same
+            scalar or four-entry form as ``ring_task_window``.
         ring_dep_pool: Worker dependency-edge capacity per ring in
             ``[4, INT32_MAX]``. Accepts the same forms as ``ring_task_window``.
             Set ring sizes when creating a worker or on a one-shot call.
@@ -434,6 +439,7 @@ class RunConfig:
     golden_data_dir: str | None = None
     aicpu_thread_num: int | None = None
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int = 0
     # Each accepts a scalar (broadcast to all scope-depth rings) or a list/tuple
     # of exactly ``_ring_config.RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
     # leaves that ring at its runtime default. A tuple is normalized to
@@ -448,7 +454,7 @@ class RunConfig:
     sync_strategy: AutoSyncStrategy | None = None
     dump_ptoas_passes: bool = False
     enable_software_pipeline: bool | None = None
-    allow_reg_spill: bool = True
+    allow_reg_spill: bool = False
 
     if TYPE_CHECKING:
         # The runtime ``__init__`` wrapper installed at the bottom of this
@@ -489,6 +495,7 @@ class RunConfig:
             golden_data_dir: str | None = ...,
             aicpu_thread_num: int | None = ...,
             calendar_pgo_mode: int | str = ...,
+            outer_calendar_hash: int = ...,
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
@@ -577,8 +584,8 @@ class RunConfig:
             ),
             (
                 "ring_heap",
-                "be a power of 2 >= 1024 (bytes per ring)",
-                lambda v: _is_int(v) and _is_pow2(v) and v >= 1024,
+                "be a multiple of 1024 in [1024, UINT64_MAX] (bytes per ring)",
+                lambda v: _is_int(v) and 1024 <= v <= 2**64 - 1 and v % 1024 == 0,
             ),
             ("ring_dep_pool", "be in [4, INT32_MAX]", lambda v: _is_int(v) and 4 <= v <= 2**31 - 1),
         )
@@ -677,6 +684,7 @@ class RunConfig:
             device_id=self.device_id,
             aicpu_thread_num=self.aicpu_thread_num,
             calendar_pgo_mode=self.calendar_pgo_mode,
+            outer_calendar_hash=self.outer_calendar_hash,
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
@@ -921,8 +929,8 @@ class DfxOptions:
 class RunOptions:
     """What a dispatch reads: where it runs, how big its rings are, what it collects.
 
-    Ring sizes are fixed at worker initialization. Diagnostics and Calendar
-    mode apply per launch. None of these options reach compilation.
+    Ring sizes are fixed at worker initialization. Diagnostics, Calendar mode
+    and the outer bucket apply per launch. None of these options reach compilation.
 
     ``platform`` appears in both halves because it is genuinely two decisions
     that must agree: the target codegen builds for, and the device the worker
@@ -947,6 +955,7 @@ class RunOptions:
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int = 0
 
 
 @dataclass(frozen=True)
@@ -992,7 +1001,7 @@ class CompileOptions:
     sync_strategy: AutoSyncStrategy | None = field(default=None, kw_only=True)
     distributed_config: "DistributedConfig | None" = None
     enable_software_pipeline: bool | None = None
-    allow_reg_spill: bool = True
+    allow_reg_spill: bool = False
 
     def __post_init__(self) -> None:
         if type(self.allow_reg_spill) is not bool:
@@ -1220,7 +1229,8 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     """
     dfx_dir.mkdir(parents=True, exist_ok=True)
     spec_path = dfx_dir / (f"_dep_gen_spec_{run_id}.json" if run_id else "_dep_gen_spec.json")
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    # Simpler accepts integer-like buckets (e.g. numpy.uint64) that JSON cannot encode directly.
+    spec_path.write_text(json.dumps(spec, default=operator.index), encoding="utf-8")
     cmd = [sys.executable, "-m", "pypto.runtime._dep_gen_capture", str(spec_path)]
     try:
         # Bounded so a stalled dep_gen run can never hang the timing pass.
@@ -1321,10 +1331,14 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     return orch_args
 
 
-def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
-    """Apply the per-dispatch Calendar mode for both L2 and L3."""
+def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions | None") -> None:
+    """Set the Calendar bucket even for L2 and L3 calls without a RunConfig."""
+    # A5 HBG distinguishes an explicit zero from an unset bucket and rejects
+    # the latter in every PGO mode. Other targets ignore the field.
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
-    call_config.calendar_pgo_mode = options.calendar_pgo_mode
+    call_config.outer_calendar_hash = options.outer_calendar_hash if options is not None else 0
+    if options is not None:
+        call_config.calendar_pgo_mode = options.calendar_pgo_mode
 
 
 def _warn_ignored_aicpu_thread_num(value: int | None) -> None:
@@ -1415,7 +1429,7 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
         runtime_name: Runtime name from ``_compile_and_assemble``.
         platform: Target execution platform.
         device_id: Hardware device index.
-        enable_sdma: Whether execution requires an SDMA-capable worker.
+        enable_sdma: Whether the artifact uses the device SDMA workspace.
             Defaults to ``False`` for legacy and hand-built callables.
         dfx: Runtime DFX toggles. When any flag is enabled the artefacts
             land under ``<work_dir>/dfx_outputs/`` and the matching
@@ -1944,6 +1958,7 @@ def _execute_compiled(  # noqa: PLR0913
                 "dfx_dir": str(dfx_dir),
                 "level": level,
                 "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
+                "outer_calendar_hash": config.outer_calendar_hash if config is not None else 0,
                 "ring_overrides": ring_overrides,
             },
             dfx_dir,

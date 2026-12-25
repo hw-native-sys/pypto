@@ -104,15 +104,17 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     runtime: RuntimeKind = RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     enable_buffer_ir: bool = True,
     enable_software_pipeline: bool = False,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+    tensor_array_extents: dict[str, int] | None = None,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
     Args:
         source_hash: Hash of captured source dependencies, including folded constants.
         param_names: Ordered list of all parameter names (preserves arg order).
-        tensor_shapes: Concrete shape per tensor parameter name.
+        tensor_shapes: Concrete shape per tensor (or tensor array element).
+        tensor_array_extents: Number of independent references for each HOST array.
         tensor_dtypes: DataType per tensor parameter name.
         tensor_layouts: Annotated layout per tensor parameter name, where the
             annotation declares one. See :class:`TensorCacheInfo.layout` for
@@ -219,6 +221,10 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         ("dep_layouts", dep_layouts),
         *shared[4:],
     )
+    if tensor_array_extents:
+        # Preserve the key of every pre-existing signature. A sequence of
+        # descriptors requires different code even for a length-one array.
+        compile_opts += (("tensor_array_extents", tuple(sorted(tensor_array_extents.items()))),)
     return CacheKey(
         source_hash,
         platform,

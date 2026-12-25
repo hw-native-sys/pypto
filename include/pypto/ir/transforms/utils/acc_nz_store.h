@@ -43,11 +43,10 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
                                     const scalar_offset_facts::ScalarOffsetFacts& facts, const CallPtr& store,
                                     std::optional<int64_t> c0) {
   const auto& span = store->span_;
+  using tile_view_semantics::TileLayoutSpec;
   CHECK_SPAN(source.shape_.size() == 2 && view.valid_shape.size() == 2, span)
       << "NZ tile.store requires a two-dimensional Acc tile.";
-  CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                 view.fractal == tile_view_semantics::kAccFractal,
-             span)
+  CHECK_SPAN(TileLayoutSpec::From(view) == TileLayoutSpec::NZ(tile_view_semantics::kAccFractal), span)
       << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
   for (std::size_t axis = 0; axis < 2; ++axis) {
     const auto physical = As<ConstInt>(source.shape_[axis]);

@@ -2,7 +2,7 @@
 
 The PTO Codegen (`PTOCodegen`) generates MLIR code in PTO-ISA dialect from PyPTO IR. It transforms high-level PyPTO programs into low-level PTO instructions suitable for accelerator execution.
 
-PyPTO requires PTOAS v0.80 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+PyPTO requires PTOAS v0.85 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `dc6cb31` pins PTO-ISA `0beeffdd` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
 
 On A5, transposing a boxed Vec E8M0 scale tile with positive static valid extents can use a single typed `pto.treshape`. The two layouts share the same packed scale bytes.
 
@@ -59,14 +59,21 @@ emitted PTO records the selection for artifact rebuilds. Set
 `ptoas_plan_memory=True` on both initializers to delegate on-chip memory
 planning to PTOAS at `--pto-level=level2`.
 
+With automatic Buffer-ID synchronization, PTOAS v0.85 drains outstanding
+operations such as AIC `TPUSH` and AIV `TSTORE` at kernel exit. Leave these
+exit barriers to PTOAS. A manual `pto.barrier` conflicts with automatic
+Buffer-ID insertion. The exit barrier does not order accesses inside the kernel.
+For synchronous `put` and `get`, PyPTO uses a GM fence under BUFID to order
+the source read and to drain `get` before a local consumer reads the result.
+For consecutive transfers, PYPTO and DSA_RP keep the staging buffers separate.
+The PTOAS v0.85 planner can reuse an address and trigger a nested `get_buf` error.
+
 Under Buffer-ID synchronization, a function with an explicit `get_buf` or
 `rls_buf` owns its IDs and must supply all necessary handoffs. A group in
-which every kernel owns its IDs runs without automatic insertion. When a
-sibling needs automatic Buffer-ID insertion, PTOAS must skip the functions
-with manual tokens. PTOAS 0.79 skips a function containing a static token,
-but can insert static ID 0 inside a pair of dynamic manual tokens. PyPTO
-diagnoses that combination on an affected backend. A runtime ID of 0 would
-otherwise acquire the same token twice. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
+which every kernel owns its IDs runs without automatic insertion. PTOAS v0.85
+rejects automatic insertion when any function in the same module has manual
+tokens. PyPTO checks both static and dynamic tokens during compilation and
+when rebuilding an edited PTO file. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
 
 ### Generation Order
 
@@ -186,7 +193,8 @@ class PTOCodegen : public CodegenBase {
   PTOCodegen();
   explicit PTOCodegen(const backend::Backend* backend);
 
-  std::string Generate(const ir::ProgramPtr& program);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
+                       bool emit_source_loc = true);
 
   // CodegenBase interface
   std::string GetCurrentResultTarget() const override;
@@ -200,7 +208,7 @@ class PTOCodegen : public CodegenBase {
   std::string GetOrEmitConstant(int64_t value, DataType dt);   // int/index overload
   std::string GetOrEmitConstant(double value, DataType dt);    // float overload
   std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
-  std::string GetTileBufTypeString(const ir::MemRef* memref) const;
+  std::string GetTileBufTypeString(const ir::Var* base_ptr) const;
   std::string GetExprTypeAnnotation(const ir::ExprPtr& expr);
   std::string GetCurrentResultTileBufTypeString() const;
 };
@@ -210,13 +218,15 @@ class PTOCodegen : public CodegenBase {
 
 ### Implementation Components
 
-**File**: `src/codegen/pto/pto_codegen.cpp`
+The implementation lives in `src/codegen/pto/`.
 
 | Component | Purpose |
 | --------- | ------- |
 | `PTOCodegen` | Main visitor class (inherits `CodegenBase`) for IR traversal |
 | `PrepareTileStorage` | Builds a `TileStoragePlan` with MemRef identities, tile allocation specs, and shared storage groups |
-| Helper functions | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
+| `TileStorageEmitter` | Binds the storage plan to SSA handles and tracks allocations, views, aliases, and destinations within each function |
+| `CrossCoreEmitter` | Shares GM slot offsets across the module and tracks pipe bindings and C2V receives within each function |
+| Helper functions | `DataTypeToMLIR()`, `MemorySpaceToMLIR()` |
 
 ## Python API
 
@@ -551,7 +561,9 @@ Example for a `[16, 1]` column vector (no DN annotation in DSL):
 
 ### Allocation Generation
 
-Based on TileType variables collected from the function body. Each tile variable gets its own `pto.alloc_tile` instruction with an explicit `addr` attribute derived from the variable's MemRef. Variables sharing the same MemRef share the same address:
+For ordinary fixed-address allocations, `TileStorageEmitter` can emit distinct
+`pto.alloc_tile` descriptors for variables that share a MemRef. In this example,
+both descriptors use the same address and have different shapes.
 
 ```mlir
 %mi_tile = pto.alloc_tile addr = %c8320_i64 : !pto.tile_buf<loc=vec, dtype=f32, rows=16, cols=1,
@@ -566,8 +578,7 @@ Based on TileType variables collected from the function body. Each tile variable
 
 - Memory space (`TileType.memory_space_`) → `loc` attribute (using PTO address space names)
 - Tile dtype and dimensions derived from each variable's own TileType metadata
-- One allocation per tile variable (not per unique MemRef)
-- `addr` attribute from `MemRef.addr_`, emitted as `arith.constant ... : i64`
+- `addr` attribute from `MemRef.byte_offset_`, emitted as `arith.constant ... : i64` for constant offsets or evaluated (and cast to `i64` if needed) for runtime offset expressions
 - Variables sharing the same MemRef produce the same `addr` SSA value
 
 #### Who plans memory: `compile(memory_planner=...)`

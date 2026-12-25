@@ -61,6 +61,7 @@ import pytest
 import torch
 from harness import st
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
+from pypto import passes
 from pypto.ir.pass_manager import OptimizationStrategy
 
 _BUILD_OUTPUT_DIR = Path(__file__).resolve().parents[4] / "build_output"
@@ -988,6 +989,52 @@ def _constexpr_manual_case(rows: int):
 def test_constexpr_manual_parallel_yields(case_run):
     """Issue #3115: preserve tensor and TaskId merges across the manual scope."""
     case_run.assert_passed()
+
+
+@pl.jit
+def resource_dep_pipeline(
+    x: pl.Tensor[[4, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
+):
+    scratch = pl.create_tensor([4, 32], dtype=pl.FP32)
+    with pl.manual_scope():
+        previous = pl.system.task_invalid()
+        for step in pl.range(2):
+            # Disjoint rows let the two consumers overlap. Only the current
+            # publication supplies data, so it needs a completion edge.
+            with pl.spmd(2) as published:
+                row = step * 2 + pl.tile.get_block_idx()
+                tile = pl.load(x, [row, 0], [1, 32])
+                pl.store(pl.add(tile, 1.0), [row, 0], scratch)
+            with pl.spmd(2, deps=[published], resource_deps=[previous]) as consumed:
+                row = step * 2 + pl.tile.get_block_idx()
+                tile = pl.load(scratch, [row, 0], [1, 32])
+                pl.store(pl.mul(tile, 2.0), [row, 0], out)
+            previous = consumed
+    return out
+
+
+@pytest.mark.platforms("a5", "a5sim", reason="Resource dependencies require A5 Calendar placement")
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@st.cases(
+    st.case(
+        resource_dep_pipeline,
+        inputs={
+            "x": st.arange(128, dtype=pl.FP32, shape=(4, 32)),
+            "out": st.zeros((4, 32), pl.FP32),
+        },
+        golden=lambda tensors: (tensors["x"] + 1) * 2,
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_loop_carried_resource_dep(case_run: st.CaseRun) -> None:
+    """The first consumer has no resource predecessor. The second protects the first."""
+    case_run.assert_passed()
+    # Dropping the placement edge would leave the numerical result unchanged.
+    assert case_run.work_dir is not None
+    (orch,) = case_run.work_dir.glob("orchestration/*.cpp")
+    assert "rt_submit_task_with_resource_deps(" in orch.read_text()
 
 
 if __name__ == "__main__":

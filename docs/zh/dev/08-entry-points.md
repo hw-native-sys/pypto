@@ -182,7 +182,7 @@ compiled(*tensors, config=config)
 | 由谁读取 | 类型 | 字段 |
 | -------- | ---- | ---- |
 | `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`sync_strategy`、`distributed_config`, `allow_reg_spill` |
-| Worker 初始化与派发 | `RunOptions` | `platform`、`device_id`、固定的[环形缓冲区容量](05-runtime-ring-sizing.md)、`calendar_pgo_mode` 和内嵌的 `DfxOptions` |
+| Worker 初始化与派发 | `RunOptions` | `platform`、`device_id`、固定的[环形缓冲区容量](05-runtime-ring-sizing.md)、`calendar_pgo_mode`、`outer_calendar_hash` 和内嵌的 `DfxOptions` |
 | 一次派发采集哪些诊断 | `DfxOptions` | `enable_chip_swimlane`、`enable_dump_args`、`enable_pmu`、`enable_dep_gen`、`enable_scope_stats`（[DFX](03-runtime-dfx.md)） |
 | 仅系统测试 harness | —— | `rtol`、`atol`、`golden_data_dir`、`save_kernels`、`codegen_only` |
 | 无人读取 —— 派生 | —— | `backend_type`，是 RunConfig 的 `arch` 存储字段的构造及读取别名 |
@@ -294,10 +294,9 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 更改策略或分配级别需要重新编译。
 
 在 BUFID 策略下，含手动 `get_buf` 或 `rls_buf` 的函数由作者负责全部本地依赖。
-若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。若单元中还有使用自动
-ID 的函数，PTOAS v0.79 会跳过含静态手动 ID 的函数，继续为其他自动函数分配 ID。
-此时，若某个手动函数只含动态 ID，v0.79 可能分配与其冲突的 ID。PyPTO 会在编译
-和回放时对这种组合报错。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
+若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。PTOAS v0.85 要求每个模块
+采用统一策略。无论手动 ID 是静态还是动态，PyPTO 都会在编译和回放时拒绝将它与
+自动分配 ID 的函数放在同一模块中。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
 并在两端保留 `ptoas_buffer_id_sync=False`。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。
 
 ## 层与层之间的箭头朝哪
@@ -382,4 +381,4 @@ return-style 执行自动分配纯 `Out` 参数，按声明顺序返回这些位
 重新排列输出，也不重建嵌套 tuple。程序内部的 Call/Submit 结果绑定则遵循
 被调函数的显式返回值到参数映射。
 
-`allow_reg_spill` 默认为 `True`，仅适用于生成的 A5 RegScope VF helper。
+`allow_reg_spill` 默认为 `False`，仅适用于生成的 A5 RegScope VF helper。

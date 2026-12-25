@@ -91,8 +91,8 @@ A hand-written `pl.cluster()` may instead submit members with different source
 signatures, for example `cube(q, k, v, sink, task)` and `vec(out, task)`. The
 outlined Group captures the union of those values. This pass normalizes both DSL
 members to that Group signature and rewrites both inner `Call` or `Submit` nodes
-to forward the complete list. Unused parameters remain valid wrapper arguments;
-each cloned body still references only the values from its original call.
+to forward the complete list. The computation in each cloned body still uses
+only the values from its original call.
 
 Normalization also binds dynamic dimensions in each member's parameter types
 to the rewritten Group arguments, using the same type-binding rules as inline
@@ -103,6 +103,15 @@ cloned body; an unbound member-local `N` must not survive in a type. Replacement
 are applied once so caller-owned extent expressions keep their original meaning.
 The widened `Call`/`Submit` results and their receiving aliases use the normalized
 member return types, including Submit's trailing TaskId.
+
+When a member returns parameter writebacks, its adapter returns every writable
+tensor in Group parameter order. For example, with `sink: InOut` and `out: Out`,
+both members return `(sink, out)`. A member that writes only `out` passes
+`sink` through without a copy. The Group still reads the original result from
+slot 1 and the task ID of a `Submit` from slot 2. The pass traces the original
+return values to their actual arguments, so identical tensor types and repeated
+aliases do not obscure which slot to read. This mapping exists only during
+rewriting. Void members remain void.
 
 The pass first records every producer return position, its callee-scoped SSA
 expression, type, and optional output-parameter binding. `GroupOutputBindings`
@@ -258,12 +267,15 @@ pushed and popped through the ordinary boundary-move lowering, then assembled
 into private Vec storage. The FIFO finalizer frees each payload after assembly,
 so the number of producer partitions is not limited by the ring depth.
 
-Consumer loads, including loads inside loops or branches, become copies of
-slices of the completed Vec snapshot. Copies preserve the original load's
-independent storage and the original load layout, including column-major `[N, 1]`
-consumers, when tiles are modified in place. For a padded tail, only
-the positive static valid extent is sliced and inserted into a fresh tile with
-the original physical shape; valid-shape metadata keeps the padding invalid.
+Consumer loads, including loads inside loops or branches, copy a window of the
+completed Vec snapshot. Each copy preserves the load's original layout and
+independent storage so in-place updates leave the snapshot intact.
+For a padded tail, the pass copies only the positive static valid region into a
+fresh tile of the requested physical shape and restores its valid shape.
+An ND `TINSERT` checks both physical dimensions of its source. A `tile.slice`
+retains the snapshot's physical dimensions in native code, so when either exceeds
+the destination, the pass first packs the multi-column window with `tile.extract`.
+Single-column windows keep their separate column-major copy path.
 Dynamic or empty consumer valid extents require explicit tile moves. Producer GM stores are
 retained to preserve caller-visible tensor writes; consumer data comes entirely
 from C2V rather than those GM stores. The pass inserts no pipeline barriers or
@@ -298,7 +310,7 @@ nested consumer wait is hoisted before its enclosing loop/branch, so it executes
 once per producer. This A5 change does not add multi-store GM notification
 support or new restrictions to A2/A3.
 
-When split kernels contain cross-core `tpush`/`tpop`, the pass also prepends the required frontend pipe setup automatically:
+With no explicit pipe setup in the kernel, the pass initializes the default Tile pipe (`id=0`) for cross-core transfers. It prepends the following operations.
 
 - `system.reserve_buffer(...)` on the consumer side
 - `system.import_peer_buffer(...)` on the producer side
@@ -307,7 +319,11 @@ When split kernels contain cross-core `tpush`/`tpop`, the pass also prepends the
 In addition, the pass inserts `system.tfree_to_aic(...)` / `system.tfree_to_aiv(...)`
 after every consumer-side `tpop` chain.
 
-Setup is derived from the split bodies:
+Explicit setup applies to the entire kernel. Once either peer reserves or imports a pipe buffer or calls `pl.aic_initialize_pipe` or `pl.aiv_initialize_pipe`, the pass stops generating pipe setup. Initialize every Tile pipe on both peers before its first transfer. A GM FIFO uses its own `gm_slot_tensor` and a separate ID.
+
+For example, a kernel with a GM FIFO on `id=2` and `pl.aiv_shard` or `pl.aic_gather` still needs Tile pipe `id=0`. Reserve and import the Tile buffers for the directions in use and call both initializers with `id=0`, or move the Tile transfers to a separate kernel. If setup is missing, `ExpandMixedKernel` reports the uninitialized ID at the first transfer.
+
+In automatic mode, the pass infers these parameters from the split bodies.
 
 - `dir_mask`: `C2V=1`, `V2C=2`, bidirectional=`3`
 - `id`: omitted for automatic setup, so PTOAS uses the default frontend pipe id `0`
@@ -315,10 +331,10 @@ Setup is derived from the split bodies:
 - `slot_num`: ring depth — `2` by default, in every direction; always emitted explicitly; overridable per scope (see below)
 - `local_slot_num`: optional A2/A3 local consumer depth; omission uses `slot_num`
 - `buffer_size`: `slot_size * local_slot_num` when supplied, otherwise `slot_size * slot_num`
-- buffer names: `<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
+- Automatic buffers use `<func>_c2v_slot_buffer` or `<func>_v2c_slot_buffer`.
 - reserve-buffer base: `AUTO` on insertion, then resolved to an explicit address by `AllocateMemoryAddr`
 
-When cross-core directions use different tile sizes, the pass picks `max(all observed tile byte sizes)` as the common `slot_size` for `initialize_pipe`. Smaller tiles leave unused bytes in each slot but hardware correctness is preserved. Explicit user-authored programs can still create multiple independent pipes by supplying different `id` values to `initialize_pipe` and matching `tpush` / `tpop` / `tfree` ops.
+When the two directions of the default pipe use different tile sizes, both use the larger `slot_size`. Smaller tiles leave unused bytes in each slot.
 
 ### MX scale V2C transport
 
@@ -812,7 +828,7 @@ output handle directly to make its defining store visible to the analysis.
 - no remaining `FunctionType::InCore` function contains both Cube and Vector tile ops
 - `tile.tpop_from_aiv` in AIC lands in `MemorySpace::Mat`
 - `tile.tpop_from_aic` in AIV lands in `MemorySpace::Vec`
-- AIC/AIV functions with cross-core `tpush`/`tpop` also contain the required pipe setup
+- each Tile `tpush`/`tpop` in AIC/AIV has a preceding initializer on that core with the same pipe ID and an enabled direction for that transfer
 - every AIC/AIV `tile.tpop_*` has a matching `system.tfree_*`
 - cross-core tile ops have statically known tile shapes (required for auto pipe setup)
 
@@ -839,7 +855,7 @@ true last use of that tile.
 | Two-stage post-split loop-state repair | First makes loop-carried state valid, then re-strips iter_args after DCE removes dead shared aliases, with a final DCE to clean up exposed init-value chains |
 | Auto-generated pipe setup | Tensor-level mixed kernels do not need handwritten `reserve_buffer` / `import_peer_buffer` / `initialize_pipe`; the pass derives them from cross-core tile ops |
 | Auto-generated tfree chains | Consumer-side split kernels insert missing `tfree` calls, rewrite them to free the canonical popped tile value, and delay obviously early frees within the same block without reordering independent `tpop` chains |
-| Max-slot-size policy | Uses `max(all tile byte sizes)` as the single `initialize_pipe.slot_size`, matching the backend assumption of one automatic reserve/import buffer per direction while preserving legacy bidirectional `dir_mask=3` behavior |
+| Max-slot-size policy | Uses the largest Tile on the default pipe to size one automatic reserve/import buffer per active direction, including bidirectional `dir_mask=3` |
 
 ## C2V Fixpipe contract
 

@@ -73,7 +73,7 @@ with pl.reg_scope():
 传入 `chunks=1` 和 `valid_len=0`。
 
 可在同一个 VF 内用标量 BOOL 条件（如 `if fp8 and t == 0`）执行首块检查。
-分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。分支合流和循环携带值均不支持 Tile 或 Tensor。
+分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。两个分支可返回同一已捕获的 Tile 视图。跳过 store 时目标保留原值。分支不能返回 Tensor，循环不能携带 Tile 或 Tensor。
 含有 squeeze-store 的作用域不支持运行时分支。
 
 ### `pl.hardware_loop(stop, *, init_values=None)`
@@ -86,15 +86,17 @@ with pl.reg_scope():
 
 | 类型 | 用法 |
 | ---- | ---- |
-| VecReg | `pl.Reg[lanes, dtype]` 表示向量寄存器。`lanes` 是静态正整数，`dtype` 是元素类型。 |
+| VecReg | `pl.Reg[lanes, dtype]` 表示向量寄存器。`lanes` 是逻辑宽度，`dtype` 是元素类型。 |
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示逐 lane 谓词。掩码的 lane 数须与操作输入匹配。 |
-| AlignReg | 保存连续写出流的对齐状态，没有 lane 数或元素 dtype。 |
+| UReg | 保存连续写出流的不透明追加状态，没有 lane 数或元素 dtype。 |
 
-`lanes` 表示 VecReg 的逻辑元素数量。A5 的单个物理向量寄存器容量为 256 字节，
+VecReg 和 MaskReg 的 lane 数可取 1、2、4、8、64、128 或 256，推导出的结果也受此限制。
+例如，`pl.reg.active_mask(32, lanes=64)` 激活 64 个 lane 中的前 32 个，不会缩小加载范围。
+A5 的单个物理向量寄存器容量为 256 字节，
 可容纳 64 个 FP32、128 个 BF16 或 256 个 UINT8 元素。各操作分别规定支持的逻辑宽度，
 第 7.5 节介绍压缩操作对完整寄存器宽度的要求。
 
-操作会推导 VecReg 和 MaskReg 的结果类型。`pl.Reg[...]` 仅用于标注这两类值。AlignReg 通过连续写出接口取得和传递。用 `pl.reg.squeeze_store_init` 开启写出流，每次追加时用 `pl.reg.squeeze_store_step` 更新状态，最后用 `pl.reg.squeeze_store_flush` 结束写出流。完整用法见第 7.5 节。
+操作会推导 VecReg 和 MaskReg 的结果类型。`pl.Reg[...]` 仅用于标注这两类值。UReg 通过连续写出接口取得和传递。用 `pl.reg.squeeze_store_init` 开启写出流，每次追加时用 `pl.reg.squeeze_store_step` 更新状态，最后用 `pl.reg.squeeze_store_flush` 结束写出流。完整用法见第 7.5 节。
 
 ## 5. 编译选项
 
@@ -102,7 +104,7 @@ with pl.reg_scope():
 | ---- | -------- |
 | 设备目标 | RegScope 的目标为 A5 AIV。JIT 显式编译用 `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`。 |
 | 自动 `Vec` 屏障 | `pl.reg_scope(auto_sync=True)` 是默认值。该开关按作用域设置。 |
-| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill。物理寄存器不足时，编译器可将部分寄存器值暂存到预留的 `Vec` 空间，后续使用时再加载回寄存器。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该选项仅作用于 A5 RegScope 生成的设备辅助函数。 |
+| 寄存器 spill | 默认设置为 `allow_reg_spill=False`。如果 A5 RegScope VF helper 需要寄存器 spill，编译会失败。在 `RunConfig`、`CompileOptions` 或 `ir.compile` 中设置 `allow_reg_spill=True`，可允许编译器将寄存器值暂存到预留的 `Vec` 空间，并在需要时重新加载。该选项仅作用于这些辅助函数。 |
 | 保存产物 | JIT 的 `RunConfig(save_kernels_dir=...)` 保存编译产物。 |
 
 [编译选项与产物](../execution/00-compile.md)
@@ -113,11 +115,12 @@ with pl.reg_scope():
 
 Tile 搬运和寄存器计算可以在不同流水上重叠执行。当一条流水读取另一条流水写入的数据时，
 消费者必须等生产者写入完成。PyPTO 以 Tile 为粒度标记 RegScope 调用的读写效果，
-PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入事件同步。
+PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入同步指令。
 
-以 QuickStart 为例，GM 到 `Vec` 的搬运在 MTE2 流水上执行。RegScope 调用在 V 流水上执行，
-读取输入前等待 MTE2 → V 事件。结果搬运在 MTE3 流水上执行，读取结果 Tile 前等待 V → MTE3 事件。
-每个事件由生产端的 `set_flag` 和消费端的 `wait_flag` 配对。两种 `auto_sync` 设置下都保留这些依赖。
+以 QuickStart 为例，MTE2 将输入从 GM 搬入 `Vec` 后，V 流水上的 RegScope 才能读取输入。
+MTE3 在 V 写完结果 Tile 后才能将其搬出。PTOAS 可以通过配对的 `set_flag` 和 `wait_flag`
+事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.85 也可能在
+适配器调用前后各插入一个 `PIPE_ALL` 屏障。两种 `auto_sync` 设置下都保留这些依赖。
 
 ### RegScope 内的访存
 
@@ -183,7 +186,7 @@ with pl.reg_scope(auto_sync=False):
 | `seed` | 比较操作必需的控制掩码。seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar 或数值字面量。Scalar 的 dtype 必须满足操作要求。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
-| `lanes` | 静态正整数逻辑元素数。load 和生成器通过关键字传入。 |
+| `lanes` | 支持的静态寄存器宽度。load 和生成器通过关键字传入。 |
 | `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
@@ -208,8 +211,8 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`。value 与 Tile dtype 必须一致 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN、FP8E5M2、FP8E8M0、HF8、FP4E2M1X2、FP4E1M2X2 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T` + FP8E4M3FN、FP8E5M2、FP8E8M0、HF8、FP4E2M1X2、FP4E1M2X2。value 与 Tile dtype 必须一致 |
 
 `repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
 并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
@@ -219,7 +222,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
 该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
-`block_stride` 的读写）放在单独的寄存器作用域中。
+`block_stride` 的读写和 `squeeze_store` 写出流）放在单独的寄存器作用域中。
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**。
 `offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
@@ -241,24 +244,30 @@ offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
 静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
-一维 Tile 可直接使用。多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
-RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
-加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
+连续的一维和二维 Vec Tile 可使用隐式视图。更高维度要求显式连续行优先视图。
+视图起点计入分配边界检查。下文的 NZ 规则仅适用于直接 load 和 store。
 
-#### 原生编码加载与带 padding 的 NZ 写入
+#### 原生编码加载与 NZ 物理读写
 
 对于 packed FP4，`offset` 和 `lanes` 均以**字节载体**为单位，每个载体包含两个
 FP4 值。FP8 加载按元素计数。若 FP4 数据存储于 UINT8 Tile，先通过
 `tile.reinterpret_view` 创建同形状的 packed FP4 Tile 别名。
 
-BF16 Vec NZ Tile 选择 `compact=pl.CompactMode.row_plus_one` 时，要求逻辑
-形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。View 的
-`start_offset` 必须为零或省略。实际分配
-`(rows + 1) * cols * 2` 字节。可直接写入，
-`reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`。
-offset 是**物理 BF16 元素索引**，不是逻辑 ND 索引。每个 32 字节块落在下一个
-NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指向 padding 行。
-该布局仍不支持普通 load 或连续 store。A5 AIV 的 `tile.assemble` 可将有效 NZ 数据搬入标准 Mat NZ Tile，跳过源 padding。
+FP8E8M0 读写通过无符号字节搬运原始位，每个 lane 对应一个缩放因子。
+Tile 和寄存器均保留 FP8E8M0 类型。
+
+直接 load 和 store 支持全量有效的二维 Vec NZ 视图，要求 512 字节分形、零起点和隐式面板间距。
+行数须为 16 的倍数，列数须为 `B = 32 / element_bytes` 的倍数。物理元素偏移须按 32 字节对齐。
+跨面板访问同一行时，起点为 `row * B`，普通 NZ 使用 `block_stride=rows`，
+RowPlusOne 使用 `rows + 1`。后者每个面板额外分配一个块，支持 BF16、FP32 和 FP8E4M3FN。
+对于 [16, 256] 的 FP8E4M3FN Tile，`reg.store(nz, row * 32, value, block_stride=17)`
+在 4352 字节的存储中跨八个面板写入 256 个元素。
+
+静态访问也可使用连续或其他步长，所有访问块都须避开填充行。
+RowPlusOne 使用动态偏移时步长须等于面板间距，调用方负责保证对齐、范围和避开填充行。
+对于 BF16，A5 AIV 的 `tile.assemble` 可将有效数据搬入标准 Mat NZ Tile，跳过源填充行。
+
+下表为 BF16 RowPlusOne 的示例。
 
 | 逻辑形状 | Vec 字节数 | block_stride |
 | -------- | ---------: | -----------: |
@@ -283,7 +292,7 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
@@ -489,7 +498,7 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 
 FP8 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-FP8 算术和直接寄存器存储仍不支持。packed FP4 解码后，每个载体产生两个 BF16 lane。
+三种 FP8、HF8 和 packed FP4 均可直接写入同类型 Tile。FP8 算术仍不支持。packed FP4 解码后，每个载体产生两个 BF16 lane。
 
 #### 归约与分组广播
 
@@ -526,8 +535,10 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 累积直方图的 bin 128–255 也包含小于 128 的源值计数。结果可通过 `pl.reg.store`
 原地写回已读取的累加器区域。
 
-分组掩码的组数和组大小必须为正静态整数。每组活动数量为 INDEX 标量或整数字面量，
-范围为 `[0, group_size]`。使用动态数量时，`group_size` 必须是 2 的幂，掩码必须由 32 位元素操作消费。8 位和 16 位元素操作需要常量数量，包括输入为 UINT8 的 `chist` 和 `dhist`。编译器检查常量数量，调用方保证动态数量在范围内。
+分组掩码的组数和组大小必须为正静态整数，两者乘积必须是支持的掩码宽度。
+每组活动数量为 INDEX 标量或整数字面量，范围为 `[0, group_size]`。
+A5 上的 8 位、16 位和 32 位操作均可使用动态数量，包括输入为 UINT8 的 `chist` 和 `dhist`。
+编译器检查常量数量，调用方保证动态数量在范围内。
 这四个 API 均无 `pmode` 参数，自身不访问 `Vec` 内存。
 
 ### 7.5 压缩与连续写出
@@ -552,22 +563,24 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 
 | API 签名 | 操作数、结果与约束 |
 | -------- | ------------------ |
-| `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回初始 AlignReg 状态。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
-| `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 AlignReg，将选中 lane 按序追加到原目标，返回后继 AlignReg。每次提供与 `value` 同 lane 的掩码。 |
-| `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 AlignReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
+| `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回初始 UReg 状态。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
+| `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 UReg，将选中 lane 按序追加到原目标，返回后继 UReg。每次提供与 `value` 同 lane 的掩码。 |
+| `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 UReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
 | `squeeze_store_status(flushed, dst)` | 把该流追加的字节数写入 UINT32 状态 Tile 的第一个元素，返回状态 Tile 别名。第一个参数取同一顺序代码块内最近一次 flush 的结果。空流写入零。 |
 
-写出流根据已追加的字节数确定下一次写入的位置。AlignReg 暂存不足 32 字节的尾部数据，
-下一次 step 可以拼接本次选中的数据，`flush` 写出最后仍在暂存的字节。
-即使每块的选中数量在运行时才确定，各块结果在输出中仍紧邻排列。
+每次追加后，写入位置按本次选中的元素数前移。编译器传递下一次写入的 UB 指针，
+由 PTOAS 处理不足 32 字节的尾部数据，`flush` 完成最后的写入。将一条流的所有
+`step` 放在打开流的基本块内，或放在直接嵌套的一层顺序循环中。新流从零开始统计字节数。
+两次追加之间若先执行 `reg.mem_bar`，再执行独立的 `reg.squeeze` 或无法证明 32 字节对齐的
+读写，计数可能中断。请将这些操作移到第一次追加之前。
 
 目标是连续静态 Vec Tile，dtype 与 UINT16/UINT32 输入一致。支持一维 Tile 及可无复制展平的
 连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。
-每个 AlignReg 状态只消费一次。由于写出流共用硬件字节计数器，一个 RegScope 同时只允许
+每个 UReg 状态只消费一次。由于写出流共用硬件字节计数器，一个 RegScope 同时只允许
 一条活动流。在 `flush` 前，目标及其别名由该流独占。
 
-追加写入期间，在同一个 RegScope 中可对完整的 256 字节向量使用 `add`、
-`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。
+每次追加使用完整的 256 字节 UINT16 或 UINT32 向量。同一 RegScope 中其他寄存器
+操作沿用各自的 lane 数和类型约束。
 当 64 个 lane 的前缀计数都包含当前 lane 时，`pl.reg.duplicate_highest(counts)`
 会广播第 63 号 lane 中的整块计数。`pl.reg.mask_prefix_sum` 的结果不包含当前 lane，
 因此应先为每个 lane 加上它自己的贡献值（0 或 1）。例如，64 个 lane 全部激活时，

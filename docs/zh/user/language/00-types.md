@@ -22,7 +22,7 @@ Shape 默认是静态的，在解析期检查。`pl.dynamic()` 让某一维退�
 
 ## 寄存器标注（IR 基础设施）
 
-`pl.Reg[L, dtype]` 描述具有静态正整数逻辑 lane 数 `L` 的寄存器值。
+`pl.Reg[L, dtype]` 描述寄存器值。逻辑 lane 数 `L` 必须是编译期常量，可取 1、2、4、8、64、128 或 256。
 可选第三项为 `pl.RegKind.VecReg`（默认值）或 `pl.RegKind.MaskReg`。
 MaskReg 必须使用 `pl.BOOL`，VecReg 禁止使用 BOOL。例如，
 `pl.Reg[64, pl.FP32]` 和 `pl.Reg[64, pl.BOOL, pl.RegKind.MaskReg]`
@@ -191,12 +191,19 @@ def layer_index(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
 | `pl.Tensor[[shape], dtype]` | DDR | `x: pl.Tensor[[64, 128], pl.FP32]` |
 | `pl.Tile[[shape], dtype]` | 片上缓冲区（默认 Vec） | `t: pl.Tile[[64, 64], pl.FP32]` |
 | `pl.Scalar[dtype]` | 值，不是缓冲区 | `s: pl.Scalar[pl.FP32]` |
-| `pl.Array[extent, dtype]` | 核内数组 | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, dtype]` | 核内标量数组 | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, pl.Tensor[...]]` | HOST Tensor 引用数组 | `shards: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]` |
 | `pl.Tuple[T1, T2]` | — | 多值返回注解 |
 
 `pl.TaskId` 是 `pl.Scalar[pl.TASK_ID]` 的便捷别名。
 
-`pl.Array` 通常是创建出来的而不是注解出来的 —— 数组不跨函数边界，所以注解形式很少见。更新是函数式的：它产生一个新的数组值并重绑该名字，因此循环内的数组赋值和其他携带值一样是一个携带值。
+HOST 编排器可以接收多个独立绑定的 Tensor。数组长度必须为编译期正整数，所有元素的形状、
+数据类型和布局必须相同。`shards[i]` 和 `pl.array.get_element(shards, i)` 都在
+`0 <= i < extent` 范围内选取原 Tensor，保留其存储和维数。要让 CHIP 调用写入预分配的
+元素，需在数组类型外包裹 `pl.Out` 或 `pl.InOut`。禁止用 `shards[i] = value` 替换元素绑定。
+详见 [HOST 整组下发](../distributed/00-model.md#host-整组下发)。
+
+标量数组仍然局限于函数内部。标量更新产生新的数组值并重绑名字，因此循环内的数组赋值属于循环携带值。
 
 ```python
 arr = pl.array.create(16, pl.INT32)
@@ -290,7 +297,7 @@ E1M2、FP8E5M2 目标及不满足直接路径约束的 E2M1 源描述符仍使�
 缩放因子；axis0 输入 `[N,K]` 时，返回 `[K,N]` 数据与 `MX_B_NN[K/32,N]` 缩放因子。
 选择 `dtype=pl.fp4e2m1x2` 会将数据的最后一个维度减半，缩放因子不变。FP4 要求输入为
 FP16/BF16、区域完全有效、`K%64==0`、axis1 的 `M%16==0` 及 axis0 的 `N%64==0`。
-默认采用 OCP；FP16/BF16 的 NV 仅支持 axis0。不支持 E1M2 量化。
+默认采用 OCP。输出为 FP4E2M1X2 时，两个轴均可使用 NV。不支持 E1M2 量化。
 打包输出需要 PYPTO/DSA_RP 静态分配。`pl.tile.quant_mx_raw` 提供原始 UINT8 指数和显式工作区。
 Tensor `pl.matmul_mx` 接受 FP8E4M3FN/FP8E5M2 的四种配对或两个打包 FP4 操作数，使用 FP8E8M0 缩放因子，返回二维 FP32 张量。
 FP8 和打包 FP4 的逻辑有效 K 均须为正的 64 倍数，且在当前 scale 绑定契约下等于物理 K。

@@ -329,6 +329,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/core_affinity.cpp
     src/ir/transforms/utils/core_side_ops.cpp
     src/ir/transforms/utils/cross_core_pipe.cpp
+    src/ir/transforms/utils/reserved_mat.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
     src/ir/transforms/utils/dead_code_elimination.cpp
     src/ir/transforms/utils/direction_abi.cpp
@@ -344,12 +345,16 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/return_lineage_utils.cpp
     src/ir/transforms/utils/result_alias_utils.cpp
     src/ir/transforms/utils/scalar_offset_facts.cpp
+    src/ir/transforms/utils/valid_extent_proofs.cpp
     src/ir/transforms/utils/scalar_output_hoist.cpp
+    src/ir/transforms/utils/host_spmd.cpp
     src/ir/transforms/utils/scope_outline_utils.cpp
     src/ir/transforms/utils/split_axis_utils.cpp
     src/ir/transforms/utils/spmd_launch_utils.cpp
     src/ir/transforms/utils/stmt_dependency_analysis.cpp
     src/ir/transforms/utils/transform_utils.cpp
+    src/ir/transforms/utils/urma_workspaces.cpp
+    src/ir/transforms/utils/specialize_urma_layouts.cpp
     src/ir/transforms/utils/wrapper_call_utils.cpp
     src/ir/transforms/utils/window_alias_utils.cpp
     src/ir/transforms/utils/window_view_utils.cpp
@@ -439,8 +444,11 @@ set(PYPTO_SOURCES
     src/codegen/pto/pto_tile_storage_plan.cpp
     src/codegen/pto/tile_shape_verifier.cpp
     src/codegen/pto/multi_buffer_emitter.cpp
+    src/codegen/pto/cross_core_emitter.cpp
+    src/codegen/pto/tile_storage_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
+    src/codegen/distributed/host_spmd_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp
     src/codegen/distributed/distributed_ops_codegen.cpp
     src/codegen/distributed/distributed_scalar_expr_codegen.cpp

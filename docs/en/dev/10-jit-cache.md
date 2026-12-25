@@ -377,9 +377,9 @@ Serializable `run_config` fields are `platform`, `strategy`, `memory_planner`, `
 `save_kernels_dir`; enums use their Python member names. Distributed settings
 accept `device_ids`, `num_sub_workers`, and `runtime`. Existing configurations
 can include `aicpu_thread_num`, but the platform selects the thread count automatically.
-`allow_reg_spill` defaults to `true`. Set it to `false` to compile generated A5
-`reg_scope` VF helpers with `--cce-disable-vf-stack-reserved-ubuf`. Bisheng compilation
-failures retain their original diagnostics.
+`allow_reg_spill` defaults to `false`, so generated A5 `reg_scope` VF helpers compile
+with `--cce-disable-vf-stack-reserved-ubuf`. Set it to `true` to allow register spills.
+The two settings use separate cache keys. Bisheng compilation failures retain their original diagnostics.
 Warmup reports shared versus private preparation and exits nonzero on failure.
 `stat` reads JSON manifests and declared payload sizes without importing cached
 code, acquiring write locks or repairing entries.

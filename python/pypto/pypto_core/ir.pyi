@@ -346,7 +346,7 @@ class RegType(Type):
     """Register descriptor kind."""
 
     def __init__(self, shape: int, dtype: DataType, kind: RegKind) -> None:
-        """Create a register descriptor with a positive logical lane count.
+        """Create a register descriptor with 1, 2, 4, 8, 64, 128 or 256 lanes.
 
         Args:
             shape: Logical lane count.
@@ -704,6 +704,11 @@ class TileView:
     def __hash__(self) -> int:
         """Hash consistent with __eq__ (ConstInt fields by value, others by pointer identity)."""
 
+def _get_implicit_tile_layout(
+    shape: Sequence[Expr | int], memory_space: MemorySpace | None = None
+) -> tuple[TileLayout, TileLayout, int]:
+    """Return the implicit (blayout, slayout, fractal) for a physical tile shape and memory space."""
+
 class TileType(ShapedType):
     """Tile type representation (multi-dimensional tensor)."""
 
@@ -739,6 +744,15 @@ class TileType(ShapedType):
         Callers needing semantic fields should use this method rather than reading
         the canonical sparse ``tile_view`` storage directly.
         """
+
+class TensorArrayType(Type):
+    """Fixed-length HOST array of independently bound tensor references."""
+
+    def __init__(self, extent: int, element_type: TensorType) -> None: ...
+    @property
+    def extent(self) -> int: ...
+    @property
+    def element_type(self) -> TensorType: ...
 
 class ArrayType(ShapedType):
     """On-core array type (lives on scalar register file / C stack).
@@ -1575,6 +1589,9 @@ class Submit(Expr):
     """Cross-task dependencies — each entry is a ``Scalar[TASK_ID]`` or
     ``Array[N, TASK_ID]`` Var."""
 
+    resource_deps: Final[Sequence[Expr]]
+    """TaskId dependencies that constrain placement without requiring completion."""
+
     core_num: Final[Expr | None]
     """SPMD block count (``pl.spmd_submit``). ``None`` for a plain
     ``pl.submit`` (single-block launch)."""
@@ -1620,6 +1637,7 @@ class Submit(Expr):
         deps: Sequence[Expr],
         type: Type,
         span: Span,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression.
 
@@ -1627,6 +1645,7 @@ class Submit(Expr):
             op: Callee (typically a :class:`GlobalVar`)
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             type: Explicit result type (Tuple[..., Scalar[TASK_ID]])
             span: Source location
         """
@@ -1646,6 +1665,7 @@ class Submit(Expr):
         sync_start: bool = False,
         allow_early_resolve: bool = False,
         predicate: Expr | None = None,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression with kwargs and explicit attrs and type.
 
@@ -1653,6 +1673,7 @@ class Submit(Expr):
             op: Callee
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             kwargs: Keyword arguments (metadata)
             attrs: Compiler-internal node metadata. Reserved keys:
                 ``"arg_directions"`` -> ``Sequence[ArgDirection]``;
@@ -2441,6 +2462,9 @@ class CommEngine(enum.IntEnum):
     CCU_MS = 3
     """A5 CCU allgather with CCU MS staging."""
 
+    RDMA = 4
+    """A3 RDMA single-peer transfer from InCore."""
+
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.
 
@@ -2516,7 +2540,8 @@ class ScopeStmt(Stmt):
     attrs: Final[Mapping[str, Any]]
     """Scope-level attributes. Reserved keys: ``task_id_var`` (a ``Var`` of dtype
     ``TASK_ID`` populated by ``with pl.at(...) as tid:``) and ``manual_dep_edges``
-    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``)."""
+    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``).
+    SPMD scopes also support ``resource_deps`` (placement-only TaskIds)."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """ScopeStmt is abstract — construct an InCoreScopeStmt, ClusterScopeStmt,

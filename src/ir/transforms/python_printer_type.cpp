@@ -134,6 +134,10 @@ std::string IRPythonPrinter::Print(const TypePtr& type) {
     return oss.str();
   }
 
+  if (auto array = As<TensorArrayType>(type)) {
+    return prefix_ + ".Array[" + std::to_string(array->extent_) + ", " + Print(array->element_type_) + "]";
+  }
+
   if (auto array_type = As<ArrayType>(type)) {
     std::ostringstream oss;
     // Subscript-style: pl.Array[N, dtype]. Use PrintShapeDims (which routes through

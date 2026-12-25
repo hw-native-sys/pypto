@@ -182,6 +182,51 @@ loudly. Artifact trees are never deleted — only these markers.
 
 ## Replaying an L3 / distributed build
 
+The worker binds inputs, outputs, scratch and ordering tokens to Simpler
+descriptors before calling the entry. Dynamic extents come from `x.shapes`.
+A whole leading-axis selection uses `x[r]`, including when the loop also
+acquires communication windows. General slices preserve the source Buffer
+identity, byte offset and element strides. Only entries that read or write
+CPU data import PyTorch and create an `ImportRegistry`. Each callback maps
+an operand on first access, checks permissions and reuses its mapping until
+the callback exits.
+The generated code applies the descriptor offset with `MappedArg` and builds
+a zero-copy PyTorch view with the operand dtype and element strides. The
+dispatch frame keeps the backing storage alive through completion.
+
+For plain CPU `torch.Tensor` arguments, allocate shared storage before
+`prepare()` forks the workers. Each prepared `DistributedWorker` caches at
+most one HOST descriptor per parameter and dispatch slot. A new view can reuse
+the descriptor when the Torch storage identity, base address, capacity, byte
+offset, shape, strides and dtype match. The worker assumes that the backing
+remains registered for the lifetime of the shared storage. Changing storage or
+view metadata triggers rebinding. After dispatch completes, updating values
+in place with `copy_()` preserves the binding. Unregistering a program drops
+its cached HOST descriptors.
+
+Regenerate builds whose HOST entry expects PyTorch tensors before replaying them.
+
+The generated `host_orch.py` uses Simpler directly. It describes shared scratch
+in `_intermediate_specs` so the caller can allocate it before Worker startup.
+The entry passes descriptors to `TaskArgs.add_tensor` and calls
+`orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
+for HOST control slots using the same tensor indices as the CHIP manifest.
+The compiler infers which slots need HOST access from the CHIP orchestration.
+The entry checks their actual Buffer address space at runtime. Ordinary slots
+use Simpler's default transfer for the supplied Buffer, H2D for HOST and NONE
+for DEVICE. HOST-to-CHIP calls and submits require an explicit logical worker.
+The generated entry forwards that worker directly to Simpler. Same-level
+SubWorker calls use `orch.submit_sub` without a chip selector.
+
+On A5 `host_build_graph`, including simulation, each CHIP submission inherits
+`CallConfig.outer_calendar_hash` (default `0`). An explicit `outer_calendar_hash`
+on a call or `pl.submit` overrides the bucket for that submission. For `pld.spmd`,
+the HOST evaluates the CHIP call's rank-independent bucket once for the entire
+group. The generated HOST helper restores the original value even if submission fails. Regenerate
+older HOST modules that derive buckets from tensor layouts and scalar arguments
+to pick up this behavior. PyPTO still disables PGO when registering or exporting
+CHIP callables that read HOST control tensors.
+
 Distributed (L3) programs — a `@pl.jit.host` orchestrator compiled to a
 `DistributedCompiledProgram` — support the same edit-`.pto`-and-rerun loop,
 but their build directory has a different shape: there is **no top-level
@@ -248,3 +293,16 @@ dispatch. Artifacts are written under
 `dfx_outputs/rank{r}/d{k}/`; onboard swimlane uses the graph/timing two-pass
 protocol described in [Runtime DFX Flags](03-runtime-dfx.md). The edit-and-rerun loop therefore supports both
 correctness re-checks and L3 runtime diagnostics.
+
+### Rebinding arrays after reload
+
+For a HOST signature containing tensor arrays, schema 5 of `distributed_meta.json`
+records `array_extent` independently of each element's shape, dtype, layout and
+direction. Dynamic dimensions are stored as `-1`. The entry digest covers
+the generated HOST source, including ordered worker lists,
+and the signature. Loading a mismatched pair fails before execution.
+
+Reload with `DistributedCompiledProgram.from_dir(...)`, then
+[bind fresh arrays on a prepared worker](06-persistent-l3.md#binding-host-tensor-arrays).
+Array storage belongs to the caller. One-shot `replay()` cannot recreate these
+bindings and no `debug/run.py` is generated for such signatures.

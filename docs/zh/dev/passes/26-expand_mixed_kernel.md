@@ -81,8 +81,7 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 手写 `pl.cluster()` 则可能提交源签名不同的成员，例如
 `cube(q, k, v, sink, task)` 与 `vec(out, task)`；outline 后的 Group 会捕获这些值的
 并集。本 Pass 会把两个 DSL 成员都归一化为该 Group 签名，并改写两个内层 `Call`
-或 `Submit`，使其转发完整参数列表。未使用的参数仍是合法的 wrapper 参数；克隆后的
-函数体依旧只引用原调用实际使用的值。
+或 `Submit`，使其转发完整参数列表。克隆后的成员仍只用原调用的实参参与计算。
 
 归一化还会使用与内联展开相同的类型绑定规则，将成员形参类型中的动态维度绑定到
 改写后的 Group 实参。绑定同时应用于局部别名、循环携带值、表达式类型和声明的返回
@@ -91,6 +90,13 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 未绑定的成员局部符号 `N`。替换只应用一次，以保留调用者尺寸表达式的原始含义。
 扩展参数后的 `Call`/`Submit` 结果及接收结果的别名也使用归一化后的成员返回类型，
 并保留 Submit 末尾的 TaskId。
+
+当成员返回形参写回值时，adapter 按 Group 形参顺序返回所有可写张量。例如，
+Group 有 `sink: InOut` 和 `out: Out` 时，两个成员都返回 `(sink, out)`。只写
+`out` 的成员直接透传 `sink`，无需复制。Group 从下标 1 读取该成员原来的结果，
+从下标 2 读取 `Submit` 的任务 ID。Pass 追踪原返回值对应的调用实参，即使多个
+张量同型或多个结果互为别名，也能选中正确的返回位置。该映射只在改写期间使用。
+无返回值的成员保持原样。
 
 本 Pass 首先保存 producer 每个返回位置及其所属函数中的 SSA 表达式、类型和可选
 输出形参绑定。`GroupOutputBindings` 沿 consumer 实参的 SSA 别名和 tuple 投影，
@@ -215,10 +221,12 @@ C2V 等待位于 PIPE_V，而 GM load 位于 MTE2。因此本 Pass 将完整、�
 改写为真正的 C2V 数据传输。每个 Acc 分区通过普通跨核 move 的 lowering 生成 push/pop，
 随后组装到私有 Vec 存储。FIFO finalizer 在组装后释放该分区，分区数量不受环深度限制。
 
-消费者的 load（包括循环或分支内的 load）改为从完整 Vec 快照切片并复制。复制保留原 load
-独立存储及原 load 的布局（包括列主序的 `[N, 1]` 消费者），原地修改 tile 不会破坏快照。
-带 padding 的尾块仅切片正的静态有效区域，
-再插入保持原物理形状的新 tile，并恢复 valid-shape 元数据，使 padding 保持无效。动态或空的
+消费者的 load（包括循环或分支内的 load）改为从完整 Vec 快照复制一个窗口。每份副本保留
+原 load 的布局与独立存储，原地修改 tile 不会破坏快照。
+对于带 padding 的尾块，Pass 只将各维均为正的静态有效区域复制到原物理形状的新 tile 中，
+再恢复其有效形状。ND `TINSERT` 会检查源 tile 的两个物理维度。由于 `tile.slice` 在原生
+代码中保留快照的物理行列数，只要其中一维超过目标，Pass 就先用 `tile.extract` 将多列窗口
+复制到紧凑的独立 tile 中。单列窗口保留原有的列主序复制路径。动态或空的
 消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
 的张量写入；消费者的数据完全来自 C2V，不依赖这些 GM store。Pass 不插入流水线 barrier 或
 set/wait 指令。
@@ -242,7 +250,7 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 之间加入 FIFO 握手。嵌套消费者的等待提到外层循环/分支之前，保证每个生产者只执行一次等待。
 本次 A5 改写不为 A2/A3 增加多 store GM 通知，也不增加新的限制。
 
-当拆分后的内核包含跨核 `tpush`/`tpop` 时，该 Pass 还会自动在函数前缀补齐前端 pipe setup：
+内核中没有显式管道配置时，Pass 会为跨核传输初始化默认 Tile 管道（`id=0`），并在函数开头插入以下操作。
 
 - 消费侧插入 `system.reserve_buffer(...)`
 - 生产侧插入 `system.import_peer_buffer(...)`
@@ -251,7 +259,11 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 此外，Pass 还会在每条消费侧 `tpop` 链后插入
 `system.tfree_to_aic(...)` / `system.tfree_to_aiv(...)`。
 
-这些 setup 参数由拆分后的函数体自动推导：
+显式配置对整个内核生效。只要任意一端预留或导入管道缓冲区，或调用 `pl.aic_initialize_pipe` 或 `pl.aiv_initialize_pipe`，Pass 就会停止自动配置管道。每条 Tile 管道都需要在第一次传输前完成两端的初始化。GM FIFO 使用自己的 `gm_slot_tensor` 和独立的 ID。
+
+例如，内核已经在 `id=2` 上配置了 GM FIFO，调用 `pl.aiv_shard` 或 `pl.aic_gather` 时仍需使用 `id=0` 的 Tile 管道。请按传输方向预留并导入 Tile 缓冲区，在两端显式初始化 `id=0`，或将 Tile 传输移至单独的内核。如果缺少初始化，`ExpandMixedKernel` 会在首次传输处指出缺少配置的管道 ID。
+
+自动模式下，Pass 从拆分后的函数体推导以下参数。
 
 - `dir_mask`：`C2V=1`、`V2C=2`、双向=`3`
 - `id`：自动生成 setup 时省略，因此 PTOAS 使用默认 frontend pipe id `0`
@@ -259,10 +271,10 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 - `slot_num`：环形缓冲深度——每个方向默认均为 `2`，且始终显式发射；可按 scope 覆盖（见下文）
 - `local_slot_num`：可选的 A2/A3 本地消费者深度；省略时使用 `slot_num`
 - `buffer_size`：指定本地深度时为 `slot_size * local_slot_num`，否则为 `slot_size * slot_num`
-- buffer 名称：`<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
+- 自动缓冲区使用 `<func>_c2v_slot_buffer` 或 `<func>_v2c_slot_buffer`。
 - reserve-buffer 的 `base`：插入时统一使用 `AUTO`，随后由 `AllocateMemoryAddr` 解析成显式地址
 
-当跨核方向使用了不同大小的 tile 时，Pass 会取所有观察到的 tile 字节大小的最大值作为 `initialize_pipe` 的公共 `slot_size`。较小 tile 写入时不会填满整个槽位，但不影响硬件正确性。用户手写程序仍然可以通过给 `initialize_pipe` 以及匹配的 `tpush` / `tpop` / `tfree` 传入不同 `id` 来创建多条独立 pipe。
+当默认管道两个方向的 tile 大小不同时，两个方向共用较大的 `slot_size`。较小的 tile 会在槽位中留出未用空间。
 
 ### MX scale 的 V2C 传输
 
@@ -696,7 +708,7 @@ class After:
 - 剩余的 `FunctionType::InCore` 函数不再同时包含 Cube 和 Vector tile 操作
 - AIC 中的 `tile.tpop_from_aiv` 必须落到 `MemorySpace::Mat`
 - AIV 中的 `tile.tpop_from_aic` 必须落到 `MemorySpace::Vec`
-- 带跨核 `tpush`/`tpop` 的 AIC/AIV 函数必须同时具备所需的 pipe setup
+- AIC/AIV 中每个 Tile `tpush`/`tpop` 都必须在该核上先完成相同 ID 的管道初始化，且初始化时已启用对应的传输方向
 - 每个 AIC/AIV `tile.tpop_*` 都必须有匹配的 `system.tfree_*`
 - 跨核 tile 操作的 tile 形状必须是静态已知的（自动 pipe setup 所需）
 
@@ -722,7 +734,7 @@ class After:
 | 两阶段拆分后循环状态修复 | 先保证 loop-carried state 合法，再在 DCE 移除死共享别名后重新裁剪 iter_arg，最后再跑一次 DCE 清理暴露出的 init-value 链 |
 | 自动生成 pipe setup | tensor 级 mixed kernel 无需手写 `reserve_buffer` / `import_peer_buffer` / `initialize_pipe`；Pass 会根据跨核 tile 操作自动推导 |
 | 自动生成 tfree 链 | 消费侧拆分内核会补齐缺失的 `tfree`、将其改写为释放 canonical 的 popped tile，并在需要时把明显过早的 free 延后到同一个 block 内更靠后的位置；但不会重排彼此独立的 `tpop` 链顺序 |
-| Max-slot-size 策略 | 取所有 tile 字节大小的最大值作为单一 `initialize_pipe.slot_size`，对齐后端自动生成 setup 的假设，并保留旧有双向 `dir_mask=3` 行为 |
+| Max-slot-size 策略 | 根据默认管道上最大的 Tile 为每个启用的方向自动分配一组 reserve/import 缓冲区，支持双向 `dir_mask=3` |
 
 ## C2V Fixpipe 契约
 

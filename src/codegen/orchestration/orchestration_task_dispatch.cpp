@@ -26,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
@@ -100,6 +102,8 @@ bool RequiresDualAivDispatch(const FunctionPtr& aiv_func) {
   return aiv_func->HasAttr(kAttrDualAivDispatch) && aiv_func->GetAttr<bool>(kAttrDualAivDispatch, false);
 }
 
+std::string MixedKernelsName(int task_index) { return "mixed_" + std::to_string(task_index); }
+
 // Returns the opening of a rt_submit_{aic,aiv}_task call.
 // Caller appends: func_id << ", " << params << ");".
 std::string CoreTypeToSubmitPrefix(CoreType core_type) {
@@ -115,6 +119,19 @@ int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type
   const int id = static_cast<int>(entries.size());
   auto [it, inserted] = ids_.try_emplace(std::move(key), id);
   if (inserted) entries.push_back({id, name, core_type, std::move(signature)});
+  return it->second;
+}
+
+bool KernelRegistrations::NeedsAsyncContext(const FunctionPtr& kernel) {
+  if (kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false)) return true;
+  auto [it, inserted] = async_contexts_.try_emplace(kernel.get(), false);
+  if (inserted) {
+    // Even a native URMA wait polls through the launch's async group. HBG
+    // only provides that context when the launch advertises may_defer.
+    const auto* target = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
+    it->second = target && target->GetExtension<backend::AscendUrmaSpec>() &&
+                 backend::AnalyzeAscendKernelAbi(kernel, *target).uses_urma_transfer;
+  }
   return it->second;
 }
 
@@ -151,10 +168,20 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   if (!deps_before_launch) cg.EmitManualDeps(call, task_var);
   // Pre-submit checks must observe the final launch spec and task metadata,
   // including settings supplied by explicit submissions and wrapper functions.
-  for (const auto& line : pre_lines) {
+  for (const auto& line : submit.pre_lines) {
     cg.EmitIndentedLine(line);
   }
-  cg.EmitTaskSubmitAndBind(submit_expr, capture_outputs);
+  if (call->HasAttr(kAttrResourceDeps)) {
+    const std::string array = cg.ReserveSyntheticEmitName(task_var + "_resource_deps");
+    const std::string count = cg.ReserveSyntheticEmitName(array + "_count");
+    if (cg.EmitDependencyArray(call, DepKind::Resource, array, count)) {
+      // An optional loop-carried TaskId can be invalid at iteration zero.
+      // No empty resource list or invalid placeholder crosses the ABI.
+      submit.expr = count + " ? rt_submit_task_with_resource_deps(" + submit.mixed_var + ", " + task_var +
+                    ", " + array + ", " + count + ") : " + submit.expr;
+    }
+  }
+  cg.EmitTaskSubmitAndBind(submit.expr, capture_outputs);
 }
 
 // Map an IR ArgDirection directly to the runtime Arg::add_* method name.
@@ -926,34 +953,41 @@ void OrchestrationStmtCodegen::AppendExternalPreflight(TaskDispatchPlan& plan,
   // The checker sees the final launch and tensor-first argument ordering, even
   // when an Spmd/Group wrapper permutes the caller's parameters.
   const std::string check = symbol + "(" + plan.task_var + ");";
-  if (std::find(plan.pre_lines.begin(), plan.pre_lines.end(), check) == plan.pre_lines.end()) {
-    plan.pre_lines.push_back(check);
-  }
+  auto& lines = plan.submit.pre_lines;
+  if (std::find(lines.begin(), lines.end(), check) == lines.end()) lines.push_back(check);
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDispatchPlan(
     const std::string& comment, const CallPtr& call, std::vector<ParamEntry>&& params,
-    const ExprPtr& launch_core_num, bool launch_sync_start, const std::string& submit_expr,
-    bool capture_outputs, std::vector<std::string>&& pre_lines, std::initializer_list<FunctionPtr> kernels) {
+    const ExprPtr& launch_core_num, bool launch_sync_start, SubmitEmission&& submit, bool capture_outputs,
+    std::initializer_list<FunctionPtr> kernels) {
   TaskDispatchPlan plan;
   plan.comment = comment;
   plan.task_var = CurrentTaskVarName();
-  plan.pre_lines = std::move(pre_lines);
+  plan.submit = std::move(submit);
   plan.params = std::move(params);
   plan.call = call;
   plan.launch_core_num = launch_core_num;
   plan.launch_sync_start = launch_sync_start;
+  if (call->HasAttr(kAttrResourceDeps)) {
+    const auto* target = backend::BackendConfig::IsConfigured()
+                             ? backend::GetBackend()->GetExtension<backend::AscendTargetSpec>()
+                             : nullptr;
+    CHECK_SPAN(ir::IsHostBuildGraph(runtime_) && target && target->toolchain.supports_resource_deps,
+               call->span_)
+        << "resource_deps requires an A5 target with the host_build_graph runtime";
+    CHECK_SPAN(!graph_tensor_slots_, call->span_) << "resource_deps cannot be used inside a recorded Graph";
+  }
   // All lanes share one launch spec. A synchronous publisher needs an anchor
   // even when no lane defers completion. A5 Calendar uses it to avoid ordering
   // independent branches across a peer wait, including inside recorded Graphs.
   for (const auto& kernel : kernels) {
     if (ir::IsHostBuildGraph(runtime_)) {
-      plan.launch_may_defer |= kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
+      plan.launch_may_defer |= registrations_->NeedsAsyncContext(kernel);
       plan.launch_phase_anchor |= registrations_->UsesRemoteSignal(kernel);
     }
     AppendExternalPreflight(plan, kernel);
   }
-  plan.submit_expr = submit_expr;
   plan.capture_outputs = capture_outputs;
   return plan;
 }
@@ -975,28 +1009,34 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
 /// make it a MIX-shape task, so the scheduler places both lanes of one cluster
 /// under the same block_idx and gives them sub_block_id 0 and 1. The cluster's AIC
 /// core is simply unused. Non-dual-AIV kernels keep `rt_submit_{aic,aiv}_task`,
-/// which dispatches across independent cores.
+/// which dispatches across independent cores, unless resource edges require `MixedKernels`.
 OrchestrationStmtCodegen::SubmitEmission OrchestrationStmtCodegen::BuildSingleKernelSubmit(
-    CoreType core_type, const FunctionPtr& kernel_func, int func_id, const std::string& task_var) {
-  if (core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func)) {
-    const std::string mixed_var = "mixed_" + std::to_string(task_counter_);
-    const std::string id = std::to_string(func_id);
-    return {"rt_submit_task(" + mixed_var + ", " + task_var + ")",
-            {"MixedKernels " + mixed_var + " = {INVALID_KERNEL_ID, " + id + ", " + id + "};"}};
-  }
-  return {CoreTypeToSubmitPrefix(core_type) + std::to_string(func_id) + ", " + task_var + ")", {}};
+    const CallPtr& call, CoreType core_type, const FunctionPtr& kernel_func, int func_id,
+    const std::string& task_var) {
+  const bool dual = core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func);
+  const std::string id = std::to_string(func_id);
+  const std::string single = CoreTypeToSubmitPrefix(core_type) + id + ", " + task_var + ")";
+  if (!dual && !call->HasAttr(kAttrResourceDeps)) return {single, {}, {}};
+
+  const std::string mixed_var = ReserveSyntheticEmitName(MixedKernelsName(task_counter_));
+  const std::string lanes = core_type == CoreType::CUBE
+                                ? id + ", INVALID_KERNEL_ID, INVALID_KERNEL_ID"
+                                : "INVALID_KERNEL_ID, " + id + ", " + (dual ? id : "INVALID_KERNEL_ID");
+  return {dual ? "rt_submit_task(" + mixed_var + ", " + task_var + ")" : single,
+          {"MixedKernels " + mixed_var + " = {" + lanes + "};"},
+          mixed_var};
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildDirectCallDispatchPlan(
     const CallPtr& call, const FunctionPtr& callee_func, const std::string& callee_name, CoreType core_type,
     int func_id, std::vector<ParamEntry>&& params, bool capture_plain_task_id) {
   std::string task_var = CurrentTaskVarName();
-  auto submit = BuildSingleKernelSubmit(core_type, callee_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, callee_func, func_id, task_var);
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, callee_func);
-  TaskDispatchPlan plan = BuildTaskDispatchPlan(
-      "// Task " + std::to_string(task_counter_) + ": " + callee_name, call, std::move(params),
-      launch_core_num, launch_sync_start, submit.expr, ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-      std::move(submit.pre_lines), {callee_func});
+  TaskDispatchPlan plan =
+      BuildTaskDispatchPlan("// Task " + std::to_string(task_counter_) + ": " + callee_name, call,
+                            std::move(params), launch_core_num, launch_sync_start, std::move(submit),
+                            ShouldCaptureTaskOutputs(call, capture_plain_task_id), {callee_func});
   // Direct calls historically emit set_dependencies before the launch spec.
   plan.deps_before_launch = true;
   plan.guard_lines = BuildContiguityGuardLines(call, callee_func);
@@ -1070,11 +1110,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildSpmdCa
   CheckWrapperNeedsNoContiguityGuard(kernel_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, spmd_func);
-  auto submit = BuildSingleKernelSubmit(core_type, kernel_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, kernel_func, func_id, task_var);
   return BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call, std::move(params),
-                               launch_core_num, launch_sync_start, submit.expr,
-                               ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                               std::move(submit.pre_lines), {kernel_func});
+                               launch_core_num, launch_sync_start, std::move(submit),
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id), {kernel_func});
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnlyGroupDispatchPlan(
@@ -1083,11 +1122,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnl
   CheckWrapperNeedsNoContiguityGuard(aiv_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
-  auto submit = BuildSingleKernelSubmit(CoreType::VECTOR, aiv_func, aiv_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, CoreType::VECTOR, aiv_func, aiv_id, task_var);
   return BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
-                               launch_core_num, launch_sync_start, submit.expr,
-                               ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                               std::move(submit.pre_lines), {aiv_func});
+                               launch_core_num, launch_sync_start, std::move(submit),
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id), {aiv_func});
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedGroupDispatchPlan(
@@ -1097,16 +1135,16 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedG
   CheckWrapperNeedsNoContiguityGuard(aiv_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
-  std::string submit_expr = "rt_submit_task(mixed_" + std::to_string(task_counter_) + ", " + task_var + ")";
+  const auto mixed_var = ReserveSyntheticEmitName(MixedKernelsName(task_counter_));
+  std::string submit_expr = "rt_submit_task(" + mixed_var + ", " + task_var + ")";
   // Split AIV groups dispatch the same kernel on both vector lanes.
   std::string third_id = RequiresDualAivDispatch(aiv_func) ? std::to_string(aiv_id) : "INVALID_KERNEL_ID";
-  std::vector<std::string> pre_lines{"MixedKernels mixed_" + std::to_string(task_counter_) + " = {" +
-                                     std::to_string(aic_id) + ", " + std::to_string(aiv_id) + ", " +
-                                     third_id + "};"};
+  std::vector<std::string> pre_lines{"MixedKernels " + mixed_var + " = {" + std::to_string(aic_id) + ", " +
+                                     std::to_string(aiv_id) + ", " + third_id + "};"};
   return BuildTaskDispatchPlan("// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call,
-                               std::move(params), launch_core_num, launch_sync_start, submit_expr,
-                               ShouldCaptureTaskOutputs(call, capture_plain_task_id), std::move(pre_lines),
-                               {aic_func, aiv_func});
+                               std::move(params), launch_core_num, launch_sync_start,
+                               {std::move(submit_expr), std::move(pre_lines), mixed_var},
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id), {aic_func, aiv_func});
 }
 
 void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, const std::string& result_var,
@@ -1163,13 +1201,14 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
 /// TaskId escapes. The Graph itself is never registered as an AICore kernel.
 void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const FunctionPtr& callee_func,
                                                      bool capture_plain_task_id) {
+  CHECK_SPAN(!call->HasAttr(kAttrResourceDeps), call->span_)
+      << "resource_deps cannot be used on a Graph submission";
   auto params = BuildTaskParams(call, callee_func);
   const std::string task_var = CurrentTaskVarName();
 
   EmitBlankLine();
   EmitIndentedLine("// Graph region: " + callee_func->name_ + " (recorded once, then replayed)");
-  // `rt_submit_graph(GraphFunction, const GraphTaskArgs&)` — the boundary
-  // container is its own `Arg` instantiation, sized by GRAPH_MAX_*_ARGS.
+  // The boundary container is its own Arg instantiation, sized by GRAPH_MAX_*_ARGS.
   EmitTaskParamsDecl(task_var, "GraphTaskArgs");
   if (!require_task_completion_ && call->GetAttr<bool>(kAttrPrestageRoots, false)) {
     EmitIndentedLine(task_var + ".set_prestage_roots(true);");
@@ -1201,13 +1240,21 @@ void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const 
     EmitIndentedLine(config_var + ".check_bindings(" + task_var + ");");
   }
   EmitIndentedLine(config_var + ".boundary = pypto_graph_boundary_layout(" + task_var + ");");
+  const auto calendar_hash = call->GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
+  CHECK_SPAN(!calendar_hash || IsValidCalendarHashExpr(calendar_hash), call->span_)
+      << "Graph function '" << callee_func->name_
+      << "' has invalid calendar_hash; expected an integer scalar expression.";
   std::string options_arg;
-  if (auto calendar_hash = call->GetAttr<ExprPtr>(kAttrCalendarHash, nullptr)) {
-    CHECK_SPAN(IsValidCalendarHashExpr(calendar_hash), call->span_)
-        << "Graph function '" << callee_func->name_
-        << "' has invalid calendar_hash; expected an integer scalar expression.";
-    options_arg = ", simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(" +
-                  GenerateExprString(calendar_hash) + ")}";
+  // Standalone orchestration generation can run without a configured target.
+  // Only emit the Calendar-specific type for a backend that requires it.
+  const auto* target = backend::BackendConfig::IsConfigured()
+                           ? backend::GetBackend()->GetExtension<backend::AscendTargetSpec>()
+                           : nullptr;
+  if (target && target->toolchain.requires_graph_submit_options) {
+    // Simpler scopes the bucket to this Graph definition and structural Config.
+    // Without a user hint, all replays of that Config share bucket zero.
+    const std::string bucket = calendar_hash ? GenerateExprString(calendar_hash) : "0";
+    options_arg = ", simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(" + bucket + ")}";
   }
   const std::string submit = "rt_submit_graph(&" + GraphFunctionSymbol(callee_func->name_) + ", " + task_var +
                              ", " + config_var + options_arg + ")";
@@ -1229,6 +1276,9 @@ void OrchestrationStmtCodegen::GenerateSpmdCallCode(const CallPtr& call, const F
   auto info = FindWrapperInnerCall(spmd_func);
   INTERNAL_CHECK(info.inner_call != nullptr && info.inner_callee != nullptr)
       << "Internal error: no inner call found in Spmd function '" << spmd_func->name_ << "'";
+
+  CHECK_SPAN(!info.inner_call->HasAttr(kAttrResourceDeps), info.inner_call->span_)
+      << "resource_deps must be attached to the Spmd dispatch, not an inner call";
 
   if (info.inner_callee->func_type_ == FunctionType::Group) {
     // The Group is dispatched THROUGH this Spmd wrapper: ``call`` invokes

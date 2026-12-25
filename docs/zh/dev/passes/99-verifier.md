@@ -66,8 +66,8 @@
 | **SimtOutputsMaterialized** | SimtOutputsMaterialized | 每个可写 Tile 使用独立的已初始化 SIMT 输出副本。 |
 | **SimtSpecialized** | SimtSpecialized | 每个 launch 的辅助函数资源与块维度及目标匹配。 |
 | **TypeCheck** | TypeChecked | 类型种类/数据类型/形状/大小一致性；调用边界 layout 一致性 |
-| **AsyncHandleProvenance** | AsyncHandleProvenance | 在 `MaterializeCommDomainScopes` 后追溯事件的提交来源，按 SSA 身份匹配显式 session。每次 tile GET 或 PUT 在降级后的分支与循环迭代内必须恰好等待或移交一次，提前退出也须满足该条件。Tensor GET 的等待与移交只接收 event。Prefetch 等待要求每条到达路径的事件与 session 均来自 prefetch。 |
-| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式异步传输/完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个 tile 提交还要带有与其 event 消费者一致的完成模式，tile 上的 wait 要指明提交它的 session，且传输的远端端点与其 session 的 window 解析到同一个 distributed tensor。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
+| **AsyncHandleProvenance** | AsyncHandleProvenance | 在 `MaterializeCommDomainScopes` 后追溯事件的提交来源，按 SSA 身份匹配显式 session。沿别名、分支和循环追踪 session 策略，以提交时的状态判断能否等待。每次可等待的 Tensor GET 或 PUT 在降级后的分支与循环迭代内必须恰好等待或移交一次，提前退出也须满足该条件。即使在 `FlattenCallExpr` 之前，yield 表达式中的等待也属于当前分支或当前迭代。完成操作可以显式指定发起传输的 session。Prefetch 等待要求每条到达路径的事件与 session 均来自 prefetch。 |
+| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式配置、异步传输和完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](43-materialize_async_sessions.md)。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
 | **NoNestedCall** | NoNestedCalls | 参数、条件、范围中无嵌套调用表达式 |
 | **BreakContinueCheck** | BreakContinueValid | break/continue 仅在顺序/while 循环中 |
 | **UseAfterDefCheck** | UseAfterDef | 每个 Var 使用均由定义支配（参数、AssignStmt、循环变量、iter_arg、return_var） |
@@ -103,12 +103,18 @@
 | **AtomicAddDtypeValid** | AtomicAddDtypeValid | 原子加支持 FP32、FP16、INT32、INT16 和 INT8。A2/A3 的所有受检写入均支持 BF16。A5 的本地 `tile.store` 及降低为 store 的 `tensor.assemble` 支持 BF16，包括 FIXPIPE 转换。A5 分布式 `put` 和 `remote_store` 保留独立的 BF16 限制。校验器复用后端本地与远程能力规则，并在流水线入口报告源代码位置。 |
 | **AccStorePhaseValid** | AccStorePhaseValid | 校验 A2/A3 和 A5 unit flag 的双向配对协议。每个带 `acc_phase=pl.AccPhase.Final` 的 `tile.matmul`、`tile.matmul_acc`、`tile.gemv`、`tile.gemv_acc` 或 `tile.gemv_bias`，都必须由带 `st_phase=pl.STPhase.Final` 的 GM `tile.store`、整块 Acc 到 Mat 的 `tile.move` 或 A5 对端直写 `tile.tpush_to_aiv` 对同一个 SSA 值（允许普通 SSA 别名）恰好消费一次；反向地，每个 final store 也必须有一个仍未消费的 final 生产者。普通 SSA 别名可以转发该结果。带 `st_phase=pl.STPhase.Partial` 的中间写回可以检查 flag，检查后 flag 仍保持置位，直到配对的 Final store 将其清除。验证器会拒绝 view、copy、继续累加等其他用法。配对必须位于同一个直线控制流区域：分支或循环体内部完整配对是合法的，但 obligation 不得跨越 if/loop/scope 边界，否则单边分支或零次循环会使 flag 状态取决于执行路径。生产者 final 下降为 check-and-set，store final 下降为 check-and-clear；漏掉 store 会遗留置位并让后续生产者卡住，缺少生产者的 final store 则会永久等待从未置位的 flag。该属性**由** `InlineFunctions` **产生**并列入 `GetVerifiedProperties()`，因此 `PassPipeline` 会在 Inline helper 展开后立即校验；这样 helper 返回的 final accumulator 值可以由调用方存储，同时保留带源码 Span 的诊断。默认 `PassManager` 还会在 `MaterializeSemanticAliases` 之后和最终 TileIR 边界显式重复执行该校验。即使关闭自动属性校验，这些显式安全检查也会执行。后期检查复用规范化后的 Acc MemRef 和 `MemRef::MayAlias()`，拒绝通过旧别名或重叠窗口访问尚未排空的存储，同时保持静态不重叠 slot 的独立性；符号偏移遵循公共设施的保守别名策略。自定义流水线也应在存储合法化和最终存储改写之后执行该校验。**修复方式**：绑定 final accumulator 的结果，并在同一直线区域内用 `pl.store(result, ..., st_phase=pl.STPhase.Final)` 排空同一个值。 |
 | **NoScalarKernelReturn** | NoScalarKernelReturn | 任何 device 函数（InCore / AIC / AIV / Group / Spmd）都不得声明标量返回值——检查会递归进入 `TupleType`，因为 `-> pl.Tuple[...]` 标注只占 `return_types_` 的**一个**条目，而元组元素同样没有载体。这些函数类型的含义就是"一次可派发的任务"，而运行时的两条任务参数通道是分离的——`Arg::add_scalar` 只把标量按值传**入**，`TaskOutputTensors` 只返回 ChipTensor——因此这种返回值根本没有载体。Orchestration codegen 曾为它生成未定义标识符，后来又生成静默错误的 `= 0`（issue #631）。检查落在**声明**而非调用点：`Opaque` 父函数要到 `OutlineIncoreScopes` 才被提升为 `Orchestration`，按调用点检查会漏掉该 pass 之前写出的每一处派发。`Scalar[TASK_ID]` 同样被拒绝：调度句柄是追加在**调用**的 tuple 类型尾部、并由调用点从 `task_<n>_outs.task_id()` 绑定的，因此声明里带一个 TaskId 同样没有载体——而且会被误读：orchestration codegen 的 `IsSubmitCall` 判据正是「TupleType 的最后一个元素是 `Scalar[TASK_ID]`」，对这样的被调函数的一次普通调用会被当成任务派发来下降。核内的标量辅助函数应写成 `FunctionType::Inline`，由 `InlineFunctions` 在 codegen 之前展开。列入 **`GetStructuralProperties()`**，且不由任何 Pass 产生：这里不依赖任何下降结果，因此用户写出的非法签名在流水线入口即被拒绝，任何合成出该形态的 Pass 也会在自己的边界被抓住。`OutlineIncoreScopes` 通过把调用方可计算的标量外提出作用域体来维持该不变量（参见 [08-outline_incore_scopes.md](10-outline_incore_scopes.md)）。**修复方式**：把该值写入一个 `[1]` 的 tensor 输出，在派发之后用 `pl.tensor.read(t, [0])` 读回。 |
-| **SignatureContractValid** | SignatureContractValid | 在 `pipeline_input` 检查张量参数顺序、可写参数对应的返回槽位和任务提交实参。详见[签名约定错误](#签名约定错误)。 |
+| **SignatureContractValid** | SignatureContractValid | 在流水线入口及各 Pass 之间检查张量参数顺序、可写参数对应的返回槽位和任务提交实参。详见[签名约定错误](#签名约定错误)。 |
 
 ### 签名约定错误
 
-`PassPipeline` 仅在 `pipeline_input` 验证 `IRProperty::SignatureContractValid`，因为后续降级可能生成遵循不同参数和返回值约定的函数。
-违反约定会抛出 `VerificationError`。检查范围包括普通函数、外部函数声明及分布式 HOST/CHIP 函数。
+在 Basic 和 Roundtrip 级别下，`PassPipeline` 在 `pipeline_input` 验证 `IRProperty::SignatureContractValid`。
+每个返回新程序的 Pass 都必须保持已成立的签名约定，包括单独执行和嵌套调用的 Pass。
+即使后续 Pass 能修复签名，验证器也会在首次违反约定时抛出 `VerificationError` 并指出对应的 Pass。
+
+单独执行的 Pass 可以接收不完整的程序。若输出未通过检查，验证器会回查输入。
+如果输入已违反约定，本次调用不要求保持该属性。显式验证和流水线入口检查仍严格执行。
+
+检查范围包括普通函数、外部函数声明及分布式 HOST/CHIP 函数。
 `Inline`、`SIMT` 和 `VF` 的签名豁免。
 
 | 检查 | 触发条件 |
@@ -166,10 +172,9 @@ diagnostics = passes.DiagnosticCheckRegistry.run_checks(
 )
 ```
 
-**为何不是属性。** 属性是编译器可以担保的论断，而这一条担保不了。该检查必须在
-`DeriveCallDirections`（pass 42）之后运行——在那之前 wrapper 的签名读作 `In` 是合法的；
-而 `InitMemRef`（pass 34）声明了 `.invalidated = {IRProperty::SSAForm}`，此后无人重建。
-**流水线中不存在既在 pass 42 之后、又处于 SSA 形式的位置。** 下文的 buffer lineage 在汇合点
+**为何用警告报告。** 在 `DeriveCallDirections` 运行之前，wrapper 签名中的 `In` 可能是合法的。
+推导调用方向时，`InitMemRef` 已使 `SSAForm` 失效，后续 pass 也不会恢复该属性。
+下文的 buffer lineage 在汇合点
 不做合并，其精确性只在"每个名字一个定义"时成立，因此在它实际收到的 IR 上，两个方向都可能出错：
 
 - 分支内建立的 view 会把 lineage 泄漏过汇合点，分支之后的写入可能被归咎于只有该路径才命名的

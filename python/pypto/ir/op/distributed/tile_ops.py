@@ -17,100 +17,9 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
+from pypto.pypto_core.ir import AtomicType, CachePolicy, Call, Expr, Span
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
-from ..system_ops import _check_enum
-
-
-def _async_submission_controls(
-    op_name: str,
-    cqe_policy: UrmaCqePolicy | None,
-    submit_mode: AsyncSubmitMode | None,
-    batch_size: int | None,
-) -> dict[str, int]:
-    """Validate and encode the per-submission URMA CQE/submission controls."""
-    controls: dict[str, int] = {}
-    if cqe_policy is not None:
-        controls["cqe_policy"] = int(_check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", op_name))
-    if submit_mode is not None:
-        controls["submit_mode"] = int(_check_enum(submit_mode, AsyncSubmitMode, "submit_mode", op_name))
-    if batch_size is not None:
-        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
-            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
-        controls["batch_size"] = batch_size
-    return controls
-
-
-def put_async(
-    dst: Expr,
-    peer: int | Expr,
-    src: Expr,
-    session: Expr,
-    *,
-    cqe_policy: UrmaCqePolicy | None = None,
-    submit_mode: AsyncSubmitMode | None = None,
-    batch_size: int | None = None,
-    span: Span | None = None,
-) -> Call:
-    """Submit a single-peer PUT from a dense local GM view to a remote window.
-
-    Args:
-        dst: Window-bound destination on the remote rank.
-        peer: Rank receiving the transfer.
-        src: Local GM source with the same shape and dtype as dst.
-        session: AIV-local URMA session created by pld.system.make_session.
-        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
-        submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
-        span: Source location for the call. Captured from the caller when omitted.
-
-    Returns:
-        A tuple-valued call returning the destination alias and completion event.
-    """
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    controls = _async_submission_controls("pld.tile.put_async", cqe_policy, submit_mode, batch_size)
-    return _ir_core.create_op_call(
-        "pld.tile.put_async", [dst, peer_expr, src, session], controls, actual_span
-    )
-
-
-def get_async(
-    dst: Expr,
-    peer: int | Expr,
-    src: Expr,
-    session: Expr,
-    *,
-    cqe_policy: UrmaCqePolicy | None = None,
-    submit_mode: AsyncSubmitMode | None = None,
-    batch_size: int | None = None,
-    span: Span | None = None,
-) -> Call:
-    """Submit a single-peer GET from a remote window into a dense local GM view.
-
-    dst may be ordinary device memory or a window in any communication domain.
-    The full src range must lie in the peer's registered memory region for this session.
-
-    Args:
-        dst: Local GM destination with the same shape and dtype as src.
-        peer: Rank supplying the data.
-        src: Window-bound source on the remote rank.
-        session: AIV-local URMA session created by pld.system.make_session.
-        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
-        submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
-        span: Source location for the call. Captured from the caller when omitted.
-
-    Returns:
-        A tuple-valued call returning the destination alias and completion event.
-    """
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    controls = _async_submission_controls("pld.tile.get_async", cqe_policy, submit_mode, batch_size)
-    return _ir_core.create_op_call(
-        "pld.tile.get_async", [dst, peer_expr, src, session], controls, actual_span
-    )
 
 
 def remote_load(
@@ -120,9 +29,10 @@ def remote_load(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
     *,
+    cache: CachePolicy | int | None = None,
     span: Span | None = None,
 ) -> Call:
-    """Build a ``pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])`` Call.
+    """Build a ``pld.tile.remote_load`` call with an optional cache policy.
 
     Args:
         target: A :class:`ir.Expr` with type :class:`ir.DistributedTensorType`
@@ -137,13 +47,15 @@ def remote_load(
             must be runtime-bound by a kernel scalar, loop variable, or physical
             tensor-shape parameter; a type-metadata-only symbol is rejected
             during PTO codegen.
+        cache: Optional tile load policy. A2/A3 accepts only the default for
+            peer loads. A5 maps ``CachePolicy.BYPASS`` to ``CachePolicy.NOT_ALLOC_KEEP``.
         span: Optional source span (auto-captured if absent).
 
     Returns:
         :class:`ir.Call` with result type :class:`ir.TileType` (shape =
         ``shape``, dtype = ``target.dtype``).
     """
-    return _build_remote_load(target, peer, offsets, shape, valid_shape, span=span)
+    return _build_remote_load(target, peer, offsets, shape, valid_shape, cache=cache, span=span)
 
 
 def _remote_load_with_physical_tail_padding(
@@ -175,6 +87,7 @@ def _build_remote_load(
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None,
     *,
     allow_physical_tail_padding: bool = False,
+    cache: CachePolicy | int | None = None,
     span: Span | None = None,
 ) -> Call:
     """Build a public or lowering-only remote-load call."""
@@ -184,7 +97,9 @@ def _build_remote_load(
     args: list[Expr] = [target, peer, offsets_tuple, shape_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    kwargs: dict[str, bool] = {}
+    kwargs: dict[str, bool | int] = {}
+    if cache is not None:
+        kwargs["cache"] = int(cache)
     if allow_physical_tail_padding:
         kwargs["allow_physical_tail_padding"] = True
     return _ir_core.create_op_call(
@@ -321,8 +236,6 @@ def get(
 
 __all__ = [
     "get",
-    "get_async",
-    "put_async",
     "remote_load",
     "remote_store",
     "put",

@@ -171,6 +171,7 @@ _TensorSeedKey = tuple[
     frozenset[int],
     tuple[tuple[int, int, DynDim], ...],
     bool,
+    int | None,
 ]
 
 
@@ -202,7 +203,7 @@ def _tensor_seed_key(meta: TensorMeta) -> _TensorSeedKey:
     # this metadata walk. An equal-valued but unrelated DynDim is distinct.
     shape = tuple((id(dim), dim) if isinstance(dim, DynDim) else dim for dim in meta.shape)
     runtime = tuple((axis, id(dim), dim) for axis, dim in sorted(meta.runtime_dims.items()))
-    return shape, meta.dtype, meta.layout, meta.inexact_axes, runtime, meta.is_distributed
+    return shape, meta.dtype, meta.layout, meta.inexact_axes, runtime, meta.is_distributed, meta.array_extent
 
 
 @dataclass
@@ -791,6 +792,9 @@ def _subscript_slice_meta(
     if not isinstance(src, ast.Name) or src.id not in local:
         return None
     src_meta = local[src.id]
+    if src_meta.array_extent is not None:
+        # Selecting a descriptor preserves every axis of the local element.
+        return replace(src_meta, array_extent=None)
     slc = sub.slice
     indices = list(slc.elts) if isinstance(slc, ast.Tuple) else [slc]
     if len(indices) > len(src_meta.shape):
@@ -1063,6 +1067,17 @@ def _resolve_returned_exprs(
         return_meta.metas.update((expr, resolve_expr(expr)) for expr in return_meta.elements)
 
 
+def _array_element_meta(
+    local: Mapping[str, TensorMeta], call: ast.Call, _target: str | None
+) -> TensorMeta | None:
+    """Read a local element type from an explicit pl.array.get_element call."""
+    source = _call_operand(call, 0, "array")
+    meta = local.get(source.id) if isinstance(source, ast.Name) else None
+    if meta is None or meta.array_extent is None:
+        return None
+    return replace(meta, array_extent=None)
+
+
 def _same_operand_meta(
     local: Mapping[str, TensorMeta], operand_index: int, operand_name: str
 ) -> Callable[[ast.Call, str | None], TensorMeta | None]:
@@ -1164,6 +1179,7 @@ def _merge_tensor_metas(lhs: TensorMeta | None, rhs: TensorMeta | None) -> Tenso
         or lhs.shape != rhs.shape
         or lhs.dtype != rhs.dtype
         or lhs.is_distributed != rhs.is_distributed
+        or lhs.array_extent != rhs.array_extent
     ):
         return None
     # An omitted annotation layout spells ND, not an arbitrary layout wildcard.
@@ -2662,6 +2678,7 @@ def extract_local_tensor_metas(
             ("pl", "tensor", "create" if attr == "create_tensor" else attr): handler
             for attr, handler in _pl_attr_handlers.items()
         },
+        ("pl", "array", "get_element"): functools.partial(_array_element_meta, local),
         ("pl", "tile", "store"): store_meta,
         ("pld", "tensor", "window"): _pl_attr_handlers["window"],
         ("pld", "tensor", "all_to_all_v"): _same_operand_meta(local, 1, "target"),
@@ -2740,6 +2757,23 @@ def _call_tensor_metas(
         if meta is not None:
             metas[name] = meta
     return metas
+
+
+def _indexed_argument_meta(base: TensorMeta | None, drop: int) -> TensorMeta | None:
+    """An array selection removes the container, tensor indexing drops leading axes."""
+    if base is None:
+        return None
+    if base.array_extent is not None:
+        return replace(base, array_extent=None)
+    if drop >= len(base.shape):
+        return None
+    return TensorMeta(
+        shape=base.shape[drop:],
+        dtype=base.dtype,
+        layout=base.layout,
+        inexact_axes=frozenset(axis - drop for axis in base.inexact_axes if axis >= drop),
+        runtime_dims={axis - drop: dim for axis, dim in base.runtime_dims.items() if axis >= drop},
+    )
 
 
 def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper identity and source context
@@ -2857,28 +2891,9 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
             if caller_arg is None:
                 continue
             if isinstance(caller_arg, _call_binding.SlicedArg):
-                # Per-rank dispatch ``chip_orch(x[r], ...)``: the dep parameter
-                # inherits the base tensor's meta with ``drop`` leading dims
-                # removed (the subscripted dims selected by integer indices).
-                base_meta = all_tensor_meta.get(caller_arg.base)
-                if base_meta is not None and caller_arg.drop < len(base_meta.shape):
-                    dep_tensor_meta[dep_param] = TensorMeta(
-                        shape=base_meta.shape[caller_arg.drop :],
-                        dtype=base_meta.dtype,
-                        # Layout describes the trailing dims, so dropping
-                        # leading ones leaves it intact.
-                        layout=base_meta.layout,
-                        inexact_axes=frozenset(
-                            axis - caller_arg.drop
-                            for axis in base_meta.inexact_axes
-                            if axis >= caller_arg.drop
-                        ),
-                        runtime_dims={
-                            axis - caller_arg.drop: dim
-                            for axis, dim in base_meta.runtime_dims.items()
-                            if axis >= caller_arg.drop
-                        },
-                    )
+                meta = _indexed_argument_meta(all_tensor_meta.get(caller_arg.base), caller_arg.drop)
+                if meta is not None:
+                    dep_tensor_meta[dep_param] = meta
                 continue
             if caller_arg in all_tensor_meta:
                 dep_tensor_meta[dep_param] = all_tensor_meta[caller_arg]

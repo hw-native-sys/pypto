@@ -46,6 +46,7 @@ class ManualDepsOnSubmitOnlyChecker : public IRVisitor {
                                     "instead of a plain call.",
                                 op->span_);
     }
+    CheckResourceDeps(op);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -59,10 +60,21 @@ class ManualDepsOnSubmitOnlyChecker : public IRVisitor {
                                     "live only in the typed `deps_` field.",
                                 op->span_);
     }
+    CheckResourceDeps(op);
     IRVisitor::VisitExpr_(op);
   }
 
  private:
+  template <typename T>
+  void CheckResourceDeps(const T& op) {
+    if (op->HasAttr(kAttrResourceDeps)) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "ManualDepsOnSubmitOnly", 2,
+                                "Resource dependencies in function '" + func_name_ +
+                                    "' must use Submit::resource_deps_ instead of attrs.",
+                                op->span_);
+    }
+  }
+
   std::vector<Diagnostic>& diagnostics_;
   const std::string& func_name_;
 };

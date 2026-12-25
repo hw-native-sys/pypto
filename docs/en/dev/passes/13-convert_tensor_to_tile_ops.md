@@ -240,6 +240,17 @@ changes `f(tmp, x, out) -> out` to `f(x, tmp, out) -> (tmp, out)`. A caller that
 previously read the only result now reads slot 1. A Submit's task ID moves to
 slot 2.
 
+Some kernels and Group/Spmd wrappers acquire their first writable parameters
+during conversion. If every logical result can be traced to a complete tensor
+parameter, the pass can also repair a missing or partial writeback list. It
+returns each writable buffer once in parameter order, including communication
+signals and private wrapper storage. For example, a producer returning
+`(input, fresh, fresh)` can lower to a kernel returning just the new `Out`.
+The caller reuses its read-only argument for the first value and the same
+writeback for both aliases. A `Submit` still has one trailing task ID.
+Void functions stay void. For incomplete signatures with unknown storage,
+the pass preserves the original results.
+
 The host binds an uncalled orchestration entry by position. The pass keeps
 its declared directions when a promotion would reorder its arguments or
 add public results. Even when a promotion preserves the argument order,
@@ -342,7 +353,7 @@ two declarations at one address are the entire mechanism.
 A `tile.slice` of a Mat-resident parent is not a whole buffer. It reaches
 codegen as `pto.subview`, carrying a runtime offset and the **parent's** row
 pitch, and neither survives into an `alloc_tile`: a dynamic offset cannot fold
-into the constant `addr` (see [`AllocateMemoryAddr`](41-allocate_memory_addr.md))
+into the constant `addr` (see [`AllocateMemoryAddr`](47-allocate_memory_addr.md))
 and the pitch is not in the type. ptoas has no transposing read of such a window
 either — it refuses a mat-source `pto.tmov` on a view ("expects mat-source tmov
 to use matching src/dst shapes") and refuses `pto.treshape` on one at every
@@ -529,6 +540,18 @@ Scope, and what is deliberately left out:
 Every case this pass declines still reaches a PyPTO-level error rather than a
 ptoas one: [PTO codegen](../codegen/00-pto_codegen.md#boxed-tile-extents)
 validates the box grid of every `pto.alloc_tile` it emits.
+
+## Session-bound async transfers
+
+`pld.tensor.put_async_event` and `pld.tensor.get_async_event` lower to the internal
+`pld.tile.put_async` and `pld.tile.get_async` ops. The endpoints stay in GM. The
+destination alias, event, session and submission controls are preserved.
+
+For RDMA, the pass inserts a `tile.create` for a `[1, 512]` UINT8 Vec tile at
+`make_session` if scratch is omitted. Each submission through that session or an
+SSA alias uses the same tile as its fifth operand. Both memory planners see the
+workspace lifetime before allocating UB. URMA keeps four operands. The later
+`MaterializeAsyncSessions` pass still handles session merging and event completion.
 
 ## Transpose Lowering
 

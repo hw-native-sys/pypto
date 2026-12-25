@@ -41,7 +41,7 @@
 <op>         ::= identifier | <global_var>
 
 <type>       ::= <scalar_type> | <tensor_type> | <tile_type>
-               | <tuple_type> | <pipe_type> | <unknown_type>
+               | <tensor_array_type> | <tuple_type> | <pipe_type> | <unknown_type>
 
 <scalar_type> ::= "ScalarType" "(" <data_type> ")"
 <tensor_type> ::= "TensorType" "(" <data_type> "," <shape> [ "," <memref> ] ")"
@@ -49,6 +49,7 @@
                  [ "," <tile_type_arg> { "," <tile_type_arg> } ]
                  ")"
 <tile_type_arg> ::= <memref> | <tile_view> | <memory_space>
+<tensor_array_type> ::= "TensorArrayType" "(" positive_integer "," <tensor_type> ")"
 <tuple_type>  ::= "TupleType" "(" "[" <type_list> "]" ")"
 <pipe_type>   ::= "PipeType" "(" <pipe_kind> ")"
 
@@ -71,7 +72,7 @@
 | **ConstBool** | `value_` | 布尔常量（始终为 BOOL dtype） |
 | **ConstFloat** | `value_`, `dtype_` | 浮点常量 |
 | **Call** | `op_`, `args_`, `kwargs_`, `attrs_` | 函数/运算符调用（参见 [Call attrs 与 kwargs 的区别](#call-attrs-与-kwargs-的区别)） |
-| **Submit** | `op_`, `args_`, `deps_`, `core_num_`, `sync_start_`, `allow_early_resolve_`, `kwargs_`, `attrs_` | 任务启动（`pl.submit(...)` / `pl.spmd_submit(...)`）。`core_num_`/`sync_start_` 携带 SPMD 启动规格；`allow_early_resolve_` 是推测式提前派发（speculative early-dispatch）的开关（下沉为 `Arg::set_allow_early_resolve(true)`）。参见 [Submit 与 Call 的区别](#submit-与-call-的区别)。 |
+| **Submit** | `op_`, `args_`, `deps_`, `resource_deps_`, `core_num_`, `sync_start_`, `allow_early_resolve_`, `predicate_`, `kwargs_`, `attrs_` | 任务启动（`pl.submit(...)` / `pl.spmd_submit(...)`）。`core_num_`/`sync_start_` 携带 SPMD 启动规格；`allow_early_resolve_` 是推测式提前派发（speculative early-dispatch）的开关（下沉为 `Arg::set_allow_early_resolve(true)`）。参见 [Submit 与 Call 的区别](#submit-与-call-的区别)。 |
 | **TupleGetItemExpr** | `tuple_`, `index_` | 元组元素访问 |
 
 ### Var 的标识（Identity）
@@ -162,19 +163,21 @@ pass 之后是否存在。
 | 出现位置 | 任意位置 | `manual_scope` 体内（由 parser 产生），以及作为 `pl.at(..., deps=[...])` 作用域外提后的派发点（缺失 `as tid` 绑定时会得到一个合成的未使用 TaskId Var）；在整个流水线中保持不变 |
 | 返回类型 | 被调方声明的返回 | `Tuple[<callee return>..., Scalar[TASK_ID]]` |
 | `args_` 与被调方 `params_` 的对应 | 按位置完全覆盖，`args_.size() == params_.size()` | 与 `Call` 相同，包括可写张量和尾部通信上下文 |
-| 是否有 `deps` | 无 —— 普通 `Call` 从不携带依赖边（`attrs["manual_dep_edges"]` 仅出现在由 `pl.at` 产生的 `ScopeStmt` 上，在作用域外提时被消费；由 ManualDepsOnSubmitOnly 校验） | 一等的 `deps_` 字段 —— `Scalar[TASK_ID]` Var / `Array[N, TASK_ID]` Var |
+| 任务依赖 | 普通 `Call` 不携带任务依赖 | `deps_` 表示完成依赖，`resource_deps_` 只约束任务放置，不增加等待。两者均可引用 `Scalar[TASK_ID]` 或 `Array[N, TASK_ID]` 类型的 Var。 |
 | SPMD 启动规格 | 无 | `core_num_`（`optional<ExprPtr>` 块数）+ `sync_start_`（bool），仅由 `pl.spmd_submit` 设置；`sync_start_` 仅在 `core_num_` 存在时才有意义（构造函数强制 `sync_start ⇒ core_num`）；`nullopt` ⇒ 普通单块 submit |
-| Use-def 链 | 仅 `args_` | `args_`、`deps_`，**以及** `core_num_` |
+| Use-def 链 | 仅 `args_` | `args_`、`deps_`、`resource_deps_`，以及可选的 `core_num_` 和 `predicate_` 操作数 |
 | Python 语法 | `out = self.foo(...)` | `out, tid = pl.submit(self.foo, ...)`（或 `pl.spmd_submit(self.foo, ..., core_num=N)`） |
 
 parser 发出 `Submit`；printer / structural-equal / structural-hash / visitor /
 mutator（Python 钩子 `visit_submit`）/ DCE / SSA 全部直接按 `Submit` 类型分派，
 且 `Submit` 会在整个流水线中存活——没有任何 pass 会把它下沉为普通 `Call`。
 形如 Call 的消费者（`DeriveCallDirections`、`ExpandManualPhaseFence`、
-orchestration codegen）通过临时的 `SubmitToCallView` 检视 `Submit`，该 view 把
-`Submit::deps_` 合成为一个 `attrs["manual_dep_edges"]` 条目。该 attrs 编码
-**仅存在于 view 中**：它永远不会落到 IR 的 `Call` 节点上，并且
-ManualDepsOnSubmitOnly 结构属性 verifier 会在每个 pass 前后校验这一点。
+orchestration codegen）通过临时视图 `SubmitToCallView` 读取 `Submit`。
+视图将非空的 `Submit::deps_` 映射为 `attrs["manual_dep_edges"]`，
+将非空的 `Submit::resource_deps_` 映射为 `attrs["resource_deps"]`。
+对任务派发而言，这两个条目**仅存在于视图中**。`ManualDepsOnSubmitOnly` 禁止
+`Submit` 和普通的跨函数 `Call` 节点携带这两个属性。
+即使某个 TaskId 只出现在 `resource_deps_` 中，Pass 也必须分别遍历和改写两个列表。
 
 ### IterArg - 循环携带值
 
@@ -204,7 +207,7 @@ C++ 基类 `ControlFlowStmt` 保存 `IfStmt`、`ForStmt` 和 `WhileStmt` 的结�
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，`None` 表示不切分） | InCore 区域；由 `OutlineIncoreScopes` 提取为 `Function(InCore)` |
 | **ClusterScopeStmt** | `name_hint_`, `body_` | Cluster 区域；由 `OutlineClusterScopes` 提取为 `Function(Group)` |
 | **HierarchyScopeStmt** | `name_hint_`, `body_`, `level_`, `role_`（可选） | 给定 Level/Role 的流水线阶段区域 |
-| **SpmdScopeStmt** | `name_hint_`, `body_`, `core_num_`（整型 `Expr`）, `sync_start_` | SPMD 启动区域；提取为 `Function(Spmd)` |
+| **SpmdScopeStmt** | `attrs_["workers"]` (仅 HOST), `name_hint_`, `body_`, `core_num_`（整型 `Expr`）, `sync_start_` | SPMD 启动区域；提取为 `Function(Spmd)` |
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，永不为 `None`）, `count_`（= 2） | 显式 AIV 切分区域（`pl.split_aiv`）；可嵌套；由 `LowerAutoVectorSplit` 下降、`ExpandMixedKernel` 消费并擦除 |
 | **GraphScopeStmt** | `name_hint_`, `body_` | 可录制的编排区域（`pl.graph`）；`name_hint_` 必填 —— 它决定 `OutlineGraphScopes` 提取出的函数名，进而决定运行时的 graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator 运行时区域（`SIMPLER_SCOPE`）；`manual_=true` 选择手工依赖模式 |
@@ -401,6 +404,7 @@ for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], span, ir.ForKind.Paral
 | **ScalarType** | `dtype_` | 标量类型（INT64、FP32 等） |
 | **TensorType** | `shape_`, `dtype_`, `memref_`（可选） | 多维张量 (Tensor) |
 | **TileType** | `shape_`, `dtype_`, `memref_`（可选）, `tile_view_`（可选）, `memory_space_`（可选） | 统一缓冲区中的 Tile |
+| **TensorArrayType** | `extent_`, `element_type_` | HOST 有序 Tensor 引用 |
 | **TupleType** | `types_` | 类型元组 |
 | **PipeType** | `pipe_kind_` | 硬件流水线/屏障 |
 | **UnknownType** | - | 未知或推断类型 |
@@ -659,7 +663,7 @@ add_func = program.get_function("add")  # Access by name
 | **调用/访问** | 2 | Call, TupleGetItemExpr |
 | **操作** | 2 | Op, GlobalVar |
 | **语句** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
-| **类型** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
+| **类型** | 7 | ScalarType, TensorType, TensorArrayType, TileType, TupleType, PipeType, UnknownType |
 | **函数** | 2 | Function, Program |
 
 ## 相关文档

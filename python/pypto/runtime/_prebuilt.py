@@ -34,7 +34,9 @@ BINARY_MANIFEST = "binary_manifest.json"
 # for the original scheduler. After #3262, that same name identifies the former
 # "percounter" implementation, so the runtime name alone cannot identify the ABI.
 # Schema 4 retains hardware ELFs, including .text alignment, in each kernel record.
-_BINARY_SCHEMA = 4
+# Schema 5 requires a rebuild after Simpler #3848 removed the URMA workspace slot.
+# Older A2/A3 TMR kernels using BYPASS still read GlobalContext.l2_cache_offset at its previous offset.
+_BINARY_SCHEMA = 5
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
 
@@ -78,6 +80,36 @@ def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
     return {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
+    """Identify dispatch ABIs even for unstamped wheels and off-pin checkouts."""
+    headers: tuple[str, ...]
+    if runtime_name == "host_build_graph":
+        # Simpler #3660 requires framework_check_orch_abi and a matching OrchOps
+        # table on every HBG backend. Older manifests have a null digest.
+        headers = ("src/common/host_build_graph/host/orch_ops.h",)
+    elif platform in ("a2a3", "a2a3sim") and runtime_name == "tensormap_and_ringbuffer":
+        # The workspace count sizes an array before l2_cache_offset in
+        # GlobalContext, so both headers define the offset.
+        headers = (
+            "src/common/platform/include/common/dma_workspace.h",
+            "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
+        )
+    else:
+        return None
+
+    # Locate the same packaged headers as KernelCompiler without importing
+    # the compiler on a READY hit.
+    from pypto.jit._toolchain import _simpler_roots_from_package  # noqa: PLC0415
+
+    _, root = _simpler_roots_from_package()
+    if root is None:
+        raise ValueError(f"Cannot locate Simpler dispatch headers for {runtime_name}")
+    digest = hashlib.sha256()
+    for header in headers:
+        digest.update(hashlib.sha256((root / header).read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def write_chip_binaries(
     directory: Path,
     platform: str,
@@ -112,6 +144,7 @@ def write_chip_binaries(
         "schema": _BINARY_SCHEMA,
         "platform": platform,
         "runtime_name": runtime_name,
+        "dispatch_header_digest": _dispatch_header_digest(platform, runtime_name),
         "runtime_config": runtime_config,
         "orchestration": {
             "function_name": orchestration["function_name"],
@@ -181,11 +214,15 @@ def _build_outputs(config: ModuleType) -> set[Path]:
     # GENERATED. Configured inputs always win over an output-shaped filename.
     digest_pattern = "[0-9a-f]" * 24
     for kernel in config.KERNELS:
-        if kernel.get("external") or kernel.get("builtin") or not kernel.get("code_name"):
+        if kernel.get("external") or kernel.get("builtin"):
             continue
         source = Path(kernel["source"])
         for suffix in (".o", ".so"):
             sidecars.update(source.parent.glob(f"{escape(source.stem)}_{digest_pattern}{suffix}"))
+            sidecars.update(source.parent.glob(f"{escape(source.stem)}_options_{digest_pattern}{suffix}"))
+            sidecars.update(
+                source.parent.glob(f"{escape(source.stem)}_{digest_pattern}_options_{digest_pattern}{suffix}")
+            )
     return sidecars - sources
 
 
@@ -324,6 +361,7 @@ def _read_chip(
         "schema",
         "platform",
         "runtime_name",
+        "dispatch_header_digest",
         "runtime_config",
         "orchestration",
         "kernels",
@@ -457,6 +495,11 @@ def load_prebuilt(
     files. Without it, this helper hashes binaries (including private fallback).
     """
     records = read_prebuilt(directory, platform, kind, _validated_files=_validated_files)
+    # Standalone exports can bypass the JIT toolchain key. Check every chip
+    # before constructing even the first callable.
+    digest = _dispatch_header_digest(platform, next(iter(records.values()))["runtime_name"])
+    if any(record["dispatch_header_digest"] != digest for record in records.values()):
+        raise ValueError("Prebuilt dispatch headers differ from installed Simpler. Rebuild from source.")
     # Installed READY loading needs native constructors, not Worker setup.
     native = _native_callable_interface()
     ArgDirection = native.ArgDirection

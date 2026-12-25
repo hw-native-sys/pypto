@@ -34,6 +34,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/quant_mx_workspace.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
 
@@ -147,7 +148,9 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
     std::vector<std::pair<std::string, std::any>> kwargs = {{"target_type", dtype},
                                                             {"mode", kRoundNearestEven}};
     if (dtype == DataType::FP8E5M2) {
-      kwargs.emplace_back("saturation_mode", static_cast<int>(SaturationMode::kOn));
+      // The payload is already clamped. A saturating A5 FP8 conversion
+      // can discard NaNs propagated from the shared exponent.
+      kwargs.emplace_back("saturation_mode", static_cast<int>(SaturationMode::kOff));
     }
     auto call = reg.Create("tile.cast", {input}, kwargs, span);
     if (destination.has_value()) call = reg.BindResultStorage(call, {destination});
@@ -208,9 +211,8 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
   const auto reciprocal = bind("tq_recip", "tile.reshape", {recip_f32, MxShape(groups, 1, span)});
   const auto scaled = bind("tq_scaled", "tile.row_expand_mul", {grouped, reciprocal});
 
-  // The A5 E5M2 TCVT can round a finite overflow to infinity even with
-  // satmode=ON. Clamp the normalized values explicitly to the finite E5M2
-  // range. Ordered comparisons leave NaNs from the group scale intact.
+  // Clamp before the non-saturating cast to prevent finite overflow.
+  // Ordered comparisons leave NaNs from the group scale intact.
   constexpr int kCompareLess = 2;
   constexpr double kE5M2Max = 57344.0;
   const auto min_value = std::make_shared<ConstFloat>(-kE5M2Max, DataType::FP32, span);
@@ -283,67 +285,23 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
       << "Internal error: tile.tquant_mx lowering requires positive source dimensions";
   INTERNAL_CHECK_SPAN((group_axis == 1 && cols % 32 == 0) || (group_axis == 0 && rows % 32 == 0), span)
       << "Internal error: tile.tquant_mx source is not divisible by its group axis";
-  const int64_t group_rows = group_axis == 0 ? rows / 32 : rows;
-  const int64_t group_cols = group_axis == 0 ? cols : cols / 32;
-  INTERNAL_CHECK_SPAN(group_rows <= std::numeric_limits<int64_t>::max() / group_cols, span)
-      << "Internal error: tile.tquant_mx scale-group count overflows int64";
-  const int64_t groups = group_rows * group_cols;
-
-  auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
-  auto make_shape = [&](int64_t dim0, int64_t dim1) {
-    return std::make_shared<MakeTuple>(std::vector<ExprPtr>{make_dim(dim0), make_dim(dim1)}, span);
-  };
-  auto bind_typed_create = [&](const std::string& name, int64_t physical_rows, int64_t physical_cols,
-                               int64_t valid_rows, int64_t valid_cols, DataType dtype, TileLayout slayout,
-                               int64_t fractal = 512, TileLayout blayout = TileLayout::row_major) {
-    auto shape = make_shape(physical_rows, physical_cols);
-    std::vector<std::pair<std::string, std::any>> create_kwargs = {{"dtype", dtype},
-                                                                   {"target_memory", MemorySpace::Vec}};
-    auto created = As<Call>(reg.Create("tile.create", {shape}, create_kwargs, span));
+  const auto algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
+  const auto geometry = GetMxQuantGeometry(src_tile, group_axis, algorithm, /*canonical_axis1=*/false, span);
+  auto create_workspace = [&](const std::string& name, const MxWorkspaceShape& shape) {
+    auto created =
+        As<Call>(reg.Create("tile.create", {MxShape(shape.rows, shape.cols, span)},
+                            {{"dtype", src_tile->dtype_}, {"target_memory", MemorySpace::Vec}}, span));
     INTERNAL_CHECK_SPAN(created, span) << "Internal error: tile.create did not produce a Call";
     TileView view;
-    view.valid_shape = {make_dim(valid_rows), make_dim(valid_cols)};
-    view.blayout = blayout;
-    view.slayout = slayout;
-    view.fractal = fractal;
-    auto type =
-        std::make_shared<TileType>(std::vector<ExprPtr>{make_dim(physical_rows), make_dim(physical_cols)},
-                                   dtype, std::nullopt, view, MemorySpace::Vec);
+    view.valid_shape = {MxDimension(shape.valid_rows, span), MxDimension(shape.valid_cols, span)};
+    auto type = std::make_shared<TileType>(As<TileType>(created->GetType())->shape_, src_tile->dtype_,
+                                           std::nullopt, view, MemorySpace::Vec);
     auto typed_create =
         std::make_shared<Call>(created->op_, created->args_, created->kwargs_, created->attrs_, type, span);
     return b.Bind(name, typed_create, span);
   };
-
-  // Axis1 uses the legacy-flat exponent branch so FP32, FP16, and BF16 all
-  // remain supported by the pinned PTO-ISA. Axis0 uses canonical [M/32,N].
-  const int64_t aux_rows = group_axis == 0 ? group_rows : 1;
-  const int64_t aux_cols = group_axis == 0 ? group_cols : groups;
-  auto max_tile = bind_typed_create("tq_max", aux_rows, aux_cols, aux_rows, aux_cols, src_tile->dtype_,
-                                    TileLayout::none_box);
-
-  int64_t scaling_physical_cols = aux_cols;
-  if (group_axis == 1) {
-    // PTOAS grouped-TQUANT scratch sizing and FP32 unroll thresholds.
-    constexpr int64_t kFp32ScaleAlignment = 64;
-    constexpr int64_t kFp16ScaleAlignment = 128;
-    constexpr int64_t kFp32UnrollMinElements = 1024;
-    constexpr int64_t kFp32UnrollMultiple = 256;
-    const int64_t align = src_tile->dtype_ == DataType::FP32 ? kFp32ScaleAlignment : kFp16ScaleAlignment;
-    int64_t scale_elements = groups;
-    INTERNAL_CHECK_SPAN(rows <= std::numeric_limits<int64_t>::max() / cols, span)
-        << "Internal error: tile.tquant_mx source element count overflows int64";
-    const int64_t source_elements = rows * cols;
-    const bool unroll = src_tile->dtype_ == DataType::FP32 && source_elements > kFp32UnrollMinElements &&
-                        source_elements % kFp32UnrollMultiple == 0;
-    INTERNAL_CHECK_SPAN(!unroll || scale_elements <= std::numeric_limits<int64_t>::max() / 2, span)
-        << "Internal error: tile.tquant_mx unrolled scale scratch size overflows int64";
-    if (unroll) scale_elements *= 2;
-    INTERNAL_CHECK_SPAN(scale_elements <= std::numeric_limits<int64_t>::max() - (align - 1), span)
-        << "Internal error: tile.tquant_mx aligned scale scratch size overflows int64";
-    scaling_physical_cols = (scale_elements + align - 1) / align * align;
-  }
-  auto scaling_tile = bind_typed_create("tq_scaling", aux_rows, scaling_physical_cols, aux_rows, aux_cols,
-                                        src_tile->dtype_, TileLayout::none_box);
+  auto max_tile = create_workspace("tq_max", geometry.amax);
+  auto scaling_tile = create_workspace("tq_scaling", geometry.scaling);
 
   INTERNAL_CHECK_SPAN(
       public_dst_type->dtype_ == DataType::FP8E4M3FN || public_dst_type->dtype_ == DataType::FP4E2M1X2, span)
@@ -352,7 +310,6 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   // Value-returning TQUANT (gather_compare-style): Bind the TupleType result,
   // then project dst/exp so InitMemRef + ResolveTupleResultElements see real
   // TupleGetItem consumers. max/scaling remain write-only workspace inputs.
-  const std::string algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
   std::vector<std::pair<std::string, std::any>> quant_kwargs = {{"dtype", dtype}, {"group_axis", group_axis}};
   if (algorithm != "ocp") quant_kwargs.emplace_back("quant_scale_alg", algorithm);
   auto raw_call = reg.Create("tile.tquant_mx_raw", {src, max_tile, scaling_tile}, quant_kwargs, span);
@@ -374,7 +331,7 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
         b.Bind("tq_quant", reg.Create("tile.reinterpret_view", {raw_dst}, {{"dtype", dtype}}, span), span);
   }
 
-  auto exp_tile = PackMxExponent(raw_exp, group_rows, group_cols, group_axis, packed_b,
+  auto exp_tile = PackMxExponent(raw_exp, geometry.group_rows, geometry.group_cols, group_axis, packed_b,
                                  public_scale_type->memref_, b, span);
   return std::make_shared<MakeTuple>(std::vector<ExprPtr>{dst_tile, exp_tile}, span);
 }

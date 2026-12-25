@@ -88,6 +88,33 @@ def _register_mx() -> None:
         _register(f"pl.mx.{name}", *ops, requires=capability, aliases=aliases)
 
 
+def _register_async_communication() -> None:
+    for name in (
+        "tensor.put_async",
+        "tensor.get_async",
+        "system.set_session_config",
+        "system.wait_event",
+        "tensor.indexed_all_to_all_v",
+    ):
+        _register(f"pld.{name}", f"pld.{name}", requires="ascend.urma_async")
+
+    # These APIs select their backend through the explicit session. A bare API
+    # query means some engine is available; parameter queries select that engine.
+    for name in (
+        "tensor.get_async_event",
+        "tensor.put_async_event",
+        "system.make_session",
+        "system.defer_wait_event",
+    ):
+        _register(
+            f"pld.{name}",
+            f"pld.{name}",
+            gated=True,
+            params={"RDMA": "ascend.rdma_async", "URMA": "ascend.urma_async"},
+            notes="Explicit session engine: A3 RDMA (defer only) or A5 URMA.",
+        )
+
+
 def _register_contracts() -> None:
     matrix = {"tf32_mode": "ir.matmul_tf32", "fp8": "ir.matmul_fp8"}
     atomic = {"atomic_bf16": "ascend.atomic_add_bf16"}
@@ -107,6 +134,7 @@ def _register_contracts() -> None:
     _register("pl.read", "tensor.read", "tile.read", params=scalar_cache, aliases=("pl.tensor.read",))
     _register("pl.write", "tensor.write", "tile.write", params=scalar_cache, aliases=("pl.tensor.write",))
     _register("pl.load", "tile.load", params=cache)
+    _register("pld.tile.remote_load", "pld.tile.remote_load", params=cache, aliases=("pld.remote_load",))
     _register("pl.store", "tile.store", params=cache)
     _register("pl.set_cache_policy", params=cache)
     _register("pl.gather_row", "tile.gather_row", params={"MX_A_ND": "ir.mx_quant"})
@@ -120,6 +148,7 @@ def _register_contracts() -> None:
         param_ops={"dst": ("tile.tpush_to_aiv_direct",)},
         aliases=("pl.system.tpush_to_aiv",),
     )
+    _register("pl.tile.from_buffer", "tile.bind_reserved_mat", gated=True)
     _register("pl.tile.mark_remote_written", "tile.mark_remote_written", requires="ascend.direct_peer_push")
     for name in ("get_buf", "rls_buf"):
         _register(
@@ -159,18 +188,7 @@ def _register_contracts() -> None:
     )
     for name in ("tensor.put", "tile.put", "tensor.remote_store", "tile.remote_store"):
         _register(f"pld.{name}", f"pld.{name}", params=atomic)
-    for name in (
-        "tensor.put_async",
-        "tensor.get_async",
-        "tensor.get_async_event",
-        "tile.get_async",
-        "tile.put_async",
-        "system.make_session",
-        "system.wait_event",
-        "system.defer_wait_event",
-        "tensor.indexed_all_to_all_v",
-    ):
-        _register(f"pld.{name}", f"pld.{name}", requires="ascend.urma_async")
+    _register_async_communication()
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)

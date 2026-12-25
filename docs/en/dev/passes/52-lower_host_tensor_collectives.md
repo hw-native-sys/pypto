@@ -7,7 +7,7 @@
 `pld.tensor.reduce_scatter`, `pld.tensor.allgather`,
 `pld.tensor.all_to_all`, and `pld.tensor.all_to_all_v` into compiler-internal
 builtin chip dispatches. It runs
-after [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md), so
+after [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md), so
 each window-bound data tensor and explicit or synthesized signal tensor already has a
 `WindowBuffer` back-reference and belongs to an inferred communication domain.
 
@@ -17,7 +17,7 @@ use [`LowerCompositeOps`](15-lower_composite_ops.md).
 ## Position in the pipeline
 
 ```text
-... -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify (final) -> MaterializeRuntimeScopes
+... -> ExpandManualPhaseFence -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify -> LegalizeGraphBoundary -> MaterializeRuntimeScopes
 ```
 
 The final `Simplify` runs after this pass so any generated loop bounds or
@@ -109,7 +109,7 @@ surfacing as a compiler-bug diagnostic during codegen. Write the composite
 
 Whole-program print/parse round-trip preserves the enclosing communication
 scopes and window back-references through the private dump syntax documented in
-[`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md#text-round-trip).
+[`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md#text-round-trip).
 The parser restores this metadata directly, without rerunning materialization.
 
 ## Checks
@@ -199,18 +199,15 @@ subset it must satisfy `root < participating device count`. The fully-dynamic
 "all device" domain cannot be checked at compile time (no device count is
 known there) — the same documented limitation as the signal-capacity check.
 
-Signals are reusable for the self-clearing host builtins: those kernels clear
-their barrier cells after every call (credit-barrier epilogue), so one
-synthesized or user-allocated signal can back any number of consecutive or
-loop-carried collective calls without re-allocation. `all_to_all_v`'s signal is
-reusable too, through a different mechanism: its builtin kernel is the one
-**two-round** credit barrier (+1 / `Ge(1)` before the pull, +1 / `Ge(2)` after
-the push, a single `AtomicAdd(-2)` per local slot in the epilogue), so a
-consecutive call leaves no stale satisfied cell behind.
+Self-clearing HOST builtins retire their barrier credits after each call,
+so consecutive calls can reuse a signal. Both `all_to_all` and `all_to_all_v`
+use a [two-round credit barrier](../distributed_ops.md#barrier-signal-protocol).
+The first round protects the previous receive window and, for `all_to_all_v`,
+also makes the send counts available. The second confirms payload delivery.
 
 `all_to_all_v` calls inside a `for`/`while` loop in `host_orch` are still
 rejected up front by
-[`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md), which
+[`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md), which
 runs immediately before this pass — a compiler limitation (dynamic
 re-invocation would need loop-carried window lifetime management), not a
 property of the signal, and the same restriction `LowerCompositeOps` enforces

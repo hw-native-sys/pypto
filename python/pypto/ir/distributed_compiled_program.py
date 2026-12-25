@@ -67,6 +67,7 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_META_SCHEMA`` on any incompatible format change.
 _META_SCHEMA = 3
 _EXTERNAL_META_SCHEMA = 4
+_TENSOR_ARRAY_META_SCHEMA = 5
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable
@@ -89,7 +90,7 @@ class SimplerHostCallable:
     required_callbacks: frozenset[str]
     runtime_name: str
     enable_sdma: bool
-    _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
+    _params: tuple[_ParamInfo, ...] = field(default=(), repr=False)
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -117,16 +118,18 @@ class SimplerHostCallable:
     ) -> Callable[..., None]:
         """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
 
-        Supply the handles returned by the caller's Worker registration. The
-        binding preserves the generated tensor transfer contracts and logical
-        dispatch order. Keep tensors and temporary arguments live through completion.
+        Supply Simpler descriptors and the handles returned by the caller's Worker
+        registration. For CPU tensors and generated scratch, call
+        ``pypto.runtime.distributed_runner.bind_host_tensors(worker, tensors)``
+        after Worker initialization and pass its result here. The binding preserves
+        the generated tensor transfer contracts and logical dispatch order.
+        Keep tensors and temporary arguments live through completion.
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
-            _ChipCallables,
             _make_dispatch_orchestration,
         )
 
@@ -137,13 +140,18 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
-        chip_cids = _ChipCallables()
-        chip_cids.update(callables)
-        chip_cids.host_tensor_indices.update(self._host_tensor_indices)
+        if any(p.array_extent is not None for p in self._params):
+            from pypto.runtime.distributed_args import bind_tensor_arrays  # noqa: PLC0415
+
+            # Preserve each bind's ordered descriptor snapshot through completion,
+            # even when the caller mutates its dict or input lists after submission.
+            tensors = dict(tensors)
+            bind_tensor_arrays(self._params, tensors)
+            keepalive.append(tensors)
         return _make_dispatch_orchestration(
             self.entry,
             tensors,
-            chip_cids,
+            dict(callables),
             dict(sub_ids),
             None,
             world_size,
@@ -364,7 +372,7 @@ class DistributedCompiledProgram:
                 self._output_dir, keep=(_DISTRIBUTED_META_FILENAME, "orchestration/host_orch.py")
             )
             self._persist_metadata()
-            if not any(p.is_distributed for p in self._param_infos or ()):
+            if not any(p.is_distributed or p.array_extent is not None for p in self._param_infos or ()):
                 _write_debug_runner(self._output_dir, self._platform, self._get_metadata)
             else:
                 (self._output_dir / "debug" / "run.py").unlink(missing_ok=True)
@@ -408,8 +416,9 @@ class DistributedCompiledProgram:
                 "aicpu_thread_num": dc.aicpu_thread_num,
             },
         }
-        if any(p.is_distributed for p in param_infos):
-            meta["schema"] = _EXTERNAL_META_SCHEMA
+        arrays = any(p.array_extent is not None for p in param_infos)
+        if arrays or any(p.is_distributed for p in param_infos):
+            meta["schema"] = _TENSOR_ARRAY_META_SCHEMA if arrays else _EXTERNAL_META_SCHEMA
             meta["entry_digest"] = _host_entry_digest(
                 self._output_dir / "orchestration" / "host_orch.py", param_infos
             )
@@ -475,7 +484,9 @@ class DistributedCompiledProgram:
         # of an enum member -- surfaces as one ValueError naming the file and
         # the recompile fix, rather than whichever internal exception it raised.
         meta = _load_meta(
-            meta_path, filename=_DISTRIBUTED_META_FILENAME, schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA)
+            meta_path,
+            filename=_DISTRIBUTED_META_FILENAME,
+            schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA, _TENSOR_ARRAY_META_SCHEMA),
         )
         platform = _reload_platform(
             meta["backend_type"],
@@ -488,7 +499,13 @@ class DistributedCompiledProgram:
         raw = meta["raw"]
         entry = meta_path.parent / "orchestration" / "host_orch.py"
         external = any(p.is_distributed for p in param_infos)
-        if raw["schema"] == _EXTERNAL_META_SCHEMA:
+        arrays = any(p.array_extent is not None for p in param_infos)
+        if arrays != (raw["schema"] == _TENSOR_ARRAY_META_SCHEMA):
+            raise ValueError(f"Tensor arrays require distributed schema {_TENSOR_ARRAY_META_SCHEMA}")
+        if arrays:
+            if not entry.is_file() or raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
+                raise ValueError("Tensor array metadata disagrees with the generated HOST entry")
+        elif raw["schema"] == _EXTERNAL_META_SCHEMA:
             if (
                 not external
                 or not entry.is_file()
@@ -538,6 +555,8 @@ class DistributedCompiledProgram:
         a name exports the CHIP callable and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
+        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
+
         if entry is None:
             from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
                 _assemble_chip_callables,
@@ -559,12 +578,17 @@ class DistributedCompiledProgram:
                 entry=host_entry,
                 alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
-                chip_callables=chips,
+                chip_callables={
+                    name: chip_for_export(
+                        chip, self.platform, runtime_name, bool(chips.host_tensor_indices.get(name))
+                    )
+                    for name, chip in chips.items()
+                },
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
-                _host_tensor_indices=chips.host_tensor_indices,
+                _params=tuple(params),
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
@@ -580,13 +604,14 @@ class DistributedCompiledProgram:
             raise KeyError(f"Unknown CHIP entry {entry!r}; available entries: {', '.join(chips)}")
 
         if self._artifact_runtime is not None:
-            chip, runtime, _ = self._artifact_runtime.load()[entry]
+            chip, runtime, config = self._artifact_runtime.load()[entry]
         elif (self.output_dir / BINARY_MANIFEST).is_file():
-            chip, runtime, _ = load_prebuilt(self.output_dir, self.platform, kind)[entry]
+            chip, runtime, config = load_prebuilt(self.output_dir, self.platform, kind)[entry]
         else:
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
+            chip, runtime, config = _compile_and_assemble(chips[entry], self.platform)
+        chip = chip_for_export(chip, self.platform, runtime, bool(config.get("host_tensor_indices")))
         return SimplerCallable(chip, runtime)
 
     @property
@@ -681,6 +706,11 @@ class DistributedCompiledProgram:
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         param_infos, output_indices, return_types = self._get_metadata()
+        if any(p.array_extent is not None for p in param_infos):
+            raise TypeError(
+                "Tensor arrays require a prepared DistributedWorker or exported HOST callable. "
+                "Bind each array, including Out arrays, to existing Simpler tensors."
+            )
         if any(p.is_distributed for p in param_infos):
             raise TypeError(
                 "Use a prepared DistributedWorker and pass a DomainTensor for each external window"
@@ -734,10 +764,13 @@ class DistributedCompiledProgram:
         persistent: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
+        disable_pgo: bool = False,
+        disable_pgo_for: Sequence[str] = (),
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
         startup_timeout_s: float | None = None,
+        rdma_config: Any = None,
         l2_transport: str | None = None,
     ) -> "DistributedWorker":
         """Prepare a reusable L3 execution handle (setup once, dispatch many).
@@ -779,9 +812,15 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
-                created later with ``workspace_engines=("sdma",)``. Any prepared
-                program that requires SDMA also enables it automatically.
+            enable_sdma: Select mailbox transport for A2/A3 Host domains created
+                later with ``workspace_engines=("sdma",)``. Simpler owns the device
+                workspace. Compiled SDMA requirements also select mailbox transport.
+            disable_pgo: Disable online Calendar PGO for every chip function on
+                an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
+            disable_pgo_for: Disable Calendar PGO for selected chip functions
+                on the same targets. Each name matches a ``next_levels/<name>``
+                directory in one or more prepared programs, including
+                ``extra_compiled``. Unknown names raise ``ValueError``.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -808,6 +847,9 @@ class DistributedCompiledProgram:
             startup_timeout_s: Optional positive finite bound, in seconds, for
                 the forked worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
+            rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
+                applied to generated, persistent and external RDMA DEVICE domains.
+                External domains may override it in ``create_comm_domain``.
             l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
 
         Returns:
@@ -822,10 +864,13 @@ class DistributedCompiledProgram:
             persistent=persistent,
             window_sources=window_sources,
             enable_sdma=enable_sdma,
+            disable_pgo=disable_pgo,
+            disable_pgo_for=disable_pgo_for,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,
             startup_timeout_s=startup_timeout_s,
+            rdma_config=rdma_config,
             l2_transport=l2_transport,
         )
 

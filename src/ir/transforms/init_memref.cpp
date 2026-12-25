@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -71,6 +72,8 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/reg_memory_analysis.h"
+#include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/simplify.h"
@@ -83,6 +86,92 @@ namespace pypto {
 namespace ir {
 
 namespace {
+
+// Each function has its own Ptr for a Group reservation. Repeated imports and
+// direct SSA aliases resolve to the same local allocation, independent of dtype.
+class ReservedMatStorage {
+ public:
+  void Track(const VarPtr& var, ExprPtr& value, const ProgramPtr& program) {
+    if (!As<PtrType>(var->GetType())) return;
+    if (auto source = AsVarLike(value)) {
+      auto it = roots_.find(source.get());
+      if (it != roots_.end()) roots_[var.get()] = it->second;
+      return;
+    }
+    auto call = As<Call>(value);
+    if (IsOp(call, "system.reserve_buffer")) {
+      roots_[var.get()] = MakeRoot(var, call->GetKwarg<int>("size"));
+    } else if (IsOp(call, "system.import_peer_buffer")) {
+      const auto owner = call->GetKwarg<std::string>("peer_func");
+      const auto name = call->GetKwarg<std::string>("name");
+      auto& root = imports_[{owner, name}];
+      if (!root) {
+        auto func = program->GetFunction(owner);
+        CHECK_SPAN(func, call->span_) << "Unknown reservation owner " << owner;
+        ReserveBufferCollector collector;
+        collector.VisitStmt(func->body_);
+        for (const auto& decl : collector.GetReserveBuffers()) {
+          if (decl.call->GetKwarg<std::string>("name") == name &&
+              decl.call->GetKwarg<bool>("as_ptr", false)) {
+            root = MakeRoot(var, decl.size);
+            break;
+          }
+        }
+        CHECK_SPAN(root, call->span_) << "Missing Ptr reservation " << name;
+      }
+      // PTOAS requires (name, peer_func) to be unique within a function.
+      // Reuse the first import's SSA value as well as its allocation identity.
+      if (root->base_ != var) value = root->base_;
+      roots_[var.get()] = root;
+    }
+  }
+
+  MemRefPtr Window(const CallPtr& call, uint64_t size) {
+    auto it = roots_.find(AsVarLike(call->args_[0]).get());
+    CHECK_SPAN(it != roots_.end(), call->span_) << "tile.from_buffer requires a dominating Ptr reservation";
+    const auto& root = it->second;
+    auto offset = As<ConstInt>(call->args_[2]);
+    CHECK_SPAN(offset && offset->value_ >= 0 && size <= root->size_ &&
+                   static_cast<uint64_t>(offset->value_) <= root->size_ - size,
+               call->span_)
+        << "tile.from_buffer window exceeds reservation capacity";
+    auto& window = windows_[root->base_.get()][{offset->value_, size}];
+    if (!window) window = MakeAliasingMemRef(root, offset, size, call->span_);
+    return window;
+  }
+
+  void CheckJoin(const ExprPtr& lhs, const ExprPtr& rhs) const {
+    if (roots_.empty()) return;
+    auto a = As<TileType>(lhs->GetType());
+    auto b = As<TileType>(rhs->GetType());
+    auto reserved = [&](const TileTypePtr& tile) {
+      return tile && tile->memref_ && roots_.count((*tile->memref_)->base_.get());
+    };
+    if (!reserved(a) && !reserved(b)) return;
+    CHECK_SPAN(
+        a && b && a->memref_ && b->memref_ && (*a->memref_)->size_ == (*b->memref_)->size_ &&
+            CompareBaseAddress(*a->memref_, *b->memref_) == AddressRelation::kSame &&
+            a->dtype_ == b->dtype_ && tile_view_semantics::ShapeExprListsEquivalent(a->shape_, b->shape_) &&
+            tile_view_semantics::GetEffectiveTileView(*a) == tile_view_semantics::GetEffectiveTileView(*b),
+        rhs->span_)
+        << "Merging reserved Mat views requires the same window and compatible descriptors";
+  }
+
+  void CheckLoop(const std::vector<IterArgPtr>& args, const ControlFlowBodyPtr& body) const {
+    for (size_t i = 0; i < args.size() && i < body->yield_values_.size(); ++i) {
+      CheckJoin(args[i], body->yield_values_[i]);
+    }
+  }
+
+ private:
+  static MemRefPtr MakeRoot(const VarPtr& var, int64_t size) {
+    CHECK_SPAN(size > 0, var->span_) << "Mat reservation requires positive capacity";
+    return std::make_shared<MemRef>(var, int64_t{0}, static_cast<uint64_t>(size), var->span_);
+  }
+  std::map<const Var*, MemRefPtr> roots_;
+  std::map<std::pair<std::string, std::string>, MemRefPtr> imports_;
+  std::map<const Var*, std::map<std::pair<int64_t, uint64_t>, MemRefPtr>> windows_;
+};
 
 // A FIFO receive or a group reservation supplies storage outside the local
 // allocation pool. Track the defining handle through views and writebacks so
@@ -97,8 +186,29 @@ class BorrowedTileRoots {
 
   [[nodiscard]] const Var* Definition(const VarPtr& result, const ExprPtr& value) const {
     const auto call = As<Call>(value);
-    if (op_predicates::IsTPop(call) || IsOp(call, "tile.bind_reserved_mat")) return result.get();
+    if (op_predicates::IsTPop(call)) return result.get();
+    if (IsOp(call, "tile.bind_reserved_mat") && call->args_.size() == 2) {
+      // The scalar declaration identifies the storage. Each result still keeps
+      // its own descriptor, including its dtype and physical NZ extent.
+      auto address = AsVarLike(call->args_.front());
+      if (auto root = Find(address)) return root;
+      return address.get();
+    }
     return Find(op_predicates::GetBufferAliasSource(value));
+  }
+
+  void TrackAddress(const VarPtr& result, const ExprPtr& value) {
+    if (!As<ScalarType>(result->GetType())) return;
+    const auto call = As<Call>(value);
+    if (IsOp(call, "system.import_peer_buffer")) {
+      auto key =
+          std::make_pair(call->GetKwarg<std::string>("peer_func", ""), call->GetKwarg<std::string>("name"));
+      Bind(result, imports_.try_emplace(key, result.get()).first->second);
+    } else if (IsOp(call, "system.reserve_buffer")) {
+      Bind(result, result.get());
+    } else if (AsVarLike(value)) {
+      BindAlias(result, value);
+    }
   }
 
   void Bind(const VarPtr& result, const Var* root) {
@@ -108,6 +218,7 @@ class BorrowedTileRoots {
   void BindAlias(const VarPtr& result, const ExprPtr& source) { Bind(result, Find(source)); }
 
  private:
+  std::map<std::pair<std::string, std::string>, const Var*> imports_;
   std::map<const Var*, const Var*> roots_;
 };
 
@@ -117,7 +228,7 @@ class TupleResultStorage {
  public:
   struct Storage {
     TypePtr type;
-    const Var* root = nullptr;  // Canonical FIFO receive for a borrowed Tile.
+    const Var* root = nullptr;  // Canonical FIFO receive or reservation handle.
   };
 
   void Record(const VarPtr& result, const std::vector<ExprPtr>& args, const BorrowedTileRoots& borrowed) {
@@ -403,13 +514,25 @@ class MaterializePtoScratchMutator : public IRMutator {
  public:
   MaterializePtoScratchMutator(const backend::Backend* target, bool requires_level3_tmp_scratch,
                                const StmtPtr& addressless_body = nullptr)
-      : backend_(target), requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
-    if (addressless_body) private_scratch_.emplace(addressless_body);
+      : backend_(target),
+        addressless_(addressless_body != nullptr),
+        requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
+    if (addressless_ && requires_level3_tmp_scratch_) private_scratch_.emplace(addressless_body);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
     if (!call) return IRMutator::VisitStmt_(op);
+
+    if (IsOp(call, "tile.tquant_mx_raw")) {
+      // TQUANT clears padded B16 columns in place. Those bytes may still be valid in a parent view.
+      const auto src = As<TileType>(call->args_[0]->GetType());
+      if (src->dtype_ != DataType::FP32 && !AreExprsEqual(GetValidShape(src)[1], src->shape_[1])) {
+        auto copy = OpRegistry::GetInstance().Create("tile.move", {call->args_[0]},
+                                                     {{"target_memory", MemorySpace::Vec}}, call->span_);
+        return BindScratch(op, call, copy, "mx_src", 0);
+      }
+    }
 
     auto spec = GetScratchSpec(call, op->span_);
     if (!spec.has_value()) return IRMutator::VisitStmt_(op);
@@ -419,15 +542,21 @@ class MaterializePtoScratchMutator : public IRMutator {
         {"target_memory", MemorySpace::Vec},
     };
     auto scratch_create = OpRegistry::GetInstance().Create("tile.create", {spec->shape}, kwargs, call->span_);
+    return BindScratch(op, call, scratch_create, spec->name_component, spec->replace_arg);
+  }
+
+ private:
+  StmtPtr BindScratch(const AssignStmtPtr& op, const CallPtr& call, const ExprPtr& init,
+                      const std::string& name_component, std::optional<size_t> replace_arg) {
     const std::string scratch_name =
-        auto_name::BuildName(auto_name::GetBaseName(op->var_->name_hint_), spec->name_component, "tmp",
+        auto_name::BuildName(auto_name::GetBaseName(op->var_->name_hint_), name_component, "tmp",
                              static_cast<int>(scratch_counter_++));
-    auto scratch_var = std::make_shared<Var>(scratch_name, scratch_create->GetType(), op->span_);
-    auto scratch_assign = std::make_shared<AssignStmt>(scratch_var, scratch_create, op->span_);
+    auto scratch_var = std::make_shared<Var>(scratch_name, init->GetType(), op->span_);
+    auto scratch_assign = std::make_shared<AssignStmt>(scratch_var, init, op->span_);
 
     std::vector<ExprPtr> args = call->args_;
-    if (spec->replace_arg) {
-      args[*spec->replace_arg] = scratch_var;
+    if (replace_arg) {
+      args[*replace_arg] = scratch_var;
     } else {
       args.push_back(scratch_var);
     }
@@ -438,10 +567,9 @@ class MaterializePtoScratchMutator : public IRMutator {
     return SeqStmts::Flatten({std::move(scratch_assign), std::move(new_assign)}, op->span_);
   }
 
- private:
   std::optional<PtoScratchSpec> GetScratchSpec(const CallPtr& call, const Span& span) const {
-    if (private_scratch_) {
-      if (!IsOp(call, "tile.gather_compare") || call->args_.size() != 3 ||
+    if (addressless_) {
+      if (!private_scratch_ || !IsOp(call, "tile.gather_compare") || call->args_.size() != 3 ||
           private_scratch_->IsPrivate(call->args_[2])) {
         return std::nullopt;
       }
@@ -497,6 +625,7 @@ class MaterializePtoScratchMutator : public IRMutator {
 
   const backend::Backend* backend_;
   std::optional<PrivateScratchAnalysis> private_scratch_;
+  bool addressless_;
   bool requires_level3_tmp_scratch_ = false;
   std::size_t scratch_counter_ = 0;
 };
@@ -723,9 +852,12 @@ class InitMemRefMutator : public IRMutator {
                     FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
       : declared_allocs_(declared_allocs),
         backend_(target),
+        cross_core_spec_(target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr),
         func_type_(func_type),
         program_(std::move(program)),
         align_vectors_(align_vectors) {}
+
+  TypePtr RemapReturnType(const TypePtr& type) { return RemapTypeViaVisitor(type); }
 
   /// The MemRef a user binding asks for, sized to the slot it selects.
   /// Returns nullopt when `type` carries no binding.
@@ -1125,6 +1257,26 @@ class InitMemRefMutator : public IRMutator {
     auto new_value = VisitExpr(op->value_);
 
     if (auto call = As<Call>(new_value)) {
+      if (IsOp(call, "tile.bind_reserved_mat") && call->args_.size() == 3) {
+        const auto tile = As<TileType>(call->GetType());
+        const auto size = utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Mat, backend_);
+        CHECK_SPAN(size && *size, call->span_) << "Invalid reserved Mat storage size";
+        auto window = reserved_.Window(call, *size);
+        CheckAliasBinding(op, window);
+        auto type = CloneTypeWithMemRef(tile, window, MemorySpace::Mat);
+        auto result = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
+        var_map_[op->var_] = result;
+        return BindTileStorage(result, new_value, op->span_);
+      }
+      if (IsOp(call, "tile.assemble") && cross_core_spec_ &&
+          cross_core_spec_->rejects_l1_fifo_tile_assemble &&
+          ResolveTileMemorySpace(call->args_[0]->GetType()) == MemorySpace::Mat &&
+          ResolveTileMemorySpace(call->args_[1]->GetType()) == MemorySpace::Mat) {
+        const auto* source = borrowed_.Find(call->args_[1]);
+        CHECK_SPAN(!source || source == borrowed_.Find(call->args_[0]), call->span_)
+            << "A2/A3 cannot assemble an L1 Tile FIFO result into another L1 tile. Initialize the pipe "
+               "with gm_slot_tensor, pop a GM entry with tpop_gm_entry_from_aiv, and use tile.gather_row";
+      }
       auto helper = ResolveVFCall(call, program_);
       auto aliases = helper ? VFReturnedArguments(helper, call) : TupleResultAliasOperands(call);
       if (helper || !aliases.empty()) {
@@ -1153,6 +1305,15 @@ class InitMemRefMutator : public IRMutator {
       return std::make_shared<AssignStmt>(var, new_value, op->span_, op->leading_comments_);
     }
     if (auto storage = tuple_results_.Project(new_value)) return BindAliasedResult(*storage, op, new_value);
+
+    if (const auto call = As<Call>(new_value);
+        call && AsTensorTypeLike(op->var_->GetType()) &&
+        (op_predicates::IsTPop(call) || IsOp(call, "system.talloc_to_aic") ||
+         IsOp(call, "system.talloc_to_aiv"))) {
+      // The GM descriptor acquires its address at runtime. No DDR allocation or
+      // tile-memory plan may give it an independent backing allocation.
+      return MakeMemRefLessAssign(op, new_value, op->var_.get());
+    }
 
     // FIFO storage is provided by the pipe. Follow physical aliases before
     // allocating a Tile, including writebacks with a fresh SSA result.
@@ -1221,6 +1382,8 @@ class InitMemRefMutator : public IRMutator {
 
     // Default case: visit the variable normally
     auto new_var = GetNewVar(op->var_);
+    reserved_.Track(new_var, new_value, program_);
+    borrowed_.TrackAddress(new_var, new_value);
     return BindTileStorage(new_var, new_value, op->span_);
   }
 
@@ -1302,6 +1465,7 @@ class InitMemRefMutator : public IRMutator {
     new_for->iter_args_ = new_iter_args;
     new_for->body_ = new_body;
     new_for->return_vars_ = new_return_vars;
+    reserved_.CheckLoop(new_iter_args, new_body);
     tuple_results_.JoinLoop(new_return_vars, new_iter_args, new_body);
 
     // Patch return_vars so each shares its iter_arg's MemRef (inherited from initValue).
@@ -1329,6 +1493,7 @@ class InitMemRefMutator : public IRMutator {
     auto result = IRMutator::VisitStmt_(op);
     auto loop = As<WhileStmt>(result);
     if (!loop || loop->return_vars_.empty()) return result;
+    reserved_.CheckLoop(loop->iter_args_, loop->body_);
     tuple_results_.JoinLoop(loop->return_vars_, loop->iter_args_, loop->body_);
     // Match the ForStmt invariant: the result is the carried storage even if
     // the loop executes zero times. A fresh return MemRef would lose both
@@ -1354,6 +1519,7 @@ class InitMemRefMutator : public IRMutator {
     tuple_results_.JoinBranches(new_if);
 
     auto get_yield_var = [&](size_t i) -> VarPtr {
+      reserved_.CheckJoin(then_yield->yield_values_[i], else_yield->yield_values_[i]);
       auto then_var = AsVarLike(then_yield->yield_values_[i]);
       auto else_var = AsVarLike(else_yield->yield_values_[i]);
       // A GM phi aliases its source descriptor only when both paths yield
@@ -1370,6 +1536,15 @@ class InitMemRefMutator : public IRMutator {
         // lifetime analysis cannot tie the selected handle to either slot.
         auto root = borrowed_.Find(then_var);
         if (!root || root != borrowed_.Find(else_var)) return nullptr;
+        if (As<ScalarType>(root->GetType())) {
+          const auto other = As<TileType>(else_var->GetType());
+          CHECK_SPAN(other && tile->dtype_ == other->dtype_ &&
+                         tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, other->shape_) &&
+                         tile_view_semantics::GetEffectiveTileView(*tile) ==
+                             tile_view_semantics::GetEffectiveTileView(*other),
+                     op->span_)
+              << "Merging views of a reserved Mat requires compatible descriptors";
+        }
       }
       return var;
     };
@@ -1416,10 +1591,12 @@ class InitMemRefMutator : public IRMutator {
   }
 
   std::map<VarPtr, VarPtr> var_map_;
+  ReservedMatStorage reserved_;
   BorrowedTileRoots borrowed_;
   std::set<MemRefPtr> non_dense_view_memrefs_;
   const DeclaredAllocMap& declared_allocs_;
   const backend::Backend* backend_ = nullptr;
+  const backend::AscendCrossCoreSpec* cross_core_spec_ = nullptr;
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
   const VectorCastAlignment& align_vectors_;
@@ -1465,7 +1642,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   if (target != nullptr && (planner == MemoryPlanner::PyPTO || planner == MemoryPlanner::DsaRP)) {
     MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch);
     normalized_func = materializer.VisitFunction(normalized_func);
-  } else if (planner == MemoryPlanner::PtoAS && requires_level3_tmp_scratch) {
+  } else if (target != nullptr && planner == MemoryPlanner::PtoAS) {
     MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch, normalized_func->body_);
     normalized_func = materializer.VisitFunction(normalized_func);
   }
@@ -1518,9 +1695,11 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   auto result_func = MutableCopy(normalized_func);
   result_func->params_ = new_params;
   result_func->body_ = new_body;
-  // The custom function rebuild bypasses IRMutator::VisitFunction. Keep
-  // parameter-valued attrs (including external return contracts) attached to
-  // the fresh Vars whose tensor types now carry memory references.
+  // This rebuild bypasses IRMutator::VisitFunction. Return shapes such as
+  // tensor.dim(x, 0) and parameter-valued attrs must refer to the fresh Vars.
+  for (auto& type : result_func->return_types_) {
+    type = mutator.RemapReturnType(type);
+  }
   for (auto& [key, value] : result_func->attrs_) {
     if (auto remapped =
             MapAttrExprs(value, [&mutator](const ExprPtr& expr) { return mutator.VisitExpr(expr); })) {
@@ -1540,7 +1719,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   if (memrefs.empty()) return result_func;
 
   // Deduplicate by base_ Ptr — one alloc per unique base
-  std::set<const Var*> seen_bases;
+  auto seen_bases = cross_core_pipe::CollectReservedMatBases(new_body);
   std::vector<StmtPtr> alloc_stmts;
   alloc_stmts.reserve(memrefs.size());
   for (const auto& [memref, memory_space] : memrefs) {
@@ -1639,6 +1818,7 @@ class HasMemRefsVerifier : public IRVisitor {
         }
       }
     }
+    borrowed_.TrackAddress(op->var_, op->value_);
     tuple_results_.Copy(op->var_, op->value_);
     if (auto storage = tuple_results_.Project(op->value_)) borrowed_.Bind(op->var_, storage->root);
     auto tile_type = std::dynamic_pointer_cast<const TileType>(op->var_->GetType());

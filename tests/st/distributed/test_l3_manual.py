@@ -152,6 +152,7 @@ class TestL3Manual:
 
         # 5) Simpler selects the AICPU thread count for the chip dispatch.
         call_config = CallConfig()
+        call_config.outer_calendar_hash = 0  # One fixed chip schedule.
 
         # 6) Hand-written L3 orchestrator. ``submit_next_level`` queues chip
         # work; ``submit_sub`` queues the Python SubWorker. Both calls are

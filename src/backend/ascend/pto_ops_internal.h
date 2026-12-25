@@ -76,6 +76,9 @@ void RegisterPrefetchOps(Backend& backend, AscendPtoTarget target,
 // declarations.
 namespace pto_ops_detail {
 
+// Resolve semantic cache policies uniformly for local and remote transfers.
+std::optional<std::string> GetPtoL2Hint(const ir::CallPtr& op, const Backend& backend, bool store);
+
 extern const std::vector<std::string> cmp_modes;
 extern const std::vector<std::string> round_modes;
 extern const std::vector<std::string> mask_patterns;
@@ -100,9 +103,9 @@ std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, cod
 // eliminate statically empty regions first and bind shared tensor views outside
 // the region. Close it after the memory operation when the return value is true.
 // When only live descriptor extents are available, pass them as index_values
-// with no IR extents so every dimension participates in the guard.
-bool BeginNonEmptyRegion(const std::vector<ir::ExprPtr>& extents, codegen::PTOCodegen& codegen,
-                         const std::vector<std::string>& index_values = {});
+// with no IR extents or access proof so every dimension participates in the guard.
+bool BeginNonEmptyRegion(const ir::CallPtr& access, const std::vector<ir::ExprPtr>& extents,
+                         codegen::PTOCodegen& codegen, const std::vector<std::string>& index_values = {});
 void EndNonEmptyRegion(bool guarded, codegen::PTOCodegen& codegen);
 /// Both tile.load and tile.gather_row lower to TLOAD. Render the L2 hint
 /// together with the layout and any A2/A3 bypass offset on this transfer.

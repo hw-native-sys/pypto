@@ -12,6 +12,7 @@ import argparse
 import ctypes
 import glob
 import json
+import math
 import os
 import shlex
 import shutil
@@ -21,6 +22,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from tests.ci import native_stream, progress, streaming  # noqa: E402
 from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
     run_streaming_command,
@@ -90,6 +93,8 @@ def _build_execute_cmd(  # noqa: PLR0913
         *"-p pytest_ci_progress --tb=short -rfE".split(),
         f"--junitxml={junit_path}",
     ]
+    if _grouped_output(suite):
+        exec_cmd.append(f"--ci-case-dir={resolved_out / 'stream-logs'}")
     if has_two_phase:
         exec_cmd += [f"--prepared-cases={prepared_dir}", "--strict-case-discovery"]
     elif suite.precompile_workers > 0:
@@ -125,6 +130,46 @@ def _prebuild_hook_command(hook: str, out_dir: Path, python_exe: str) -> list[st
     raise ValueError(f"Unknown prebuild hook {hook!r}")
 
 
+def _check_streaming(suite: SuiteSpec, size: int, extra: Sequence[str], wait: float, limit: int) -> None:
+    if any(arg.startswith("--stream-") for arg in extra):
+        raise ValueError("Pass streaming options to the suite runner directly")
+    if not 0 <= size <= streaming.MAX_BATCH_SIZE:
+        raise ValueError("--stream-batch-size must be 1..64 or zero to disable streaming")
+    if not math.isfinite(wait) or wait <= 0:
+        raise ValueError("--stream-max-wait must be finite and positive")
+    if not 1 <= limit <= streaming.MAX_BATCHES:
+        raise ValueError("--stream-max-batches must be 1..4")
+    if size and any(
+        arg.startswith("-n")
+        or arg.split("=")[0]
+        in {
+            "--numprocesses",
+            "--dist",
+            "--tx",
+            "--device-group-size",
+            "--task-max-time",
+            "--task-queue-timeout",
+            "--device-workers",
+            "--cards-per-worker",
+            "--task-submit-device",
+            "--prepared-cases",
+            "--precompile-workers",
+            "--execute-via-task-submit",
+            "--device",
+        }
+        for arg in extra
+    ):
+        raise ValueError("The streaming runner manages preparation and device allocation")
+    if size and (
+        not suite.supports_streaming
+        or suite.device_workers < 1
+        or suite.cards_per_worker < 1
+        or suite.forked
+        or suite.precompile_workers < 1
+    ):
+        raise ValueError(f"Suite {suite.name} does not support --stream-batch-size")
+
+
 def build_suite_plan(
     suite: SuiteSpec,
     out_dir: Path,
@@ -132,8 +177,12 @@ def build_suite_plan(
     task_submit_device: str | None = None,
     extra_pytest_args: Sequence[str] = (),
     python_exe: str | None = None,
+    stream_batch_size: int = 0,
+    stream_max_wait: float = streaming.DEFAULT_WAIT,
+    stream_max_batches: int = streaming.MAX_BATCHES,
 ) -> dict[str, Any]:
     """Construct the ordered execution stages and environment overrides for *suite*."""
+    _check_streaming(suite, stream_batch_size, extra_pytest_args, stream_max_wait, stream_max_batches)
     if task_submit_device is not None and not task_submit_device.strip():
         raise ValueError("--task-submit-device must not be empty when specified")
     exe, resolved_out = python_exe or sys.executable, out_dir.resolve()
@@ -157,6 +206,10 @@ def build_suite_plan(
     merged_extra = [*suite.extra_pytest_args, *extra_pytest_args]
     if has_two_phase:
         prep_flags = [f"--prepared-cases={prepared_dir}", f"--precompile-workers={suite.precompile_workers}"]
+        if stream_batch_size:
+            prep_flags += [f"--stream-batch-size={stream_batch_size}", f"--stream-max-wait={stream_max_wait}"]
+            if suite.device_workers * suite.cards_per_worker > 1:
+                prep_flags.append(f"--stream-native={suite.cards_per_worker}")
         prep_cmd = [
             *pytest_base,
             "--collect-only",
@@ -165,7 +218,12 @@ def build_suite_plan(
             "--strict-case-discovery",
             *merged_extra,
         ]
-        stages.append(dict(stage="prepare", name="prepare_cases", cmd=prep_cmd, shell=shlex.join(prep_cmd)))
+        if _grouped_output(suite):
+            prep_cmd += ["-p", "pytest_ci_progress", f"--ci-case-dir={resolved_out / 'stream-logs'}"]
+        prep_step = dict(stage="prepare", name="prepare_cases", cmd=prep_cmd, shell=shlex.join(prep_cmd))
+        if _grouped_output(suite):
+            prep_step["log"] = "prepare"
+        stages.append(prep_step)
 
     exec_cmd = _build_execute_cmd(
         suite,
@@ -175,7 +233,17 @@ def build_suite_plan(
         merged_extra=merged_extra,
         python_exe=exe,
     )
-    stages.append(dict(stage="execute", name=suite.name, cmd=exec_cmd, shell=shlex.join(exec_cmd)))
+    execute_step: dict[str, Any] = dict(
+        stage="execute", name=suite.name, cmd=exec_cmd, shell=shlex.join(exec_cmd)
+    )
+    if stream_batch_size:
+        # The native command remains the fallback for selections without streamable items.
+        execute_step["stream"] = dict(
+            size=stream_batch_size,
+            max_batches=stream_max_batches,
+            device=(task_submit_device or "auto").strip(),
+        )
+    stages.append(execute_step)
 
     return dict(
         suite=suite.name,
@@ -232,11 +300,30 @@ def _ensure_artifacts_after_run(
     tail_output: str,
     stage_elapsed: float,
 ) -> None:
-    """Guarantee ``junit.xml`` exists on disk even when an early stage fails before pytest finishes."""
+    """Keep completed results and record any stage failure that pytest could not report."""
+    if not exit_code:
+        return
     junit_path = out_dir / "junit.xml"
-    pre_exec_fail = failed_stage in ("prebuild", "prepare")
-    if (pre_exec_fail or not junit_path.is_file()) and exit_code != 0:
-        _write_fallback_junit(junit_path, suite.name, failed_stage or "execute", tail_output, stage_elapsed)
+    stage = failed_stage or "execute"
+    if stage == "prebuild" or not junit_path.is_file():
+        _write_fallback_junit(junit_path, suite.name, stage, tail_output, stage_elapsed)
+        return
+    if stage == "execute":
+        # A later allocation can fail before writing XML. Earlier windows may
+        # still have produced a valid, entirely passing merged report.
+        try:
+            report = ET.parse(junit_path).getroot()
+        except ET.ParseError:
+            _write_fallback_junit(junit_path, suite.name, stage, tail_output, stage_elapsed)
+            return
+        if report.find(".//failure") is not None or report.find(".//error") is not None:
+            return
+        # Completed windows already account for their own execution time.
+        stage_elapsed = 0.0
+    error_path = out_dir / f"junit_{stage}.xml"
+    _write_fallback_junit(error_path, suite.name, stage, tail_output, stage_elapsed)
+    _merge_junit_xml_files([junit_path, error_path], junit_path, suite.name)
+    error_path.unlink()
 
 
 def format_suites_table() -> str:
@@ -360,16 +447,39 @@ def _probe_opaque_pointer_clang_path(
         working_path = ":".join(dict.fromkeys(p for p in parts if p))
 
 
-def _merge_junit_xml_files(sources: Sequence[Path], dest: Path, suite_name: str) -> None:
-    """Merge per-pass pytest JUnit XML files into *dest*."""
+def _read_junit_suites(path: Path, *, require_suite: bool) -> list[ET.Element]:
+    root = ET.fromstring(sanitize_xml_text(path.read_text(encoding="utf-8")))
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if require_suite and not suites:
+        raise ValueError("no testsuite in report")
+    return suites
+
+
+def _merge_junit_xml_files(
+    sources: Sequence[Path], dest: Path, suite_name: str, *, recover_invalid: bool = False
+) -> bool:
+    """Merge pytest reports and return whether every input was readable."""
     suites: list[ET.Element] = []
+    intact = True
     for src in sources:
-        if not src.is_file():
+        if not recover_invalid and not src.is_file():
             continue
-        root = ET.fromstring(sanitize_xml_text(src.read_text(encoding="utf-8")))
-        suites.extend([root] if root.tag == "testsuite" else root.findall("testsuite"))
+        try:
+            suites.extend(_read_junit_suites(src, require_suite=recover_invalid))
+        except (ET.ParseError, OSError, ValueError) as exc:
+            if not recover_invalid:
+                raise
+            # A worker killed during XML output must not discard other windows.
+            # Keep the damaged file intact for diagnosis and fail even on exit 0.
+            intact = False
+            message = f"Invalid JUnit report {src.name} ({exc})"
+            print(message, file=sys.stderr, flush=True)
+            failed = ET.Element("testsuite", name=suite_name)
+            case = ET.SubElement(failed, "testcase", classname=f"ci.{suite_name}", name="execute", time="0")
+            ET.SubElement(case, "error", message="Invalid JUnit report").text = sanitize_xml_text(message)
+            suites.append(failed)
     if not suites:
-        return
+        return False
 
     testcases: list[ET.Element] = []
     totals = {"tests": 0, "errors": 0, "failures": 0, "skipped": 0}
@@ -409,6 +519,7 @@ def _merge_junit_xml_files(sources: Sequence[Path], dest: Path, suite_name: str)
         '<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(wrapper, encoding="unicode") + "\n",
         encoding="utf-8",
     )
+    return intact
 
 
 def _probe_execute_pass_counts(  # noqa: PLR0913
@@ -479,6 +590,9 @@ def _resolve_execute_steps(  # noqa: PLR0913
     cwd: Path,
 ) -> tuple[list[dict[str, Any]], list[Path]]:
     """Split unforked single-card device execution when ``isolated_process`` or ``dfx`` items exist."""
+    if "stream" in default_step and (resolved_out / "prepared_cases" / "native-items.json").is_file():
+        # The streaming runner handles both isolated and ordinary passes inside the allocation.
+        return [default_step], []
     merged_extra = [*suite.extra_pytest_args, *extra_pytest_args]
     has_custom_m = any(a == "-m" or (a.startswith("-m") and not a.startswith("--")) for a in merged_extra)
     if suite.forked or suite.device_workers <= 0 or suite.cards_per_worker != 1 or has_custom_m:
@@ -554,6 +668,75 @@ def _resolve_execute_steps(  # noqa: PLR0913
     return steps, [main_xml, iso_xml]
 
 
+def _run_logged_phase(
+    phase: str,
+    cmd: list[str],
+    out: Path,
+    env: dict[str, str],
+    cwd: Path,
+    *,
+    native: bool = False,
+    reporter: streaming.StreamProgress | None = None,
+) -> tuple[int, str, float]:
+    """Retain the full transcript and keep child processes off the progress display."""
+    path = out / "stream-logs" / f"{phase}.log"
+    code, output, elapsed = run_streaming_command(
+        cmd,
+        env=env,
+        cwd=cwd,
+        transcript_path=path,
+        echo=False,
+        on_line=reporter.update if reporter else progress.pytest_line if native else None,
+    )
+    if code:
+        lines = output.splitlines()
+        failures = [line for line in lines if line.startswith(("FAILED ", "ERROR ", "E   "))]
+        detail = "\n".join((failures or lines)[-5:])[-800:]
+        print(f"{phase} failed (exit {code})  log={path.name}\n{detail}", file=sys.stderr, flush=True)
+    return code, output, elapsed
+
+
+def _run_stream_checks(
+    stream: streaming.Stream,
+    cmd: list[str],
+    session: str,
+    deferred: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    reporter: streaming.StreamProgress,
+) -> tuple[int, str]:
+    """Validate once on the host while the native device pass handles only the remaining IDs."""
+    out = stream.directory.parent
+    device_flags = ("--device-workers=", "--cards-per-worker=", "--task-submit-device=")
+    host = [arg for arg in cmd if not arg.startswith(device_flags)]
+    host.append(f"--stream-validation={session}")
+    phases = {"validation": host}
+    if deferred:
+        # Collect module-level skips once. The worker also enforces the exact assignment
+        # in case extra positional selectors would include a host validation item.
+        device = [*cmd, f"--stream-deferred={session}"]
+        device[3 : 3 + len(stream.suite.targets)] = deferred
+        phases["deferred"] = device
+
+    junit = out / "junit.xml"
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(phases)) as pool:
+        for phase, args in phases.items():
+            path = stream.directory / f"{phase}.xml"
+            args[args.index(f"--junitxml={junit}")] = f"--junitxml={path}"
+            results[path] = pool.submit(_run_logged_phase, phase, args, out, env, cwd, reporter=reporter)
+    status, error = 0, ""
+    for path, future in results.items():
+        code, output, elapsed = future.result()
+        if not path.is_file():
+            code = code or 1
+            _write_fallback_junit(path, stream.suite.name, path.stem, output, elapsed)
+        if code and not status:
+            status, error = code, output
+    intact = _merge_junit_xml_files(list(results), junit, stream.suite.name, recover_invalid=True)
+    return status or int(not intact), error
+
+
 def _run_stage_step(
     suite_name: str,
     step: dict[str, Any],
@@ -566,38 +749,64 @@ def _run_stage_step(
     stage_env = dict(base_env)
     if stage.startswith("execute"):
         stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
-    print(f"[ci:{suite_name}] Stage '{stage}': {step['shell']}", flush=True)
     stage_t0 = time.monotonic()
     try:
+        if "log" in step:
+            return _run_logged_phase(step["log"], cmd, resolved_out, stage_env, cwd)
+        prepared = resolved_out / "prepared_cases"
+        if "stream" in step and (prepared / "native-items.json").is_file():
+            stream = streaming.Stream(prepared, step["suite_spec"], **step["stream"])
+            try:
+                code, output = native_stream.dispatch(stream, cmd, stage_env, cwd, step["progress"])
+            finally:
+                parts = sorted(prepared.glob("native-*.xml"))
+                intact = _merge_junit_xml_files(
+                    parts, resolved_out / "junit.xml", suite_name, recover_invalid=True
+                )
+            if not intact:
+                code = code or 1
+            return code, output, round(time.monotonic() - stage_t0, 3)
+        if "stream" in step and (prepared / "ready-0.json").is_file():
+            stream = streaming.Stream(prepared, step["suite_spec"], **step["stream"])
+            session, tail = stream.dispatch(stage_env, step["progress"])
+            code, output = _run_stream_checks(stream, cmd, session, tail, stage_env, cwd, step["progress"])
+            return code, output, round(time.monotonic() - stage_t0, 3)
+        if step.get("native"):
+            return _run_logged_phase(stage, cmd, resolved_out, stage_env, cwd, native=True)
+        print(f"[ci:{suite_name}] Stage '{stage}': {step['shell']}", flush=True)
         return run_streaming_command(cmd, env=stage_env, cwd=cwd)
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         output = f"{type(exc).__name__}: {exc}"
+        print(output, file=sys.stderr, flush=True)
         return 127, output, round(max(0.0, time.monotonic() - stage_t0), 3)
 
 
-def execute_suite(
-    suite: SuiteSpec,
-    out_dir: Path,
-    *,
-    task_submit_device: str | None = None,
-    extra_pytest_args: Sequence[str] = (),
-    cwd: Path | None = None,
-) -> int:
-    """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
-    resolved_out = out_dir.resolve()
-    work_cwd = cwd or _REPO_ROOT
+def _grouped_output(suite: SuiteSpec) -> bool:
+    return suite.supports_streaming or suite.name in {
+        "st-a2a3-isolated",
+        "st-a2a3-torch-npu",
+        "st-a2a3-multicard",
+    }
+
+
+def _setup_suite(
+    suite: SuiteSpec, resolved_out: Path, overrides: dict[str, str], *, streaming: bool
+) -> tuple[dict[str, str], list[Path]]:
+    """Clear previous results before observing any ready files and prepare the subprocess environment."""
     resolved_out.mkdir(parents=True, exist_ok=True)
     clear_report_bundle(resolved_out)
-    shutil.rmtree(resolved_out / "prepared_cases", ignore_errors=True)
+    if _grouped_output(suite):
+        with suppress(FileNotFoundError):
+            shutil.rmtree(resolved_out / "stream-logs")
+    prepared = resolved_out / "prepared_cases"
+    with suppress(FileNotFoundError):
+        shutil.rmtree(prepared, ignore_errors=not streaming)
     if suite.name == "st-a5-onboard":
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
     if suite.name == "st-a5-dist-optin":
         (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)
 
-    plan = build_suite_plan(
-        suite, resolved_out, task_submit_device=task_submit_device, extra_pytest_args=extra_pytest_args
-    )
-    base_env = _build_subprocess_env(plan["env"])
+    base_env = _build_subprocess_env(overrides)
     cleanup_dirs: list[Path] = []
     if suite.platform in ("host", "codegen") and not suite.require_ptoas:
         empty_ptoas = Path(tempfile.mkdtemp(prefix="pypto-empty-ptoas-"))
@@ -608,17 +817,147 @@ def execute_suite(
         base_env["PATH"] = probed_path
         cleanup_dirs.extend(clang_dirs)
 
+    return base_env, cleanup_dirs
+
+
+def _run_execute_steps(
+    suite_name: str,
+    steps: list[dict[str, Any]],
+    part_xmls: list[Path],
+    *,
+    base_env: dict[str, str],
+    resolved_out: Path,
+    cwd: Path,
+    reporter: streaming.StreamProgress | None,
+    grouped: bool,
+) -> tuple[int, str, float, float]:
+    """Run device passes in order, retaining the first failure and the total time."""
+    exit_code, last_out, last_elapsed, total = 0, "", 0.0, 0.0
+    try:
+        for step in steps:
+            code, output, elapsed = _run_stage_step(
+                suite_name,
+                {**step, "native": grouped, "progress": reporter},
+                base_env=base_env,
+                resolved_out=resolved_out,
+                cwd=cwd,
+            )
+            total = round(total + elapsed, 3)
+            step_xml = step.get("junit_path")
+            if code != 0 and part_xmls and isinstance(step_xml, Path) and not step_xml.is_file():
+                _write_fallback_junit(step_xml, suite_name, str(step["stage"]), output, elapsed)
+            if code != 0 and exit_code == 0:
+                exit_code, last_out, last_elapsed = code, output, elapsed
+            if code not in (0, 1):
+                break
+        if part_xmls:
+            _merge_junit_xml_files(part_xmls, resolved_out / "junit.xml", suite_name)
+    finally:
+        for xml_part in part_xmls:
+            xml_part.unlink(missing_ok=True)
+    return exit_code, last_out, last_elapsed, total
+
+
+def _prepare_stream(
+    suite_name: str, step: dict[str, Any], *, resolved_out: Path, **kwargs
+) -> tuple[int, str, float]:
+    """Wake a waiting device pass even when preparation fails outside the compile pool."""
+    directory = resolved_out / "prepared_cases"
+    success = False
+    try:
+        code, output, elapsed = _run_stage_step(suite_name, step, resolved_out=resolved_out, **kwargs)
+        if code == 0 and not (directory / "prepared.json").is_file():
+            return 1, "Preparation did not publish prepared.json", elapsed
+        success = code == 0
+        return code, output, elapsed
+    finally:
+        if not success:
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "stream-aborted").touch()
+
+
+def _stream_timings(directory: Path, size: int, start: float, stages: dict[str, float], total: float) -> dict:
+    first = directory / "ready-0.json"
+    dispatch = directory / "first-dispatch"
+    result = directory / "stream-results.json"
+    metrics = json.loads(result.read_text(encoding="utf-8"))["metrics"] if result.is_file() else {}
+    costs = directory / "prepare-times.json"
+    times = json.loads(costs.read_text(encoding="utf-8")) if costs.is_file() else {}
+    published = json.loads(first.read_text(encoding="utf-8")).get("published_at") if first.is_file() else None
+    return {
+        **metrics,
+        "batch_size": size,
+        "batch_count": sum(1 for _ in directory.glob("ready-*.json")),
+        "batch_allocations": sum(1 for _ in directory.glob("allocation-*.json")),
+        "first_batch_sec": round(published - start, 3) if published is not None else None,
+        "first_dispatch_sec": round(float(dispatch.read_text(encoding="utf-8")) - start, 3)
+        if dispatch.is_file()
+        else None,
+        "prepare_execute_overlap_sec": round(
+            max(0.0, min(stages["prepare"], stages["execute"], sum(stages.values()) - total)), 3
+        )
+        if first.is_file()
+        else 0.0,
+        "compile_worker_sec": times.get("compile_worker_sec"),
+        "golden_worker_sec": times.get("golden_worker_sec"),
+    }
+
+
+def execute_suite(
+    suite: SuiteSpec,
+    out_dir: Path,
+    *,
+    task_submit_device: str | None = None,
+    extra_pytest_args: Sequence[str] = (),
+    cwd: Path | None = None,
+    stream_batch_size: int = 0,
+    stream_max_wait: float = streaming.DEFAULT_WAIT,
+    stream_max_batches: int = streaming.MAX_BATCHES,
+) -> int:
+    """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
+    resolved_out = out_dir.resolve()
+    work_cwd = cwd or _REPO_ROOT
+    plan = build_suite_plan(
+        suite,
+        resolved_out,
+        task_submit_device=task_submit_device,
+        extra_pytest_args=extra_pytest_args,
+        stream_batch_size=stream_batch_size,
+        stream_max_wait=stream_max_wait,
+        stream_max_batches=stream_max_batches,
+    )
+    prepared = resolved_out / "prepared_cases"
+    base_env, cleanup_dirs = _setup_suite(suite, resolved_out, plan["env"], streaming=bool(stream_batch_size))
+
     stage_sec = {"prebuild": 0.0, "prepare": 0.0, "execute": 0.0}
     total_start = time.monotonic()
     exit_code, failed_stage, last_out, last_elapsed = 0, None, "", 0.0
-    part_xmls: list[Path] = []
+    pool = ThreadPoolExecutor(max_workers=1) if stream_batch_size else None
+    producer = None
+    reporter = streaming.StreamProgress(total_start) if stream_batch_size else None
 
     try:
         for step in plan["commands"]:
             if step["stage"] != "execute":
-                code, output, elapsed = _run_stage_step(
-                    suite.name, step, base_env=base_env, resolved_out=resolved_out, cwd=work_cwd
-                )
+                if pool is not None and step["stage"] == "prepare":
+                    producer = pool.submit(
+                        _prepare_stream,
+                        suite.name,
+                        step,
+                        base_env=base_env,
+                        resolved_out=resolved_out,
+                        cwd=work_cwd,
+                    )
+                    while not producer.done() and not (prepared / "ready-0.json").is_file():
+                        time.sleep(0.05)
+                    if not producer.done():
+                        continue
+                    code, output, elapsed = producer.result()
+                    producer = None
+                else:
+                    code, output, elapsed = _run_stage_step(
+                        suite.name, step, base_env=base_env, resolved_out=resolved_out, cwd=work_cwd
+                    )
                 bucket = str(step["stage"]) if step["stage"] in stage_sec else "execute"
                 stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
                 if code != 0:
@@ -631,6 +970,7 @@ def execute_suite(
                     break
                 continue
 
+            step["suite_spec"] = suite
             exec_steps, part_xmls = _resolve_execute_steps(
                 suite,
                 resolved_out,
@@ -641,34 +981,37 @@ def execute_suite(
                 env=base_env,
                 cwd=work_cwd,
             )
-            for idx, exec_step in enumerate(exec_steps):
-                code, output, elapsed = _run_stage_step(
-                    suite.name, exec_step, base_env=base_env, resolved_out=resolved_out, cwd=work_cwd
-                )
-                stage_sec["execute"] = round(stage_sec["execute"] + elapsed, 3)
-                step_xml = exec_step.get("junit_path")
-                if code != 0 and part_xmls and isinstance(step_xml, Path) and not step_xml.is_file():
-                    _write_fallback_junit(step_xml, suite.name, str(exec_step["stage"]), output, elapsed)
-                if code != 0 and exit_code == 0:
-                    exit_code, failed_stage, last_out, last_elapsed = (
-                        code,
-                        "execute",
-                        output,
-                        elapsed,
-                    )
-                if code not in (0, 1) and idx < len(exec_steps) - 1:
-                    break
-        if part_xmls:
-            _merge_junit_xml_files(part_xmls, resolved_out / "junit.xml", suite.name)
+            exit_code, last_out, last_elapsed, stage_sec["execute"] = _run_execute_steps(
+                suite.name,
+                exec_steps,
+                part_xmls,
+                reporter=reporter,
+                grouped=_grouped_output(suite),
+                base_env=base_env,
+                resolved_out=resolved_out,
+                cwd=work_cwd,
+            )
+            if exit_code:
+                failed_stage = "execute"
     finally:
-        for xml_part in part_xmls:
-            xml_part.unlink(missing_ok=True)
+        if pool is not None:
+            pool.shutdown(wait=True)
         for d in cleanup_dirs:
             shutil.rmtree(d, ignore_errors=True)
 
+    if producer is not None:
+        code, output, elapsed = producer.result()
+        stage_sec["prepare"] = elapsed
+        if code != 0:
+            exit_code, failed_stage, last_out, last_elapsed = code, "prepare", output, elapsed
     total_sec = round(max(0.0, time.monotonic() - total_start), 3)
     _ensure_artifacts_after_run(suite, resolved_out, failed_stage, exit_code, last_out, last_elapsed)
     slowest = parse_slowest_junit_items(resolved_out / "junit.xml", limit=20)
+    metrics = (
+        _stream_timings(prepared, stream_batch_size, total_start, stage_sec, total_sec)
+        if stream_batch_size
+        else None
+    )
     write_timings_json(
         resolved_out / "timings.json",
         suite.name,
@@ -679,7 +1022,13 @@ def execute_suite(
         stage_sec=stage_sec,
         total_sec=total_sec,
         failed_stage=failed_stage,
+        streaming=metrics,
     )
+    if _grouped_output(suite):
+        cases = progress.read_cases(resolved_out / "stream-logs")
+        if reporter is not None and failed_stage != "prepare":
+            reporter.finish(cases, resolved_out / "junit.xml", total_sec, exit_code=exit_code)
+        progress.show_cases(cases)
     return exit_code
 
 
@@ -691,6 +1040,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--task-submit-device", default=None)
+    parser.add_argument(
+        "--stream-batch-size",
+        type=int,
+        nargs="?",
+        const=streaming.MAX_BATCH_SIZE,
+        default=0,
+        help="Stream 1..64 ready keys per batch (default 64 when supplied, 0 disables)",
+    )
+    parser.add_argument(
+        "--stream-max-wait",
+        type=float,
+        default=streaming.DEFAULT_WAIT,
+        help="Seconds from first ready key to publication of a partial batch (default 10)",
+    )
+    parser.add_argument(
+        "--stream-max-batches",
+        type=int,
+        default=streaming.MAX_BATCHES,
+        help="Maximum consecutive compatible batches per device allocation (1..4)",
+    )
     parser.add_argument("--extra-pytest-arg", action="append", default=[])
     args = parser.parse_args(argv)
 
@@ -701,7 +1070,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--suite is required unless --list is specified")
     try:
         suite = get_suite(args.suite)
-    except KeyError as exc:
+        _check_streaming(
+            suite,
+            args.stream_batch_size,
+            args.extra_pytest_arg,
+            args.stream_max_wait,
+            args.stream_max_batches,
+        )
+    except (KeyError, ValueError) as exc:
         parser.error(str(exc))
 
     out_dir = args.output_dir or (_REPO_ROOT / "build" / "ci" / suite.name)
@@ -711,11 +1087,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir,
             task_submit_device=args.task_submit_device,
             extra_pytest_args=args.extra_pytest_arg,
+            stream_batch_size=args.stream_batch_size,
+            stream_max_wait=args.stream_max_wait,
+            stream_max_batches=args.stream_max_batches,
         )
         print(json.dumps(plan, indent=2))
         return 0
     return execute_suite(
-        suite, out_dir, task_submit_device=args.task_submit_device, extra_pytest_args=args.extra_pytest_arg
+        suite,
+        out_dir,
+        task_submit_device=args.task_submit_device,
+        extra_pytest_args=args.extra_pytest_arg,
+        stream_batch_size=args.stream_batch_size,
+        stream_max_wait=args.stream_max_wait,
+        stream_max_batches=args.stream_max_batches,
     )
 
 

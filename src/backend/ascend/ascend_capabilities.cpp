@@ -357,6 +357,12 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
       return result;
     });
   }
+  backend.RegisterOpSupportRule("pld.tensor.put_async_event", [&backend](const auto&) {
+    return backend.CheckOpSupport("pld.tile.put_async");
+  });
+  backend.RegisterOpSupportRule("pld.tensor.get_async_event", [&backend](const auto&) {
+    return backend.CheckOpSupport("pld.tile.get_async");
+  });
   for (const auto* name :
        {"pld.tensor.put_async", "pld.tensor.get_async", "pld.tile.put_async", "pld.tile.get_async"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) {
@@ -367,8 +373,9 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
       return result;
     });
   }
-  for (const auto* name : {"pld.tensor.get_async_event", "pld.system.make_session", "pld.system.wait_event",
-                           "pld.system.defer_wait_event"}) {
+  for (const auto* name :
+       {"pld.system.make_session", "pld.system.session_view", "pld.system.set_session_config",
+        "pld.system.wait_event", "pld.system.defer_wait_event"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) { return Unsupported(backend, name); });
   }
   for (const auto* name : {"tile.sin", "tile.cos", "tile.select", "tile.scatter_update", "tile.aiv_shard",

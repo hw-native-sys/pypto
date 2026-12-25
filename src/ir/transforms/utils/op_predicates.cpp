@@ -62,6 +62,10 @@ bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3) {
   const auto source = As<TileType>(call->args_[0]->GetType());
   const auto result = As<TileType>(call->GetType());
   if (!source || !result) return false;
+  // A5 TCVT zero-fills the packed FP4 destination before loading BF16 values.
+  // Reusing the source can therefore erase unread input even for this narrowing cast.
+  if (source->dtype_ == DataType::BF16 && result->dtype_.IsPackedFp4()) return true;
+
   // Packed FP4 reports eight storage bits per two-value carrier. A numerical
   // cast to FP8 doubles its element count, so equal storage widths do not make
   // that widening safe in place: early stores can overwrite unread carriers.
@@ -88,6 +92,20 @@ bool IsTPop(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPop); }
 bool IsTPush(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPush); }
 bool IsTFree(const CallPtr& call) { return HasRole(call, CrossCoreRole::TFree); }
 bool IsInitializePipe(const CallPtr& call) { return HasRole(call, CrossCoreRole::InitializePipe); }
+
+bool IsGmFifoEntryOp(const CallPtr& call) {
+  if (!call) return false;
+  if (AsTensorTypeLike(call->GetType())) {
+    return IsOp(call, "system.talloc_to_aic") || IsOp(call, "system.talloc_to_aiv") || IsTPop(call);
+  }
+  return !call->args_.empty() && AsTensorTypeLike(call->args_.front()->GetType()) &&
+         (IsTPush(call) || IsTFree(call));
+}
+
+bool IsTilePipeInitializer(const CallPtr& call) {
+  return IsInitializePipe(call) &&
+         !(call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType()));
+}
 
 bool IsBufferAliasingViewOp(const std::string& op_name) {
   auto& registry = OpRegistry::GetInstance();
@@ -136,6 +154,7 @@ ExprPtr GetBufferAliasSource(const ExprPtr& value) {
 bool IsBuiltinOp(const std::string& op_name) {
   return op_name.rfind("tile.", 0) == 0 || op_name.rfind("tensor.", 0) == 0 ||
          op_name.rfind("system.", 0) == 0 || op_name.rfind("array.", 0) == 0 ||
+         op_name.rfind("tensor_array.", 0) == 0 || op_name.rfind("dist.", 0) == 0 ||
          op_name.rfind("reg.", 0) == 0 || op_name == "pld.system.get_comm_ctx";
 }
 

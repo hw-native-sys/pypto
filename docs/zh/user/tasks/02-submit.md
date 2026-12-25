@@ -73,14 +73,40 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
 
 它接受 `deps=`、`predicate=` 与 `allow_early_resolve=`，这使它成为唯一带派发谓词的内联写法。
 
-**三种形式都接受 `deps=`。** 用 `as` 绑定拿到的是*本次*派发的 TaskId，只有当后续任务需要等待它时才需要；裸 `with pl.spmd(4, deps=[...]):` 与 `for i in pl.spmd(4, deps=[...]):` 同样可以声明依赖边，只是不给自己命名。
+**三种形式都接受 `deps=` 和 `resource_deps=`。** 用 `as` 绑定拿到的是*本次*派发的 TaskId，只有当后续任务需要引用它时才需要；裸 `with pl.spmd(4, deps=[...]):` 与 `for i in pl.spmd(4, deps=[...]):` 同样可以声明依赖边，只是不给自己命名。
+
+### A5 资源依赖（`resource_deps`）
+
+在 A5 上使用 `runtime="host_build_graph"` 时，如果任务可能占核等待对端，
+可以在独立的 `pl.spmd`、`pl.submit` 或 `pl.spmd_submit` 上声明资源依赖。
+
+```python
+with pl.spmd(TP_SIZE, name_hint="engram_allgather",
+             deps=[published], resource_deps=[comm_ready]):
+    ...
+```
+
+Gather 通过 `deps=[published]` 等待本卡分片发布完成，可以与 `comm_ready` 指向的上一轮 Mesh 重叠执行。
+即使 Gather 占核等待，调度器也会确保 Mesh 及其前驱能够继续执行。
+资源边不增加设备等待，不保证数据可见性，也不延长张量生命周期。
+谓词数据的生产者仍须放入 `deps=`。
+
+资源边两端必须是同卡、同一 Calendar 调度阶段的普通内核任务，且前驱须先提交。
+Graph 调用、录制的 Graph 内部任务、空任务屏障和 L3 HOST 派发不支持资源边。
+SPMD 的 block 数为零时，编译器生成的屏障句柄仍保留该任务的完成依赖。
+由于空任务不占用计算核，代码生成器会从资源前驱列表中排除该句柄。
+空列表、列表中的 `None` 和循环初始的无效句柄都不会产生资源边。没有有效资源前驱时，走普通提交路径。
+同一 [`outer_calendar_hash`](../execution/01-run.md) 下的资源边集合须保持一致。
+模型侧须保证跨卡收发匹配，并在复用信号前将其复位。
+
+在 `pl.submit` 和 `pl.spmd_submit` 中，`resource_deps` 是派发关键字。若内核有同名形参，请按位置传入。
 
 ### `pl.submit`
 
 用于写成 `@pl.program` 类、kernel 预先声明的程序：
 
 ```text
-result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], dumps=[...],
+result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], resource_deps=[...], dumps=[...],
                         allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
 
@@ -96,7 +122,7 @@ a, tid = pl.submit(self.k1, x, out)          # 结果与 TaskId
 res    = pl.submit(self.k1, x, out)          # 整个扁平元组绑到一个名字
 ```
 
-对那个扁平元组做下标取到的 TaskId **不能**喂给 `deps=` —— 依赖必须是 TaskId 变量或 TASK_ID 数组元素，所以要按名字绑定。
+对那个扁平元组做下标取到的 TaskId **不能**喂给 `deps=` 或 `resource_deps=` —— 依赖必须是 TaskId 变量或 TASK_ID 数组元素，所以要按名字绑定。
 
 ### `pl.spmd_submit`
 
@@ -108,7 +134,7 @@ a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 
 `pl.spmd_submit` 同样要求显式传入输出，省略时会触发实参数量错误。
 
-`core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
+`core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`resource_deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
 
 ### Device timing slot
 
@@ -130,14 +156,15 @@ L3 运行时的不透明任务句柄（`TaskHandle`）背书，每个 `deps=[pro
 `TaskArgs.add_dep_wait(producer)`：一条只约束执行顺序、不延长 producer 资源生命期的边。显式边叠加在自动维护的 per-rank 通信排序之上；当同一 rank 的派发通过通信 window 交互、而你想显式钉住顺序时使用它 —— 例如 WAIT 与同 rank 的 SEND 分属不同派发：
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, device=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, device=rank,
+_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
+_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
                          deps=[send_task])
 ```
 
-HOST 提交同样要求显式传入全部实参，包括可写张量。
+HOST 向 CHIP 提交任务时必须显式指定逻辑 worker，单卡也要写 `worker=0`。
+提交时还要传入全部实参，包括可写张量。
 
-- **只有 `deps=` 可用。** `core_num`、`sync_start`、`allow_early_resolve` 与 `predicate=`
+- **`deps=` 可选。** `core_num`、`sync_start`、`allow_early_resolve` 与 `predicate=`
   在 L3 没有对应物，会被拒绝；`pl.spmd_submit` 同样在 HOST 级不可用。
 
 ### 用 TaskId 数组做扇入

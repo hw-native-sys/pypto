@@ -98,8 +98,11 @@ PyPTO 均选择 Simpler 的 `host_build_graph` 实现。
 每个 chip 子制品（包括内建集合通信）都会把实际实现写入 `kernel_config.py`。
 加载以前编好的制品时使用其中记录的实现。
 
-HBG 的编排 API 位于 `src/common/host_build_graph/host/orchestration/`；
-Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
+HBG 按架构选择 `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`。
+单独生成 A5 编排代码时，须先配置 Ascend950 后端。未配置目标时，独立生成的代码使用 A2/A3 的调用签名。
+A5 上每次调用 `rt_submit_graph` 都会传入 `simpler::hbg::GraphSubmitOptions`，
+使用指定的 `calendar_hash`，默认使用该 Graph 配置的 0 号桶。
+A2/A3 省略该参数。Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
 内建入口模板通过 `current_orch_context()` 访问 HBG 上下文（Context），
 通过 `current_runtime()` 访问 TensorMap/RingBuffer 上下文。
 
@@ -570,6 +573,8 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 `may_defer`，Graph 函数体内的提交也遵循此规则。
 在 `CCU_SCHED` 和 `CCU_MS` 两种模式下，CCU allgather 降级时都会给 AIV 包装函数加上该属性。
 包装函数向运行时注册 CCU 的 DONE 事件，任务可以在包装函数返回后才完成。
+A5 URMA 传输内核也会设置 `may_defer`。即使是原生 `pld.system.wait_event`，也需要借助本次
+提交的异步组轮询传输完成状态。
 
 对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
 代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或
@@ -586,7 +591,7 @@ rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提�
 名称、native 源文件路径及入口符号，以及以字节为单位的参数区大小和对齐。
 C++ 根据这些描述构造渲染规格；Python 序列化运行时配置，不再重新收集 entry
 或分配 ID。ABI 及运行时接入边界见
-[CCU allgather 源码生成](../passes/44-lower_l2_tensor_collectives.md)。
+[CCU allgather 源码生成](../passes/39-lower_l2_tensor_collectives.md)。
 
 `OrchestrationResult.builtin_sources` 统一描述普通 AIV builtin、CCU 提交 wrapper、
 native module 和共享头文件。每个 `BuiltinSourceSpec` 提供 `template_dir`、
@@ -625,7 +630,7 @@ parser：parser 把用户的 `pl.submit(..., deps=[tid1, tid2])` kwarg 写入类
 `manual_dep_edges` 的形态已不存在——ManualDepsOnSubmitOnly 结构性属性会校验
 任何跨函数 `Call` 都不携带它；只有 `system.task_dummy` barrier op 作为 fanin
 契约保留该 attr。编译器推导的依赖边来自
-[`AutoDeriveTaskDependencies`](../passes/47-auto_derive_task_dependencies.md)，
+[`AutoDeriveTaskDependencies`](../passes/50-auto_derive_task_dependencies.md)，
 保存在 `Call.attrs["compiler_manual_dep_edges"]`（独立的 key，允许出现在普通
 call 上）。该 pass 从不分析用户写的 MANUAL scope——在 `pl.manual_scope()` 内，
 显式的 `deps=[...]` 仍是唯一的依赖边来源。它只分析 AUTO 区域，且仅当编译期开关
@@ -690,7 +695,7 @@ yield 读取的。把它恢复掉会让该 yield 把 Array 值误判为标量 Ta
 
 来源由 attr key 判定。注意 `attrs["dummy_task"]` **不是**作者身份标记：parser 会把
 它打在用户书写的 `pl.system.task_dummy(deps=[...])` 上，与
-[`ExpandManualPhaseFence`](../passes/48-expand_manual_phase_fence.md) 给自己合成的
+[`ExpandManualPhaseFence`](../passes/51-expand_manual_phase_fence.md) 给自己合成的
 barrier 打的完全相同，因此所有 `manual_dep_edges` 载体一律强制校验。合成的 barrier
 只会引用其所改写的 manual scope 内仍然活跃的 TaskId，故其 fanin 必然可解析。
 

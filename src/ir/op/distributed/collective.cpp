@@ -456,7 +456,7 @@ REGISTER_OP("pld.tensor.allgather")
     .f_deduce_type(DeduceTensorAllGatherType);
 
 // ============================================================================
-// pld.tensor.all_to_all — symmetric all-to-all (3-arg push-based InCore composite)
+// pld.tensor.all_to_all — symmetric all-to-all (InCore, CHIP and HOST)
 // ============================================================================
 
 namespace {
@@ -464,9 +464,8 @@ namespace {
 TypePtr DeduceTensorAllToAllType(const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
   (void)kwargs;
-  CHECK(args.size() == 3)
-      << "pld.tensor.all_to_all requires 3 args (input, target, signal) for InCore composite, but got "
-      << args.size();
+  CHECK(args.size() == 3) << "pld.tensor.all_to_all requires 3 args (input, target, signal), but got "
+                          << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
     CHECK(args[i]) << "pld.tensor.all_to_all positional argument #" << i << " must not be null";
   }
@@ -479,8 +478,7 @@ TypePtr DeduceTensorAllToAllType(const std::vector<ExprPtr>& args,
       << "pld.tensor.all_to_all input and target must be different windows, but the same "
          "expression was passed for both";
 
-  // 3-arg push-based composite or HOST builtin path.
-  // input may be plain Tensor (InCore) or DistributedTensor (HOST window-sourced).
+  // CHIP and InCore read input locally. Only HOST dispatch requires an input window.
   auto input_type = AsTensorTypeLike(args[0]->GetType());
   CHECK(input_type) << "pld.tensor.all_to_all input must be a Tensor or DistributedTensor, got "
                     << args[0]->GetType()->TypeName();
@@ -541,10 +539,10 @@ REGISTER_OP("pld.tensor.all_to_all")
         "window-bound DistributedTensor [NR, SIZE] that receives the result "
         "in-place — after the barrier ``target[src, :]`` holds the chunk "
         "received from rank ``src``.  ``signal`` is a window-bound INT32 "
-        "barrier tensor.  Lowered by LowerCompositeOps into a 2-phase push "
-        "decomposition (push → barrier → return target).")
+        "barrier tensor. InCore expands the push and barrier inline. CHIP and "
+        "HOST orchestration use the same FP32 builtin kernel.")
     .set_op_category("DistributedOp")
-    .add_argument("input", "Plain Tensor [NR, SIZE] with per-destination chunks (Input)")
+    .add_argument("input", "Tensor or DistributedTensor [NR, SIZE] with per-destination chunks (Input)")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR, SIZE] — receives the result in-place (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")

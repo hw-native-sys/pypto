@@ -556,9 +556,8 @@ def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
             set_backend_type(prior_type)
 
 
-def _overflowing_mat_program(buffer_name):
-    """AIC function reserving 512KB under ``buffer_name`` plus one 8192-byte Mat
-    tile above it — Mat high-water 532480 > the 524288 limit.
+def _overflowing_mat_program(buffer_name, size=524288):
+    """AIC function reserving at least 512 KiB plus one 8192-byte Mat tile above it.
 
     Named ``kernel_aic`` on purpose: ExpandMixedKernel names the cube half
     ``<mixed kernel>_aic`` and BuildAutomaticPipeSetup names its ring
@@ -579,7 +578,7 @@ def _overflowing_mat_program(buffer_name):
             input_a: pl.Tensor[[64, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
-            _ = pl.reserve_buffer(name=buffer_name, size=524288)
+            _ = pl.reserve_buffer(name=buffer_name, size=size)
             tile_a: pl.Tile[[64, 64], pl.BF16] = pl.load(
                 input_a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat
             )
@@ -615,7 +614,8 @@ def _overflow_message(program):
     return str(exc.value)
 
 
-def test_overflow_diagnostic_attributes_the_cross_core_pipe_ring(ascend_backend):
+@pytest.mark.parametrize("reserved", [524288, 1048576])
+def test_overflow_diagnostic_attributes_the_cross_core_pipe_ring(ascend_backend, reserved):
     """An overflow dominated by a reserve_buffer must SAY so.
 
     A reserve_buffer is not a MemRef — every tile is allocated above it — so it is
@@ -624,14 +624,28 @@ def test_overflow_diagnostic_attributes_the_cross_core_pipe_ring(ascend_backend)
     BuildPipeBufferName) the diagnostic must also name pl.cross_core_slot, the
     knob that actually shrinks those bytes.
     """
-    message = _overflow_message(_overflowing_mat_program("kernel_v2c_slot_buffer"))
-    assert re.search(r"Mat buffer usage \(532480 bytes\) exceeds platform limit \(524288 bytes\)", message)
+    message = _overflow_message(_overflowing_mat_program("kernel_v2c_slot_buffer", reserved))
+    # Even a reservation that overflows on its own must include the private tile in the total.
+    assert f"Mat buffer usage ({reserved + 8192} bytes) exceeds platform limit (524288 bytes)" in message
     # Stated as the allocation FLOOR, not as "bytes the buffers occupy": an
     # explicitly based buffer or an alignment gap makes the floor exceed the
     # summed sizes, and the floor is what this overflow was charged.
-    assert "The first 524288 bytes of that space are reserved by system.reserve_buffer" in message
+    assert f"The first {reserved} bytes of that space are reserved by system.reserve_buffer" in message
     assert "cross-core pipe ring" in message
     assert "pl.cross_core_slot(slot_num=N)" in message
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_reservation_without_tiles_checks_vec_capacity(ascend_backend, planner):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel_aiv(self):
+            _ = pl.reserve_buffer(name="scratch", size=4096, base=188416)
+
+    with passes.PassContext([], memory_planner=planner):
+        with pytest.raises(ValueError, match=r"Vec buffer usage \(192512 bytes\) exceeds platform limit"):
+            passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
 
 
 def test_overflow_diagnostic_omits_ring_knob_for_a_hand_authored_buffer(ascend_backend):

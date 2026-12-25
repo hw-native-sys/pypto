@@ -78,6 +78,8 @@ class TensorMeta:
 
     # The result ABI distinguishes a window descriptor from a plain Tensor.
     is_distributed: bool = False
+    # HOST arrays count references separately from the local tensor shape.
+    array_extent: int | None = None
 
     def actual_dim(self, axis: int) -> ShapeDim | None:
         """Return a proven static/symbolic extent, never an inexact fallback bound."""

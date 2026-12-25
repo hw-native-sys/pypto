@@ -187,8 +187,10 @@ void NoNestedCallVerifier::VisitExpr_(const SubmitPtr& op) {
     }
     VisitExpr(arg);
   }
-  for (const auto& dep : op->deps_) {
-    if (dep) VisitExpr(dep);
+  for (const auto* deps : {&op->deps_, &op->resource_deps_}) {
+    for (const auto& dep : *deps) {
+      if (dep) VisitExpr(dep);
+    }
   }
   if (op->core_num_.has_value() && *op->core_num_) {
     VisitExpr(*op->core_num_);

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -63,13 +64,17 @@
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
+#include "pypto/ir/transforms/utils/tile_slot_schedule.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/valid_extent_proofs.h"
 
 namespace pypto {
 namespace ir {
@@ -186,9 +191,146 @@ struct BufferStorage {
   std::vector<StmtPtr> definitions;
 };
 
+// Scan only marked functions. The phase counters prove that every use of a
+// software slot is dominated by both its preload and its drain binding.
+class StaticPreloadIndex : public IRVisitor {
+ public:
+  explicit StaticPreloadIndex(const std::unordered_set<const Var*>& bases) {
+    for (const auto* base : bases) families_.try_emplace(base);
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    const bool region = As<ControlFlowStmt>(stmt) || As<ScopeStmt>(stmt);
+    region_depth_ += region;
+    IRVisitor::VisitStmt(stmt);
+    region_depth_ -= region;
+  }
+
+  void CheckComplete() const {
+    for (const auto& [base, family] : families_) {
+      CHECK_SPAN(family.preloads == family.used_slots && family.drains == family.used_slots, base->span_)
+          << "LowerTileToBuffer: software pipeline allocation requires a marked load and tile.create "
+             "for each preloaded slot";
+    }
+  }
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& assign) override {
+    // The left-hand side defines a version. Check its inputs before advancing
+    // the family's phase, so an assignment cannot initialize its own source.
+    VisitExpr(assign->value_);
+    const auto memory = TileMemory(assign->var_);
+    auto family_it = families_.find(memory ? memory->base_.get() : nullptr);
+    if (family_it == families_.end()) return;
+    auto& family = family_it->second;
+    const auto index = SlotIndex(memory, assign->span_);
+    // The scheduler prefetches slot_count - 1 tiles. Without a steady iteration
+    // the last slot stays allocated but has no preload or drain binding.
+    family.used_slots = static_cast<int64_t>(memory->slot_count_) - 1;
+    const auto call = As<Call>(assign->value_);
+    const auto binding = GetSoftwareSlotBinding(call);
+    if (binding == SoftwareSlotBinding::None) {
+      CHECK_SPAN(index < family.drains && IsSlotAlias(assign, memory), assign->span_)
+          << "LowerTileToBuffer: a software pipeline slot can only be forwarded from its drained binding";
+      return;
+    }
+    // The scheduler leaves a pinned, zero-offset template on the call. An
+    // already-resolved annotation must instead match the assigned window.
+    const auto annotation = TileMemory(call);
+    const auto offset = annotation ? As<ConstInt>(annotation->byte_offset_) : nullptr;
+    const bool unresolved =
+        annotation && annotation->is_pinned_ && annotation->size_ == 0 && offset && offset->value_ == 0;
+    CHECK_SPAN(annotation && annotation->base_ == memory->base_ &&
+                   annotation->slot_count_ == memory->slot_count_ && annotation->slot_index_ &&
+                   memory->slot_index_ && structural_equal(*annotation->slot_index_, *memory->slot_index_) &&
+                   (unresolved || structural_equal(annotation, memory)),
+               call->span_)
+        << "LowerTileToBuffer: software pipeline marker template must match the assigned allocation and slot";
+    if (binding == SoftwareSlotBinding::Load) {
+      CHECK_SPAN(family.drains == 0 && index == family.preloads, assign->span_)
+          << "LowerTileToBuffer: software pipeline loads must preload each slot once in order";
+      ++family.preloads;
+    } else {
+      CHECK_SPAN(family.preloads == family.used_slots && index == family.drains, assign->span_)
+          << "LowerTileToBuffer: software pipeline tile.create must name a slot preloaded by the same "
+             "allocation in drain order";
+      ++family.drains;
+    }
+  }
+
+  void VisitVarLike_(const VarPtr& var) override {
+    const auto memory = TileMemory(var);
+    auto family = families_.find(memory ? memory->base_.get() : nullptr);
+    if (family == families_.end()) return;
+    const auto index = SlotIndex(memory, var->span_);
+    CHECK_SPAN(index < family->second.drains, var->span_)
+        << "LowerTileToBuffer: software pipeline slot used before its drain binding";
+  }
+
+  void VisitExpr_(const IterArgPtr& op) override { VisitVarLike_(op); }
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    for (const auto& arg : op->iter_args_) VisitExpr(arg->initValue_);
+    IRVisitor::VisitLoopStmt_(op);
+  }
+
+ private:
+  struct Family {
+    int64_t used_slots = 0;
+    int64_t preloads = 0;
+    int64_t drains = 0;
+  };
+
+  static MemRefPtr TileMemory(const ExprPtr& value) {
+    const auto tile = GetTileTypeWithMemRef(value->GetType());
+    return tile ? GetDefinedMemRef(tile) : nullptr;
+  }
+
+  int64_t SlotIndex(const MemRefPtr& memory, const Span& span) const {
+    CHECK_SPAN(region_depth_ == 0, span)
+        << "LowerTileToBuffer: software pipeline slots require straight-line preload and drain";
+    CHECK_SPAN(memory->slot_count_ >= kMinRotatingSlots && memory->slot_count_ <= kMaxRotatingSlots, span)
+        << "LowerTileToBuffer: software pipeline slot count is outside the native range";
+    const auto index = As<ConstInt>(memory->slot_index_.value_or(nullptr));
+    CHECK_SPAN(index && GetScalarDtype(index) == DataType::INDEX && index->value_ >= 0 &&
+                   static_cast<uint64_t>(index->value_) < memory->slot_count_ - 1,
+               span)
+        << "LowerTileToBuffer: software pipeline slots require a constant index in the preload range";
+    return index->value_;
+  }
+
+  static bool IsSlotAlias(const AssignStmtPtr& assign, const MemRefPtr& memory) {
+    const auto same_slot = [&](const ExprPtr& expr) {
+      const auto tile = GetTileTypeWithMemRef(expr->GetType());
+      return tile && structural_equal(GetDefinedMemRef(tile), memory);
+    };
+    if (AsVarLike(assign->value_)) return same_slot(assign->value_);
+    const auto call = As<Call>(assign->value_);
+    const auto& registry = OpRegistry::GetInstance();
+    if (!call || !registry.IsRegistered(call->op_->name_)) return false;
+    const auto& entry = registry.GetEntry(call->op_->name_);
+    if (!entry.IsInplaceSafe() || entry.GetCrossCoreRole()) return false;
+    for (const auto i : entry.ForbidOutputAliasArgs()) {
+      if (i >= call->args_.size()) continue;
+      const auto tile = GetTileTypeWithMemRef(call->args_[i]->GetType());
+      if (tile && GetDefinedMemRef(tile)->base_ == memory->base_) return false;
+    }
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (entry.GetArgEffect(i, call->kwargs_) == ArgEffect::Read && !entry.IsWorkspaceArg(i) &&
+          same_slot(call->args_[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::unordered_map<const Var*, Family> families_;
+  unsigned region_depth_ = 0;
+};
+
 class StorageIndex : public IRVisitor {
  public:
-  explicit StorageIndex(bool addressed) : addressed_(addressed) {}
+  explicit StorageIndex(MemoryPlanner planner)
+      : planner_(planner), addressed_(planner != MemoryPlanner::PtoAS) {}
 
   void VisitExpr(const ExprPtr& expr) override {
     if (!expr) return;
@@ -211,7 +353,22 @@ class StorageIndex : public IRVisitor {
 
   // Each member participates in a fixed number of indexed scans, O(N log N).
   // The resulting aliases are ordinary SSA definitions, not an IR side table.
-  void Finalize() {
+  void Finalize(const FunctionPtr& function) {
+    if (has_marked_loop_ || !software_bases_.empty()) {
+      TileSlotSchedule schedule;
+      schedule.VisitStmt(function->body_);
+      CHECK_SPAN(!schedule.HasMarkedLoop() && !schedule.RequiresAddressedSubviews(), function->span_)
+          << "LowerTileToBuffer: software pipeline slots require static preload and drain without "
+             "a steady loop or co-live loop slots. The function cannot contain if or while statements. "
+             "Every for loop must have constant bounds and step";
+      CHECK_SPAN(planner_ == MemoryPlanner::PyPTO &&
+                     PassContext::CurrentBackend()->GetExtension<backend::AscendLocalSoftwarePipelineSpec>(),
+                 function->span_)
+          << "LowerTileToBuffer: software pipeline slots require PYPTO placement on A2/A3";
+      StaticPreloadIndex preloads(software_bases_);
+      preloads.VisitStmt(function->body_);
+      preloads.CheckComplete();
+    }
     for (auto& [base, storage] : roots) FinalizeRoot(base, storage);
   }
 
@@ -220,6 +377,7 @@ class StorageIndex : public IRVisitor {
   struct SlotSelection {
     VarPtr group;
     ExprPtr index;
+    bool preloaded = false;
   };
   std::unordered_map<const TileType*, SlotSelection> slots;
   std::unordered_map<const Call*, VarPtr> write_views;
@@ -229,27 +387,52 @@ class StorageIndex : public IRVisitor {
 
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
-    if (auto call = As<Call>(assign->value_); call && IsOp(call, "tile.alloc")) {
+    const auto call = As<Call>(assign->value_);
+    if (call && call->HasAttr(kSoftwarePipelineSlotsAttr)) {
+      const auto binding = GetSoftwareSlotBinding(call);
+      const auto tile = GetTileTypeWithMemRef(assign->var_->GetType());
+      const auto memory = tile ? GetDefinedMemRef(tile) : nullptr;
+      if (binding != SoftwareSlotBinding::None) {
+        CHECK_SPAN(binding != SoftwareSlotBinding::Invalid && memory && memory->base_ &&
+                       memory->slot_count_ > 1 && memory->slot_index_.value_or(nullptr),
+                   assign->span_)
+            << "LowerTileToBuffer: software pipeline markers must bind a slot through tile.load or "
+               "tile.create";
+        software_bases_.insert(memory->base_.get());
+      }
+    }
+    if (IsOp(call, "tile.alloc")) {
       INTERNAL_CHECK_SPAN(declarations_.emplace(assign->var_.get(), call).second, assign->span_)
           << "Internal error: duplicate planned allocation definition";
     }
-    if (auto call = As<Call>(assign->value_); call && IsOp(call, "tile.matmul_acc")) {
+    if (IsOp(call, "tile.matmul_acc")) {
       IndexProductView(call, assign->var_);
     }
     if (IsWindowDefinition(assign->value_)) {
       if (auto tile = As<TileType>(assign->var_->GetType())) windows.insert(tile.get());
     }
-    if (auto call = As<Call>(assign->value_);
-        call && (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble"))) {
+    if (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble")) {
       const auto& source = IsOp(call, "tile.slice") ? call->args_[0] : ExprPtr(assign->var_);
       if (auto tile = As<TileType>(source->GetType())) window_sources_.insert(tile.get());
     }
-    if (const auto call = As<Call>(assign->value_); IsOp(call, "tile.gather_compare")) {
+    if (IsOp(call, "tile.gather_compare")) {
       if (const auto scratch = As<TileType>(call->args_[2]->GetType())) {
         gather_workspaces_.insert(scratch.get());
       }
     }
     IRVisitor::VisitStmt_(assign);
+  }
+
+  void VisitStmt_(const EvalStmtPtr& stmt) override {
+    const auto call = As<Call>(stmt->expr_);
+    CHECK_SPAN(GetSoftwareSlotBinding(call) == SoftwareSlotBinding::None, stmt->span_)
+        << "LowerTileToBuffer: software pipeline markers must bind a slot through tile.load or tile.create";
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    has_marked_loop_ |= loop->HasAttr(kSoftwarePipelineSlotsAttr);
+    IRVisitor::VisitStmt_(loop);
   }
 
   // A slice is a window at its (possibly runtime) offset; its relabels and
@@ -535,7 +718,8 @@ class StorageIndex : public IRVisitor {
     const auto& first = storage.members.front();
     const auto descriptor = first.descriptor;
     const auto bytes = backend::PhysicalBufferBytes(descriptor);
-    const auto count = first.memory->slot_count_;
+    const auto geometry = GetTileSlotGeometry(first.tile, first.memory);
+    const auto count = geometry.count;
     CHECK_SPAN(bytes && count > 0 && count <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
                    *bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / count &&
                    *bytes * count == capacity,
@@ -543,24 +727,34 @@ class StorageIndex : public IRVisitor {
         << "LowerTileToBuffer: uniform slots must exactly fill their planned allocation";
     CHECK_SPAN(!HasDynamicValid(descriptor), span)
         << "LowerTileToBuffer: slot metadata must have static valid extents";
-    const auto origin = FixedMultiBufferBase(first.memory);
+    const auto& origin = geometry.origin;
     CHECK_SPAN(origin && (addressed_ || *origin == 0), first.span)
         << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
     const int64_t base_address = *origin;
+    const bool preloaded = software_bases_.count(base) != 0;
+    if (preloaded) {
+      CHECK_SPAN(descriptor->memory_space_ == MemorySpace::Vec && geometry.valid_extents &&
+                     capacity <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - base_address),
+                 span)
+          << "LowerTileToBuffer: software pipeline slots need a fixed Vec allocation with static extents";
+      CHECK_SPAN(declarations_.at(base)->GetKwarg<bool>("pinned", false), span)
+          << "LowerTileToBuffer: software pipeline slots require a pinned allocation";
+    }
     auto multi = std::make_shared<MultiBufferType>(descriptor, static_cast<int64_t>(count));
     storage.handle = std::make_shared<Var>(base->name_hint_ + "_slots", multi, span);
     for (const auto& member : storage.members) {
       const auto index = member.memory->slot_index_.value_or(nullptr);
-      CHECK_SPAN(member.tile && index && member.memory->slot_count_ == count &&
-                     member.memory->size_ == *bytes && structural_equal(member.descriptor, descriptor) &&
+      const auto member_geometry = GetTileSlotGeometry(member.tile, member.memory);
+      CHECK_SPAN(member.tile && index && member_geometry.count == count && member_geometry.stride == *bytes &&
+                     structural_equal(member.descriptor, descriptor) &&
                      !window_sources_.count(member.tile.get()) &&
                      !gather_workspaces_.count(member.tile.get()),
                  member.span)
           << "LowerTileToBuffer: slots require identical whole-slot descriptors without partial write views "
              "or gather workspaces";
-      CHECK_SPAN(FixedMultiBufferBase(member.memory) == origin, member.span)
+      CHECK_SPAN(member_geometry.origin == origin, member.span)
           << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
-      slots.emplace(member.tile.get(), SlotSelection{storage.handle, index});
+      slots.emplace(member.tile.get(), SlotSelection{storage.handle, index, preloaded});
     }
     const auto* context = PassContext::Current();
     const auto* target = context ? context->GetBackend() : backend::GetBackend();
@@ -661,7 +855,10 @@ class StorageIndex : public IRVisitor {
     }
   }
 
+  MemoryPlanner planner_;
   bool addressed_;
+  bool has_marked_loop_ = false;
+  std::unordered_set<const Var*> software_bases_;
   // Tiles that windows are cut from. PTOAS cannot legalize a subview of a
   // byte-root relabel, so in addressed storage they get their own allocation.
   std::unordered_set<const TileType*> window_sources_;
@@ -732,12 +929,14 @@ class LocalAccumulatorIndex : public IRVisitor {
 class TileToBufferMutator : public IRMutator {
  public:
   TileToBufferMutator(const StorageIndex& storage, bool guarded_valid,
-                      const LocalAccumulatorIndex* local_accumulators, const StmtPtr& body)
+                      const LocalAccumulatorIndex* local_accumulators, const StmtPtr& body,
+                      const std::unordered_set<const Call*>& proven_non_empty)
       : storage_(storage),
         guarded_valid_(guarded_valid),
         local_accumulators_(local_accumulators),
         indexed_(body),
-        tuples_(body) {}
+        tuples_(body),
+        proven_non_empty_(proven_non_empty) {}
 
   StmtPtr VisitStmt(const StmtPtr& stmt) override {
     auto previous_slots = std::move(slot_handles_);
@@ -980,6 +1179,14 @@ class TileToBufferMutator : public IRMutator {
 
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
 
+  VarPtr DefineSlot(const VarPtr& group, const ExprPtr& index, const Span& span) {
+    auto element = As<MultiBufferType>(group->GetType())->element_type_;
+    auto handle = std::make_shared<Var>(group->name_hint_ + "_slot", element, span);
+    auto call = OpRegistry::GetInstance().CreateInternal("buffer.slot", {group, index}, {}, element, span);
+    slot_definitions_.push_back(std::make_shared<AssignStmt>(handle, call, span));
+    return handle;
+  }
+
   VarPtr Handle(const ExprPtr& value) {
     if (const auto it = peer_borrows_.find(AsVarLike(value).get()); it != peer_borrows_.end()) {
       return it->second;
@@ -988,22 +1195,23 @@ class TileToBufferMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(tile, value->span_) << "Internal error: Buffer conversion expected a Tile operand";
     if (auto slot = storage_.slots.find(tile.get()); slot != storage_.slots.end()) {
       const auto& selection = slot->second;
-      // Selection is rebuilt at its actual use, where original loop coordinates
-      // are in scope. Only this statement's aliases share the handle; it cannot
-      // escape a branch, loop visit, or counter reset.
+      // A verified preload dominates every use of its constant slot.
+      // Preserve that handle across the drain and in-place result. Ordinary
+      // rotation is selected per statement, within the index's lexical scope.
+      if (selection.preloaded) {
+        const auto index = As<ConstInt>(selection.index);
+        INTERNAL_CHECK_SPAN(index, value->span_) << "Internal error: verified preload slot must be constant";
+        auto& handle = preloaded_slot_handles_[{selection.group.get(), index->value_}];
+        if (!handle) handle = DefineSlot(selection.group, index, value->span_);
+        return handle;
+      }
       auto index = VisitExpr(selection.index);
       const auto key = std::make_pair(selection.group.get(), structural_hash(index));
       auto& candidates = slot_handles_[key];
       for (const auto& [existing, handle] : candidates) {
         if (structural_equal(existing, index)) return handle;
       }
-      auto element = As<MultiBufferType>(selection.group->GetType())->element_type_;
-      auto handle = std::make_shared<Var>(selection.group->name_hint_ + "_slot", element, value->span_);
-      slot_definitions_.push_back(std::make_shared<AssignStmt>(
-          handle,
-          OpRegistry::GetInstance().CreateInternal("buffer.slot", {selection.group, index}, {}, element,
-                                                   value->span_),
-          value->span_));
+      auto handle = DefineSlot(selection.group, index, value->span_);
       candidates.emplace_back(index, handle);
       return handle;
     }
@@ -1100,10 +1308,11 @@ class TileToBufferMutator : public IRMutator {
     const auto valid = Valid(value);
     ExprPtr condition;
     bool empty = false;
+    const bool proven = proven_non_empty_.count(call.get()) != 0;
     for (const auto& extent : valid->elements_) {
       if (auto constant = As<ConstInt>(extent)) {
         empty |= constant->value_ == 0;
-      } else {
+      } else if (!proven) {
         auto positive = MakeGt(extent, std::make_shared<ConstInt>(0, GetScalarDtype(extent), call->span_));
         condition = condition ? MakeAnd(condition, positive, call->span_) : positive;
       }
@@ -1248,10 +1457,17 @@ class TileToBufferMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(call->op_, call->span_) << "Internal error: device call has no operator";
     // Pipeline membership only constrains storage planning, whose result is
     // already fixed in the MemRefs (AllocateMemoryAddr strips it; PTOAS keeps
-    // it). Pipeline origins only support diagnostics. Every other attribute
-    // still needs an explicit conversion contract.
-    CHECK_SPAN(StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty(),
-               call->span_)
+    // it). Pipeline origins only support diagnostics. Verified preload
+    // bindings become explicit Buffer allocations and slot handles.
+    auto attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
+    if (GetSoftwareSlotBinding(call) != SoftwareSlotBinding::None && result) {
+      const auto tile = As<TileType>(result->GetType());
+      const auto slot = storage_.slots.find(tile.get());
+      if (slot != storage_.slots.end() && slot->second.preloaded) {
+        attrs = StripAttr(attrs, kSoftwarePipelineSlotsAttr);
+      }
+    }
+    CHECK_SPAN(attrs.empty(), call->span_)
         << "LowerTileToBuffer: device-call attributes require an explicit conversion contract";
     if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferIndexed(*indexed, call), call->span_)
@@ -1688,6 +1904,7 @@ class TileToBufferMutator : public IRMutator {
   std::unordered_map<const Var*, CallPtr> window_recipes_;
   std::unordered_map<const Var*, std::pair<CallPtr, VarPtr>> deferred_windows_;
   std::map<std::pair<const Var*, uint64_t>, std::vector<std::pair<ExprPtr, VarPtr>>> slot_handles_;
+  std::map<std::pair<const Var*, int64_t>, VarPtr> preloaded_slot_handles_;
   std::vector<StmtPtr> slot_definitions_;
   std::unordered_map<const Var*, VarPtr> use_windows_;
   std::vector<StmtPtr> use_definitions_;
@@ -1701,6 +1918,7 @@ class TileToBufferMutator : public IRMutator {
   // Input SSA uses distinct identities for branch-local definitions. Retaining
   // their mappings is linear and avoids copying the outer map at each region.
   std::unordered_map<const Var*, ExprPtr> tensor_aliases_;
+  const std::unordered_set<const Call*>& proven_non_empty_;
 };
 
 ProgramPtr TransformProgram(const ProgramPtr& program) {
@@ -1719,27 +1937,30 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   }
   std::vector<FunctionPtr> functions;
   functions.reserve(program->functions_.size());
+  std::shared_ptr<scalar_offset_facts::ScalarOffsetFactStore> facts;
   for (const auto& [global, function] : program->functions_) {
     if (!IsInCoreType(function->func_type_) || function->ir_stage_ == FunctionIRStage::Buffer ||
         !IsBufferIRSelected(function)) {
       functions.push_back(function);
       continue;
     }
+    const auto proven_non_empty = CollectProvenNonEmptyAccesses(function, program, facts);
     for (const auto& param : function->params_) {
       CHECK_SPAN(!As<TileType>(param->GetType()), param->span_)
           << "LowerTileToBuffer: device Tile parameters require the Buffer helper ABI recipe";
     }
-    const bool addressed = GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS;
-    StorageIndex storage(addressed);
+    const auto planner = GetFunctionMemoryPlanner(function);
+    StorageIndex storage(planner);
     storage.VisitStmt(function->body_);
-    storage.Finalize();
+    storage.Finalize(function);
     std::optional<LocalAccumulatorIndex> local_accumulators;
-    if (!addressed) {
+    if (planner == MemoryPlanner::PtoAS) {
       local_accumulators.emplace(function->body_);
       local_accumulators->VisitStmt(function->body_);
     }
     TileToBufferMutator mutator(storage, function->GetAttr<bool>(kAttrBufferIrSelected, false),
-                                local_accumulators ? &*local_accumulators : nullptr, function->body_);
+                                local_accumulators ? &*local_accumulators : nullptr, function->body_,
+                                proven_non_empty);
     auto lowered = std::make_shared<Function>(*function);
     lowered->body_ = mutator.VisitStmt(function->body_);
     lowered->ir_stage_ = FunctionIRStage::Buffer;

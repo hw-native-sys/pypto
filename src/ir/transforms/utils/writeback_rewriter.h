@@ -34,8 +34,9 @@ class WritebackRewriter : public IRMutator {
  protected:
   // slots maps old flat data results to new results. Submit's task ID
   // follows the data even when the old payload was a single packed tuple.
+  // A negative slot forwards a read-only argument supplied by the caller.
   ExprPtr BindResult(const VarPtr& var, const ExprPtr& value, std::vector<int> slots,
-                     std::vector<StmtPtr>& prefix) {
+                     std::vector<StmtPtr>& prefix, std::vector<ExprPtr> forwarded = {}) {
     auto result = std::make_shared<Var>(var->name_hint_ + "_results", value->GetType(), var->span_);
     prefix.push_back(std::make_shared<AssignStmt>(result, value, value->span_));
     auto tuple = As<TupleType>(var->GetType());
@@ -43,11 +44,22 @@ class WritebackRewriter : public IRMutator {
       // Data users keep the original single-result binding. Dependency
       // edges must still identify the assignment that performs the launch.
       widened_[var.get()] = {result, {}, false, var};
+      if (slots.at(0) < 0) return forwarded.at(0);
       return std::make_shared<TupleGetItemExpr>(result, slots.at(0), var->span_);
     }
     const auto packed = As<Submit>(value) && !tuple->types_.empty() && As<TupleType>(tuple->types_.front());
-    widened_[var.get()] = {result, std::move(slots), packed};
+    widened_[var.get()] = {result, std::move(slots), packed, nullptr, nullptr, std::move(forwarded)};
     return nullptr;
+  }
+
+  // An inline launch has no existing SSA receiver. Reconstruct its logical
+  // value immediately and release the temporary key before it goes out of scope.
+  ExprPtr BindInlineResult(const VarPtr& var, const ExprPtr& value, const std::vector<int>& slots,
+                           std::vector<StmtPtr>& prefix) {
+    auto projected = BindResult(var, value, slots, prefix);
+    if (!projected) projected = VisitExpr_(var);
+    widened_.erase(var.get());
+    return projected;
   }
 
   [[nodiscard]] VarPtr LaunchBinding(const VarPtr& var) const {
@@ -77,7 +89,8 @@ class WritebackRewriter : public IRMutator {
 
   ExprPtr VisitExpr_(const VarPtr& op) override {
     auto it = widened_.find(op.get());
-    if (it == widened_.end()) return IRMutator::VisitExpr_(op);
+    // A single logical receiver can be retyped after specializing a dynamic extent.
+    if (it == widened_.end() || it->second.logical == op) return IRMutator::VisitExpr_(op);
     // An alias or whole-tuple consumer must still see the old result shape.
     auto& binding = it->second;
     if (!binding.logical) {
@@ -99,19 +112,28 @@ class WritebackRewriter : public IRMutator {
     bool packed_submit;
     ExprPtr logical = nullptr;
     ExprPtr payload = nullptr;
+    std::vector<ExprPtr> forwarded = {};
+
+    [[nodiscard]] ExprPtr Data(size_t index, const Span& span) const {
+      auto slot = slots.at(index);
+      if (slot < 0) return forwarded.at(index);
+      // Multiple logical aliases can collapse to a single physical tensor.
+      if (!As<TupleType>(result->GetType())) return result;
+      return std::make_shared<TupleGetItemExpr>(result, slot, span);
+    }
 
     [[nodiscard]] ExprPtr Project(int index, const Span& span) {
       if (packed_submit && index == 0) {
         if (payload) return payload;
         std::vector<ExprPtr> fields;
         fields.reserve(slots.size());
-        for (int slot : slots) fields.push_back(std::make_shared<TupleGetItemExpr>(result, slot, span));
+        for (size_t i = 0; i < slots.size(); ++i) fields.push_back(Data(i, span));
         payload = std::make_shared<MakeTuple>(fields, span);
         return payload;
       }
       const bool task = packed_submit || static_cast<size_t>(index) == slots.size();
-      const int physical =
-          task ? static_cast<int>(As<TupleType>(result->GetType())->types_.size()) - 1 : slots.at(index);
+      if (!task) return Data(index, span);
+      const int physical = static_cast<int>(As<TupleType>(result->GetType())->types_.size()) - 1;
       return std::make_shared<TupleGetItemExpr>(result, physical, span);
     }
   };

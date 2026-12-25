@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -133,6 +135,12 @@ def _generated_cache_identity(kernel: dict[str, Any]) -> str | int:
     return external_source_digest([kernel["source"]], metadata=(repr(contract),), include_dirs=key[3])[:24]
 
 
+def _compile_options_identity(compiler: KernelCompiler, core_type: str) -> str:
+    """Separate binaries by the SDK's effective compile flags, including feature defines."""
+    flags = compiler.sdk.incore_compile_cache_token(core_type)["flags"]
+    return hashlib.sha256(json.dumps(flags, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
 def _kernel_cache_file(
     cache_dir: Path,
     kernel: dict[str, Any],
@@ -168,7 +176,8 @@ def _kernel_cache_file(
     if helpers:
         identity = compiler.vpto_cache_identity(helpers, kernel["core_type"], snapshot=helper_snapshot)
         path = path.with_name(f"{path.stem}_vpto_{identity[:24]}{path.suffix}")
-    return path
+    options = _compile_options_identity(compiler, kernel["core_type"])
+    return path.with_name(f"{path.stem}_options_{options}{path.suffix}")
 
 
 def _clean_git_revision(repo_root: Path) -> tuple[bool, str | None]:
@@ -298,8 +307,8 @@ def _compile_single_kernel(
 ) -> tuple[bytes, bytes]:
     """Compile a single incore kernel with binary caching.
 
-    Generated sources can reuse a ``.o``/``.so`` alongside the source. External
-    kernels use a content fingerprint and never use source-adjacent binaries.
+    Generated sources use source- and SDK-option-keyed ``.o``/``.so`` sidecars.
+    External sources use only the final binary cache, which also tracks includes.
     Hardware builds retain the linked ELF in *cache_dir* when provided, or
     alongside generated sources otherwise. Extract ``.text`` with its alignment
     for registration.
@@ -345,13 +354,17 @@ def _compile_single_kernel(
     # Templates and external sources keep per-registration compilation contracts.
     # Neither may race on a source-adjacent output when signatures differ.
     is_external = bool(kernel.get("external", False) or kernel.get("builtin", False))
-    output_file = None if is_external else source.with_suffix(ext)
-    if _generated_code_key(kernel) is not None:
-        output_file = source.with_name(f"{source.stem}_{_generated_cache_identity(kernel)}{ext}")
-    # Helper builds use only the final content/toolchain-keyed cache. Legacy
-    # source-adjacent outputs do not prove which helper objects they contain.
-    if helpers or text_only:
-        output_file = None
+    stem = (
+        f"{source.stem}_{_generated_cache_identity(kernel)}"
+        if _generated_code_key(kernel) is not None
+        else source.stem
+    )
+    # External sources and VF helpers use only their final keyed cache.
+    output_file = (
+        None
+        if is_external or helpers or text_only
+        else source.with_name(f"{stem}_options_{_compile_options_identity(compiler, core_type)}{ext}")
+    )
 
     # Resolve the publication key before compilation. For VF helpers this also
     # freezes the source snapshots consumed by KernelCompiler; re-reading paths
@@ -833,9 +846,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             supported; passing any other value raises ``ValueError``. The
             parameter exists so callers can plumb level through ahead of L3
             user-API support.
-        enable_sdma: Whether the worker must provision the SDMA workspace
-            required by prefetch artifacts. Defaults to ``False`` for legacy,
-            hand-built, and non-prefetch callables.
+        enable_sdma: SDMA usage recorded by the compiled artifact. Simpler
+            provisions the workspace when it initializes the device.
         output_prefix: Directory under which the runtime writes diagnostic
             artifacts (``chip_swimlane_records.json`` / ``args_dump/`` /
             ``pmu.csv`` / ``deps.json`` / ``scope_stats/``). Required
@@ -887,7 +899,11 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             f"L3 execution is not yet exposed at the pypto user-API layer."
         )
 
-    from .runner import _normalize_dump_args_level, _normalize_swimlane_level  # noqa: PLC0415
+    from .runner import (  # noqa: PLC0415
+        _apply_dispatch_overrides,
+        _normalize_dump_args_level,
+        _normalize_swimlane_level,
+    )
 
     # Validate the level here too, so both entry points reject an out-of-range
     # request identically instead of letting the CallConfig setter clamp it.
@@ -925,10 +941,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     cfg.enable_scope_stats = enable_scope_stats
     if output_prefix:
         cfg.output_prefix = output_prefix
-    if config is not None:
-        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
-
-        _apply_dispatch_overrides(cfg, config)
+    _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
     active = _PyptoWorker.current(
@@ -944,7 +957,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
 
             _ring_config.check_compatible(active._config, config)
             wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
-            active._run_chip(chip_callable, wire_args, cfg)
+            active._run_chip(chip_callable, wire_args, cfg, host_tensor_indices=host_tensor_indices)
             return
         # The one-shot path opens its own device context, so it takes the same
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.
@@ -958,7 +971,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
                 device_id=device_id,
                 platform=platform,
                 runtime=runtime_name,
-                enable_sdma=enable_sdma,
             )
             worker.init(runtime_env=runtime_capacities)
         try:

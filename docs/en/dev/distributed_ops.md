@@ -38,7 +38,7 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.reduce_scatter` | reduce and scatter chunks across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.allgather` | gather data from all ranks via window | `DistributedTensorType` (same as src) | builtin collective |
-| `pld.tensor.all_to_all` | push-based symmetric personalized exchange — every rank pushes its per-destination chunks to every peer's window via `pld.tensor.put` (TPUT), returns window as result | `DistributedTensorType` (same as src) | composite / HOST builtin |
+| `pld.tensor.all_to_all` | push-based symmetric personalized exchange — every rank pushes its per-destination chunks to every peer's window via `pld.tensor.put` (TPUT), returns window as result | `DistributedTensorType` (same as target) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.all_to_all_v` | variable-size all-to-all (MPI_Alltoallv) — pushes `clamp(send_counts[dest], 0, MAX_RECV)` rows per destination into a flat 2D staging window (transfer size is the runtime row count, so padding never crosses the wire), and fills `recv_counts[src, 0]` so the receiver knows which rows are valid — the builtin kernel pulls ONE word per peer from that peer's own `send_counts` window (scalar read; no fixed-width requirement) and clamps reader-side, gated by a two-round credit barrier; the composite rail atomically resets local counts, announces readiness to all peers, then waits for each destination before publishing nonzero counts via `pld.system.notify` (AtomicAdd) and pushing payload; a final barrier completes the exchange; returns window as result (same window-as-result pattern as symmetric `all_to_all`) | `DistributedTensorType` (same as target) | composite / HOST builtin / CHIP builtin |
 | `pld.system.notify` | signal a peer's slot | `Unknown` (side effect) | TNOTIFY |
 | `pld.system.wait` | block on own slot | `Unknown` (side effect) | TWAIT |
@@ -55,23 +55,30 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 
 | Operation | Result |
 | --------- | ------ |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
-| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA uses the default engine. |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
+| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
+| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
-PUT and GET submit dense GM views of matching shape and dtype. Each submission selects
-one peer. PUT takes a remote destination window and GET takes a remote source window.
-Both directions can reuse a session across peers and views of the same InCore
-`DistributedTensor` parameter. Build a separate session for each distinct remote
-window parameter, even when the host places both windows in the same domain.
-The compiler may remove duplicate `make_session` calls for the same engine and
-originating window; this does not change the one-event-per-submission
-completion contract.
+RDMA supports these explicit Tensor event operations with `defer_wait_event` only;
+in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
-On A5 TMR, complete each waitable tile PUT or GET event exactly once in the same
+PUT and GET require dense GM views of matching shape and dtype. Each post selects one peer.
+L3 checks the URMA domain of the remote window (PUT destination or GET source).
+[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) merges URMA sessions
+on one AIV only when they provably share a domain and the earlier constructor dominates the
+later one and still owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
+its own address, offset and event. Standalone InCore IR requires the same originating window.
+
+Sharing a session across known distinct domains is a compile error. When the relationship
+between external HOST parameters is unknown, the compiler warns and keeps the session choices
+in the source. If two constructors target the same queue group at runtime, the second can
+invalidate the first handle. Check the bindings at each `worker.submit` and use one
+`make_session` per actual external URMA domain per AIV in each InCore invocation.
+
+On A5 TMR, complete each waitable Tensor PUT or GET event exactly once in the same
 branch and loop iteration. Both completion operations accept an optional second
 argument naming the submitting session.
 
@@ -80,14 +87,18 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-For tensor GET, both completion operations take just the event. Support is limited to the frontend and IR.
+Configure subsequent A5 PUTs and GETs with `s.set_config(...)`. Only implicit default
+submissions allow `defer_wait_event`. Configured sessions merge with a warning. They share
+queue progress and staged requests while keeping independent policies. A reset affects only
+the logical handle and its aliases. Leave `NoCqe` events unconsumed and use `wait_event` for a covering
+`Final` on the same queue. See [session policy](distributed_async.md#session-policy).
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-left, first = pld.tile.get_async(left, first_peer, window, session)
-right, second = pld.tile.get_async(right, second_peer, window, session)
+left, first = pld.tensor.get_async_event(left, first_peer, window, session)
+right, second = pld.tensor.get_async_event(right, second_peer, window, session)
 pld.system.defer_wait_event(first)
 pld.system.defer_wait_event(second, session)
 ```
@@ -199,8 +210,8 @@ The DSL exposes all five enums under `pld`. The C++ type deducer validates the s
 Every `pld.tensor.*` collective (`allreduce`, `barrier`, `broadcast`,
 `reduce_scatter`, `allgather`, `all_to_all`, `all_to_all_v`) synchronises through one shared,
 **self-clearing credit barrier** built from `pld.system.notify` /
-`pld.system.wait`. `all_to_all_v` uses the
-**two-round** variant described at the end of this section:
+`pld.system.wait`. The HOST and CHIP AllToAll builtins and all variants
+of `all_to_all_v` use two rounds.
 
 ```text
 Body:      barrier(1); barrier(2); ...; barrier(N)   # g counted within this
@@ -232,6 +243,13 @@ advanced counter.
 `N` (the credit total the epilogue subtracts) may be a **runtime scalar** —
 `pld.system.notify`'s `value` only requires `ScalarType` — so a mesh
 allreduce's per-chunk credit count does not need to be known at compile time.
+
+For fixed-size `all_to_all` on HOST and CHIP, each rank enters the first
+barrier after its local consumers finish reading the previous target.
+Waiting for `Ge(1)` before the first push protects that target from faster
+peers. The second barrier waits for `Ge(2)` after the pushes. Each rank then
+subtracts both credits with `AtomicAdd(-2)`, preserving early arrivals for
+the next call. The InCore composite uses only the completion barrier.
 
 `all_to_all_v` uses a **two-round** variant on both builtin and InCore
 composite rails. The builtin protects the counts lifetime and receive-window
@@ -267,7 +285,7 @@ management is not modeled.
 ### `pld.tile.remote_load` (TLOAD)
 
 ```text
-pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+pld.tile.remote_load(target, peer, offsets, shape, valid_shape=None, *, cache=None)
     -> TileType(shape, target.dtype)
 ```
 
@@ -293,8 +311,11 @@ Verifier: `target` must be `DistributedTensorType`; `peer` must be a
 `ScalarType` rank index; `offsets` / `shape` / optional `valid_shape` must each
 be a `MakeTuple` whose rank equals `target.shape.size()`.
 
-DSL (`python/pypto/language/distributed/op/tile_ops.py`) accepts positional or
-keyword arguments; the IR op keeps them positional, matching `tile.load`.
+The DSL accepts the first five arguments by position or name. The IR stores them
+positionally and records the keyword-only `cache` as an optional integer attribute.
+On A2/A3, omit `cache` or use `pl.CachePolicy.DEFAULT`. A5 also accepts the
+[tile load policies](language/05-cache-policy.md), including `NOT_ALLOC_KEEP`
+for streaming peer data. On A5, `BYPASS` maps to `NOT_ALLOC_KEEP`.
 
 ### `pld.tile.remote_store` / `pld.tensor.remote_store` (TSTORE)
 
@@ -506,7 +527,7 @@ provenance, so distinctness is the caller's obligation.
 
 On the managed CHIP/L2 rail, an operand built in the orchestration must be
 provably row-major, or `LowerL2TensorCollectives` rejects it (see the
-[pass reference](passes/44-lower_l2_tensor_collectives.md#current-limitations)
+[pass reference](passes/39-lower_l2_tensor_collectives.md#current-limitations)
 for what is proven and why). As a backstop, orchestration codegen emits one
 `is_contiguous` check per operand ahead of its `rt_submit_aiv_task`.
 The first non-contiguous operand latches `SIMPLER_ERROR_INVALID_ARGS` naming it
@@ -624,7 +645,7 @@ naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts either
 form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` with `P = signal.shape[0]`. The signal view must have exactly one row per rank in the target domain.
 Literal limits fold during lowering; dynamic limits are evaluated before submit.
 See
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md).
 
 **CHIP builtin** (`LowerL2TensorCollectives`): the same call written one level
 down, in a CHIP `Orchestration` body rather than in `host_orch`. It is rewritten
@@ -633,7 +654,7 @@ template the HOST rail uses, so the wire behaviour is identical and only the
 dispatch structure differs: the collective becomes one AIV task of the caller's
 own pipeline — no per-device fan-out, no nested L2 dispatch — ordered against
 the surrounding compute by ordinary TensorMap dependencies. See
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md).
 
 **HOST builtin** (`LowerHostTensorCollectives`): the same 5-arg call, made
 from a `host_orch` function, lowers per-device to `builtin.tensor.all_to_all_v`
@@ -713,7 +734,7 @@ dynamic physical target dimension is bound from that tensor parameter.
   every row of the signal afterward.
 
 Only HOST mesh calls may omit `signal`, including in `for` and `while` loops.
-[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+[`SynthesizeAllReduceSignals`](passes/41-synthesize_allreduce_signals.md)
 hoists one INT32 signal window per data buffer outside loops and sizes it for
 the widest implicit launch on that buffer. The self-clearing
 [barrier protocol](#barrier-signal-protocol) permits ordered reuse.
@@ -729,8 +750,8 @@ HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
 
 `core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
 a builtin orchestration task per rank. In CHIP orchestration,
-[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
-submits a mesh or [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce)
+[`LowerL2TensorCollectives`](passes/39-lower_l2_tensor_collectives.md#mesh-allreduce)
+submits a mesh or [ring](passes/39-lower_l2_tensor_collectives.md#ring-allreduce)
 kernel as one task inside the existing pipeline. CHIP requires separate,
 fully valid, contiguous data and signal windows.
 
@@ -740,7 +761,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | Constraint | Rule |
 | ---------- | ---- |
-| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/39-lower_l2_tensor_collectives.md#allreduce-launch-width) |
 | Schedule | HOST and CHIP support multiple blocks in both modes. HOST requires a static width |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |
@@ -797,7 +818,7 @@ Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `Di
 | `CCU_SCHED`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU writes directly to peer HBM |
 | `CCU_MS`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU stages data in MS before writing to peer HBM |
 
-**CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
+**CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/39-lower_l2_tensor_collectives.md#ccu-allgather).
 
 **Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
 
@@ -937,7 +958,7 @@ than a PTO tensor view.
 ## Pipeline integration
 
 Comm domains and their slot allocations are materialised by the
-[`MaterializeCommDomainScopes`](passes/50-materialize_comm_domain_scopes.md) pass, which wraps each
+[`MaterializeCommDomainScopes`](passes/42-materialize_comm_domain_scopes.md) pass, which wraps each
 host_orch body in nested `CommDomainScopeStmt` nodes (one per inferred comm domain) and produces the
 per-window `WindowBuffer` records that the runtime binds physical buffers to.
 Distributed codegen rounds each slot's physical allocation up to 64 bytes and
@@ -973,7 +994,7 @@ dispatches before the final `Simplify`.
   `test_l3_ep_dispatch_combine.py`, `test_l3_notify_wait.py`,
   `test_l3_tensor_all_to_all_v_intrinsic.py` (InCore composite),
   `test_l3_host_tensor_all_to_all_v.py` (HOST builtin),
-  `test_l2_tensor_all_to_all_v.py` (CHIP builtin),
+  `collectives/test_l2_tensor_all_to_all.py`, `collectives/test_l2_tensor_all_to_all_v.py` (CHIP builtin),
   and related L3 STs
   under `tests/st/distributed/`. **Put/get canonical e2e contracts** are now
   enabled: `test_l3_put.py` (ring overwrite, row-offset put, atomic-add put, and
@@ -985,3 +1006,9 @@ dispatches before the final `Simplify`.
   monotonic epochs, and ordinary TaskId dependency gating. Other communication
   STs use the `pld.system.notify` / `pld.system.wait` handshake pattern
   established by notify/wait and collective STs.
+
+## A3 RDMA sessions and events
+
+Use an explicit RDMA session with optional scratch for Tensor PUT/GET, and
+`defer_wait_event` for task completion. See
+[RDMA session semantics, scratch requirements and limitations](distributed_async.md#a3-rdma-sessions-and-events).

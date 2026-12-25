@@ -64,6 +64,9 @@ std::vector<CallWriteTarget> CallWriteTargets(const CallPtr& call) {
   if (!entry) return targets;
   const bool buffer_stage = entry->GetIRStage() == OpIRStage::Buffer;
   if (!buffer_stage && !entry->WritesAnyArg()) return targets;
+  // Tile pipe initialization only reads its two i32 SRAM handles. The
+  // single-Tensor overload binds the GM storage accessed by the producer.
+  if (!buffer_stage && op_predicates::IsTilePipeInitializer(call)) return targets;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     ArgEffect effect;
     if (buffer_stage) {
@@ -413,8 +416,10 @@ class ParamReadCollector : public IRVisitor {
     }
     // ``deps_`` are TaskId values this launch consumes — real SSA uses, never
     // a write destination, so they are always read.
-    for (const auto& dep : op->deps_) {
-      if (dep) VisitExpr(dep);
+    for (const auto* deps : {&op->deps_, &op->resource_deps_}) {
+      for (const auto& dep : *deps) {
+        if (dep) VisitExpr(dep);
+      }
     }
     // ``core_num_`` and ``predicate_`` are first-class SSA-bearing operands, not
     // metadata, and this override replaces the base walk rather than extending
@@ -702,7 +707,7 @@ class UpwardExposedUseCollector : public IRVisitor {
     std::unordered_set<const Var*> descriptor_bound;
     var_collectors::VarDefUseCollector dependencies;
     for (const Var* var : ordered) {
-      if (auto type = AsTensorTypeLike(var->GetType())) {
+      if (auto type = CaptureTensorShapeType(var->GetType())) {
         for (const auto& dim : type->shape_) {
           if (auto symbol = DescriptorBoundSymbol(dim)) descriptor_bound.insert(symbol.get());
           dependencies.VisitExpr(dim);
@@ -792,7 +797,7 @@ class UpwardExposedUseCollector : public IRVisitor {
       // A retained tensor.dim in a captured type names another tensor. Capture
       // that tensor before its dependent parameter so the outlined signature
       // is self-contained. Bare dimension symbols remain signature-bound.
-      if (auto type = AsTensorTypeLike(var->GetType())) {
+      if (auto type = CaptureTensorShapeType(var->GetType())) {
         TensorTypeDependencyCollector dependencies;
         for (const auto& dim : type->shape_) dependencies.VisitExpr(dim);
         for (const Var* dependency : dependencies.tensors) RecordUse(dependency);
@@ -2548,6 +2553,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // spec belongs to the launch site, never to the outlined callee (see
   // ``kAttrCoreNum`` for why).
   auto spmd_scope = As<SpmdScopeStmt>(op);
+  const bool host_spmd = spmd_scope && spmd_scope->HasAttr(kAttrWorkers);
+  if (host_spmd) outlined_attrs.emplace_back(kAttrDispatchLevel, std::string("HOST"));
   if (auto incore = As<InCoreScopeStmt>(op)) {
     append_split_attr(incore->split_);
     append_slot_num_attr();
@@ -2610,6 +2617,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   //     as ``pl.no_dep(t)`` wrappers at explicit kernel call sites.
   VarPtr scope_task_id_var = op->GetAttr<VarPtr>(kAttrTaskIdVar);
   std::vector<VarPtr> scope_dep_edges = op->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges);
+  auto resource_deps = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
   std::vector<VarPtr> scope_no_dep_vars = op->GetAttr<std::vector<VarPtr>>(kAttrArgDirOverrideVars);
   // Scope-level selective-dump carrier (from ``pl.dump_tag`` at parse, an
   // explicit / round-trip ``dumps=`` list, or the inline-call ``dump_vars``
@@ -2663,7 +2671,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // without ``as tid`` gets a synthetic (unused) TaskId Var; DCE keeps the
   // Submit itself alive (task launches are effectful) and codegen skips the
   // unconsumed trailing tuple element.
-  if ((!scope_dep_edges.empty() || scope_allow_early_resolve || scope_predicate) && !scope_task_id_var) {
+  if ((!scope_dep_edges.empty() || !resource_deps.empty() || scope_allow_early_resolve || scope_predicate) &&
+      !scope_task_id_var) {
     scope_task_id_var = std::make_shared<Var>(GenerateFreshSSAName("tid"),
                                               std::make_shared<ScalarType>(DataType::TASK_ID), op->span_);
     var_types_[scope_task_id_var.get()] = scope_task_id_var->GetType();
@@ -2741,61 +2750,44 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Submit appends TaskId without changing the outlined callee's signature.
   auto call_return_type = MakeCallResultType(effective_return_types, scope_task_id_var != nullptr);
 
-  // Build the synthesised call expression. When ``scope_task_id_var`` is
-  // set (user-written ``as tid`` OR synthesized above for a deps-only
-  // scope) we emit an ``ir.Submit`` matching the explicit ``pl.submit(...)``
-  // surface: deps_ comes from the scope's ``kAttrManualDepEdges`` attr, and
-  // only the non-deps attrs (dump_vars / arg_direction_overrides) land in
-  // ``attrs_``. The dep-free path keeps the plain Call shape.
+  // Both dispatch forms share the same metadata. The worker selector belongs
+  // to the caller, so remap its SSA references without capturing it in the CHIP body.
+  std::vector<std::pair<std::string, std::any>> call_attrs;
+  if (!dump_call_args.empty()) {
+    call_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
+  }
+  if (!arg_dir_override_indices.empty()) {
+    call_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
+  }
+  if (auto worker = op->GetAttr<ExprPtr>(kAttrWorker, nullptr)) {
+    call_attrs.emplace_back(kAttrWorker, VisitExpr(worker));
+  }
+  if (scope_calendar_hash) {
+    call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
+  }
+  if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
+  if (host_spmd) call_attrs.emplace_back(kAttrWorkers, op->GetAttr<std::vector<int32_t>>(kAttrWorkers));
+
+  // Explicit task IDs and dependencies require Submit. Otherwise emit a plain Call.
   ExprPtr synthesised_call_expr;
   if (scope_task_id_var) {
-    std::vector<ExprPtr> submit_deps;
-    submit_deps.reserve(scope_dep_edges.size());
-    for (const auto& v : scope_dep_edges) {
-      submit_deps.push_back(v);
-    }
-    std::vector<std::pair<std::string, std::any>> submit_attrs;
-    // ``dump_vars`` first to mirror the parser's canonical Call attr order
-    // (_make_call_with_return_type writes dump_vars before arg_directions),
-    // so a print -> reparse of the synthesised dispatch round-trips.
-    if (!dump_call_args.empty()) {
-      submit_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
-    }
-    if (!arg_dir_override_indices.empty()) {
-      submit_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
-    }
-    if (scope_calendar_hash) {
-      submit_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
-    }
-    if (scope_prestage_roots) submit_attrs.emplace_back(kAttrPrestageRoots, true);
+    std::vector<ExprPtr> submit_deps(scope_dep_edges.begin(), scope_dep_edges.end());
     // Launch spec in the first-class Submit fields — the same shape
     // ``pl.spmd_submit(..., core_num=N)`` produces, so printing / codegen /
     // verification take one path.
     synthesised_call_expr = std::make_shared<Submit>(
         global_var, call_args, std::move(submit_deps), std::vector<std::pair<std::string, std::any>>{},
-        std::move(submit_attrs), call_return_type, op->span_,
-        /*core_num=*/spmd_scope ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
+        std::move(call_attrs), call_return_type, op->span_,
+        /*core_num=*/spmd_scope && !host_spmd ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
         /*sync_start=*/spmd_scope && spmd_scope->sync_start_,
         /*allow_early_resolve=*/scope_allow_early_resolve,
-        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt);
+        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt,
+        std::vector<ExprPtr>(resource_deps.begin(), resource_deps.end()));
   } else {
-    std::vector<std::pair<std::string, std::any>> call_attrs;
-    // ``dump_vars`` first — see the Submit branch above for the ordering
-    // rationale (matches _parse_kernel_call's reparse order).
-    if (!dump_call_args.empty()) {
-      call_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
-    }
-    if (!arg_dir_override_indices.empty()) {
-      call_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
-    }
-    if (scope_calendar_hash) {
-      call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
-    }
-    if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so
     // appending keeps the dispatch structurally equal across print -> parse.
-    if (spmd_scope) {
+    if (spmd_scope && !host_spmd) {
       call_attrs.emplace_back(kAttrCoreNum, ExprPtr(spmd_scope->core_num_));
       if (spmd_scope->sync_start_) {
         call_attrs.emplace_back(kAttrSyncStart, true);

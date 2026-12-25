@@ -91,11 +91,12 @@ class CallVisitor : public IRVisitor {
   void VisitExpr_(const SubmitPtr& submit) override {
     if (reject_submit_dispatch_metadata_) {
       CHECK_SPAN(submit->deps_.empty() && !submit->core_num_.has_value() && !submit->sync_start_ &&
-                     !submit->allow_early_resolve_ && !submit->predicate_.has_value(),
+                     submit->resource_deps_.empty() && !submit->allow_early_resolve_ &&
+                     !submit->predicate_.has_value(),
                  submit->span_)
           << "A Submit nested inside a Group function cannot carry per-task dispatch metadata "
-             "(deps, core_num, sync_start, allow_early_resolve, or predicate). The Group is dispatched "
-             "as one task, so metadata on an inner Submit would be ignored.";
+             "(deps, resource_deps, core_num, sync_start, allow_early_resolve, or predicate). "
+             "The Group is dispatched as one task, so metadata on an inner Submit would be ignored.";
     }
     VisitExpr_(SubmitToCallView(submit));
   }

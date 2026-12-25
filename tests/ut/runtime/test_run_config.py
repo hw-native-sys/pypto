@@ -16,6 +16,7 @@ import warnings
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from pypto.backend import BackendType
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
@@ -26,6 +27,7 @@ from pypto.runtime.runner import (
     ExecutionMode,
     RunConfig,
     RunOptions,
+    _apply_dispatch_overrides,
     _collect_dfx_artifacts,
     _execute_compiled,
 )
@@ -358,10 +360,16 @@ class TestRunConfigRingSizing:
         with pytest.raises(ValueError, match="ring_task_window must be a power of 2 >= 4"):
             RunConfig(platform="a2a3sim", ring_task_window=bad)
 
-    @pytest.mark.parametrize("bad", [512, 1000, 1536, 0])
-    def test_ring_heap_must_be_pow2_ge1024(self, bad):
-        with pytest.raises(ValueError, match="ring_heap must be a power of 2 >= 1024"):
+    @pytest.mark.parametrize("bad", [-1, 0, 512, 1000, 1023, 1536, 2**64 - 1, 2**64])
+    def test_ring_heap_must_be_multiple_of_1024_and_uint64(self, bad):
+        with pytest.raises(ValueError, match=r"ring_heap must be a multiple of 1024 in \[1024, UINT64_MAX\]"):
             RunConfig(platform="a2a3sim", ring_heap=bad)
+
+    @pytest.mark.parametrize("good", [3072, 384 * 1024 * 1024, 6 * 1024**3, 2**64 - 1024])
+    def test_ring_heap_need_not_be_pow2(self, good):
+        # Simpler packs ring outputs on 1024-byte boundaries without inter-ring padding.
+        cfg = RunConfig(platform="a2a3sim", ring_heap=good)
+        assert cfg.ring_heap == good
 
     @pytest.mark.parametrize("bad", [3, 0, -1, 2**31])
     def test_ring_dep_pool_must_be_in_int32_range(self, bad):
@@ -369,7 +377,7 @@ class TestRunConfigRingSizing:
             RunConfig(platform="a2a3sim", ring_dep_pool=bad)
 
     def test_ring_dep_pool_need_not_be_pow2(self):
-        # Unlike task_window / heap, the dep pool is a plain int range.
+        # Unlike task_window, the dep pool is a plain int range.
         cfg = RunConfig(platform="a2a3sim", ring_dep_pool=100)
         assert cfg.ring_dep_pool == 100
 
@@ -402,11 +410,11 @@ class TestRunConfigPerRingList:
         cfg = RunConfig(
             platform="a2a3sim",
             ring_task_window=[16, 32, 128, 256],
-            ring_heap=[1024, 2048, 4096, 8192],
+            ring_heap=[1024, 3072, 384 * 1024 * 1024, 6 * 1024**3],
             ring_dep_pool=[8, 16, 100, 256],
         )
         assert cfg.ring_task_window == [16, 32, 128, 256]
-        assert cfg.ring_heap == [1024, 2048, 4096, 8192]
+        assert cfg.ring_heap == [1024, 3072, 384 * 1024 * 1024, 6 * 1024**3]
         assert cfg.ring_dep_pool == [8, 16, 100, 256]
 
     def test_zero_entry_is_per_ring_unset_sentinel(self):
@@ -561,11 +569,11 @@ def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
     assert config.run_options().calendar_pgo_mode == expected
     assert config.compile_kwargs() == RunConfig(backend_type=BackendType.Ascend950).compile_kwargs()
     assert not config.any_dfx_enabled()
-    assert _build_with_fake_callconfig(config, monkeypatch).calendar_pgo_mode == expected
-    assert (
-        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).calendar_pgo_mode
-        == expected
-    )
+    l2 = _build_with_fake_callconfig(config, monkeypatch)
+    l3 = _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch)
+    assert l2.calendar_pgo_mode == l3.calendar_pgo_mode == expected
+    # Even disabled training reuses the Calendar cache and needs an explicit bucket.
+    assert l2.outer_calendar_hash == l3.outer_calendar_hash == 0
 
 
 @pytest.mark.parametrize(
@@ -582,6 +590,35 @@ def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
 def test_invalid_calendar_pgo_mode(mode, error):
     with pytest.raises(error, match="calendar_pgo_mode"):
         RunConfig(calendar_pgo_mode=mode)
+
+
+@pytest.mark.parametrize("bucket", [0, 17, (1 << 64) - 1, np.uint64((1 << 64) - 1)])
+def test_outer_calendar_hash_is_dispatch_only(bucket, monkeypatch):
+    from pypto.ir import DistributedConfig  # noqa: PLC0415
+
+    config = RunConfig(arch=BackendType.Ascend950, outer_calendar_hash=bucket)
+    assert config.compile_kwargs() == RunConfig(arch=BackendType.Ascend950).compile_kwargs()
+    assert _build_with_fake_callconfig(config, monkeypatch).outer_calendar_hash == bucket
+    assert (
+        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).outer_calendar_hash
+        == bucket
+    )
+
+
+def test_l3_default_calendar_bucket_is_explicit(monkeypatch):
+    from pypto.ir import DistributedConfig  # noqa: PLC0415
+
+    assert _make_dist_call_config_with_fake(DistributedConfig(), None, monkeypatch).outer_calendar_hash == 0
+
+
+@pytest.mark.parametrize(
+    "value,error", [(True, ValueError), (1.5, TypeError), (-1, ValueError), (1 << 64, ValueError)]
+)
+def test_simpler_validates_outer_calendar_hash_at_dispatch(value, error):
+    config = RunConfig(outer_calendar_hash=value)
+    interface = pytest.importorskip("simpler.task_interface")
+    with pytest.raises(error, match="outer_calendar_hash"):
+        _apply_dispatch_overrides(interface.CallConfig(), config)
 
 
 class TestMakeCallConfigRing:
@@ -796,6 +833,7 @@ class TestRunConfigCompileForwarding:
         config = RunConfig(
             platform="a2a3",
             calendar_pgo_mode="graph_only",
+            outer_calendar_hash=17,
             ring_task_window=[16, 32, 64, 128],
             ring_heap=512 * 1024 * 1024,
             ring_dep_pool=[64, 0, 0, 256],
@@ -803,7 +841,7 @@ class TestRunConfigCompileForwarding:
         if reuse:
             active = types.SimpleNamespace(_config=config)
             monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
-            config = RunConfig(platform="a2a3", calendar_pgo_mode="graph_only")
+            config = RunConfig(platform="a2a3", calendar_pgo_mode="graph_only", outer_calendar_hash=17)
         _execute_compiled(
             tmp_path,
             [],
@@ -816,6 +854,7 @@ class TestRunConfigCompileForwarding:
         assert stub_device_runner._execute_on_device.call_args.kwargs["config"] is config
         assert "aicpu_thread_num" not in captured["spec"]
         assert captured["spec"]["calendar_pgo_mode"] == 1
+        assert captured["spec"]["outer_calendar_hash"] == 17
         assert captured["spec"]["ring_overrides"] == {
             "ring_task_window": [16, 32, 64, 128],
             "ring_heap": 512 * 1024 * 1024,
@@ -1189,6 +1228,7 @@ class TestExecuteOnDeviceDfxValidation:
             assert worker.run.called
             assert worker.close.called
             assert worker.run.call_args.args[2].calendar_pgo_mode == 0
+            assert worker.run.call_args.args[2].outer_calendar_hash == 0
 
     def test_one_shot_rejects_mutated_empty_ring_sizes(self):
         config = RunConfig(ring_heap=[4096] * 4)
@@ -1327,7 +1367,7 @@ def test_positional_compile_options_platform_is_deprecated():
 @pytest.mark.parametrize("allowed", [None, False, True], ids=["default", "deny", "allow"])
 def test_reg_spill_compile_option_propagation(allowed):
     options = {} if allowed is None else {"allow_reg_spill": allowed}
-    expected = allowed is not False
+    expected = allowed is True
     assert RunConfig(**options).compile_kwargs()["allow_reg_spill"] is expected
     assert CompileOptions(**options).as_compile_kwargs()["allow_reg_spill"] is expected
 

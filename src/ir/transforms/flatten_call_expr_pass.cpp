@@ -218,7 +218,7 @@ class FlattenCallExprMutator : public IRMutator {
                                std::vector<std::pair<std::string, std::any>>* out) {
     bool changed = false;
     for (const auto& [k, v] : attrs) {
-      if (k == kAttrCalendarHash) {
+      if (IsCalendarHashAttr(k)) {
         if (const auto* expr = std::any_cast<ExprPtr>(&v); expr && *expr) {
           auto flattened = FlattenArgument(*expr);
           if (flattened.get() != expr->get()) {
@@ -227,7 +227,7 @@ class FlattenCallExprMutator : public IRMutator {
               changed = true;
             }
             for (auto& kv : *out) {
-              if (kv.first == kAttrCalendarHash) {
+              if (kv.first == k) {
                 kv.second = std::move(flattened);
                 break;
               }
@@ -614,7 +614,7 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const SubmitPtr& op) {
     // deps_ are TaskId Vars/Arrays, never nested calls — pass through unchanged.
     return std::make_shared<Submit>(op->op_, new_args, op->deps_, op->kwargs_, std::move(attrs_to_use),
                                     op->GetType(), op->span_, std::move(core_num), op->sync_start_,
-                                    op->allow_early_resolve_, op->predicate_);
+                                    op->allow_early_resolve_, op->predicate_, op->resource_deps_);
   }
   return op;
 }

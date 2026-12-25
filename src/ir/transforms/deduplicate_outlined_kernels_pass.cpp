@@ -98,6 +98,7 @@ class CalleeRewriter : public IRMutator {
     return Memo(submit, [&]() -> ExprPtr {
       auto args = RewriteArgs(submit->args_);
       auto deps = RewriteArgs(submit->deps_);
+      auto resource_deps = RewriteArgs(submit->resource_deps_);
       auto core_num = submit->core_num_;
       auto predicate = submit->predicate_;
       if (core_num) core_num = VisitExpr(*core_num);
@@ -106,12 +107,13 @@ class CalleeRewriter : public IRMutator {
       auto kwargs = submit->kwargs_;
       bool changed = RewritePeer(submit->op_, kwargs);
       if (callee == submit->op_ && !changed && args == submit->args_ && deps == submit->deps_ &&
-          core_num == submit->core_num_ && predicate == submit->predicate_) {
+          resource_deps == submit->resource_deps_ && core_num == submit->core_num_ &&
+          predicate == submit->predicate_) {
         return submit;
       }
       return std::make_shared<Submit>(callee, args, deps, kwargs, submit->attrs_, submit->GetType(),
                                       submit->span_, core_num, submit->sync_start_,
-                                      submit->allow_early_resolve_, predicate);
+                                      submit->allow_early_resolve_, predicate, std::move(resource_deps));
     });
   }
 

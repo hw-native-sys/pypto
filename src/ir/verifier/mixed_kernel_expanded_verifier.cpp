@@ -49,6 +49,8 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
@@ -60,13 +62,14 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 using core_affinity::ClassifyCallAffinity;
 using core_affinity::CoreAffinity;
 using core_affinity::kDirMaskC2V;
 using core_affinity::kDirMaskV2C;
 using cross_core_pipe::CollectCrossCorePipeMetadata;
-using cross_core_pipe::CollectDominatingPipeSetupMetadata;
-using cross_core_pipe::CrossCorePipeMetadata;
+using cross_core_pipe::CrossCorePipes;
 using tpop_tfree::IsExpectedTpopAssignStmt;
 using tpop_tfree::IsTfreeStmt;
 
@@ -81,6 +84,9 @@ bool IsAutoPlaceholderBufferOperand(const ExprPtr& e) {
 
 void VerifySingleInitializePipeCall(const CallPtr& call, const std::string& func_name,
                                     const std::string& op_name, std::vector<Diagnostic>& diagnostics) {
+  // GM rings bind a single Tensor. Their capacity and transport attributes
+  // are checked by the initializer's type deducer.
+  if (call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType())) return;
   if (call->args_.size() != 2) {
     diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
                              "Function '" + func_name + "': '" + op_name +
@@ -220,15 +226,7 @@ void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int&
 void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type, int& required_reserve_count,
                                      int& required_import_count) {
   if (!call || !call->op_) return;
-  auto op = std::dynamic_pointer_cast<const Op>(call->op_);
-  if (IsOp(op, "tile.bind_reserved_mat")) {
-    if (func_type == FunctionType::AIC) ++required_reserve_count;
-    if (func_type == FunctionType::AIV) ++required_import_count;
-    return;
-  }
-  if (!op || (!IsOp(op, "system.aic_initialize_pipe") && !IsOp(op, "system.aiv_initialize_pipe"))) {
-    return;
-  }
+  if (!op_predicates::IsTilePipeInitializer(call)) return;
   const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
   const bool c2v_active = (dir_mask & kDirMaskC2V) != 0;
   const bool v2c_active = (dir_mask & kDirMaskV2C) != 0;
@@ -262,12 +260,14 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
   }
 }
 
-void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, std::vector<Diagnostic>& diagnostics) {
+void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, int mat_addresses,
+                                              std::vector<Diagnostic>& diagnostics) {
   if (!func->body_) return;
   int reserve_count = 0;
   int import_count = 0;
-  int required_reserve_count = 0;
-  int required_import_count = 0;
+  // Views of an address are counted once, including direct SSA aliases.
+  int required_reserve_count = func->func_type_ == FunctionType::AIC ? mat_addresses : 0;
+  int required_import_count = func->func_type_ == FunctionType::AIV ? mat_addresses : 0;
   WalkStmtsCountReserveImport(FlattenBody(func->body_), reserve_count, import_count, required_reserve_count,
                               required_import_count, func->func_type_);
   if (reserve_count < required_reserve_count) {
@@ -360,7 +360,7 @@ class TpopMemoryVerifier : public IRVisitor {
       expected_memory = MemorySpace::Vec;
     }
 
-    if (expected_memory.has_value()) {
+    if (expected_memory.has_value() && !AsTensorTypeLike(op->var_->GetType())) {
       auto tile_type = std::dynamic_pointer_cast<const TileType>(op->var_->GetType());
       bool valid =
           tile_type && tile_type->memory_space_.has_value() && tile_type->memory_space_ == expected_memory;
@@ -390,57 +390,43 @@ class TpopMemoryVerifier : public IRVisitor {
 };
 
 void VerifyCrossCorePipeSetup(const FunctionPtr& func, std::vector<Diagnostic>& diagnostics) {
-  CrossCorePipeMetadata metadata;
-  CollectCrossCorePipeMetadata(FlattenBody(func->body_), metadata);
-  if (!metadata.HasCrossCoreOps()) return;
-  CrossCorePipeMetadata dominating_setup = CollectDominatingPipeSetupMetadata(FlattenBody(func->body_));
-
-  if ((metadata.c2v.has_ops && !metadata.c2v.slot_size_bytes.has_value()) ||
-      (metadata.v2c.has_ops && !metadata.v2c.slot_size_bytes.has_value())) {
-    diagnostics.emplace_back(
-        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-        "Function '" + func->name_ +
-            "' uses cross-core tile ops with non-static tile size; auto pipe setup requires "
-            "statically known tile shapes",
-        func->span_);
-  }
-  if (func->func_type_ == FunctionType::AIC) {
-    if (!dominating_setup.has_aic_initialize_pipe) {
-      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                               "AIC function '" + func->name_ +
-                                   "' uses cross-core tile ops but has no 'system.aic_initialize_pipe' call",
+  CrossCorePipes pipes;
+  CollectCrossCorePipeMetadata(FlattenBody(func->body_), pipes);
+  const bool aic = func->func_type_ == FunctionType::AIC;
+  const std::string prefix = (aic ? "AIC function '" : "AIV function '") + func->name_ + "' ";
+  const std::string init = aic ? "system.aic_initialize_pipe" : "system.aiv_initialize_pipe";
+  for (const auto& [id, pipe] : pipes) {
+    const auto suffix = " for pipe id " + std::to_string(id);
+    auto error = [&](const std::string& message) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0, prefix + message + suffix,
                                func->span_);
+    };
+    if (pipe.has_gm_initializer && (pipe.has_tile_initializer || pipe.HasCrossCoreOps())) {
+      error("cannot share a GM FIFO with a Tile pipe");
+      continue;
     }
-    if (metadata.v2c.has_ops && !dominating_setup.has_reserve_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIC function '" + func->name_ + "' uses V2C cross-core ops but has no 'system.reserve_buffer'",
-          func->span_);
+    if (!pipe.HasCrossCoreOps()) continue;
+    if (!cross_core_pipe::GetCommonSlotSizeBytes(pipe)) {
+      error(
+          "uses cross-core tile ops with non-static tile size; auto pipe setup requires "
+          "statically known tile shapes");
     }
-    if (metadata.c2v.has_ops && !dominating_setup.has_import_peer_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIC function '" + func->name_ + "' uses C2V cross-core ops but has no 'system.import_peer_buffer'",
-          func->span_);
+    const int initialized = aic ? pipe.aic_dir_mask : pipe.aiv_dir_mask;
+    const int required = cross_core_pipe::BuildDirMask(pipe);
+    if (!initialized) {
+      error("uses cross-core tile ops but has no '" + init + "' call before the first transfer");
+      continue;
     }
-  } else if (func->func_type_ == FunctionType::AIV) {
-    if (!dominating_setup.has_aiv_initialize_pipe) {
-      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                               "AIV function '" + func->name_ +
-                                   "' uses cross-core tile ops but has no 'system.aiv_initialize_pipe' call",
-                               func->span_);
+    if ((initialized & required) != required) {
+      error("'" + init + "' does not enable all required transfer directions");
     }
-    if (metadata.c2v.has_ops && !dominating_setup.has_reserve_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIV function '" + func->name_ + "' uses C2V cross-core ops but has no 'system.reserve_buffer'",
-          func->span_);
+    if ((aic ? pipe.v2c : pipe.c2v).has_ops && !pipe.has_reserve_buffer) {
+      error(std::string("uses ") + (aic ? "V2C" : "C2V") +
+            " cross-core ops but has no 'system.reserve_buffer'");
     }
-    if (metadata.v2c.has_ops && !dominating_setup.has_import_peer_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIV function '" + func->name_ + "' uses V2C cross-core ops but has no 'system.import_peer_buffer'",
-          func->span_);
+    if ((aic ? pipe.c2v : pipe.v2c).has_ops && !pipe.has_import_peer_buffer) {
+      error(std::string("uses ") + (aic ? "C2V" : "V2C") +
+            " cross-core ops but has no 'system.import_peer_buffer'");
     }
   }
 }
@@ -1061,7 +1047,7 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
             error(call, "Fixpipe vector controls do not cover the producer columns");
           }
         }
-        const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+        const auto actual = tile_view_semantics::GetEffectiveTileLayout(*tile);
         if (push) {
           if (tile->memory_space_ != MemorySpace::Acc) {
             error(call, "Fixpipe TPUSH requires an Acc source");
@@ -1073,17 +1059,17 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
               (quant != "no_convert" && tile->dtype_ != AccPushSourceDtype(quant))) {
             error(call, "Fixpipe producer dtype does not match quant mode");
           }
-          if (view.blayout != TileLayout::col_major || view.slayout != TileLayout::row_major ||
-              view.fractal != tile_view_semantics::kAccFractal) {
+          if (actual != TileLayoutSpec::NZ(tile_view_semantics::kAccFractal)) {
             error(call, "Fixpipe producer requires NZ layout with fractal=1024");
           }
         } else {
           const auto layout = e.at("layout");
-          const auto block = layout == "nz2nd" ? TileLayout::row_major : TileLayout::col_major;
-          const auto scatter = layout == "nz2nz" ? TileLayout::row_major : TileLayout::none_box;
-          if (view.blayout != block || view.slayout != scatter ||
-              (layout == "nz2nz" &&
-               view.fractal != tile_view_semantics::GetImplicitFractal(MemorySpace::Vec))) {
+          // Only NZ has a prescribed box size. Flat fixpipe consumers
+          // are constrained by the element order alone.
+          const bool matches = layout == "nz2nz"   ? actual == TileLayoutSpec::NZ()
+                               : layout == "nz2nd" ? actual.IsND()
+                                                   : actual.IsDN();
+          if (!matches) {
             error(call, "Fixpipe consumer layout does not match acc_push_epilogue.layout");
           }
           if (quant != "no_convert" && !AccPushAcceptsResult(quant, DataType::FP32, tile->dtype_)) {
@@ -1122,6 +1108,7 @@ class MixedKernelExpandedPropertyVerifierImpl : public PropertyVerifier {
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
     VerifyFixpipeContracts(program, diagnostics);
+    const auto mat_uses = cross_core_pipe::ValidateReservedMatBindings(program);
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
       VerifyRegScopes(func, diagnostics, true);
@@ -1134,7 +1121,9 @@ class MixedKernelExpandedPropertyVerifierImpl : public PropertyVerifier {
       if (func->func_type_ == FunctionType::AIC || func->func_type_ == FunctionType::AIV) {
         TpopMemoryVerifier verifier(diagnostics, func->name_, func->func_type_);
         verifier.VisitStmt(func->body_);
-        VerifyReserveAndImportPeerBufferCoverage(func, diagnostics);
+        const auto mat = mat_uses.find(func.get());
+        VerifyReserveAndImportPeerBufferCoverage(
+            func, mat == mat_uses.end() ? 0 : static_cast<int>(mat->second.size()), diagnostics);
         VerifyCrossCorePipeSetup(func, diagnostics);
         VerifyInitializePipeOperands(func, diagnostics);
         VerifyTpopTfreeMatching(func, diagnostics);

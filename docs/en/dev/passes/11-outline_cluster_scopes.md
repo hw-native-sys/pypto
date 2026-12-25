@@ -30,11 +30,16 @@ program_outlined = outline_pass(program)
 
 ## Algorithm
 
-Before outlining, caller-computable scalar assignments (including argument
-casts) move ahead of the dispatch scope using the shared scalar-hoist analysis.
-Nested dispatch scopes are processed inside-out. This leaves Group/Spmd wrappers
-with scalar parameters that the runtime can forward directly. Device-dependent
-operations stay in their original scopes.
+Group and Spmd wrappers forward launch arguments. Before outlining, the pass
+moves top-level scalar assignments (including argument casts) and `tensor.slice`
+descriptors ahead of the dispatch scope when the caller can compute them.
+It processes nested dispatch scopes inside-out and preserves definition order.
+Slices that depend on a local device read or block index stay in their scope.
+
+For example, when a kernel call inside `with pl.spmd(1)` uses `w[layer]` and
+`layer` comes from an enclosing loop, the caller constructs the view on each
+iteration. The wrapper receives the selected layer with its offset, shape and
+strides. The slice shares storage with `w` and requires no data copy.
 
 1. **Scan for Cluster Scopes**: Find all `ClusterScopeStmt` nodes in Opaque/Orchestration functions
 2. **Outline Cluster Scopes**: Extract each Cluster body into `Function(func_type=Group)`
@@ -176,6 +181,25 @@ occupancy verifier previously drew from the presence of a `core_num` attr.
 Orchestration codegen reads the spec via `EffectiveLaunchSpec`, which prefers the
 dispatch's own attrs; the launch-function fallback remains for hand-written or
 deserialized IR that still spells a constant `core_num` on the function.
+
+## HOST SPMD dispatch
+
+`pld.spmd` uses a `SpmdScopeStmt` with an ordered `workers` attribute. Its
+scope count records the number of members. Outlining moves only the worker list
+to the outer Call or Submit and marks the Spmd function with
+`dispatch_level="HOST"`. The block launch pass ignores this wrapper.
+
+The wrapper captures complete tensor arrays and input views. Window declarations
+whose operands come from HOST move next to their allocations. The logical rank,
+element selections and slices remain inside. Distributed codegen follows SSA
+bindings to the unique CHIP call and emits one `SpmdTaskArgs` and one
+`submit_next_level_group`. A captured TaskId denotes completion of every member.
+
+For a slice origin `b + a*r`, the compiler proves affinity after simplification.
+At binding time the two extreme ranks bound each axis. Each nested slice adds
+its relative offset using the current element strides before dropping unit axes.
+The original byte offset stays on the source descriptor. Rank reversal can
+produce a negative rank stride. HOST/H2D requires a contiguous selected view.
 
 ## Implementation
 

@@ -2,6 +2,13 @@
 
 ## Export HOST orchestration to Simpler
 
+For a newly generated entry, pass Simpler descriptors to `exported.bind`.
+After `worker.init()`, bind shared CPU parameters and scratch with
+`bind_host_tensors(worker, tensors)` from
+`pypto.runtime.distributed_runner`. Keep the result through completion.
+A custom binding must support the generated indexing expressions and expose
+`.shapes` whenever the entry reads a dynamic extent.
+
 Call `compiled.get_simpler_callable()` on a distributed program to get the
 generated HOST entry, its optional `alloc_intermediates` function, and its
 named CHIP and SubWorker callables. `parameter_names` lists the binding keys
@@ -13,9 +20,9 @@ to combine them with callbacks that accept one Simpler `MappedArgs` argument.
 Missing callbacks, unknown names, and incompatible signatures are rejected
 before Worker initialization. See `examples/runtime/distributed_callback.py`.
 
-Create a Simpler Worker with `runtime=exported.runtime_name` and
-`enable_sdma=exported.enable_sdma`. The flag covers both CHIP prefetch and
-compiler-owned HOST domains that need SDMA for peer access. Register the CHIP
+Create a Simpler Worker with `runtime=exported.runtime_name`. The
+`exported.enable_sdma` field describes CHIP prefetch and HOST peer-access
+requirements. Simpler manages the SDMA workspace per device. Register the CHIP
 and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
 registration handles with `exported.bind(...)` and pass the returned
 orchestration to `worker.run(...)`. Run the optional intermediate allocator
@@ -67,10 +74,36 @@ A one-off compile-and-dispatch call is enough for a quick test. Production
 code instead amortizes setup — forking chip processes, assembling kernels —
 across many dispatches on a reusable `DistributedWorker`.
 
-Use `worker=` to select the logical child for a dispatch. In a HOST
-orchestrator it indexes the configured devices, and in a POD orchestrator
-it indexes HOST workers. `pld.num_workers()` returns the number of immediate
-children. HOST code can still use `device=` and `pld.world_size()`.
+Every HOST-to-CHIP call or `pl.submit` must select a logical worker, even
+when the program uses only one device. Use `chip(x, worker=0)` for the first
+configured device or `pl.submit(chip, x, worker=r)` for logical rank `r`.
+The same placement rule applies to CHIP orchestrators defined outside
+`@pl.program` and called by name. The deprecated `device=` spelling still works.
+Inline CHIP orchestration uses
+`pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`.
+Call a same-level SubWorker directly without `worker=`.
+
+In a POD orchestrator, `worker=` indexes HOST workers. `pld.num_workers()`
+returns the number of immediate children. HOST code can still use `pld.world_size()`.
+
+On A5 HBG, CHIP calls inherit the HOST dispatch's
+[`RunConfig.outer_calendar_hash`](../execution/01-run.md). If the same CHIP
+program builds different task schedules within one HOST invocation, set
+`outer_calendar_hash=` on the individual call or `pl.submit`. For example,
+if `count` determines the number of tasks, use
+`chip(x, count, worker=0, outer_calendar_hash=count)`. The HOST evaluates the
+integer expression for that dispatch only. An explicit `0` overrides a nonzero
+HOST bucket. The next call without an override inherits the HOST value again.
+
+Inside `pld.spmd`, set `outer_calendar_hash=` on the CHIP call. For example,
+`chip(x[r], count, outer_calendar_hash=count)` selects the same bucket for
+every worker. The expression must be independent of `pld.rank_idx()` because
+the group shares one `CallConfig`.
+
+HOST-to-CHIP calls and `pl.submit` reserve both `worker=` and
+`outer_calendar_hash=` for dispatch. Pass same-named CHIP parameters
+positionally. For example, `chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
+passes `x`, `2` and `3` to the CHIP program and selects worker `0` and bucket `12`.
 
 ## DistributedWorker
 
@@ -92,10 +125,13 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
+| `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | Dynamically register a compatible program after worker initialization. |
+| `rt.unregister_program(compiled)` | Drain dispatches, release program-scoped persistent domains, and unregister callables. Returns `False` if not registered. |
+| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Atomically register `new_compiled` reusing `old_compiled`'s pre-fork intermediate frames, optionally unregistering `old_compiled`. |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate an owned resident tensor. `init` copies from the host once. |
 | `rt.free_tensor(tensor)` | Release an owned resident tensor. |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged H2D copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_host_ptr + src_offset` into `dst_dev_ptr + dst_offset`. `dst_offset + nbytes` must fit the device allocation. A host `torch.Tensor` source only needs to be CPU-contiguous and may be created after `prepare()`. |
@@ -110,8 +146,9 @@ directly via `DistributedWorker(compiled)`, importable from
 
 ### `prepare()` Parameters Worth Knowing
 
-Standalone A3 tensor-map L3 uses Direct MPI by default when the installed
-Simpler runtime supports it and the optional `mpi4py` package is installed. Earlier versions, bindings built without MPI development libraries, and environments without `mpi4py` use mailbox.
+On Linux, standalone A3 tensor-map L3 uses Direct MPI by default when the
+installed Simpler runtime supports it and the optional `mpi4py` package is
+installed. Other hosts and installations without MPI support use mailbox.
 `rt.alloc_tensor()` returns a `DeviceTensor` on either transport. Direct MPI
 tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
@@ -130,6 +167,12 @@ or a host pointer and pass the byte count explicitly.
   for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
   Later dispatches can omit the ring fields or repeat the same sizes. Prepare
   a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
+- **`disable_pgo=True`** disables online Calendar PGO across the worker for
+  diagnostics on A5 `host_build_graph`, including simulation. To select chip
+  functions, use `compiled.prepare(disable_pgo_for=["decode"])`. Names match
+  `next_levels/<name>/` across the primary program and `extra_compiled`.
+  Every match is affected. Unknown names raise `ValueError` before worker
+  startup. SubWorkers are unaffected. These choices are fixed at preparation.
 - **`persistent=True`** retains CommDomains and their contents across Runs.
   The program manages signal reuse and data validity. By default, Simpler
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.
@@ -165,13 +208,38 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
-External `DomainTensor` windows can be shared across submissions on the same worker,
-including consecutive writes. Simpler executes these runs in submission order.
-Other mutable input and output buffers must be distinct across overlapping dispatches. Do
-not modify or release those buffers before the corresponding `result()`
-returns. Read-only resident weights may be shared. Closing the worker drains
-all accepted handles in FIFO order. Diagnostic two-pass swimlane capture stays
-synchronous and returns an already-completed handle.
+Reusing an external `DomainTensor` window or a persistent internal domain does
+not make the next dispatch wait for all ranks of the previous one to succeed.
+On A5, one rank may start its next run while another rank still reads the old
+window. Overlap submissions only when the communication protocol allows that
+reuse. PyPTO checks the first dispatch that creates a persistent domain before
+reusing it.
+
+If the next request overwrites data still in use, consumes the previous host
+result, or requires the previous dispatch to succeed, wait **before** preparing
+the next request. For example, migrate consecutive writes to a shared window
+to this pattern:
+
+```python
+with compiled.prepare() as rt:
+    first = rt.submit(compiled, *args_a)
+    first.result()
+    args_b = build_next_batch()
+    rt.submit(compiled, *args_b).result()
+```
+
+Keep shared inputs stable throughout HOST graph construction and until all
+readers finish. Read-only resident weights may be shared. Give overlapping
+dispatches distinct mutable host inputs and outputs. Retain each buffer until
+its dispatch finishes, including copy-back. Check each handle's result, even
+if an earlier dispatch failed. Closing the worker drains accepted handles in
+FIFO order. Diagnostic two-pass swimlane capture stays synchronous and returns
+an already-completed handle.
+
+When an exception leaves a worker or communication domain's `with` block,
+cleanup still drains pending runs. PyPTO logs secondary errors and propagates
+the original exception. On normal exit, a pending run's failure propagates to
+the caller.
 
 ### Resident Tensor Ownership
 
@@ -199,10 +267,16 @@ with compiled.prepare() as rt:
 
 ## StackedDeviceTensor
 
+Declare the HOST parameter as `pl.Array[N, pl.Tensor[shape, dtype]]` for both
+worker loops and `pld.spmd`. Here `N` counts shards and `shape` describes one
+shard. The prepared worker binds one Simpler descriptor per shard. For
+example, with `worker_ids=[1, 0]` submit `x[0]` to worker 1 and `x[1]` to worker 0.
+A plain `pl.Tensor` parameter rejects a `StackedDeviceTensor`.
+
 Sharded across devices — obtained via `rt.alloc_stacked_tensor()`:
 
 ```python
-# Host tensor sharded along dim 0 — shard[i] lives on card i.
+# HOST weight parameter: pl.Array[4, pl.Tensor[[1024, 4096], pl.FP32]]
 with compiled.prepare() as rt:
     host_weights = torch.randn(4, 1024, 4096).contiguous()  # post-prepare host tensor
     stacked = rt.alloc_stacked_tensor(host_weights)
@@ -311,9 +385,11 @@ outputs = torch.zeros_like(inputs)
 compiled(inputs, outputs)   # blocks until all ranks finish
 ```
 
-One-shot execution accepts host `torch.Tensor` parameters only. It rejects
-`DeviceTensor` and `StackedDeviceTensor`; use a prepared worker for either
-resident type.
+One-shot execution accepts host `torch.Tensor` arguments only. For a
+`pl.Scalar[pl.INT32]` parameter, pass a zero-dimensional CPU tensor such as
+`torch.tensor(7, dtype=torch.int32)`. The HOST entry receives the scalar
+value `7`. Tensor parameters are bound to Simpler descriptors.
+Use a prepared worker for `DeviceTensor` and `StackedDeviceTensor`.
 
 ### Persistent Worker (Repeated Dispatch)
 
@@ -354,11 +430,31 @@ with compiled_a.prepare(extra_compiled=[compiled_b]) as rt:
 ```
 
 The worker reuses its chip processes and comm setup — no fork penalty.
-`compiled_b` must be passed via `extra_compiled=` for `rt.run(compiled_b, ...)`
-to find it; passing an unregistered program raises `ValueError`. Preparing
-more than one program also puts the worker in multi-program mode, where the
-`rt(*args)` shortcut is ambiguous and raises `TypeError` — dispatch every
-program explicitly through `rt.run(...)`, including the primary one.
+Pass additional programs at construction via `extra_compiled=`, or register
+compatible programs dynamically after initialization with
+`rt.register_program(compiled_b, ...)`, `rt.replace_program(compiled_a, compiled_b, ...)`,
+and `rt.unregister_program(compiled_a)`:
+
+- **Compatibility checks:** dynamically registered programs must match the
+  worker's `platform`, `device_ids`, and `runtime`, fit within the worker's
+  initialized `num_sub_workers` capacity, satisfy `enable_sdma` requirements
+  (including HOST-domain SDMA), and provide valid `callbacks` and
+  `window_sources`. Workers started in Direct MPI mode reject programs that
+  require internal domains or window sources.
+- **`reuse_base_tensors_from` restriction:** `DistributedWorker` forks child
+  processes during `prepare()`/`__init__()`, so post-`init()` registration
+  cannot create new pre-fork `FORK_SHM` host intermediate tensors (including
+  per-rank comm ordering tokens). A program with no host intermediates can be
+  registered directly; a program with host intermediates must pass
+  `reuse_base_tensors_from=donor` (or use `replace_program`) where `donor` is a
+  currently registered program with matching intermediate tensor keys, shapes,
+  and dtypes. Otherwise registration raises `RuntimeError`.
+- **Single- vs multi-program dispatch:** having two or more live programs puts
+  the worker in multi-program mode, where the `rt(*args)` shortcut is ambiguous
+  and raises `TypeError` — dispatch explicitly via `rt.run(...)`. Unregistering
+  down to a single live program restores `rt(*args)` targeting the remaining
+  program. Passing an unregistered program to `rt.run(...)` raises
+  `ValueError`.
 
 ## CLI Launch
 
@@ -414,7 +510,7 @@ Open the files **after compilation**, in domain rank order. Initialization reads
 file from offset zero, restores its position, and copies the logical window size.
 The caller owns the files. With `persistent=True`, initialization runs once per
 allocation. Both Host and Device windows preserve their contents across Runs.
-See [Host DDR windows](../../dev/passes/50-materialize_comm_domain_scopes.md)
+See [Host DDR windows](../../dev/passes/42-materialize_comm_domain_scopes.md)
 for the full lifecycle and error contract.
 
 The rank list may also contain contiguous CPU `torch.Tensor` objects, for example
@@ -451,15 +547,37 @@ domain's `with` block waits for accepted work and releases its allocations.
 
 On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
 from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
-automatically requests SDMA for the domain and the worker, even without prefetch.
+automatically requests SDMA for the domain, even without prefetch.
 
-For an external Host window created after worker startup, a peer read needs two settings.
-Pass `enable_sdma=True` to `DistributedWorker` or `compiled.prepare()` to
-reserve SDMA resources at worker startup. Then pass `workspace_engines=("sdma",)`
-to `create_comm_domain()` to map the peer windows. Ordinary local reads with
-`pl.load` need neither setting. With the default `enable_sdma=False`, the worker still
-enables SDMA if any prepared program requires it.
+For an external Host window created after worker startup, pass `enable_sdma=True`
+to `DistributedWorker` or `compiled.prepare()` to select mailbox transport for
+peer access. Programs with compiled SDMA requirements already select mailbox.
+Pass `workspace_engines=("sdma",)` to `create_comm_domain()` to map peer windows.
+The domain shares the device workspace initialized by Simpler. Local reads
+with `pl.load` need neither setting.
 
 On A5, asynchronous peer GET from a Host window requires
 `workspace_engines=("urma",)` and the native runtime's dense member order
 starting at worker zero.
+
+### URMA sessions for external domains
+
+**Within one InCore invocation, each AIV must call `make_session` once per external URMA domain and use that handle for all its remote windows.** A second session on the same queue group can cause an earlier wait to fail even if the data arrived.
+
+Suppose `worker.submit` passes `domain.tensor("act")` and `domain.tensor("scale")` from the same external device domain. The InCore code below submits both PUTs on one session. Each issuing AIV writes to its own local `status` buffer of type `pl.InOut[pl.Tensor[[1], pl.INT32]]`.
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(act))
+sent_act = pld.tensor.put_async_event(act, peer, local_act, session=s)[1]
+sent_scale = pld.tensor.put_async_event(scale, peer, local_scale, session=s)[1]
+ok_act = pld.system.wait_event(sent_act)
+ok_scale = pld.system.wait_event(sent_scale)
+if ok_act and ok_scale:
+    pl.write(status, [0], 1)
+else:
+    pl.write(status, [0], 0)
+```
+
+Run both waits before testing the results so a failed first wait cannot skip the second. Reuse the two source buffers only when `status[0]` is `1`. Treat `0` as a transfer failure. The local flag does not notify the receiver. If the peer is waiting, [signal success or failure](02-primitives.md#asynchronous-get-and-put-on-a5).
+
+Check the actual bindings at each `worker.submit`. Use separate sessions for different domains. An external domain is always distinct from a domain allocated inside the program. If the compiler cannot tell whether two external HOST parameters share a domain, it warns and keeps your session choices. Two separate handles can still conflict at runtime if the parameters share a domain.

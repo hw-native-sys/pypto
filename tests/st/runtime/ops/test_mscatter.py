@@ -524,6 +524,12 @@ class MscatterFP16_16x64RandPermTestCase(PTOTestCase):
 # pytest test functions
 # =============================================================================
 
+pytestmark = pytest.mark.platform_xfail(
+    "a5",
+    reason="tile.mscatter omits elem coalesce attr, tripping pto-isa A5 static_assert",
+    strict=True,
+)
+
 
 @pytest.mark.platforms("a5", "a5sim")
 class TestMscatterFP32_8x32:

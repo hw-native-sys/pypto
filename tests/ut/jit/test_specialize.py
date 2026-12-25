@@ -25,13 +25,15 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
+from pypto.ir import DistributedCompiledProgram, DistributedConfig
+from pypto.ir import compile as compile_ir
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.jit import _tensor_meta
 from pypto.jit.decorator import _discover_dep_bindings, jit
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import DataType, ir, passes
 from pypto.pypto_core.ir import MemorySpace
+from pypto.runtime import ExecutionMode
 from pypto.runtime.runner import RunConfig
 
 M = 16
@@ -644,6 +646,137 @@ def test_explicit_chip_return_is_void():
         assert _tensor_meta.specialized_return_metas(entry, {}, {}, _discover_dep_bindings) == ()
 
 
+@pytest.mark.parametrize("spmd", [False, True])
+def test_host_tensor_array_specialization_preserves_element_rank(tmp_path, spmd):
+    @jit
+    def chip(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out[:, :] = state[:, :]
+
+    @jit.host
+    def host(
+        state: pl.Array[2, pl.Tensor[[M, N], pl.FP32]],
+        out: pl.Out[pl.Array[2, pl.Tensor[[M, N], pl.FP32]]],
+    ):
+        for r in pl.range(2):
+            x = pl.array.get_element(state, r)
+            chip(x, out[r], worker=r)
+
+    @jit.host
+    def group(
+        state: pl.Array[2, pl.Tensor[[M, N], pl.FP32]],
+        out: pl.Out[pl.Array[2, pl.Tensor[[M, N], pl.FP32]]],
+    ):
+        with pld.spmd([1, 0]):
+            r = pld.rank_idx()
+            chip(state[r], out[r])
+
+    dispatch = group if spmd else host
+    with pytest.raises(TypeError, match="explicit element bindings"):
+        dispatch.specialize(torch.zeros(2, M, N), torch.zeros(2, M, N))
+    with pytest.raises(ValueError, match="state.*expects 2"):
+        dispatch.specialize(state=[object()], out=[object(), object()])
+    program = dispatch.specialize()
+    entry = program.get_function(dispatch.__name__)
+    child = program.get_function("chip")
+    assert entry is not None and child is not None
+    assert entry.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out]
+    for param in entry.params:
+        assert isinstance(param.type, ir.TensorArrayType)
+        assert param.type.extent == 2
+    for param in child.params:
+        assert isinstance(param.type, ir.TensorType)
+        assert [dim.value for dim in param.type.shape if isinstance(dim, ir.ConstInt)] == [M, N]
+
+    compiled = compile_ir(
+        program,
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+    )
+    reloaded = DistributedCompiledProgram.from_dir(tmp_path)
+    parameters = reloaded._get_metadata()[0]
+    assert parameters == compiled._get_metadata()[0]
+    assert [param.array_extent for param in parameters] == [2, 2]
+    assert [param.shape for param in parameters] == [(M, N), (M, N)]
+    with pytest.raises(TypeError, match="prepared DistributedWorker"):
+        reloaded(torch.zeros(2, M, N), torch.zeros(2, M, N))
+
+
+def test_host_specialization_requires_array_for_stacked_tensor():
+    from pypto.runtime import DeviceTensor, StackedDeviceTensor  # noqa: PLC0415
+
+    @jit.host
+    def host(x: pl.Tensor[[2, M, N], pl.FP32]):
+        return
+
+    shards = [DeviceTensor(0x1000 + i * 0x1000, (M, N), torch.float32) for i in (0, 1)]
+    with pytest.raises(TypeError, match=r"'x'.*StackedDeviceTensor.*pl\.Array"):
+        host.specialize(StackedDeviceTensor(shards, (2, M, N), [0, 1]))
+
+
+def test_host_tensor_array_nz_element_matches_chip_after_reload(tmp_path):
+    """The array extent is independent of the blocked local NZ shape."""
+
+    @jit
+    def chip(w: pl.Tensor[[32, 64], pl.BF16, pl.NZ]):
+        return
+
+    @jit.host
+    def host(w: pl.Array[2, pl.Tensor[[32, 64], pl.BF16, pl.NZ]]):
+        with pld.spmd(2):
+            chip(w[pld.rank_idx()])
+
+    compiled = compile_ir(
+        host.specialize(),
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+    )
+    for artifact in (compiled, DistributedCompiledProgram.from_dir(tmp_path)):
+        (info,) = artifact._get_metadata()[0]
+        assert info.array_extent == 2
+        assert info.layout == "NZ"
+        assert info.shape == (1, 4, 2, 16, 16)
+
+
+def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
+    rows = pl.dynamic("rows")
+
+    @jit
+    def chip(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out[0:16, :] = state[0:16, :]
+
+    @jit.host
+    def group(
+        state: pl.Array[2, pl.Tensor[[rows, N], pl.FP32]],
+        out: pl.Out[pl.Array[2, pl.Tensor[[rows, N], pl.FP32]]],
+    ):
+        with pld.spmd([1, 0]):
+            r = pld.rank_idx()
+            chip(state[r], out[r])
+
+    compile_ir(
+        group.specialize(),
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+    )
+    reloaded = DistributedCompiledProgram.from_dir(tmp_path)
+    state, out = reloaded._get_metadata()[0]
+    assert state.shape == out.shape == (-1, N)
+    assert state.array_extent == out.array_extent == 2
+    # A worker permutation is part of the compiled HOST artifact's identity.
+    source = tmp_path / "orchestration" / "host_orch.py"
+    source.write_text(source.read_text().replace("[1, 0]", "[0, 1]"))
+    with pytest.raises(ValueError, match="Tensor array metadata"):
+        DistributedCompiledProgram.from_dir(tmp_path)
+
+
 def test_host_dispatches_void_chip_with_out():
     @jit
     def chip(state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]) -> None:
@@ -856,8 +989,8 @@ def test_host_specializes_downstream_chip_in_explicit_return_order(first_result)
 
     @pl.jit.host
     def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
-        left, right = produce(first, second)
-        return chip_consume(left)
+        left, right = produce(first, second, worker=0)
+        return chip_consume(left, worker=0)
 
     program = entry.specialize(torch.empty(64), torch.empty(32))
     consume = program.get_function("chip_consume")
@@ -879,9 +1012,9 @@ def test_host_specializes_consumer_from_saved_chip_tuple():
 
     @pl.jit.host
     def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
-        pair = produce(first, second)
+        pair = produce(first, second, worker=0)
         left = pair[0]
-        return consume(left)
+        return consume(left, worker=0)
 
     program = entry.specialize(torch.empty(64), torch.empty(32))
     consumer = program.get_function("consume")
@@ -899,10 +1032,10 @@ def test_host_reuses_dependency_return_summary_for_equal_inputs(monkeypatch):
 
     @pl.jit.host
     def entry(a: pl.Out[pl.Tensor], b: pl.Out[pl.Tensor]):
-        first = chip(a, 2)
-        repeat = chip(a, 2)
-        different_shape = chip(b, 2)
-        different_constexpr = chip(a, 3)
+        first = chip(a, 2, worker=0)
+        repeat = chip(a, 2, worker=0)
+        different_shape = chip(b, 2, worker=0)
+        different_constexpr = chip(a, 3, worker=0)
         return first, repeat, different_shape, different_constexpr
 
     original = _tensor_meta.extract_local_tensor_metas
@@ -949,8 +1082,8 @@ def test_host_shares_return_summary_across_independent_chip_callers(monkeypatch)
 
     @pl.jit.host
     def entry(out: pl.Out[pl.Tensor]):
-        left = chip_left(out)
-        right = chip_right(out)
+        left = chip_left(out, worker=0)
+        right = chip_right(out, worker=0)
         return left, right
 
     original = _tensor_meta.extract_local_tensor_metas
@@ -988,8 +1121,8 @@ def test_host_infers_out_metadata_for_chip_returning_kernel_call():
 
     @pl.jit.host
     def entry(out: pl.Out[pl.Tensor]):
-        result = chip_produce(out)
-        return chip_consume(result)
+        result = chip_produce(out, worker=0)
+        return chip_consume(result, worker=0)
 
     program = entry.specialize(torch.empty(32))
     consume = program.get_function("chip_consume")
@@ -1026,8 +1159,8 @@ def test_host_preserves_metadata_for_qualified_chip_writeback(op):
 
     @pl.jit.host
     def entry(src: pl.Tensor, out: pl.Out[pl.Tensor]):
-        result = produce(src, out)
-        return chip_consume(result)
+        result = produce(src, out, worker=0)
+        return chip_consume(result, worker=0)
 
     program = entry.specialize(torch.empty((1, 32)), torch.empty((1, 64)))
     consume = program.get_function("chip_consume")

@@ -122,7 +122,7 @@ def test_native_worker_retains_torch_storage(npu_context, test_config, runtime):
     ref = StorageWeakRef(storage)
     ptr, size = storage.data_ptr(), storage.nbytes()
     lease = native.StorageLease(storage, ptr, size, device)
-    worker = Worker(level=2, platform="a2a3", runtime=runtime, device_id=device, enable_sdma=False)
+    worker = Worker(level=2, platform="a2a3", runtime=runtime, device_id=device)
     worker.init(borrowed_context_generation=77)
     try:
         with pytest.raises(ValueError, match="borrowed context"):
