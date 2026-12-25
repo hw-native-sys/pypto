@@ -6,7 +6,7 @@
 the latest PTOAS defines in its `pto-memory-consistency` pass and pushes onto the
 compiler. "Pushes onto the compiler" is literal: ptoas requires the markers but
 does not check for them, so satisfying the contract is entirely this pass's job
-(see [ptoas does not gate this](#ptoas-does-not-gate-this--the-markers-are-the-compilers-obligation)).
+(see [the compiler must insert the markers](#the-compiler-must-insert-the-markers)).
 The contract is **two-sided**:
 
 - **Publish side.** A `pto.comm.tnotify` requires an explicit
@@ -169,7 +169,7 @@ requires nothing. (This was verified by removing the notify-side markers from th
 ring-allreduce `.pto` and confirming ptoas 0.50 still accepts it; removing the
 wait-side `cacheinvalid all`, by contrast, was rejected on 0.50.)
 
-### ptoas does not gate this — the markers are the compiler's obligation
+### The compiler must insert the markers
 
 **ptoas 0.52 accepts a module with the markers missing.** Re-running the check
 above on 0.52, against the same `ring_step` kernel from

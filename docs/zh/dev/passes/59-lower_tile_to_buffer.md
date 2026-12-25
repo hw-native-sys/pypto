@@ -480,7 +480,7 @@ buffer.store(left_buf, (row_result, column_result), (16, 32), Out)
 当前转换支持直线程序、分支和循环、二维稠密 Vec FP16/BF16/FP32/INT32 Tile、显式存储视图、使用处窗口、静态或运行时有效范围、
 普通紧密排列的 ND GM Tensor 以及默认加载/存储策略，另外还有上文的 cube 路径：Mat load、
 Mat 到 Left/Right 的拷贝与 extract、matmul/matmul_acc 以及 Acc store。
-它转换分配、create、load、store、move、已经合法化的别名及[带类型的逐元素配方](../ir/05-operators.md#typed-buffer-elementwise-recipes)。
+它转换分配、create、load、store、move、已经合法化的别名及[带类型的逐元素配方](../ir/05-operators.md#类型化-buffer-逐元素配方)。
 标量输入在 lowering 中显式转换为目标 dtype；发射器直接消费这些类型。
 `tile.full` 的形状和 dtype 由目标描述符表示，不会重复作为指令属性发射。
 GM load/store 保留匹配的元素类型，不插入转换。`add`/`mul` 支持 FP16/FP32/INT32；

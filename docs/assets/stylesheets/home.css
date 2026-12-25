@@ -1,0 +1,374 @@
+/* Keep one compiler stage per row. The chapter map and its links also
+   supply the navigation tree, so visual order follows the Markdown. */
+.md-main__inner:has(.pt-map) {
+  max-width: 1480px;
+  margin-block: 0;
+}
+.md-content__inner:has(.pt-map) {
+  margin: 0;
+  padding: 0 clamp(14px, 2.3vw, 38px) 24px;
+}
+.md-content__inner:has(.pt-map)::before,
+.md-content__inner:has(.pt-map) > .md-content__button,
+.pt-map .headerlink { display: none; }
+
+.pt-map {
+  --ink: var(--pypto-text);
+  --muted: var(--pypto-muted);
+  --paper: var(--pypto-surface);
+  --edge: color-mix(in srgb, var(--ink) 14%, var(--paper));
+  --wire: color-mix(in srgb, var(--muted) 76%, var(--paper));
+  --key: clamp(211px, 16vw, 232px);
+  --label: clamp(190px, 16vw, 230px);
+  --space: clamp(9px, 1.2vw, 20px);
+  --drop: 21px;
+  font: 14px/1.4 var(--pypto-font);
+  color: var(--ink);
+  container-type: inline-size;
+}
+.pt-map * { box-sizing: border-box; }
+.pt-map p { margin: 0; }
+.pt-map a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  text-align: center;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 6px;
+  transition: background-color .14s, color .14s, box-shadow .14s;
+}
+.pt-map a:hover, .pt-map a:focus-visible {
+  color: var(--tone, var(--pypto-accent));
+  background: var(--tint, var(--paper));
+  box-shadow: inset 0 0 0 1px var(--accent, var(--edge));
+  text-decoration: none;
+  z-index: 1;
+}
+.pt-map a:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.pt-intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 20px;
+  padding: 21px 0 19px;
+}
+.pt-map .pt-intro h1 {
+  font-size: clamp(24px, 2vw, 32px);
+  line-height: 1.22;
+  letter-spacing: -.035em;
+  font-weight: 710;
+  color: var(--ink);
+  margin: 0;
+}
+.pt-intro p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  color: var(--wire);
+}
+.pt-intro p a { color: var(--muted); font-weight: 550; padding: 7px 9px; }
+
+/* The left-hand column is a single vertical compilation path. */
+.pt-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--drop);
+}
+.pt-dsl { --accent: #2563dc; }
+.pt-ir { --accent: #7650ca; }
+.pt-passes { --accent: #008477; }
+.pt-cg { --accent: #cd5e1c; }
+.pt-stage, .pt-strip {
+  --tone: color-mix(in srgb, var(--accent) 78%, var(--ink));
+  --tint: color-mix(in srgb, var(--accent) 8%, var(--paper));
+  --rule: color-mix(in srgb, var(--accent) 20%, var(--paper));
+}
+.pt-stage {
+  display: grid;
+  grid-template-columns: var(--key) minmax(0, 1fr);
+  position: relative;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: var(--paper);
+  box-shadow: 0 2px 5px #12274906;
+}
+.pt-stage > p:first-child {
+  position: relative;
+  margin: -1px 0 -1px -1px;
+}
+.pt-stage > p:first-child a {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  grid-template-rows: 1fr 1fr;
+  gap: 6px 10px;
+  padding-inline: var(--space);
+  height: 100%;
+  background: var(--tint);
+  border: 1px solid var(--rule);
+  border-radius: 14px 0 0 14px;
+  text-align: left;
+  color: var(--tone);
+}
+.pt-stage > p:first-child a:is(:hover,:focus-visible) {
+  background: color-mix(in srgb, var(--accent) 14%, var(--paper));
+}
+.pt-stage > p:first-child a::before {
+  content: "";
+  grid-row: 1 / 3;
+  width: 100%;
+  aspect-ratio: 1;
+  background: var(--symbol) center / contain no-repeat;
+}
+.pt-stage strong {
+  align-self: end;
+  font-size: clamp(19px, 1.6vw, 24px);
+  font-weight: 720;
+  line-height: 1.15;
+  letter-spacing: -.035em;
+}
+.pt-stage > p:first-child small {
+  align-self: start;
+  color: var(--muted);
+  line-height: 1.4;
+  font-size: 13px;
+  text-wrap: balance;
+}
+.pt-stage:not(:last-child) > p:first-child::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  width: 12px;
+  left: calc(50% - 6px);
+  top: 100%;
+  height: var(--drop);
+  background: var(--wire);
+  clip-path: polygon(43% 0,57% 0,57% 60%,92% 60%,50% 94%,8% 60%,43% 60%);
+}
+
+/* Stack module headings along a guide line. Sibling links occupy a
+   single row, sharing the same center line as their heading. */
+.pt-modules {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  position: relative;
+  padding: 12px var(--space) 12px calc(var(--space) + 15px);
+}
+.pt-branch, .pt-pipeline { display: contents; }
+.pt-modules::before {
+  content: "";
+  position: absolute;
+  left: var(--space);
+  top: 28px;
+  bottom: 28px;
+  border-left: 1px solid var(--rule);
+}
+.pt-group, .pt-lane {
+  display: grid;
+  grid-template-columns: var(--label) minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+  position: relative;
+}
+.pt-modules p:first-child {
+  display: flex;
+  position: relative;
+}
+.pt-modules p:first-child::before {
+  content: "";
+  position: absolute;
+  left: -19px;
+  top: calc(50% - 4.5px);
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--accent);
+  background: var(--paper);
+  box-sizing: border-box;
+  border-radius: 50%;
+}
+.pt-modules p:first-child a {
+  flex: 1;
+  justify-content: start;
+  text-align: left;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px;
+  color: var(--tone);
+  font-size: 14.5px;
+  font-weight: 670;
+  line-height: 1.3;
+}
+.pt-lane small { font-size: 13px; font-weight: 550; }
+.pt-modules p + p {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 7px;
+}
+.pt-modules p + p a {
+  background: color-mix(in srgb, var(--accent) 5%, var(--paper));
+  min-height: 32px;
+  padding: 5px 4px;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.pt-modules p + p a:is(:hover, :focus-visible) { background: var(--tint); }
+.pt-artifact p + p a { font-family: var(--pypto-code-font); }
+.pt-artifact p + p a:last-child { color: var(--tone); font-weight: 650; }
+
+/* Shared compiler facilities sit outside the four-stage flow. */
+.pt-support {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 20px 0 10px;
+}
+.pt-strip {
+  --accent: var(--muted);
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  border-radius: 10px;
+  padding: 6px;
+}
+.pt-strip p { display: flex; }
+.pt-strip p a {
+  color: var(--muted);
+  padding: 7px 5px;
+  font-size: 13px;
+  flex: 1 auto;
+}
+.pt-strip p a:first-child {
+  min-width: calc(var(--key) - 14px);
+  flex: none;
+  font-weight: 660;
+  font-size: 14px;
+  gap: 9px;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--muted) 7%, var(--paper));
+}
+.pt-strip p a:first-child::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  background: currentColor;
+  mask: var(--icon) center / contain no-repeat;
+}
+
+/* On narrower screens the stage title moves above the list. On phones
+   each module heading also gets its own line. No horizontal paging. */
+@container (max-width: 1190px) {
+  .pt-flow, .pt-support, .pt-tools { --key: 188px; --space: 9px; }
+  .pt-flow { --label: 177px; }
+  .pt-stage > p:first-child a { grid-template-columns: 35px 1fr; gap: 6px 7px; }
+  .pt-stage > p:first-child small { font-size: 12px; }
+  .pt-modules p:first-child a { font-size: 13.5px; }
+  .pt-modules p + p { gap: 5px; }
+  .pt-modules p + p a { font-size: 13px; padding-inline: 2px; }
+  .pt-lane small { font-size: 12px; }
+  .pt-intro { gap: 6px 8px; }
+  .pt-intro p a { font-size: 13px; padding-inline: 6px; }
+}
+@container (max-width: 945px) {
+  .pt-flow { --drop: 20px; }
+  .pt-stage { grid-template-columns: minmax(0, 1fr); }
+  .pt-stage > p:first-child { margin: -1px -1px 0; }
+  .pt-stage > p:first-child a {
+    display: flex;
+    justify-content: start;
+    min-height: 52px;
+    gap: 10px;
+    padding-inline: 14px;
+    border-radius: 14px 14px 0 0;
+  }
+  .pt-stage > p:first-child a::before { width: 32px; flex: none; }
+  .pt-stage > p:first-child :is(strong, small) { align-self: center; }
+  .pt-stage:not(:last-child) > p:first-child::after { display: none; }
+  .pt-stage:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: calc(50% - 5px);
+    top: calc(100% + 3px);
+    width: 10px;
+    height: 15px;
+    background: var(--wire);
+    clip-path: polygon(42% 0,58% 0,58% 54%,100% 54%,50% 100%,0 54%,42% 54%);
+  }
+  .pt-strip p a { font-size: 12px; }
+  .pt-support { grid-template-columns: minmax(0,1fr); gap: 10px; margin-top: 16px; }
+  .pt-strip p { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); }
+  .pt-strip p a:first-child { min-width: 0; }
+  .pt-support .pt-strip p { grid-template-columns: 1.3fr repeat(4, minmax(0,1fr)); }
+}
+@container (max-width: 735px) {
+  .pt-intro { padding: 16px 0 12px; }
+  .pt-intro p { gap: 0; font-size: 0; justify-content: space-between; }
+  .pt-intro p a { font-size: 12px; padding: 6px 1px; }
+  .pt-group, .pt-lane { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .pt-modules { gap: 10px; padding: 9px 12px 13px; }
+  .pt-modules::before, .pt-modules p:first-child::before { display: none; }
+  .pt-modules p:first-child a { font-size: 14px; }
+  .pt-modules p + p {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+  .pt-modules p + p:has(> a:nth-child(3):last-child),
+  .pt-modules p + p:has(> a:nth-child(5)) {
+    grid-template-columns: repeat(3,minmax(0,1fr));
+  }
+  .pt-modules p + p a { min-height: 38px; overflow-wrap: anywhere; }
+  .pt-map .pt-strip p { display: grid; grid-template-columns: 1fr 1fr; }
+  .pt-strip p a:first-child { grid-column: 1 / -1; }
+}
+@container (max-width: 425px) {
+  .pt-stage > p:first-child a {
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    gap: 2px 8px;
+    padding: 10px;
+  }
+  .pt-stage > p:first-child a::before { width: 34px; }
+}
+
+:root[data-pypto-theme="dark"] .pt-stage {
+  --tone: color-mix(in srgb, var(--accent) 38%, white);
+  --tint: color-mix(in srgb, var(--accent) 17%, var(--paper));
+  --rule: color-mix(in srgb, var(--accent) 37%, var(--paper));
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-pypto-theme]) .pt-stage {
+    --tone: color-mix(in srgb, var(--accent) 38%, white);
+    --tint: color-mix(in srgb, var(--accent) 17%, var(--paper));
+    --rule: color-mix(in srgb, var(--accent) 37%, var(--paper));
+  }
+}
+
+/* Decorative stage symbols and service icons. */
+.pt-dsl { --symbol: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 56' fill='%232563dc'%3E%3Crect x='10' y='3' width='39' height='41' rx='10' opacity='.17' transform='rotate(10 29 23)'/%3E%3Crect x='5' y='9' width='40' height='41' rx='10'/%3E%3Cpath transform='translate(12 16) scale(1.1)' d='M8 6 2 12l6 6m8-12 6 6-6 6M14 3l-4 18' fill='none' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.pt-ir { --symbol: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 56' fill='%237650ca'%3E%3Crect x='10' y='3' width='39' height='41' rx='10' opacity='.17' transform='rotate(10 29 23)'/%3E%3Crect x='5' y='9' width='40' height='41' rx='10'/%3E%3Cpath transform='translate(12 16) scale(1.1)' d='M9 2h6v5H9zM2 17h6v5H2zm14 0h6v5h-6zM12 7v5m-7 5v-5h14v5' fill='none' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.pt-passes { --symbol: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 56' fill='%23008477'%3E%3Crect x='10' y='3' width='39' height='41' rx='10' opacity='.17' transform='rotate(10 29 23)'/%3E%3Crect x='5' y='9' width='40' height='41' rx='10'/%3E%3Cpath transform='translate(12 16) scale(1.1)' d='M2 5h5m4 0h11M2 12h12m4 0h4M2 19h7m4 0h9M7 3h4v4H7zm7 7h4v4h-4zm-5 7h4v4H9z' fill='none' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.pt-cg { --symbol: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 56' fill='%23cc5d1a'%3E%3Crect x='10' y='3' width='39' height='41' rx='10' opacity='.17' transform='rotate(10 29 23)'/%3E%3Crect x='5' y='9' width='40' height='41' rx='10'/%3E%3Cpath transform='translate(12 16) scale(1.1)' d='M14 2H5v20h14V7l-5-5zm0 0v5h5M10 11l-3 3 3 3m4-6 3 3-3 3' fill='none' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.pt-compile { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1'/%3E%3C/svg%3E"); }
+.pt-backend { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3'/%3E%3C/svg%3E"); }
+.pt-tools { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 13h5l4-9 4 16 4-10 2 3h3'/%3E%3C/svg%3E"); }
+
+.pypto-docs-home {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-height: 2rem;
+  padding-inline: .35rem;
+  font-size: .8rem;
+  font-weight: 600;
+}
+
+.pypto-docs-home:hover {
+  color: var(--pypto-accent);
+  text-decoration: underline;
+}

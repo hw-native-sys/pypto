@@ -4,15 +4,11 @@
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
 > `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
 
-把一个程序或一个 `@pl.jit` kernel 变成设备 kernel 与主机编排。
+从[加法示例](../architecture.md)看一次单芯片编译。你可以从 `@pl.jit` 函数调用 `kernel.compile(*args)`，让前端按样例参数的形状和类型生成 IR。已有 `@pl.program` 定义的程序时，直接调用 `ir.compile(program)`。
 
-## 概念
+接下来，编译器改写 IR，分别生成编排代码和核内代码。对普通 Tile 核函数，PTOAS 把 `.pto` 转成 C++。编译返回的 `CompiledProgram` 记录产物目录和执行所需的信息。调用这个对象时，PyPTO 会按需构建或复用二进制文件，再把装配好的程序交给运行时 Simpler 执行。
 
-编译会在你的 IR 上跑完整条 pass 流水，为每个 InCore 函数生成 PTO，交给 **ptoas** 产出设备二进制，并发出启动它们的主机编排。你拿回来的是一个 `CompiledProgram` —— 一个指向产物目录的句柄，外加运行时派发所需的元数据。
-
-入口有两个，区别只在 IR 从哪来。`ir.compile(program)` 接受一个 `@pl.program` 类；`kernel.compile(*args)` 接受一个 `@pl.jit` 函数加上样例实参，按它们的形状特化之后做同样的事。
-
-## 快速上手：编译并保留产物
+## 编译并查看产物
 
 <!-- doctest: setup -->
 ```python
@@ -60,7 +56,7 @@ assert compiled.param_names == ["a", "b", "out"]
 | `dump_passes` | `True` | 每个 pass 之后的 IR 快照 —— 见下 |
 | `backend_type` | `Ascend910` | pass 与 codegen 的目标（`Ascend910` / `Ascend950`） |
 | `platform` | `None` | 产物面向的执行平台；必须与派发它的 worker 一致 |
-| `skip_ptoas` | `False` | 停在 `.pto`（MLIR），不构建设备二进制 |
+| `skip_ptoas` | `False` | 为普通 Tile 核函数保留原始 `.pto`，跳过 PTOAS |
 | `allow_reg_spill` | `False` | 设为 `True` 时允许生成的 A5 RegScope VF helper 发生寄存器 spill。其他目标和 SIMT helper 不受影响 |
 | `verification_level` | `None` | `NONE` / `BASIC` / `ROUNDTRIP`；`None` 交给 `PYPTO_VERIFY_LEVEL`，否则 `BASIC` |
 | `memory_planner` | `None` | `PYPTO` / `DSA_RP` / `PTOAS` —— 谁规划片上缓冲（[内存](../performance/05-memory.md)） |
@@ -76,7 +72,7 @@ assert compiled.param_names == ["a", "b", "out"]
 
 ### Pass dump
 
-`dump_passes` 接受 bool 或 `PassDumpLevel`：
+`ir.compile` 默认保存快照。JIT 的 `kernel.compile` 默认关闭快照，可以通过 `config=RunConfig(dump_passes=True)` 开启。
 
 | 值 | 效果 |
 | -- | ---- |
@@ -92,7 +88,9 @@ assert compiled.param_names == ["a", "b", "out"]
 | ---- | ---- |
 | `passes_dump/` | 逐 pass 的 IR 快照（当 `dump_passes` 要求时） |
 | `ptoas/` | 每个 InCore 函数的 `.pto`，旁边是 ptoas 产出的 `.cpp` |
-| `kernels/` | 编译好的设备 kernel |
+| `kernels/` | 核函数的 C++ 源码。跳过 PTOAS 时，普通 Tile 核函数只保留 `.pto` |
+| `orchestration/` | 向 Simpler 提交任务的 C++ 代码 |
+| `kernel_config.py` | 编排入口和核函数注册信息。普通 Tile 示例跳过 PTOAS 时不生成此文件 |
 | `report/perf_hints.log` | 编译期性能提示（[性能](../performance/index.md)） |
 | `report/pipeline_profile.*` | 逐阶段编译计时（当 `profiling=True`） |
 | `dfx_outputs/` | 由 DFX 开关在**运行**时写出，不是编译产物 |

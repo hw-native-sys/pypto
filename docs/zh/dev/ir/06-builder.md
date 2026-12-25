@@ -345,4 +345,4 @@ func = f.get_result()
 ## 寄存器区域
 
 `IRBuilder.reg_scope()`、`emit_reg()`、`emit_reg_store()` 与 DSL 共享 schema。
-C++ 对应入口和验证边界见[寄存器操作](../language/06-register-operations.md#builder)。
+C++ 对应入口和验证边界见[寄存器操作](../language/06-register-operations.md#ir-builder-与查询)。

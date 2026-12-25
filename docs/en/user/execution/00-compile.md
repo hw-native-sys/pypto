@@ -4,21 +4,11 @@
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
 
-Turning a program or a `@pl.jit` kernel into device kernels and host orchestration.
+Follow a single-chip compilation in the [addition example](../architecture.md). For a `@pl.jit` function, call `kernel.compile(*args)` to specialize the program using the sample shapes and types. If you have a program defined with `@pl.program`, call `ir.compile(program)` directly.
 
-## Concept
+The compiler transforms the IR and generates orchestration and kernel code. For a regular tile kernel, PTOAS translates `.pto` to C++. The returned `CompiledProgram` records the artifact directory and the information needed to dispatch the program. When you call this object, PyPTO builds or reuses the binaries and passes the assembled program to the Simpler runtime for execution.
 
-Compilation runs the pass pipeline over your IR, generates PTO for each InCore function,
-hands that to **ptoas** for the device binary, and emits the host orchestration that
-launches them. What you get back is a `CompiledProgram` — a handle to a directory of
-artifacts plus the metadata the runtime needs to dispatch them.
-
-There are two entry points and they differ only in where the IR comes from.
-`ir.compile(program)` takes a `@pl.program` class. `kernel.compile(*args)` takes a
-`@pl.jit` function plus sample arguments, specializes it against their shapes, and then
-does the same thing.
-
-## Quickstart: compile and keep the artifacts
+## Compile and inspect the artifacts
 
 <!-- doctest: setup -->
 ```python
@@ -69,7 +59,7 @@ move. All are keyword-only — only `program` is positional.
 | `dump_passes` | `True` | IR snapshot after every pass — see below |
 | `backend_type` | `Ascend910` | Target for passes and codegen (`Ascend910` / `Ascend950`) |
 | `platform` | `None` | Execution platform the artifact is built for; must match the worker that dispatches it |
-| `skip_ptoas` | `False` | Stop at `.pto` (MLIR) instead of building the device binary |
+| `skip_ptoas` | `False` | Keep raw `.pto` for regular tile kernels and skip PTOAS |
 | `allow_reg_spill` | `False` | Set to `True` to allow register spills in generated A5 RegScope VF helpers. Other targets and SIMT helpers are unaffected |
 | `verification_level` | `None` | `NONE` / `BASIC` / `ROUNDTRIP`; `None` defers to `PYPTO_VERIFY_LEVEL`, else `BASIC` |
 | `memory_planner` | `None` | `PYPTO` / `DSA_RP` / `PTOAS` — who plans on-chip buffers ([Memory](../performance/05-memory.md)) |
@@ -85,7 +75,7 @@ move. All are keyword-only — only `program` is positional.
 
 ### Pass dumps
 
-`dump_passes` accepts a bool or a `PassDumpLevel`:
+`ir.compile` saves snapshots by default. JIT compilation with `kernel.compile` leaves them off by default. Use `config=RunConfig(dump_passes=True)` to enable them.
 
 | Value | Effect |
 | ----- | ------ |
@@ -103,7 +93,9 @@ want when the question is "which pass changed this".
 | ---- | ----- |
 | `passes_dump/` | Per-pass IR snapshots, when `dump_passes` asks for them |
 | `ptoas/` | Generated `.pto` per InCore function, beside the `.cpp` ptoas produced |
-| `kernels/` | The compiled device kernels |
+| `kernels/` | Kernel C++ sources, or raw `.pto` for regular tile kernels when skipping PTOAS |
+| `orchestration/` | C++ code that submits tasks to Simpler |
+| `kernel_config.py` | Orchestration entry and kernel registrations. Skipping PTOAS omits this file for the tile example |
 | `report/perf_hints.log` | Compile-time performance hints ([Performance](../performance/index.md)) |
 | `report/pipeline_profile.*` | Per-stage compile timing, when `profiling=True` |
 | `dfx_outputs/` | Written at *run* time by the DFX flags, not by compilation |

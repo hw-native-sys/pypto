@@ -4,13 +4,12 @@
 
 > **前置**：[类型](00-types.md)。
 
-## Concept
+## 怎样选择入口
 
-装饰器不是包装你的函数 —— 它**解析你的源码**。函数体从不作为 Python 执行。这一个事实解释了后面大部分内容：闭包变量为什么是那样的行为、`pl.yield_` 为什么只有写在被装饰函数里才有意义、以及 kernel 体里的错误为什么在解析期带行号报出来，而不是调用时给你一条 traceback。
+[程序入口与语法](../entry-points.md)用同一个加法对照了两种写法。本页接着讲怎样把计算拆成几个函数。
 
-**写 PyPTO kernel 就用 `@pl.jit`。** 类型来自首次调用时的实参，函数随之特化，子函数自动被发现 —— 你按名字调用，装饰器负责找到它们。`examples/` 用的是这种写法，本手册其余部分也一律用它。
-
-你还会遇到 `@pl.program` 里的 `@pl.function`：一个类，每个方法是一个 IR 函数，函数间调用写成 `self.other(...)`。那种形式是 IR 的一比一转写，主要用于**编写编译器测试用例** —— 测试需要在不运行的前提下把程序的确切形状写出来。作为用户你不需要它，[下面那一节](#plfunction-与-plprogram)是为你读编译器测试或读 printed IR 时准备的。
+- `@pl.jit` 把入口函数包装成 `JITFunction`。特化时，PyPTO 解析函数源码，找出它调用的核函数和辅助函数。
+- `@pl.program` 解析一个类，直接得到 `ir.Program`。类里的每个 `@pl.function` 方法定义一个函数，方法之间通过 `self.other(...)` 调用。
 
 ## Quickstart：一个入口和一个设备 kernel
 
@@ -44,13 +43,13 @@ def entry(
 | `add_kernel(a, b, out)` | 一次普通调用；装饰器会发现被调方并接进来 |
 | `out: pl.Out[...]` | 声明方向，编译器据此给任务定序 |
 
-想看它变成的 IR：调 `entry.lower(*args)` 拿 Pass 后的 `ir.Program`，或调 `entry.compile(*args)` 后打印 `compiled.program.as_python()`。
+要查看优化前的程序，用 `print(entry.specialize().as_python())`。要看优化后的程序，用 `print(entry.lower().as_python())`。这里三个张量的形状和数据类型都已写全，可以省略样例参数。
 
 ## Mechanics
 
 ### `@pl.jit` 家族
 
-五个变体，一个对应一种 IR 函数类别，让单个程序可以横跨 host、chip、core 三级：
+下面的装饰器分别标记程序入口、核函数和辅助函数。
 
 | 装饰器 | IR 目标 | 用于 |
 | ------ | ------- | ---- |
@@ -282,7 +281,7 @@ def good(x: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP3
     return out
 ```
 
-**2. `JITFunction` 没有 `as_python()`。** 在特化发生之前 IR 并不存在。调用 `lower(*args)` 拿 Pass 后的 `ir.Program`，或调用 `compile(*args)` 后读 `compiled.program.as_python()` 拿特化后、Pass 前的 IR。
+**2. `JITFunction` 没有 `as_python()`。** 调用 `specialize(*args)` 获取优化前的 `ir.Program`，或调用 `lower(*args)` 获取优化后的程序，再用 `as_python()` 打印。
 
 **3. `compile()` 收的是 kernel 自己的参数，不是编译选项。** 编译期开关走 `config=RunConfig(...)`；误写的 `compile(skip_ptoas=True)` 会拿去和 kernel 签名做绑定，并抛出 `TypeError: got an unexpected keyword argument`。`@pl.jit` 会自行检测 ptoas 是否可用，所以你不需要传 `skip_ptoas`。
 
@@ -311,21 +310,39 @@ n = pl.tensor.read(n_out, [0])
 
 ### `@pl.function` 与 `@pl.program`
 
-写编译器测试用例时才会用到这种形式，写 kernel 时不会。它一比一地描述 IR：类就是程序，每个方法是一个函数，调用图是写出来的而非发现出来的。`@pl.jit` 特化成的正是这个形状 —— 打印一个编译好的程序，看到的就是 `@pl.program` 源码。
+在[单函数加法](../entry-points.md#plprogram)里，编译器会把 `pl.at` 里的计算提取成核函数。如果想在优化前就明确写出两个函数，可以用 `type=` 指定各自的工作。这里的 `entry` 负责提交任务，`add_kernel` 负责计算。
 
 ```python
+import pypto.language as pl
+
+
 @pl.program
 class Adder:
     @pl.function(type=pl.FunctionType.InCore)
-    def add_kernel(self, a, b, out): ...
+    def add_kernel(
+        self,
+        a: pl.Tensor[[128, 128], pl.FP32],
+        b: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        out[:] = pl.add(a, b)
+        return out
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def entry(self, a, b, out):
-        out = self.add_kernel(a, b, out)     # explicit cross-function call
+    def entry(
+        self,
+        a: pl.Tensor[[128, 128], pl.FP32],
+        b: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        out = self.add_kernel(a, b, out)
         return out
+
+
+print(Adder.as_python())
 ```
 
-每个方法都要有 `self`（会从 IR 中剥离），而 `Adder` 会变成 `ir.Program` —— 不再是一个你能实例化的 Python 类。用 `Adder.as_python()` 打印它。
+装饰完成后，`Adder` 就是 `ir.Program`。打印出的程序里能看到两个函数和它们之间的调用，参数列表里没有 `self`。
 
 `type=` 指明每个函数所在的面：
 
@@ -444,7 +461,7 @@ ir.compile(program, output_dir="build/out", backend_type=BackendType.Ascend910)
 | 症状 | 可能原因 | 修复 |
 | ---- | -------- | ---- |
 | **`Misplaced tensor op ... should be inside InCore block`** | 算子直接写在 `@pl.jit` 体内 | 包进 `with pl.at(level=pl.Level.CORE_GROUP):` 或移入 `@pl.jit.incore` |
-| **`AttributeError: 'JITFunction' object has no attribute 'as_python'`** | 在 IR 尚不存在时打印它 | 用 `f.lower(*args)`，或 `f.compile(*args)` 后取 `compiled.program.as_python()` |
+| **`AttributeError: 'JITFunction' object has no attribute 'as_python'`** | 直接打印 JIT 入口 | 用 `f.specialize(*args).as_python()` 或 `f.lower(*args).as_python()` |
 | **`lower()` 通过但 `compile()` 失败** | `lower()` 不执行代码生成 | 预期行为 —— 代码生成检查用 `compile()` |
 | **`TypeError: got an unexpected keyword argument`** | 编译选项传给了 `compile()`，而它会拿去和 kernel 签名绑定 | 改传 `config=RunConfig(...)` |
 | **程序里少了第二个顶层 kernel** | 普通 `@pl.jit` 不发现其他 `@pl.jit` 入口 | 改用 `@pl.jit.host`，或把被调方改成 `.incore` / `.opaque` |
@@ -462,6 +479,6 @@ ir.compile(program, output_dir="build/out", backend_type=BackendType.Ascend910)
 
 - [控制流](02-control-flow.md) —— 这些函数体里的循环与条件。
 - [作用域与放置](04-scopes.md) —— `pl.at` 与其余放置作用域。
-- [快速上手](../02-quickstart.md) —— 同样的装饰器在一个完整例子里的用法。
+- [编写张量级 kernel](../02-quickstart.md) —— 同样的装饰器在一个完整例子里的用法。
 - [InlineFunctions](../../dev/passes/02-inline_functions.md) —— `Inline` 体如何被拼接。
 - [集成手写 C++ Kernel](../../dev/language/04-external-kernels.md) —— 调用外部 kernel。

@@ -1,10 +1,8 @@
 # IR
 
-PyPTO's intermediate representation — the contract every other layer depends on.
-
-The IR definition is the source of truth for the whole compiler: passes are
-replaceable, IR node definitions are not. Read [Overview](00-overview.md) first, then
-the page covering what you are changing.
+In the [addition example](../../user/02-quickstart.md), the `CORE_GROUP` block contains `out[:] = pl.add(a, b)`.
+The parser builds an intermediate representation (IR) called `ir.Program` that records the block, the shapes and types of `a` and `b`, and where to write the sum.
+Use `print(add.specialize(A, B, out).as_python())` to see the program before the [compiler passes](../passes/index.md) transform it.
 
 | Page | What it covers |
 | ---- | -------------- |

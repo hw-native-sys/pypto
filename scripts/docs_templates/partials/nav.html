@@ -1,0 +1,36 @@
+{% if not chapter %}
+  {% include "shared/partials/nav.html" %}
+{% else %}
+  {% set zh = lang.t("language").startswith("zh") %}
+  {% set home = (nav.homepage.url | url).rstrip("/") ~ "/" %}
+  <nav id="chapter-nav" class="md-nav md-nav--primary pt-chapters"
+       aria-label="{{ '章节导航' if zh else 'Chapters' }}" data-md-level="0">
+    {% for section in chapter_sections %}
+      {% set overview = section.children[0] %}
+      <section class="pt-part{% if section == chapter %} is-open{% endif %}">
+        <a class="pt-chapter-title" href="{{ overview.url | url }}"
+           {% if page == overview %}aria-current="page"{% endif %}>{{ section.title | e }}</a>
+        {% if section == chapter %}
+          <div class="pt-topics" data-md-scrollfix>
+            {% for item in chapter_topics %}
+              <a class="pt-{{ item.kind }}-link" href="{{ home | e }}{{ item.href | e }}"
+                 {% if item.href == chapter_path %}aria-current="page"{% endif %}>{{ item.label | e }}</a>
+            {% endfor %}
+            {% for title, pages in chapter_extra %}
+              {% if loop.first %}
+                <div class="pt-more">{{ '更多文档' if zh else 'More in this chapter' }}</div>
+              {% endif %}
+              <details {% if page in pages %}open{% endif %}>
+                <summary>{{ title | e }}</summary>
+                {% for entry in pages %}
+                  <a href="{{ entry.url | url }}"
+                     {% if page == entry %}aria-current="page"{% endif %}>{{ entry.title | e }}</a>
+                {% endfor %}
+              </details>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </section>
+    {% endfor %}
+  </nav>
+{% endif %}
