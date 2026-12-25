@@ -93,7 +93,7 @@ def test_constructor_canonicalizes_default_tile_view():
     """A TileView with empty valid_shape is semantically the implicit view; canonicalize to None.
 
     Empty ``valid_shape`` is treated as equivalent to ``shape`` everywhere else
-    (see NormalizeImplicitTileView). Without this canonicalization there would
+    (see GetEffectiveTileView). Without this canonicalization there would
     be two encodings of the same semantic state — None and TileView() — and the
     verifier could not catch the duplicate.
     """

@@ -345,14 +345,10 @@ std::string IRPythonPrinter::PrintTileView(const TileView& tile_view, const std:
     first = false;
   };
 
-  // Compute the implicit view so we can elide layout fields that match it — but
-  // only in concise mode. Under explicit_layout_ the blayout/slayout/fractal
-  // guards short-circuit on `explicit_layout_ ||` and never read it, so skipping
-  // it avoids a wasted GetImplicitTileView (already folded into the effective
-  // view the caller resolved for absent-view tiles).
-  TileView implicit_view;
+  // Only concise syntax needs the layout defaults for field elision.
+  tile_view_semantics::TileLayoutSpec implicit_layout;
   if (!explicit_layout_) {
-    implicit_view = tile_view_semantics::GetImplicitTileView(tile_shape, memory_space);
+    implicit_layout = tile_view_semantics::GetImplicitTileLayout(tile_shape, memory_space);
   }
 
   // valid_shape — omit if it matches the parent tile's shape
@@ -388,7 +384,7 @@ std::string IRPythonPrinter::PrintTileView(const TileView& tile_view, const std:
 
   // blayout — omit if matches the implicit view for this shape+memory_space
   // (kept in explicit_layout_ mode so every tile self-describes its layout).
-  if (explicit_layout_ || tile_view.blayout != implicit_view.blayout) {
+  if (explicit_layout_ || tile_view.blayout != implicit_layout.blayout) {
     maybe_comma();
     oss << "blayout=" << prefix_ << ".TileLayout.";
     switch (tile_view.blayout) {
@@ -406,7 +402,7 @@ std::string IRPythonPrinter::PrintTileView(const TileView& tile_view, const std:
 
   // slayout — omit if matches the implicit view for this shape+memory_space
   // (kept in explicit_layout_ mode so every tile self-describes its layout).
-  if (explicit_layout_ || tile_view.slayout != implicit_view.slayout) {
+  if (explicit_layout_ || tile_view.slayout != implicit_layout.slayout) {
     maybe_comma();
     oss << "slayout=" << prefix_ << ".TileLayout.";
     switch (tile_view.slayout) {
@@ -424,7 +420,7 @@ std::string IRPythonPrinter::PrintTileView(const TileView& tile_view, const std:
 
   // fractal — omit if matches the implicit view for this shape+memory_space
   // (kept in explicit_layout_ mode so every tile self-describes its layout).
-  if (explicit_layout_ || tile_view.fractal != implicit_view.fractal) {
+  if (explicit_layout_ || tile_view.fractal != implicit_layout.fractal) {
     maybe_comma();
     oss << "fractal=" << tile_view.fractal;
   }

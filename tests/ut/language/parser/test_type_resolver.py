@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import pypto.language as pl
 import pytest
 from pypto import DataType, codegen, ir
+from pypto.language.parser import type_semantics
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.language.parser.expr_evaluator import ExprEvaluator
 from pypto.language.parser.type_resolver import TypeResolver
@@ -324,6 +325,21 @@ class TestTypeResolver:
         assert normalized.tile_view is not None
         assert normalized.tile_view.compact == ir.CompactMode.normal
         assert not _types_match(compact, ordinary)
+
+    def test_syntax_match_folds_negated_tile_extents(self):
+        """Python recognizes a negated literal in either shape as a constant."""
+        span = ir.Span.unknown()
+        one = ir.Neg(ir.ConstInt(-1, DataType.INDEX, span), DataType.INDEX, span)
+        for shape, valid in (([32, one], [32, 1]), ([32, 1], [32, one])):
+            column = ir.TileType(
+                shape,
+                DataType.FP32,
+                tile_view=ir.TileView(valid_shape=valid, blayout=ir.TileLayout.col_major),
+            )
+            assert column.tile_view is not None
+            normalized = type_semantics.normalize_type_for_syntax_match(column)
+            assert isinstance(normalized, ir.TileType)
+            assert normalized.tile_view is None
 
     def test_scale_memory_spaces_use_the_single_default_table(self):
         """Every memory space resolves its implicit defaults through one table.
@@ -2685,7 +2701,6 @@ def test_moved_type_helpers_keep_their_parser_spellings():
     path. Re-exposing the seam's implementation keeps one implementation and no
     broken imports; importing the private seam name directly would do neither.
     """
-    from pypto.language.parser import type_semantics  # noqa: PLC0415 - regression seam
     from pypto.language.typing import type_utils  # noqa: PLC0415 - regression seam
 
     assert type_semantics.has_printable_tile_view is type_utils._has_printable_tile_view

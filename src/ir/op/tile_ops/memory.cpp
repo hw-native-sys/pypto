@@ -1007,36 +1007,14 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
 
   CHECK(!tile_shape.empty()) << "The operator " << op_name << " requires non-empty shape";
 
-  // When target_memory is Acc, deduce the Nz TileView so the result type
-  // matches what tile.matmul / tile.matmul_acc produce.  This keeps Acc-typed
-  // iter-arg / yield chains structurally consistent in passes such as
-  // AutoTileMatmulL0.
   const auto target_memory_opt = GetOptionalKwarg<MemorySpace>(kwargs, "target_memory");
   CHECK(!target_memory_opt.has_value() ||
         (*target_memory_opt != MemorySpace::LeftScale && *target_memory_opt != MemorySpace::RightScale))
       << "The operator " << op_name
       << " does not support target_memory=LeftScale/RightScale; create the scale tile with tile.load "
          "to Mat followed by tile.move";
-  TileView tile_view;
-  // `transpose=true` requests the transposed Mat (ZN) fractal layout
-  // (blayout=row_major, slayout=col_major) — the layout a matmul B-operand
-  // carries when loaded with b_trans, and the only Mat layout a DN-source
-  // gather_row (DN2ZN tload) can fill. Default false keeps the canonical NZ.
   bool transpose_layout = false;
-  // `flat_layout=true` requests a flat (non-fractal, slayout=none_box) L1/cbuf
-  // tile: a contiguous byte-staging buffer rather than the boxed NZ layout Mat
-  // tiles normally carry.
   bool flat_layout = false;
-  // `compact=true` DECLARES that the fresh L0C buffer holds a valid-region-packed
-  // product: `mad` lays its result out with an N-fractal stride of
-  // `ceil(validRow/16)*16` taken from the L0A operand's valid rows (pto-isa
-  // `TMatmul.hpp`), so an accumulator seeded here for a row-narrowed matmul is
-  // written at that pitch and every reader must recompute it the same way.
-  // Declaring it at creation rather than stamping it later is what makes the mode
-  // survive: a pass-applied type refinement is discarded the moment any pass
-  // re-deduces the call (InferTileMemorySpace does), whereas a kwarg is re-read.
-  // `tile.set_validshape` then inherits the mode onto the narrowed seed without
-  // re-interpreting bytes it did not write (the inherit-only contract of #2474).
   bool compact_layout = false;
   for (const auto& [k, v] : kwargs) {
     if (k == "transpose") transpose_layout = AnyCast<bool>(v, "transpose");
@@ -1062,17 +1040,20 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
       << " supports compact=true only for target_memory=Acc (L0C), which is the only space whose "
          "fractal pitch a matmul derives from the valid row count";
 
-  tile_view_semantics::SetTileLayout(
-      tile_view,
-      tile_layout_inference::InferCreateLayout(tile_shape, target_memory_opt, flat_layout, transpose_layout));
-  if (compact_layout) tile_view.compact = CompactMode::normal;
-
-  // Resolve flat Mat now so memory inference preserves its unboxed layout.
-  // Acc also needs its space for canonicalization. Other targets stay deferred.
-  const auto creation_space =
-      flat_layout || target_memory_opt == MemorySpace::Acc ? target_memory_opt : std::nullopt;
-  tile_view.valid_shape = tile_shape;
-  return std::make_shared<TileType>(tile_shape, dtype, std::nullopt, tile_view, creation_space);
+  // Canonicalize once against the requested space. With no explicit target,
+  // placement remains deferred until InferTileMemorySpace sees the consumers.
+  std::optional<TileView> view;
+  if (flat_layout || transpose_layout) {
+    tile_view_semantics::SetTileLayout(view.emplace(),
+                                       flat_layout ? TileLayoutSpec::ND() : TileLayoutSpec::ZN());
+  } else if (compact_layout) {
+    // A row-narrowed matmul writes L0C with a pitch based on valid rows.
+    // Record it on the seed so re-deducing the call preserves that pitch.
+    tile_view_semantics::SetTileLayout(
+        view.emplace(), tile_view_semantics::GetImplicitTileLayout(tile_shape, target_memory_opt));
+    view->compact = CompactMode::normal;
+  }
+  return std::make_shared<TileType>(tile_shape, dtype, std::nullopt, std::move(view), target_memory_opt);
 }
 
 TypePtr DeduceTileFullType(const std::vector<ExprPtr>& args,
