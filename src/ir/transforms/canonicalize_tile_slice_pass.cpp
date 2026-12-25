@@ -64,8 +64,13 @@
 ///
 /// Whenever either condition fails, the operand is replaced by a fresh
 /// ``tile.extract(src, or, oc, shape, target_memory=Vec)`` — whose result gets
-/// its own non-inherited allocation — which removes the aliasing.  An
-/// identity-copy slice is left untouched so it keeps sharing the source buffer.
+/// its own non-inherited allocation — which removes the aliasing.  An aligned
+/// identity-copy 3-argument slice is left untouched so it keeps sharing the
+/// source buffer.  Full-rank, non-transposed 4-argument Vec slices carrying an
+/// explicit ``valid_shape`` (and 3-argument Vec slices or plain SSA aliases
+/// chained on them) are always materialized for ``tile.col_expand_*`` — and
+/// materialized when unaligned for ordinary read operands — with
+/// ``tile.set_validshape`` appended whenever the valid extent is narrowed.
 ///
 /// Finally, PTO vector instructions require their tile operands' base addresses
 /// to be 32-byte aligned.  A zero-copy Vec subview inherits
@@ -164,6 +169,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -179,6 +187,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/op_conversion_registry.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -539,6 +548,69 @@ void CheckAccumulatorSliceContiguous(const ExprPtr& value,
   CheckAccWindowContiguous(call, As<TileType>(acc->GetType()), window->second);
 }
 
+/// True when `call` is a pure zero-copy buffer-aliasing view op other than
+/// `tile.slice` (e.g. `tile.reshape`, `tile.reinterpret_view`,
+/// `tile.transpose_view`, `tile.set_validshape`). Such views neither read nor
+/// write elements and alias `args[0]`'s buffer, so materializing `args[0]` at
+/// the view call would break aliasing for writes through the derived view.
+bool IsPureBufferAliasingViewCall(const CallPtr& call) {
+  if (!call || !call->op_ || IsOp(call, "tile.slice") || call->args_.empty()) return false;
+  auto& registry = OpRegistry::GetInstance();
+  if (!registry.IsRegistered(call->op_->name_)) return false;
+  return op_predicates::IsBufferAliasingViewOp(call->op_->name_) &&
+         registry.GetEntry(call->op_->name_).GetExecutionMemoryAccessEvidence() ==
+             ExecutionMemoryAccessEvidence::NoAccess;
+}
+
+/// True when the active target supports Vec-to-Vec `pto.textract` for `dtype`.
+/// Without a resolved backend, stay within the common A2/A3 + A5 TEXTRACT
+/// element-type contract (`i8`/`f16`/`bf16`/`f32`).
+bool SupportsVecTextract(DataType dtype) {
+  const auto* ctx = PassContext::Current();
+  const auto* backend =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  const auto* spec = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+  if (spec) return spec->memory.SupportsVecTextractDataType(dtype);
+  return dtype == DataType::INT8 || dtype == DataType::FP16 || dtype == DataType::BF16 ||
+         dtype == DataType::FP32;
+}
+
+/// Equal-width element type accepted by A2/A3 Vec `pto.textract`, used to
+/// materialize unaligned integer Vec slices without invoking an unsupported
+/// `i16`/`i32` textract.
+std::optional<DataType> VecTextractCarrierDType(DataType dtype) {
+  switch (dtype.GetBit()) {
+    case 8:
+      return DataType::INT8;
+    case 16:
+      return DataType::FP16;
+    case 32:
+      return DataType::FP32;
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Build a `MakeTuple` of shape dimensions, normalizing any non-index-like
+/// `ConstInt` extent (e.g. `INT32`) to `INDEX` while preserving compile-time
+/// constant representation and leaving already-index-like dims untouched.
+MakeTuplePtr NormalizeStaticShapeTuple(const std::vector<ExprPtr>& shape, const Span& span) {
+  std::vector<ExprPtr> normalized;
+  normalized.reserve(shape.size());
+  for (const auto& dim : shape) {
+    auto scalar_type = As<ScalarType>(dim->GetType());
+    if (scalar_type && scalar_type->dtype_.IsIndexLike()) {
+      normalized.push_back(dim);
+    } else if (auto c = As<ConstInt>(dim)) {
+      normalized.push_back(std::make_shared<ConstInt>(c->value_, DataType::INDEX, dim->span_));
+    } else {
+      normalized.push_back(dim);
+    }
+  }
+  return std::make_shared<MakeTuple>(std::move(normalized), span);
+}
+
 bool IsBridgedTensorRowQuant(const CallPtr& call) {
   return (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) && As<TileType>(call->GetType());
 }
@@ -553,6 +625,32 @@ bool UsesRowWiseCoefficients(const CallPtr& call) {
 class SliceCollector : public IRVisitor {
  public:
   std::unordered_map<const Var*, SliceInfo> slices;
+  // Non-canonical 4-arg full-rank non-transposed Vec tile.slice views (e.g.
+  // valid_shape-narrowing slices) anchored on a root tile or tracked slice.
+  std::unordered_map<const Var*, SliceInfo> non_canonical_slices;
+  struct PlainSliceAliasInfo {
+    VarPtr source;
+    VarPtr slice_var;
+    SliceInfo info;
+    bool is_non_canonical = false;
+  };
+  // Plain SSA aliases (`a = s`) of tracked slices, preserving source, peeled
+  // SliceInfo, and canonical/non-canonical provenance for chained slicing and
+  // dead-view cleanup.
+  std::unordered_map<const Var*, PlainSliceAliasInfo> plain_slice_aliases;
+  struct ViewSliceAliasInfo {
+    VarPtr source;      ///< Immediate source Var (slice, plain alias, or earlier view alias).
+    VarPtr slice_var;   ///< Underlying tracked slice Var (in `slices` or `non_canonical_slices`).
+    CallPtr view_call;  ///< Pure view Call (`tile.reshape`, ...), or nullptr for a plain alias of a view.
+    SliceInfo info;     ///< Underlying slice's SliceInfo.
+    bool is_non_canonical = false;
+  };
+  // Zero-copy buffer-aliasing views (`tile.reshape`, `tile.reinterpret_view`,
+  // `tile.transpose_view`, `tile.set_validshape`) over tracked Vec slices (and
+  // plain aliases thereof), kept zero-copy so writes through the view hit the
+  // root while read consumers materialize the underlying slice and replay views.
+  std::unordered_map<const Var*, ViewSliceAliasInfo> view_slice_aliases;
+  std::vector<std::pair<const Var*, const Var*>> plain_alias_order;
   // Full-rank packed ND slices and their SSA or valid-shape aliases.
   std::unordered_map<const Var*, SliceInfo> packed_windows;
   std::unordered_map<const Var*, ExprPtr> scalar_defs;
@@ -643,11 +741,121 @@ class SliceCollector : public IRVisitor {
     } else {
       RecordAliasedWindow(op);
     }
+    if (op && op->var_ && !packed_windows.count(op->var_.get())) {
+      if (auto alias_src = AsVarLike(op->value_)) {
+        if (auto sit = slices.find(alias_src.get()); sit != slices.end()) {
+          plain_slice_aliases.emplace(op->var_.get(),
+                                      PlainSliceAliasInfo{alias_src, alias_src, sit->second, false});
+          plain_alias_order.emplace_back(op->var_.get(), alias_src.get());
+          slice_order.push_back(op->var_);
+        } else if (auto ncit = non_canonical_slices.find(alias_src.get());
+                   ncit != non_canonical_slices.end()) {
+          plain_slice_aliases.emplace(op->var_.get(),
+                                      PlainSliceAliasInfo{alias_src, alias_src, ncit->second, true});
+          plain_alias_order.emplace_back(op->var_.get(), alias_src.get());
+          slice_order.push_back(op->var_);
+        } else if (auto ait = plain_slice_aliases.find(alias_src.get()); ait != plain_slice_aliases.end()) {
+          plain_slice_aliases.emplace(
+              op->var_.get(), PlainSliceAliasInfo{alias_src, ait->second.slice_var, ait->second.info,
+                                                  ait->second.is_non_canonical});
+          plain_alias_order.emplace_back(op->var_.get(), alias_src.get());
+          slice_order.push_back(op->var_);
+        } else if (auto vit = view_slice_aliases.find(alias_src.get()); vit != view_slice_aliases.end()) {
+          view_slice_aliases.emplace(
+              op->var_.get(), ViewSliceAliasInfo{alias_src, vit->second.slice_var, nullptr, vit->second.info,
+                                                 vit->second.is_non_canonical});
+          plain_alias_order.emplace_back(op->var_.get(), alias_src.get());
+          slice_order.push_back(op->var_);
+        }
+      } else if (auto view_call = As<Call>(op->value_); IsPureBufferAliasingViewCall(view_call)) {
+        auto view_src = AsVarLike(view_call->args_[0]);
+        auto result_tile = As<TileType>(op->var_->GetType());
+        const bool vec_result = result_tile && !result_tile->dtype_.IsPackedFp4() &&
+                                (!result_tile->memory_space_ || *result_tile->memory_space_ == MemorySpace::Vec);
+        if (view_src && vec_result && !packed_windows.count(view_src.get())) {
+          auto record_view = [&](const VarPtr& slice_var, const SliceInfo& info, bool is_non_canonical) {
+            if (info.memory_space.has_value() && *info.memory_space != MemorySpace::Vec) return;
+            view_slice_aliases.emplace(
+                op->var_.get(),
+                ViewSliceAliasInfo{view_src, slice_var, view_call, info, is_non_canonical});
+            plain_alias_order.emplace_back(op->var_.get(), view_src.get());
+            slice_order.push_back(op->var_);
+          };
+          if (auto sit = slices.find(view_src.get()); sit != slices.end()) {
+            record_view(view_src, sit->second, false);
+          } else if (auto ncit = non_canonical_slices.find(view_src.get());
+                     ncit != non_canonical_slices.end()) {
+            record_view(view_src, ncit->second, true);
+          } else if (auto ait = plain_slice_aliases.find(view_src.get()); ait != plain_slice_aliases.end()) {
+            record_view(ait->second.slice_var, ait->second.info, ait->second.is_non_canonical);
+          } else if (auto vit = view_slice_aliases.find(view_src.get()); vit != view_slice_aliases.end()) {
+            record_view(vit->second.slice_var, vit->second.info, vit->second.is_non_canonical);
+          }
+        }
+      }
+    }
     if (auto info = ParseCanonicalSlice(op, slices, known_consts_)) {
-      slices.emplace(op->var_.get(), *info);
-      slice_order.push_back(op->var_);
-      removable_view_order.push_back(op->var_);
-      return;
+      const auto src_key = info->source.get();
+      auto ait = plain_slice_aliases.find(src_key);
+      const bool non_canonical_src =
+          non_canonical_slices.count(src_key) || (ait != plain_slice_aliases.end() && ait->second.is_non_canonical);
+      if (!non_canonical_src) {
+        if (ait != plain_slice_aliases.end()) {
+          info->base = ait->second.info.base;
+          info->off_row = MakeCanonicalIndexAdd(ait->second.info.off_row, info->source_off_row, op->span_);
+          info->off_col = MakeCanonicalIndexAdd(ait->second.info.off_col, info->source_off_col, op->span_);
+        }
+        slices.emplace(op->var_.get(), *info);
+        slice_order.push_back(op->var_);
+        removable_view_order.push_back(op->var_);
+        return;
+      }
+    }
+    if (op && op->var_) {
+      auto call = As<Call>(op->value_);
+      const auto call_src = (call && !call->args_.empty()) ? AsVarLike(call->args_[0]) : nullptr;
+      const bool non_canonical_src =
+          call_src &&
+          (non_canonical_slices.count(call_src.get()) ||
+           (plain_slice_aliases.count(call_src.get()) && plain_slice_aliases.at(call_src.get()).is_non_canonical));
+      const bool is_non_canonical_candidate =
+          call && call->op_ && IsOp(call, "tile.slice") && !packed_windows.count(op->var_.get()) &&
+          (call->args_.size() == 4 || (call->args_.size() == 3 && non_canonical_src));
+      if (is_non_canonical_candidate) {
+        if (auto direct = ParseSliceWindow(op, /*known=*/{}, known_consts_, /*require_canonical=*/false)) {
+          const auto src_key = direct->source.get();
+          bool skip_source = false;
+          if (auto sit = slices.find(src_key); sit != slices.end()) {
+            direct->base = sit->second.base;
+            direct->off_row = MakeCanonicalIndexAdd(sit->second.off_row, direct->source_off_row, op->span_);
+            direct->off_col = MakeCanonicalIndexAdd(sit->second.off_col, direct->source_off_col, op->span_);
+          } else if (auto ncit = non_canonical_slices.find(src_key); ncit != non_canonical_slices.end()) {
+            direct->base = ncit->second.base;
+            direct->off_row = MakeCanonicalIndexAdd(ncit->second.off_row, direct->source_off_row, op->span_);
+            direct->off_col = MakeCanonicalIndexAdd(ncit->second.off_col, direct->source_off_col, op->span_);
+          } else if (auto ait = plain_slice_aliases.find(src_key); ait != plain_slice_aliases.end()) {
+            direct->base = ait->second.info.base;
+            direct->off_row = MakeCanonicalIndexAdd(ait->second.info.off_row, direct->source_off_row, op->span_);
+            direct->off_col = MakeCanonicalIndexAdd(ait->second.info.off_col, direct->source_off_col, op->span_);
+          } else if (auto wit = windows.find(src_key); wit != windows.end() && wit->second.transposed) {
+            skip_source = true;
+          }
+          if (!skip_source && !direct->transposed) {
+            const auto result_tile = As<TileType>(op->var_->GetType());
+            const auto base_tile = direct->base ? As<TileType>(direct->base->GetType()) : nullptr;
+            const bool vec_result = result_tile && result_tile->shape_.size() == 2 &&
+                                    !result_tile->dtype_.IsPackedFp4() &&
+                                    (!direct->memory_space || *direct->memory_space == MemorySpace::Vec);
+            const bool vec_base =
+                base_tile && base_tile->shape_.size() == 2 &&
+                (!base_tile->memory_space_ || *base_tile->memory_space_ == MemorySpace::Vec);
+            if (vec_result && vec_base) {
+              non_canonical_slices.emplace(op->var_.get(), *direct);
+              slice_order.push_back(op->var_);
+            }
+          }
+        }
+      }
     }
     if (packed_windows.count(op->var_.get())) slice_order.push_back(op->var_);
     if (packed_windows.count(op->var_.get()) || coefficient_views.count(op->var_.get())) {
@@ -941,6 +1149,28 @@ bool IsColExpandMaterializingOp(const OpPtr& op) {
          IsOp(op, "tile.col_expand_expdif");
 }
 
+/// True when `call` writes to operand `arg_idx` in a caller-observable way
+/// (excluding compiler scratch workspace args). Used both to track written
+/// storage and to prevent consumer-site materialization from replacing a write
+/// destination with a detached copy.
+bool CallWritesObservableOperand(const CallPtr& call, size_t arg_idx) {
+  if (!call || !call->op_) return false;
+  auto& registry = OpRegistry::GetInstance();
+  if (!registry.IsRegistered(call->op_->name_)) {
+    // A user function or an unregistered op: nothing says which operands it
+    // writes, so assume all of them.
+    return true;
+  }
+  const auto writeback = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
+  if (writeback.has_value() && *writeback == arg_idx) return true;
+  const auto& entry = registry.GetEntry(call->op_->name_);
+  if (entry.IsWorkspaceArg(arg_idx)) return false;
+  auto kind = entry.GetLaneInvariantArgKind(arg_idx);
+  const bool writes = entry.GetIRStage() == OpIRStage::Functional &&
+                      ArgEffectWrites(entry.GetArgEffect(arg_idx, call->kwargs_));
+  return writes || (kind.has_value() && *kind != LaneInvariantArg::IndexAddressedSource);
+}
+
 /// Phase 1b — the facts that decide whether a Vec slice can be materialized
 /// where it is *defined* rather than where it is consumed: which consumers
 /// would materialize it, and whether the storage it names can change between
@@ -960,6 +1190,8 @@ bool IsColExpandMaterializingOp(const OpPtr& op) {
 /// placement, never admit a wrong one.
 class SliceStorageAnalysis : public IRVisitor {
  public:
+  SliceStorageAnalysis() = default;
+
   /// How a Var is consumed, restricted to what CanonicalizeMutator materializes.
   struct Uses {
     bool col_expand = false;   ///< Operand of a lazily materializing `tile.col_expand_*`.
@@ -979,12 +1211,25 @@ class SliceStorageAnalysis : public IRVisitor {
   }
 
   /// True when some write in the function may land in `var`'s storage.
-  bool MayBeWritten(const Var* var) {
+  bool MayBeWritten(const Var* var) const {
     if (!written_roots_resolved_) {
       for (const auto* written : written_) written_roots_.insert(Find(written));
       written_roots_resolved_ = true;
     }
     return written_roots_.count(Find(var)) != 0;
+  }
+
+  /// Propagate consumer use flags back across plain SSA alias edges (`a = s`)
+  /// in a single O(N) reverse-order sweep so immutable slices consumed only via
+  /// aliases still qualify for definition-site materialization.
+  void PropagatePlainAliasUses(const std::vector<std::pair<const Var*, const Var*>>& alias_order) {
+    for (auto it = alias_order.rbegin(); it != alias_order.rend(); ++it) {
+      auto uit = uses_.find(it->first);
+      if (uit == uses_.end()) continue;
+      auto& src_uses = uses_[it->second];
+      src_uses.vec_operand |= uit->second.vec_operand;
+      src_uses.col_expand |= uit->second.col_expand;
+    }
   }
 
  protected:
@@ -993,7 +1238,7 @@ class SliceStorageAnalysis : public IRVisitor {
     if (auto call = As<Call>(op->value_)) {
       RecordCall(call, op->var_);
     } else if (auto source = AsVarLike(op->value_)) {
-      uses_[source.get()].vec_operand = true;
+      RecordUse(source.get(), /*col_expand=*/false);
       Union(op->var_, source);
     } else if (auto tuple = As<MakeTuple>(op->value_)) {
       for (const auto& element : tuple->elements_) Union(op->var_, element);
@@ -1014,7 +1259,7 @@ class SliceStorageAnalysis : public IRVisitor {
     if (op->yield_values_.empty()) return;
     if (!op) return;
     for (const auto& value : op->yield_values_) {
-      if (auto var = AsVarLike(value)) uses_[var.get()].vec_operand = true;
+      if (auto var = AsVarLike(value)) RecordUse(var.get(), /*col_expand=*/false);
     }
     for (const auto& value : op->yield_values_) VisitExpr(value);
   }
@@ -1032,18 +1277,24 @@ class SliceStorageAnalysis : public IRVisitor {
   }
 
  private:
+  void RecordUse(const Var* var, bool col_expand) {
+    if (!var) return;
+    auto& uses = uses_[var];
+    uses.vec_operand = true;
+    uses.col_expand |= col_expand;
+  }
+
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
     // Mirror CanonicalizeMutator's consumer rewrites: a tile.slice operand is
-    // peeled and a tile.extract operand is folded, so neither materializes.
-    if (!IsOp(call, "tile.slice") && !IsOp(call, "tile.extract")) {
+    // peeled, a tile.extract operand is folded, pure buffer-aliasing views
+    // propagate provenance to actual read consumers, and observable write
+    // destinations are never materialized into detached copies.
+    if (!IsOp(call, "tile.slice") && !IsOp(call, "tile.extract") && !IsPureBufferAliasingViewCall(call)) {
       const bool col_expand = IsColExpandMaterializingOp(call->op_) && call->args_.size() == 2;
-      for (const auto& arg : call->args_) {
-        auto var = AsVarLike(arg);
-        if (!var) continue;
-        auto& uses = uses_[var.get()];
-        uses.vec_operand = true;
-        uses.col_expand |= col_expand;
+      for (size_t i = 0; i < call->args_.size(); ++i) {
+        if (CallWritesObservableOperand(call, i)) continue;
+        if (auto var = AsVarLike(call->args_[i])) RecordUse(var.get(), col_expand);
       }
     }
 
@@ -1068,7 +1319,12 @@ class SliceStorageAnalysis : public IRVisitor {
     if (IsOp(call, "tile.tpush_to_aiv_direct")) {
       peer_writebacks_.push_back(call);
     }
-    if (result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+    // `tile.write` mutates its destination tile in place and aliases its SSA
+    // result to `args[0]` in codegen even though its registry entry does not
+    // declare `OutputInheritsSourceBuffer`. Union result and destination so a
+    // slice of a `tile.write` result sees writes to the underlying tile.
+    if (result && !call->args_.empty() &&
+        (op_predicates::OutputInheritsSourceBuffer(call->op_->name_) || IsOp(call, "tile.write"))) {
       const size_t source_index = writeback.value_or(0);
       if (source_index < call->args_.size()) Union(result, call->args_[source_index]);
     }
@@ -1081,7 +1337,7 @@ class SliceStorageAnalysis : public IRVisitor {
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (!iter_arg) continue;
-      if (auto init = AsVarLike(iter_arg->initValue_)) uses_[init.get()].vec_operand = true;
+      if (auto init = AsVarLike(iter_arg->initValue_)) RecordUse(init.get(), /*col_expand=*/false);
       Union(iter_arg, iter_arg->initValue_);
       if (i < return_vars.size()) Union(return_vars[i], iter_arg);
     }
@@ -1104,7 +1360,7 @@ class SliceStorageAnalysis : public IRVisitor {
     if (auto var = AsVarLike(expr)) written_.push_back(var.get());
   }
 
-  const Var* Find(const Var* var) {
+  const Var* Find(const Var* var) const {
     const Var* root = var;
     for (auto it = parent_.find(root); it != parent_.end() && it->second != root; it = parent_.find(root)) {
       root = it->second;
@@ -1135,10 +1391,10 @@ class SliceStorageAnalysis : public IRVisitor {
   std::unordered_map<const Var*, Uses> uses_;
   std::unordered_map<const Var*, std::vector<const Var*>> alias_sources_;
   std::vector<CallPtr> peer_writebacks_;
-  std::unordered_map<const Var*, const Var*> parent_;
+  mutable std::unordered_map<const Var*, const Var*> parent_;
   std::vector<const Var*> written_;
-  std::unordered_set<const Var*> written_roots_;
-  bool written_roots_resolved_ = false;
+  mutable std::unordered_set<const Var*> written_roots_;
+  mutable bool written_roots_resolved_ = false;
 };
 
 VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const ExprPtr& row_offset,
@@ -1371,6 +1627,9 @@ class CanonicalizeMutator : public IRMutator {
  public:
   CanonicalizeMutator(const SliceCollector& collector, const SliceStorageAnalysis& storage)
       : slices_(collector.slices),
+        non_canonical_slices_(collector.non_canonical_slices),
+        plain_slice_aliases_(collector.plain_slice_aliases),
+        view_slice_aliases_(collector.view_slice_aliases),
         storage_(storage),
         reindexed_views_(collector.reindexed_views),
         windows_(collector.windows),
@@ -1419,20 +1678,100 @@ class CanonicalizeMutator : public IRMutator {
   ///
   /// `slice_order` is program order, so a chained slice is planned after its
   /// source and is rebased onto the source's extract when that was planned.
-  void PlanDefinitionSiteExtracts(const std::vector<VarPtr>& slice_order, SliceStorageAnalysis& storage) {
+  void PlanDefinitionSiteExtracts(const std::vector<VarPtr>& slice_order,
+                                  const SliceStorageAnalysis& storage) {
+    std::unordered_set<const Var*> rebased_slices;
     for (const auto& slice_var : slice_order) {
       // Packed decoders read byte carriers at the consumer. Direct NZ casts
       // need the original descriptor for their native alignment check.
       if (packed_windows_.count(slice_var.get())) continue;
+      if (auto ait = plain_slice_aliases_.find(slice_var.get()); ait != plain_slice_aliases_.end()) {
+        const Var* src = ait->second.source.get();
+        if (auto planned = definition_site_extracts_.find(src);
+            planned != definition_site_extracts_.end()) {
+          planned_aliases_.emplace(slice_var.get(), planned->second.result_var);
+          plain_slice_aliases_.erase(ait);
+        } else if (auto pait = planned_aliases_.find(src); pait != planned_aliases_.end()) {
+          planned_aliases_.emplace(slice_var.get(), pait->second);
+          plain_slice_aliases_.erase(ait);
+        } else if (rebased_slices.count(src)) {
+          if (auto sit = slices_.find(src); sit != slices_.end()) {
+            ait->second.info = sit->second;
+            rebased_slices.insert(slice_var.get());
+          } else if (auto ncit = non_canonical_slices_.find(src); ncit != non_canonical_slices_.end()) {
+            ait->second.info = ncit->second;
+            rebased_slices.insert(slice_var.get());
+          } else if (auto sait = plain_slice_aliases_.find(src); sait != plain_slice_aliases_.end()) {
+            ait->second.info = sait->second.info;
+            rebased_slices.insert(slice_var.get());
+          }
+        }
+        continue;
+      }
+      if (auto vit = view_slice_aliases_.find(slice_var.get()); vit != view_slice_aliases_.end()) {
+        const Var* src = vit->second.source.get();
+        if (definition_site_extracts_.count(src) || planned_aliases_.count(src) || planned_views_.count(src)) {
+          planned_views_.insert(slice_var.get());
+          view_slice_aliases_.erase(vit);
+        } else if (rebased_slices.count(src)) {
+          if (auto sit = slices_.find(src); sit != slices_.end()) {
+            vit->second.info = sit->second;
+            rebased_slices.insert(slice_var.get());
+          } else if (auto ncit = non_canonical_slices_.find(src); ncit != non_canonical_slices_.end()) {
+            vit->second.info = ncit->second;
+            rebased_slices.insert(slice_var.get());
+          } else if (auto sait = plain_slice_aliases_.find(src); sait != plain_slice_aliases_.end()) {
+            vit->second.info = sait->second.info;
+            rebased_slices.insert(slice_var.get());
+          } else if (auto svit = view_slice_aliases_.find(src); svit != view_slice_aliases_.end()) {
+            vit->second.info = svit->second.info;
+            rebased_slices.insert(slice_var.get());
+          }
+        }
+        continue;
+      }
+      if (auto ncit = non_canonical_slices_.find(slice_var.get());
+          ncit != non_canonical_slices_.end()) {
+        if (RebaseOnPlannedSource(ncit->second, slice_var->span_, rebased_slices,
+                                  /*allow_non_canonical_source=*/true)) {
+          rebased_slices.insert(slice_var.get());
+        }
+        const auto* uses = storage.FindUses(slice_var.get());
+        if (!uses || !IsVecOrUnassigned(ncit->second)) continue;
+        // A 4-arg (or chained) Vec slice consumed by `col_expand_*` always
+        // materializes into a fresh copy + `tile.set_validshape` so
+        // `memory_planner=PTOAS` does not merge away its narrowed valid_shape
+        // and MemRef-less / parameter-backed sources do not emit an undefined
+        // lazy-materialization target.
+        const bool materializes =
+            uses->col_expand || (uses->vec_operand && NeedsAlignedVecMaterialization(ncit->second));
+        if (!materializes || storage.MayBeWritten(slice_var.get())) continue;
+        std::vector<StmtPtr> stmts;
+        auto result_var = AppendMaterializedValue(
+            slice_var, TrackedSliceRef{&ncit->second, slice_var, /*is_non_canonical=*/true, false},
+            slice_var->span_, stmts);
+        definition_site_extracts_.emplace(slice_var.get(),
+                                          PlannedMaterialization{std::move(stmts), std::move(result_var)});
+        continue;
+      }
       auto& info = slices_.at(slice_var.get());
-      RebaseOnPlannedSource(info, slice_var->span_);
+      if (RebaseOnPlannedSource(info, slice_var->span_, rebased_slices,
+                                /*allow_non_canonical_source=*/false)) {
+        rebased_slices.insert(slice_var.get());
+      }
       const auto* uses = storage.FindUses(slice_var.get());
       if (!uses || !IsVecOrUnassigned(info)) continue;
-      const bool materializes = (uses->col_expand && MaterializationCorruptsSource(slice_var, info)) ||
+      const bool needs_col_expand_mat =
+          MaterializationCorruptsSource(slice_var, info) || NeedsColExpandUnsupportedTextract(slice_var);
+      const bool materializes = (uses->col_expand && needs_col_expand_mat) ||
                                 (uses->vec_operand && NeedsAlignedVecMaterialization(info));
       if (!materializes || storage.MayBeWritten(slice_var.get())) continue;
-      definition_site_extracts_.emplace(
-          slice_var.get(), BuildOperandExtract(slice_var, info, MemorySpace::Vec, slice_var->span_));
+      std::vector<StmtPtr> stmts;
+      auto result_var = AppendMaterializedValue(
+          slice_var, TrackedSliceRef{&info, slice_var, /*is_non_canonical=*/false, false}, slice_var->span_,
+          stmts);
+      definition_site_extracts_.emplace(slice_var.get(),
+                                        PlannedMaterialization{std::move(stmts), std::move(result_var)});
     }
   }
 
@@ -1458,9 +1797,9 @@ class CanonicalizeMutator : public IRMutator {
     // Rebuild with absolute coordinates while retaining all instruction operands.
     const auto& info = it->second;
     auto args = call->args_;
-    args[0] = info.base;
-    args[1] = MakeCanonicalIndexAdd(args[1], info.off_row, call->span_);
-    args[2] = MakeCanonicalIndexAdd(args[2], info.off_col, call->span_);
+    args[0] = VisitExpr(info.base);
+    args[1] = MakeCanonicalIndexAdd(args[1], VisitExpr(info.off_row), call->span_);
+    args[2] = MakeCanonicalIndexAdd(args[2], VisitExpr(info.off_col), call->span_);
     return OpRegistry::GetInstance().Create("tile.extract", args, call->kwargs_, call->span_);
   }
 
@@ -1468,10 +1807,28 @@ class CanonicalizeMutator : public IRMutator {
     if (op && op->var_) {
       auto planned = definition_site_extracts_.find(op->var_.get());
       if (planned != definition_site_extracts_.end()) {
+        // Re-visit RHS operands so any enclosing remapped IterArg or planned
+        // slice is substituted while preserving each planned result Var's identity.
+        std::vector<StmtPtr> emitted;
+        emitted.reserve(planned->second.stmts.size());
+        for (const auto& stmt : planned->second.stmts) {
+          if (auto assign = As<AssignStmt>(stmt)) {
+            auto new_val = VisitExpr(assign->value_);
+            if (new_val.get() != assign->value_.get()) {
+              auto copy = MutableCopy(assign);
+              copy->value_ = std::move(new_val);
+              emitted.push_back(std::move(copy));
+            } else {
+              emitted.push_back(stmt);
+            }
+          } else {
+            emitted.push_back(VisitStmt(stmt));
+          }
+        }
         // Every later reference to the slice now reads the extract. SSA puts
         // the definition before its uses, so the remap is in place in time.
-        var_remap_[op->var_.get()] = planned->second->var_;
-        return planned->second;
+        var_remap_[op->var_.get()] = planned->second.result_var;
+        return SeqStmts::Flatten(std::move(emitted), op->span_);
       }
     }
     auto base = IRMutator::VisitStmt_(op);
@@ -1525,11 +1882,9 @@ class CanonicalizeMutator : public IRMutator {
     std::vector<ExprPtr> new_values = yield->yield_values_;
     for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
       auto value = AsVarLike(yield->yield_values_[i]);
-      auto it = value ? slices_.find(value.get()) : slices_.end();
-      if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(value, it->second, MemorySpace::Vec, yield->span_);
-      extracts.push_back(extract);
-      new_values[i] = extract->var_;
+      auto ref = FindTrackedVecSlice(value);
+      if (!ref || !NeedsAlignedVecMaterialization(*ref->info)) continue;
+      new_values[i] = AppendMaterializedValue(value, *ref, yield->span_, extracts);
     }
     if (extracts.empty()) return yield;
 
@@ -1565,8 +1920,9 @@ class CanonicalizeMutator : public IRMutator {
     auto slice_tile = As<TileType>(slice_var->GetType());
     INTERNAL_CHECK(slice_tile && slice_tile->shape_.size() == 2)
         << "CanonicalizeTileSlice: materialized slice must have a 2-D TileType result";
-    auto shape_tuple = std::make_shared<MakeTuple>(slice_tile->shape_, span);
-    std::vector<ExprPtr> args = {info.base, info.off_row, info.off_col, shape_tuple};
+    auto shape_tuple = NormalizeStaticShapeTuple(slice_tile->shape_, span);
+    std::vector<ExprPtr> args = {VisitExpr(info.base), VisitExpr(info.off_row), VisitExpr(info.off_col),
+                                 shape_tuple};
     std::vector<std::pair<std::string, std::any>> kwargs = {{"target_memory", target}};
     auto& reg = OpRegistry::GetInstance();
     auto call = reg.Create("tile.extract", args, kwargs, span);
@@ -1594,13 +1950,16 @@ class CanonicalizeMutator : public IRMutator {
       stmts.push_back(std::make_shared<AssignStmt>(var, value, span));
       return var;
     };
-    const auto bytes = bind("_carriers", registry.Create("tile.reinterpret_view", {info.base},
+    const auto bytes = bind("_carriers", registry.Create("tile.reinterpret_view", {VisitExpr(info.base)},
                                                          {{"dtype", DataType::INT8}}, span));
     const auto shape = std::make_shared<MakeTuple>(tile->shape_, span);
-    auto copy = bind("_window", registry.Create("tile.extract", {bytes, info.off_row, info.off_col, shape},
-                                                {{"target_memory", MemorySpace::Vec}}, span));
+    auto copy = bind(
+        "_window", registry.Create("tile.extract", {bytes, VisitExpr(info.off_row), VisitExpr(info.off_col), shape},
+                                   {{"target_memory", MemorySpace::Vec}}, span));
     if (!tile_view_semantics::ShapeExprListsEquivalent(valid, GetValidShape(As<TileType>(copy->GetType())))) {
-      copy = bind("_valid", registry.Create("tile.set_validshape", {copy, valid[0], valid[1]}, {}, span));
+      copy = bind("_valid",
+                  registry.Create("tile.set_validshape", {copy, VisitExpr(valid[0]), VisitExpr(valid[1])}, {},
+                                  span));
     }
     auto args = cast->args_;
     args[0] =
@@ -1693,6 +2052,205 @@ class CanonicalizeMutator : public IRMutator {
     return IsDynamicSliceOffset(info) || !IsContiguousWindow(slice_var, info);
   }
 
+  struct TrackedSliceRef {
+    const SliceInfo* info = nullptr;
+    VarPtr slice_var;
+    bool is_non_canonical = false;
+    bool is_view_alias = false;
+  };
+
+  struct PlannedMaterialization {
+    std::vector<StmtPtr> stmts;
+    VarPtr result_var;
+  };
+
+  std::optional<TrackedSliceRef> FindTrackedVecSlice(const VarPtr& operand) const {
+    if (!operand) return std::nullopt;
+    if (auto it = slices_.find(operand.get()); it != slices_.end()) {
+      return TrackedSliceRef{&it->second, operand, /*is_non_canonical=*/false, /*is_view_alias=*/false};
+    }
+    if (auto ncit = non_canonical_slices_.find(operand.get()); ncit != non_canonical_slices_.end()) {
+      return TrackedSliceRef{&ncit->second, operand, /*is_non_canonical=*/true, /*is_view_alias=*/false};
+    }
+    if (auto ait = plain_slice_aliases_.find(operand.get()); ait != plain_slice_aliases_.end()) {
+      return TrackedSliceRef{&ait->second.info, ait->second.slice_var, ait->second.is_non_canonical,
+                             /*is_view_alias=*/false};
+    }
+    if (auto vit = view_slice_aliases_.find(operand.get()); vit != view_slice_aliases_.end()) {
+      return TrackedSliceRef{&vit->second.info, vit->second.slice_var, vit->second.is_non_canonical,
+                             /*is_view_alias=*/true};
+    }
+    return std::nullopt;
+  }
+
+  /// True when codegen's lazy `pto.textract` materialization for a Vec slice
+  /// feeding `tile.col_expand_*` is unsupported on the active target (e.g.
+  /// `INT16`/`INT32` on A2/A3, where `pto.textract` accepts only
+  /// `i8`/`f16`/`bf16`/`f32`).
+  static bool NeedsColExpandUnsupportedTextract(const VarPtr& slice_var) {
+    auto slice_tile = slice_var ? As<TileType>(slice_var->GetType()) : nullptr;
+    return slice_tile && !SupportsVecTextract(slice_tile->dtype_);
+  }
+
+  /// Append `tile.set_validshape` on `copy_var` whenever `operand` carries a
+  /// narrower `valid_shape` than `copy_var`. `copy_var` must be a fresh
+  /// allocated tile (never a `tile.reinterpret_view` / tile view), so the
+  /// narrowing remains legal under `memory_planner=PTOAS`.
+  VarPtr AppendSetValidShapeIfNeeded(const VarPtr& copy_var, const VarPtr& operand, const Span& sp,
+                                     std::vector<StmtPtr>& stmts) {
+    if (auto op_tile = As<TileType>(operand->GetType())) {
+      const auto valid = GetValidShape(op_tile);
+      const auto ext_valid = GetValidShape(As<TileType>(copy_var->GetType()));
+      if (valid.size() == 2 && !tile_view_semantics::ShapeExprListsEquivalent(valid, ext_valid)) {
+        auto to_index_extent = [&](const ExprPtr& extent) -> ExprPtr {
+          auto visited = VisitExpr(extent);
+          auto scalar_type = As<ScalarType>(visited->GetType());
+          if (scalar_type && scalar_type->dtype_.IsIndexLike()) return visited;
+          if (auto c = As<ConstInt>(visited)) {
+            return std::make_shared<ConstInt>(c->value_, DataType::INDEX, visited->span_);
+          }
+          auto cast_expr = MakeCast(visited, DataType::INDEX, sp);
+          auto cast_var = std::make_shared<Var>(operand->name_hint_ + "_valid_idx", cast_expr->GetType(), sp);
+          stmts.push_back(std::make_shared<AssignStmt>(cast_var, cast_expr, sp));
+          return cast_var;
+        };
+        auto& reg = OpRegistry::GetInstance();
+        auto narrow_call = reg.Create(
+            "tile.set_validshape", {copy_var, to_index_extent(valid[0]), to_index_extent(valid[1])}, {},
+            sp);
+        auto narrow_var = std::make_shared<Var>(operand->name_hint_ + "_valid", narrow_call->GetType(), sp);
+        stmts.push_back(std::make_shared<AssignStmt>(narrow_var, narrow_call, sp));
+        return narrow_var;
+      }
+    }
+    return copy_var;
+  }
+
+  /// Emit a fresh non-aliasing Vec copy for `operand`, selecting an arch- and
+  /// dtype-supported copy op and preserving any narrower `valid_shape`:
+  /// - `tile.extract` + optional `tile.set_validshape` when Vec `pto.textract`
+  ///   supports the dtype (all floats/i8 on A2/A3, all dtypes on A5);
+  /// - `tile.adds(base, 0)` + optional `tile.set_validshape` for aligned
+  ///   full-tile `[0, 0]` `INT16`/`INT32` windows on A2/A3 (identical offset
+  ///   and stride, safe even when `tile.adds` is inplace-safe);
+  /// - equal-width `tile.reinterpret_view` + `.not_inplace_safe()` `tile.extract`
+  ///   + optional `tile.set_validshape` + reverse `tile.reinterpret_view` for
+  ///   shifted, dynamic-offset, non-contiguous, or unaligned non-textract Vec
+  ///   slices on A2/A3 (narrowing BEFORE the reverse view keeps PTOAS planner
+  ///   legal).
+  VarPtr AppendMaterializedOperand(const VarPtr& operand, const SliceInfo& info, const Span& sp,
+                                   std::vector<StmtPtr>& stmts) {
+    auto slice_tile = As<TileType>(operand->GetType());
+    INTERNAL_CHECK(slice_tile && slice_tile->shape_.size() == 2)
+        << "CanonicalizeTileSlice: materialized slice must have a 2-D TileType result";
+    if (SupportsVecTextract(slice_tile->dtype_)) {
+      auto extract = BuildOperandExtract(operand, info, MemorySpace::Vec, sp);
+      stmts.push_back(extract);
+      return AppendSetValidShapeIfNeeded(extract->var_, operand, sp, stmts);
+    }
+
+    auto& reg = OpRegistry::GetInstance();
+    auto base_expr = VisitExpr(info.base);
+    auto base_tile = As<TileType>(info.base->GetType());
+    const bool full_identity_window =
+        IsConstValue(info.off_row, 0) && IsConstValue(info.off_col, 0) && base_tile &&
+        tile_view_semantics::ShapeExprListsEquivalent(base_tile->shape_, slice_tile->shape_);
+    // A2/A3 TEXTRACT rejects INT16/INT32. For a full-tile `[0, 0]` aligned
+    // INT16/INT32 window, `tile.adds(base, 0)` has identical offset and row
+    // stride and copies into a fresh Vec allocation without lossy conversion.
+    // Non-identity windows (shifted, dynamic-offset, non-contiguous, or
+    // unaligned) must not use inplace-safe `tile.adds` because MemoryReuse may
+    // alias dst onto base (#2010); route them through `.not_inplace_safe()`
+    // equal-width carrier `tile.extract` below.
+    if (full_identity_window && !NeedsAlignedVecMaterialization(info) &&
+        (slice_tile->dtype_ == DataType::INT16 || slice_tile->dtype_ == DataType::INT32)) {
+      auto zero = std::make_shared<ConstInt>(0, slice_tile->dtype_, sp);
+      auto copy_call = reg.Create("tile.adds", {base_expr, zero}, sp);
+      auto copy_var = std::make_shared<Var>(operand->name_hint_ + "_copy", copy_call->GetType(), sp);
+      stmts.push_back(std::make_shared<AssignStmt>(copy_var, copy_call, sp));
+      return AppendSetValidShapeIfNeeded(copy_var, operand, sp, stmts);
+    }
+
+    // Non-identity or unaligned non-textract Vec slice on A2/A3: reinterpret
+    // through an equal-width carrier dtype accepted by A2/A3 `pto.textract`,
+    // extract into a fresh non-aliasing Vec tile, apply `tile.set_validshape`
+    // on the fresh extract BEFORE the reverse `tile.reinterpret_view`, and
+    // reinterpret back to the slice's dtype.
+    if (auto carrier = VecTextractCarrierDType(slice_tile->dtype_);
+        carrier.has_value() && base_tile &&
+        !tile_view_semantics::GetEffectiveTileLayout(*base_tile).IsBoxed()) {
+      auto bind = [&](const std::string& suffix, const CallPtr& call) {
+        auto var = std::make_shared<Var>(operand->name_hint_ + suffix, call->GetType(), sp);
+        stmts.push_back(std::make_shared<AssignStmt>(var, call, sp));
+        return var;
+      };
+      auto src_carrier =
+          bind("_carrier", reg.Create("tile.reinterpret_view", {base_expr}, {{"dtype", *carrier}}, sp));
+      auto shape_tuple = NormalizeStaticShapeTuple(slice_tile->shape_, sp);
+      VarPtr extracted =
+          bind("_textract", reg.Create("tile.extract",
+                                       {src_carrier, VisitExpr(info.off_row), VisitExpr(info.off_col),
+                                        shape_tuple},
+                                       {{"target_memory", MemorySpace::Vec}}, sp));
+      extracted = AppendSetValidShapeIfNeeded(extracted, operand, sp, stmts);
+      return bind("_reinterp",
+                  reg.Create("tile.reinterpret_view", {extracted}, {{"dtype", slice_tile->dtype_}}, sp));
+    }
+
+    auto extract = BuildOperandExtract(operand, info, MemorySpace::Vec, sp);
+    stmts.push_back(extract);
+    return AppendSetValidShapeIfNeeded(extract->var_, operand, sp, stmts);
+  }
+
+  /// Materialize a tracked slice or buffer-aliasing view chain rooted at a
+  /// tracked slice. For a view alias (`tile.reshape`, `tile.reinterpret_view`,
+  /// `tile.transpose_view`, `tile.set_validshape`), materialize the underlying
+  /// slice first and replay the view op(s) on top of the fresh buffer so writes
+  /// through the original view remain aliased to the root storage.
+  VarPtr AppendMaterializedValue(const VarPtr& operand, const TrackedSliceRef& ref, const Span& sp,
+                                 std::vector<StmtPtr>& stmts) {
+    if (!ref.is_view_alias) {
+      if (ref.info->base && view_slice_aliases_.count(ref.info->base.get())) {
+        auto base_ref = FindTrackedVecSlice(ref.info->base);
+        if (base_ref) {
+          auto mat_base = AppendMaterializedValue(ref.info->base, *base_ref, sp, stmts);
+          SliceInfo rebased = *ref.info;
+          rebased.base = mat_base;
+          return AppendMaterializedOperand(operand, rebased, sp, stmts);
+        }
+      }
+      return AppendMaterializedOperand(operand, *ref.info, sp, stmts);
+    }
+
+    std::vector<std::pair<VarPtr, CallPtr>> chain;
+    VarPtr cur = operand;
+    while (cur) {
+      auto vit = view_slice_aliases_.find(cur.get());
+      if (vit == view_slice_aliases_.end()) break;
+      if (vit->second.view_call) chain.emplace_back(cur, vit->second.view_call);
+      cur = vit->second.source;
+    }
+    auto root_ref = FindTrackedVecSlice(cur);
+    INTERNAL_CHECK(root_ref && !root_ref->is_view_alias)
+        << "CanonicalizeTileSlice: view alias chain must terminate at a tracked slice";
+    VarPtr materialized = AppendMaterializedValue(cur, *root_ref, sp, stmts);
+    auto& reg = OpRegistry::GetInstance();
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+      const auto& [view_var, view_call] = *it;
+      std::vector<ExprPtr> new_args;
+      new_args.reserve(view_call->args_.size());
+      new_args.push_back(materialized);
+      for (size_t i = 1; i < view_call->args_.size(); ++i) {
+        new_args.push_back(VisitExpr(view_call->args_[i]));
+      }
+      auto replayed = reg.Create(view_call->op_->name_, new_args, view_call->kwargs_, sp);
+      auto replayed_var = std::make_shared<Var>(view_var->name_hint_ + "_mat", replayed->GetType(), sp);
+      stmts.push_back(std::make_shared<AssignStmt>(replayed_var, replayed, sp));
+      materialized = replayed_var;
+    }
+    return materialized;
+  }
+
   /// If `assign` is a col-expand op with a Vec `tile.slice` operand whose lazy
   /// materialization would corrupt its source, return a fresh
   /// `tile.extract(src, off_row, off_col, shape, target_memory=Vec)` for each
@@ -1725,20 +2283,25 @@ class CanonicalizeMutator : public IRMutator {
     // a hazardous Vec slice.
     for (size_t i = 0; i < call->args_.size(); ++i) {
       auto operand = AsVarLike(call->args_[i]);
-      if (!operand) continue;
-      auto it = slices_.find(operand.get());
-      if (it == slices_.end()) continue;
+      auto ref = FindTrackedVecSlice(operand);
+      if (!ref) continue;
       // Only Vec-or-unassigned slices: an explicit non-Vec slice (Left/Right/Acc)
       // feeding a col-expand op keeps the later InferTileMemorySpace implicit
       // move(..., Vec) path; rewriting it here would synthesize a tile.extract
       // from the wrong source memory class.  (memory_space is unset before that
       // pass — treat nullopt as Vec.)
-      const auto& ms = it->second.memory_space;
+      const auto& ms = ref->info->memory_space;
       if (ms.has_value() && *ms != MemorySpace::Vec) continue;
-      if (!MaterializationCorruptsSource(operand, it->second)) continue;  // identity textract, safe
-      auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
-      extracts.push_back(extract);
-      new_args[i] = extract->var_;
+      // Always materialize non-canonical (4-arg / narrowed) Vec slices for
+      // col-expand: leaving them for lazy codegen materialization drops their
+      // narrowing under `memory_planner=PTOAS` and emits an undefined SSA
+      // target for MemRef-less / parameter-backed sources.
+      if (!ref->is_non_canonical && !MaterializationCorruptsSource(ref->slice_var, *ref->info) &&
+          !NeedsAlignedVecMaterialization(*ref->info) &&
+          !NeedsColExpandUnsupportedTextract(ref->slice_var)) {
+        continue;  // identity textract, safe
+      }
+      new_args[i] = AppendMaterializedValue(operand, *ref, sp, extracts);
       rewrote = true;
     }
     if (!rewrote) return std::nullopt;
@@ -1832,17 +2395,26 @@ class CanonicalizeMutator : public IRMutator {
   /// aligned.  Unknown shape/offset cases are materialized conservatively.
   bool NeedsAlignedVecMaterialization(const SliceInfo& info) const {
     if (!IsVecOrUnassigned(info)) return false;
+    if (info.base) {
+      if (auto vit = view_slice_aliases_.find(info.base.get()); vit != view_slice_aliases_.end()) {
+        if (NeedsAlignedVecMaterialization(vit->second.info)) return true;
+      }
+    }
     auto address_modulo = VecSliceAddressModulo(info);
     return !address_modulo.has_value() || *address_modulo != 0;
   }
 
   /// Materialize every unaligned Vec slice operand of an ordinary call through
-  /// a fresh Vec `tile.extract`.  This is deliberately consumer-independent:
+  /// a fresh Vec copy.  This is deliberately consumer-independent:
   /// the alignment contract belongs to PTO vector operands, not to one
   /// elementwise opcode. `tile.slice` is only another view and remains peeled;
-  /// `tile.extract` has its own direct slice-folding rewrite above.
+  /// pure buffer-aliasing views (`tile.reshape`, `tile.reinterpret_view`,
+  /// `tile.transpose_view`, `tile.set_validshape`) keep aliasing and propagate
+  /// slice provenance to actual read consumers; `tile.extract` has its own
+  /// direct slice-folding rewrite above.
   std::optional<MaterializedCall> TryMaterializeUnalignedVecCall(const CallPtr& call) {
-    if (!call || !call->op_ || IsOp(call, "tile.slice") || IsOp(call, "tile.extract")) {
+    if (!call || !call->op_ || IsOp(call, "tile.slice") || IsOp(call, "tile.extract") ||
+        IsPureBufferAliasingViewCall(call)) {
       return std::nullopt;
     }
 
@@ -1851,14 +2423,13 @@ class CanonicalizeMutator : public IRMutator {
     std::vector<ExprPtr> new_args = call->args_;
     bool rewrote = false;
     for (size_t i = 0; i < call->args_.size(); ++i) {
+      // Never redirect a caller-observable write destination (e.g. `tile.write`,
+      // `tile.fillpad_inplace`, `tile.assemble`) into a detached copy.
+      if (CallWritesObservableOperand(call, i)) continue;
       auto operand = AsVarLike(call->args_[i]);
-      if (!operand) continue;
-      auto it = slices_.find(operand.get());
-      if (it == slices_.end()) continue;
-      if (!NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
-      extracts.push_back(extract);
-      new_args[i] = extract->var_;
+      auto ref = FindTrackedVecSlice(operand);
+      if (!ref || !NeedsAlignedVecMaterialization(*ref->info)) continue;
+      new_args[i] = AppendMaterializedValue(operand, *ref, sp, extracts);
       rewrote = true;
     }
     if (!rewrote) return std::nullopt;
@@ -1868,38 +2439,57 @@ class CanonicalizeMutator : public IRMutator {
     return MaterializedCall{std::move(extracts), std::move(new_call)};
   }
 
-  /// Replace a plain SSA alias of an unaligned slice with an extract assigned
-  /// directly to the alias Var.  The slice cannot then escape the consumer
-  /// lookup merely by changing SSA identity.
+  /// Handle a plain SSA alias (`a = source`) of a tracked Vec slice.
+  /// When the slice is unaligned and its storage is never written, materialize
+  /// directly at the alias assignment so the slice cannot escape via SSA
+  /// identity. When storage may be written (or the slice is aligned), keep the
+  /// zero-copy alias (Phase 1 already recorded `a` in `plain_slice_aliases_`
+  /// or `view_slice_aliases_` so reads materialize against current storage
+  /// while writes hit the root).
   std::optional<StmtPtr> TryMaterializeUnalignedVecAlias(const AssignStmtPtr& assign) {
     auto source = AsVarLike(assign->value_);
-    auto it = source ? slices_.find(source.get()) : slices_.end();
-    if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) return std::nullopt;
-
-    auto extract = BuildOperandExtract(source, it->second, MemorySpace::Vec, assign->span_);
+    if (!source) return std::nullopt;
+    auto ref = FindTrackedVecSlice(source);
+    if (!ref) return std::nullopt;
+    if (!NeedsAlignedVecMaterialization(*ref->info) || storage_.MayBeWritten(source.get())) {
+      return std::nullopt;
+    }
+    auto source_tile = As<TileType>(source->GetType());
+    if (!ref->is_non_canonical && !ref->is_view_alias && source_tile &&
+        SupportsVecTextract(source_tile->dtype_) &&
+        (!ref->info->base || !view_slice_aliases_.count(ref->info->base.get()))) {
+      auto extract = BuildOperandExtract(source, *ref->info, MemorySpace::Vec, assign->span_);
+      auto new_assign = MutableCopy(assign);
+      new_assign->value_ = extract->value_;
+      return new_assign;
+    }
+    std::vector<StmtPtr> stmts;
+    auto materialized = AppendMaterializedValue(source, *ref, assign->span_, stmts);
     auto new_assign = MutableCopy(assign);
-    new_assign->value_ = extract->value_;
-    return new_assign;
+    new_assign->value_ = materialized;
+    stmts.push_back(new_assign);
+    return SeqStmts::Flatten(std::move(stmts), assign->span_);
   }
 
-  /// Materialize unaligned slice initializers before a loop and substitute the
-  /// fresh aligned buffers through that loop's IterArgs.  Yield operand handling
-  /// above performs the same conversion for values carried to later iterations.
+  /// Materialize unaligned slice initializers before a loop and replace the
+  /// corresponding `IterArg` with the fresh aligned buffer. Remap the `IterArg`
+  /// (never the initializer Var itself) so direct references to the slice
+  /// inside the loop body still materialize against current storage.
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> extracts;
-    std::vector<const Expr*> remapped_sources;
+    std::vector<const Expr*> remapped_iter_args;
     for (const auto& iter_arg : op->iter_args_) {
       auto init = AsVarLike(VisitExpr(iter_arg->initValue_));
-      auto it = init ? slices_.find(init.get()) : slices_.end();
-      if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(init, it->second, MemorySpace::Vec, op->span_);
-      extracts.push_back(extract);
-      var_remap_[init.get()] = extract->var_;
-      remapped_sources.push_back(init.get());
+      auto ref = FindTrackedVecSlice(init);
+      if (!ref || !NeedsAlignedVecMaterialization(*ref->info)) continue;
+      auto materialized = AppendMaterializedValue(init, *ref, op->span_, extracts);
+      var_remap_[iter_arg.get()] = std::make_shared<IterArg>(iter_arg->name_hint_, materialized->GetType(),
+                                                             materialized, iter_arg->span_);
+      remapped_iter_args.push_back(iter_arg.get());
     }
 
     auto new_loop = IRMutator::VisitLoopStmt_(op);
-    for (const auto* source : remapped_sources) var_remap_.erase(source);
+    for (const auto* iter_arg : remapped_iter_args) var_remap_.erase(iter_arg);
     if (extracts.empty()) return new_loop;
     extracts.push_back(new_loop);
     return SeqStmts::Flatten(std::move(extracts), op->span_);
@@ -1909,19 +2499,46 @@ class CanonicalizeMutator : public IRMutator {
   /// changed: planned sources become the new base (the extract is a fresh,
   /// dense buffer, so the chained offset restarts from it), and a source that
   /// was itself rebased propagates its new base and offsets.
-  void RebaseOnPlannedSource(SliceInfo& info, const Span& span) {
+  bool RebaseOnPlannedSource(SliceInfo& info, const Span& span,
+                             const std::unordered_set<const Var*>& rebased_slices,
+                             bool allow_non_canonical_source) {
     auto planned = definition_site_extracts_.find(info.source.get());
     if (planned != definition_site_extracts_.end()) {
-      info.base = planned->second->var_;
+      info.base = planned->second.result_var;
       info.off_row = info.source_off_row;
       info.off_col = info.source_off_col;
-      return;
+      return true;
     }
-    auto source = slices_.find(info.source.get());
-    if (source == slices_.end() || source->second.base.get() == info.base.get()) return;
-    info.base = source->second.base;
-    info.off_row = MakeCanonicalIndexAdd(source->second.off_row, info.source_off_row, span);
-    info.off_col = MakeCanonicalIndexAdd(source->second.off_col, info.source_off_col, span);
+    if (auto pait = planned_aliases_.find(info.source.get()); pait != planned_aliases_.end()) {
+      info.base = pait->second;
+      info.off_row = info.source_off_row;
+      info.off_col = info.source_off_col;
+      return true;
+    }
+    if (!rebased_slices.count(info.source.get())) return false;
+    if (auto source = slices_.find(info.source.get()); source != slices_.end()) {
+      info.base = source->second.base;
+      info.off_row = MakeCanonicalIndexAdd(source->second.off_row, info.source_off_row, span);
+      info.off_col = MakeCanonicalIndexAdd(source->second.off_col, info.source_off_col, span);
+      return true;
+    }
+    if (auto ait = plain_slice_aliases_.find(info.source.get()); ait != plain_slice_aliases_.end()) {
+      if (allow_non_canonical_source || !ait->second.is_non_canonical) {
+        info.base = ait->second.info.base;
+        info.off_row = MakeCanonicalIndexAdd(ait->second.info.off_row, info.source_off_row, span);
+        info.off_col = MakeCanonicalIndexAdd(ait->second.info.off_col, info.source_off_col, span);
+        return true;
+      }
+    }
+    if (!allow_non_canonical_source) return false;
+    if (auto nc_source = non_canonical_slices_.find(info.source.get());
+        nc_source != non_canonical_slices_.end()) {
+      info.base = nc_source->second.base;
+      info.off_row = MakeCanonicalIndexAdd(nc_source->second.off_row, info.source_off_row, span);
+      info.off_col = MakeCanonicalIndexAdd(nc_source->second.off_col, info.source_off_col, span);
+      return true;
+    }
+    return false;
   }
 
   // The canonical offsets may be complete for their immediate base while an earlier reshape or
@@ -1943,13 +2560,24 @@ class CanonicalizeMutator : public IRMutator {
 
   /// Own copy: planning rebases chained windows in place.
   std::unordered_map<const Var*, SliceInfo> slices_;
+  std::unordered_map<const Var*, SliceInfo> non_canonical_slices_;
+  std::unordered_map<const Var*, SliceCollector::PlainSliceAliasInfo> plain_slice_aliases_;
+  std::unordered_map<const Var*, SliceCollector::ViewSliceAliasInfo> view_slice_aliases_;
+  /// Plain SSA aliases whose underlying slice was replaced by a definition-site
+  /// extract; maps alias Var -> the planned extract/set_validshape result Var.
+  std::unordered_map<const Var*, VarPtr> planned_aliases_;
+  /// Buffer-aliasing views whose underlying slice was replaced by a
+  /// definition-site materialization (so the view itself now reads an aligned
+  /// fresh buffer once `IRMutator` remaps its input).
+  std::unordered_set<const Var*> planned_views_;
   const SliceStorageAnalysis& storage_;
   const std::unordered_set<const Var*>& reindexed_views_;
   const std::unordered_map<const Var*, SliceInfo>& windows_;
   const std::unordered_map<const Var*, SliceInfo>& packed_windows_;
   const std::unordered_map<const Var*, ExprPtr>& scalar_defs_;
-  /// Slice Var -> the `tile.extract` assignment that replaces its definition.
-  std::unordered_map<const Var*, AssignStmtPtr> definition_site_extracts_;
+  /// Slice Var -> the `tile.extract` (+ optional `tile.set_validshape`) that
+  /// replaces its definition.
+  std::unordered_map<const Var*, PlannedMaterialization> definition_site_extracts_;
 };
 
 /// Phase 3a — collect uses outside removable slices. A slice keeps its
@@ -1968,7 +2596,10 @@ class VarUseCollector : public IRVisitor {
     const bool coefficient_view = coefficient_views_ && coefficient_views_->count(var);
     const bool removable = coefficient_views_
                                ? coefficient_view
-                               : collector_.slices.count(var) || collector_.packed_windows.count(var);
+                               : collector_.slices.count(var) || collector_.non_canonical_slices.count(var) ||
+                                     collector_.plain_slice_aliases.count(var) ||
+                                     collector_.view_slice_aliases.count(var) ||
+                                     collector_.packed_windows.count(var);
     if (removable) {
       if (const auto source = AsVarLike(op->value_)) {
         slice_sources.emplace(var, source.get());
@@ -1976,7 +2607,8 @@ class VarUseCollector : public IRVisitor {
       }
       const auto call = As<Call>(op->value_);
       if (call && !call->args_.empty() &&
-          (IsOp(call, "tile.slice") || IsOp(call, "tile.set_validshape") || coefficient_view)) {
+          (IsOp(call, "tile.slice") || IsOp(call, "tile.set_validshape") ||
+           IsPureBufferAliasingViewCall(call) || coefficient_view)) {
         const auto source = AsVarLike(call->args_[0]);
         if (!source) {
           VisitExpr(op->value_);
@@ -2134,6 +2766,7 @@ Pass CanonicalizeTileSlice() {
     if (!collector->windows.empty() || !collector->reindexed_views.empty()) {
       SliceStorageAnalysis storage;
       storage.VisitStmt(new_body);
+      storage.PropagatePlainAliasUses(collector->plain_alias_order);
       CanonicalizeMutator mutator(*collector, storage);
       mutator.CheckPeerWritebackDestinations(storage, collector->windows);
       mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);

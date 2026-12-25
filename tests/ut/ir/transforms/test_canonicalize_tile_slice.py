@@ -55,10 +55,13 @@ Coverage:
   ``tile.reshape``, and an unassigned ``EvalStmt`` accumulator call).
 """
 
+import time
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
+from pypto.backend import BackendType, reset_for_testing, set_backend_type
 
 
 def _run_pass(program: ir.Program) -> ir.Program:
@@ -1491,6 +1494,1440 @@ class TestSliceIntoColExpand:
                 return out
 
         ir.assert_structural_equal(_run_pass(Before), Before)
+
+    def test_dynamic_row_slice_feeding_narrowed_valid_slice_materializes(self):
+        """A dynamic-offset Vec ``tile.slice`` feeding a 4-arg narrowed
+        ``tile.slice`` (e.g. from ``ConvertTensorMul`` valid-column narrowing)
+        must still materialize into a fresh ``tile.extract``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                row_off: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                c_row: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 32], [row_off, 0]
+                )
+                c_narrow: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    c_row, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                row_off: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow_ext: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, row_off, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow_valid: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    c_narrow_ext, 1, 16
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_mutable_dynamic_row_slice_feeding_narrowed_valid_slice_materializes_at_col_expand(self):
+        """When the source tile is written between the narrowed 4-arg slice and
+        ``tile.col_expand_mul``, materialization must happen after the write at
+        the ``col_expand_mul`` consumer site (preserving valid_shape)."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                row_off: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                c_row: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 32], [row_off, 0]
+                )
+                c_narrow: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    c_row, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                _padded = pl.tile.fillpad_inplace(table_t, pad_value=0)
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                row_off: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                _padded = pl.tile.fillpad_inplace(table_t, pad_value=0)
+                c_narrow_ext: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, row_off, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow_valid: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    c_narrow_ext, 1, 16
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_mutable_unaligned_slice_feeding_narrowed_valid_muls_materializes_after_write(self):
+        """An unaligned Vec slice feeding a narrowed 4-arg slice on mutable
+        storage must materialize after an intervening write at the consumer."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                c_row: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(table_t, [1, 16], [0, 1])
+                c_narrow: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    c_row, [1, 16], [0, 0], valid_shape=[1, 8]
+                )
+                _padded = pl.tile.fillpad_inplace(table_t, pad_value=0)
+                scaled: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(c_narrow, 0.5)
+                out = pl.store(scaled, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                _padded = pl.tile.fillpad_inplace(table_t, pad_value=0)
+                c_narrow_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                c_narrow_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    c_narrow_ext, 1, 8
+                )
+                scaled: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(c_narrow_valid, 0.5)
+                out = pl.store(scaled, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_static_aligned_slice_feeding_narrowed_valid_slice_materializes_for_col_expand(self):
+        """A narrowed 4-arg Vec ``tile.slice`` feeding ``tile.col_expand_mul``
+        must materialize into a fresh ``tile.extract`` + ``tile.set_validshape``
+        even when aligned and contiguous, so ``memory_planner=PTOAS`` does not
+        merge away the narrowing and MemRef-less/parameter tiles do not emit an
+        undefined lazy target."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                c_row: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(table_t, [1, 32], [2, 0])
+                c_narrow: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    c_row, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                table: pl.Tensor[[4, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow_ext: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 2, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow_valid: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    c_narrow_ext, 1, 16
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_aligned_noncontiguous_slice_feeding_narrowed_valid_muls_left_untouched(self):
+        """An aligned non-contiguous Vec slice feeding a narrowed 4-arg
+        ``tile.slice`` and an ordinary elementwise op must not detach."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 128], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+            ) -> pl.Tensor[[16, 64], pl.FP32]:
+                local: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [16, 128], target_memory=pl.Mem.Vec
+                )
+                hi: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec] = pl.tile.slice(local, [16, 64], [0, 64])
+                hi_narrow: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    hi, [16, 64], [0, 0], valid_shape=[16, 32]
+                )
+                scaled: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec] = pl.tile.muls(hi_narrow, 0.5)
+                out = pl.store(scaled, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
+
+    def test_non_canonical_through_canonical_to_non_canonical_materializes_col_expand(self):
+        """A 4-arg -> 3-arg -> 4-arg Vec slice chain whose middle 3-arg slice is
+        not rebased must preserve the outer non-contiguous base tile and
+        accumulated offsets, materializing before ``tile.col_expand_mul``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[4, 32], pl.FP32],
+                vec: pl.Tensor[[1, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                nc1: pl.Tile[[4, 24], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [4, 24], [0, 8], valid_shape=[4, 24]
+                )
+                s2: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(nc1, [4, 16], [0, 8])
+                nc3: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    s2, [4, 16], [0, 0], valid_shape=[4, 8]
+                )
+                prod: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(nc3, v_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[4, 32], pl.FP32],
+                vec: pl.Tensor[[1, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                nc3_textract: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 16, shape=[4, 16], target_memory=pl.Mem.Vec
+                )
+                nc3_valid: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    nc3_textract, 4, 8
+                )
+                prod: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(nc3_valid, v_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_narrowed_slice_of_fp16_iter_arg_does_not_peel_past_carry(self):
+        """A narrowed 4-arg ``tile.slice`` chained from a non-FP32 loop
+        ``IterArg`` must extract from the loop carry, not peel past it to the
+        pre-loop initializer's base tile."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                vec: pl.Tensor[[1, 16], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                s0: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.slice(table_t, [4, 32], [4, 0])
+                init_raw: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                    init_raw, 4, 8
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0, init_out)):
+                    s1: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.slice(carry, [4, 32], [0, 0])
+                    nc2: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.slice(
+                        s1, [4, 16], [0, 0], valid_shape=[4, 8]
+                    )
+                    prod: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.col_expand_mul(nc2, v_t)
+                    next_carry: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, prod)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                vec: pl.Tensor[[1, 16], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                s0: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.slice(table_t, [4, 32], [4, 0])
+                init_raw: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                    init_raw, 4, 8
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0, init_out)):
+                    nc2_textract: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                        carry, 0, 0, shape=[4, 16], target_memory=pl.Mem.Vec
+                    )
+                    nc2_valid: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                        nc2_textract, 4, 8
+                    )
+                    prod: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.col_expand_mul(nc2_valid, v_t)
+                    next_carry: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, prod)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_canonical_slice_of_narrowed_slice_preserves_valid_shape_and_materializes(self):
+        """A 3-arg ``tile.slice`` chained on a narrowed 4-arg Vec slice must
+        peel to the root tile, materialize before ``tile.col_expand_mul``, and
+        preserve its inherited narrowed ``valid_shape``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[4, 32], pl.FP32],
+                vec: pl.Tensor[[1, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                nc1: pl.Tile[[4, 24], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [4, 24], [0, 8], valid_shape=[4, 8]
+                )
+                s2: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(nc1, [4, 16], [0, 0])
+                prod: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(s2, v_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[4, 32], pl.FP32],
+                vec: pl.Tensor[[1, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                table_t: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [4, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                s2_textract: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 8, shape=[4, 16], target_memory=pl.Mem.Vec
+                )
+                s2_valid: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    s2_textract, 4, 8
+                )
+                prod: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(s2_valid, v_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_unaligned_narrowed_slice_write_destination_preserves_source_storage(self):
+        """A scalar write (`tile.write`) to an unaligned 4-arg slice must stay on
+        the source-aliasing view rather than writing into a detached extract."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+            ) -> pl.Tensor[[1, 32], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                c: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                _written = pl.tile.write(c, [0, 0], 42.0)
+                out = pl.store(table_t, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
+
+    def test_mutable_plain_alias_of_unaligned_narrowed_slice_materializes_at_read(self):
+        """A plain SSA alias of a mutable unaligned 4-arg slice must not snapshot
+        at alias assignment; it must materialize at the read site after any root write."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                a: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = n
+                _written = pl.tile.write(table_t, [0, 1], 42.0)
+                scaled: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a, 0.5)
+                out = pl.store(scaled, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                _written = pl.tile.write(table_t, [0, 1], 42.0)
+                a_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                a_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(a_ext, 1, 8)
+                scaled: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a_valid, 0.5)
+                out = pl.store(scaled, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_unaligned_narrowed_slice_loop_init_remaps_only_iter_arg(self):
+        """Materializing an unaligned 4-arg slice loop initializer must replace
+        only the ``IterArg`` init value so direct body reads of the slice after
+        a root write still materialize against live storage."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                for _i, (carry,) in pl.range(2, init_values=(n,)):
+                    _written = pl.tile.write(table_t, [0, 1], 42.0)
+                    fresh: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(n, 0.5)
+                    summed: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.add(carry, fresh)
+                    res: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.yield_(summed)
+                out = pl.store(res, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n_init_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                n_init_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                    n_init_ext, 1, 8
+                )
+                for _i, (carry,) in pl.range(2, init_values=(n_init_valid,)):
+                    _written = pl.tile.write(table_t, [0, 1], 42.0)
+                    n_body_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                        table_t, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                    )
+                    n_body_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(
+                        n_body_ext, 1, 8
+                    )
+                    fresh: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(n_body_valid, 0.5)
+                    summed: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.add(carry, fresh)
+                    res: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.yield_(summed)
+                out = pl.store(res, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_slice_of_unaligned_loop_carry_uses_remapped_iter_arg(self):
+        """Slicing a loop ``IterArg`` whose initializer was materialized from an
+        unaligned Vec slice must extract from the remapped ``IterArg`` (no stale SSA)."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                vec: pl.Tensor[[1, 16], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                s0: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.slice(table_t, [4, 24], [0, 1])
+                init_raw: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                    init_raw, 4, 8
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0, init_out)):
+                    _w = pl.tile.write(table_t, [0, 1], pl.cast(1.0, pl.FP16))
+                    nc2: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.slice(
+                        carry, [4, 16], [0, 0], valid_shape=[4, 8]
+                    )
+                    prod: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.col_expand_mul(nc2, v_t)
+                    next_carry: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, prod)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                vec: pl.Tensor[[1, 16], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                v_t: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 16], valid_shape=[1, 8], target_memory=pl.Mem.Vec
+                )
+                init_raw: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                    init_raw, 4, 8
+                )
+                s0_ext: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 1, shape=[4, 24], target_memory=pl.Mem.Vec
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0_ext, init_out)):
+                    _w = pl.tile.write(table_t, [0, 1], pl.cast(1.0, pl.FP16))
+                    nc2_ext: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                        carry, 0, 0, shape=[4, 16], target_memory=pl.Mem.Vec
+                    )
+                    nc2_valid: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.set_validshape(
+                        nc2_ext, 4, 8
+                    )
+                    prod: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.col_expand_mul(nc2_valid, v_t)
+                    next_carry: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, prod)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_chained_slice_through_plain_alias_preserves_unaligned_and_narrowed_provenance(self):
+        """A 3-arg ``tile.slice`` taken over a plain SSA alias of a narrowed 4-arg
+        Vec slice must inherit non-canonical provenance and materialize for
+        ``tile.col_expand_mul``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    vec_t, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                a: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = n
+                s2: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(a, [1, 32], [0, 0])
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, s2)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                s2_ext: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    vec_t, 0, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                s2_valid: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(s2_ext, 1, 16)
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, s2_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_narrowed_slice_inheriting_int32_valid_extent_casts_to_index(self):
+        """Materializing a 4-arg Vec slice that inherits an INT32 valid extent
+        on the non-narrowed axis must cast that extent to INDEX before calling
+        ``tile.set_validshape``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x,
+                    [0, 0],
+                    [8, 32],
+                    valid_shape=[8, pl.min(n, pl.cast(16, pl.INT32))],
+                    target_memory=pl.Mem.Vec,
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec,
+                    [0, 0],
+                    [1, 32],
+                    valid_shape=[1, pl.min(n, pl.cast(16, pl.INT32))],
+                    target_memory=pl.Mem.Vec,
+                )
+                x_narrow: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    x_t, [8, 32], [0, 0], valid_shape=[4, 24]
+                )
+                prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_narrow, vec_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x,
+                    [0, 0],
+                    [8, 32],
+                    valid_shape=[8, pl.min(n, pl.cast(16, pl.INT32))],
+                    target_memory=pl.Mem.Vec,
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec,
+                    [0, 0],
+                    [1, 32],
+                    valid_shape=[1, pl.min(n, pl.cast(16, pl.INT32))],
+                    target_memory=pl.Mem.Vec,
+                )
+                x_ext: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    x_t, 0, 0, shape=[8, 32], target_memory=pl.Mem.Vec
+                )
+                v_idx = pl.cast(pl.min(n, pl.cast(16, pl.INT32)), pl.INDEX)
+                x_valid: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(x_ext, 4, v_idx)
+                prod: pl.Tile[
+                    [8, 32],
+                    pl.FP32,
+                    pl.Mem.Vec,
+                    pl.TileView(valid_shape=[4, pl.min(n, pl.cast(16, pl.INT32))]),
+                ] = pl.tile.col_expand_mul(x_valid, vec_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_extract_folding_over_slice_of_remapped_loop_carry_uses_new_iter_arg(self):
+        """Folding ``tile.extract`` over a canonical slice of a remapped loop
+        ``IterArg`` must substitute the remapped ``IterArg`` rather than emitting
+        a stale reference to the pre-remap ``IterArg``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                s0: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.slice(table_t, [4, 24], [0, 1])
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0, init_out)):
+                    _w = pl.tile.write(table_t, [0, 1], pl.cast(1.0, pl.FP16))
+                    s1: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.slice(carry, [4, 16], [0, 0])
+                    ext: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                        s1, 0, 0, shape=[4, 16], target_memory=pl.Mem.Vec
+                    )
+                    next_carry: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, ext)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                table: pl.Tensor[[8, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP16]],
+            ) -> pl.Tensor[[4, 16], pl.FP16]:
+                table_t: pl.Tile[[8, 32], pl.FP16, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                init_out: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.full(
+                    [4, 16], dtype=pl.FP16, value=0.0
+                )
+                s0_ext: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                    table_t, 0, 1, shape=[4, 24], target_memory=pl.Mem.Vec
+                )
+                for _i, (carry, acc) in pl.range(2, init_values=(s0_ext, init_out)):
+                    _w = pl.tile.write(table_t, [0, 1], pl.cast(1.0, pl.FP16))
+                    ext: pl.Tile[[4, 16], pl.FP16, pl.Mem.Vec] = pl.tile.extract(
+                        carry, 0, 0, shape=[4, 16], target_memory=pl.Mem.Vec
+                    )
+                    next_carry: pl.Tile[[4, 24], pl.FP16, pl.Mem.Vec] = pl.tile.adds(carry, 1.0)
+                    carry_end, acc_end = pl.yield_(next_carry, ext)
+                out = pl.store(acc_end, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_immutable_narrowed_slice_consumed_via_plain_alias_materializes_at_definition(self):
+        """An immutable aligned 4-arg Vec slice consumed only through a plain SSA
+        alias must materialize once at its definition site (no duplicate extracts)."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    vec_t, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                a: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = n
+                prod0: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, a)
+                prod1: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_add(x_t, a)
+                s0 = pl.store(prod0, [0, 0], out0)
+                s1 = pl.store(prod1, [0, 0], out1)
+                return s0, s1
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                vec: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+                x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                vec_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    vec, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n_ext: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    vec_t, 0, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                n_valid: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(n_ext, 1, 16)
+                a: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = n_valid
+                prod0: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, a)
+                prod1: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_add(x_t, a)
+                s0 = pl.store(prod0, [0, 0], out0)
+                s1 = pl.store(prod1, [0, 0], out1)
+                return s0, s1
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_slice_of_tile_write_result_defers_materialization_past_subsequent_write(self):
+        """``tile.write`` aliases its result to its destination, so slicing the
+        write result and later mutating the original tile must defer
+        materialization to the ``col_expand_mul`` consumer rather than
+        snapshotting stale data at the slice definition."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 16], pl.FP32],
+                t_in: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
+                x_t: pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=pl.Mem.Vec
+                )
+                t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                w: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.write(t, [0, 0], 1.0)
+                v: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    w, [1, 16], [0, 8], valid_shape=[1, 8]
+                )
+                pl.tile.write(t, [0, 8], 42.0)
+                y: pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, v)
+                out = pl.store(y, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 16], pl.FP32],
+                t_in: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
+                x_t: pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=pl.Mem.Vec
+                )
+                t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                w: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.write(t, [0, 0], 1.0)
+                pl.tile.write(t, [0, 8], 42.0)
+                v_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    w, 0, 8, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                v_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(v_ext, 1, 8)
+                y: pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, v_valid)
+                out = pl.store(y, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_write_through_reshaped_unaligned_slice_preserves_aliasing(self):
+        """A zero-copy ``tile.reshape`` over an unaligned 4-arg slice must not
+        materialize its operand when writing through the reshaped view."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                t_in: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+            ) -> pl.Tensor[[1, 32], pl.FP32]:
+                t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                a: pl.Tile[[2, 8], pl.FP32, pl.Mem.Vec] = pl.tile.reshape(n, [2, 8])
+                pl.tile.write(a, [0, 0], 42.0)
+                out = pl.store(t, [0, 0], out)
+                return out
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
+
+    def test_write_and_read_through_reshaped_unaligned_slice_materializes_at_read(self):
+        """When an unaligned slice is reshaped, written through, and then read,
+        the reshape stays zero-copy for the write and materializes + replays at
+        the read consumer after the write."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                t_in: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[2, 8], pl.FP32]],
+            ) -> tuple[pl.Tensor[[1, 32], pl.FP32], pl.Tensor[[2, 8], pl.FP32]]:
+                t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                a: pl.Tile[[2, 8], pl.FP32, pl.Mem.Vec] = pl.tile.reshape(n, [2, 8])
+                pl.tile.write(a, [0, 0], 42.0)
+                y: pl.Tile[[2, 8], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a, 2.0)
+                s0 = pl.store(t, [0, 0], out0)
+                s1 = pl.store(y, [0, 0], out1)
+                return s0, s1
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                t_in: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[2, 8], pl.FP32]],
+            ) -> tuple[pl.Tensor[[1, 32], pl.FP32], pl.Tensor[[2, 8], pl.FP32]]:
+                t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                n: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                    t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                a: pl.Tile[[2, 8], pl.FP32, pl.Mem.Vec] = pl.tile.reshape(n, [2, 8])
+                pl.tile.write(a, [0, 0], 42.0)
+                n_ext: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    t, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                n_valid: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(n_ext, 1, 8)
+                a_mat = pl.tile.reshape(n_valid, [2, 8])
+                y: pl.Tile[[2, 8], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a_mat, 2.0)
+                s0 = pl.store(t, [0, 0], out0)
+                s1 = pl.store(y, [0, 0], out1)
+                return s0, s1
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    @pytest.mark.parametrize("dtype", [pl.INT16, pl.INT32], ids=["int16", "int32"])
+    @pytest.mark.parametrize(
+        "backend_type", [BackendType.Ascend910, BackendType.Ascend950], ids=["a2a3", "a5"]
+    )
+    def test_narrowed_integer_col_expand_uses_arch_supported_copy_op(self, dtype, backend_type):
+        """A2/A3 ``pto.textract`` rejects INT16/INT32, so materializing an
+        aligned INT16/INT32 narrowed Vec slice for ``tile.col_expand_mul`` uses
+        ``tile.adds(..., 0)`` on A2/A3 and ``tile.extract`` on A5."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], dtype],
+                c: pl.Tensor[[1, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 32], dtype]],
+            ) -> pl.Tensor[[8, 32], dtype]:
+                x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                c_narrow: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.slice(
+                    c_t, [1, 32], [0, 0], valid_shape=[1, 16]
+                )
+                prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_narrow)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class ExpectedA2A3:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], dtype],
+                c: pl.Tensor[[1, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 32], dtype]],
+            ) -> pl.Tensor[[8, 32], dtype]:
+                x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                c_copy = pl.tile.adds(c_t, pl.const(0, dtype))
+                c_valid = pl.tile.set_validshape(c_copy, 1, 16)
+                prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class ExpectedA5:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], dtype],
+                c: pl.Tensor[[1, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 32], dtype]],
+            ) -> pl.Tensor[[8, 32], dtype]:
+                x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                c_ext: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.extract(
+                    c_t, 0, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                c_valid: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.set_validshape(c_ext, 1, 16)
+                prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, c_valid)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        reset_for_testing()
+        set_backend_type(backend_type)
+        try:
+            expected = ExpectedA2A3 if backend_type == BackendType.Ascend910 else ExpectedA5
+            ir.assert_structural_equal(_run_pass(Before), expected)
+        finally:
+            reset_for_testing()
+
+    @pytest.mark.parametrize(
+        ("dtype", "carrier"),
+        [(pl.INT16, pl.FP16), (pl.INT32, pl.FP32)],
+        ids=["int16", "int32"],
+    )
+    def test_unaligned_integer_slice_a2a3_extracts_via_equal_width_carrier(self, dtype, carrier):
+        """An unaligned INT16/INT32 Vec slice on A2/A3 cannot use ``tile.adds``
+        on an unaligned subview or ``pto.textract`` directly on i16/i32; it
+        must reinterpret through an equal-width A2/A3 textract carrier dtype."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 16], dtype],
+                table: pl.Tensor[[1, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 16], dtype]],
+            ) -> pl.Tensor[[8, 16], dtype]:
+                x_t: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                v: pl.Tile[[1, 16], dtype, pl.Mem.Vec] = pl.tile.slice(
+                    table_t, [1, 16], [0, 1], valid_shape=[1, 8]
+                )
+                prod: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, v)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 16], dtype],
+                table: pl.Tensor[[1, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 16], dtype]],
+            ) -> pl.Tensor[[8, 16], dtype]:
+                x_t: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=pl.Mem.Vec
+                )
+                table_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+                )
+                src_carrier = pl.tile.reinterpret_view(table_t, dtype=carrier)
+                ext: pl.Tile[[1, 16], carrier, pl.Mem.Vec] = pl.tile.extract(
+                    src_carrier, 0, 1, shape=[1, 16], target_memory=pl.Mem.Vec
+                )
+                ext_valid = pl.tile.set_validshape(ext, 1, 8)
+                reinterp = pl.tile.reinterpret_view(ext_valid, dtype=dtype)
+                prod: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, reinterp)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        reset_for_testing()
+        set_backend_type(BackendType.Ascend910)
+        try:
+            ir.assert_structural_equal(_run_pass(Before), Expected)
+        finally:
+            reset_for_testing()
+
+    @pytest.mark.parametrize(
+        ("dtype", "carrier"),
+        [(pl.INT16, pl.FP16), (pl.INT32, pl.FP32)],
+        ids=["int16", "int32"],
+    )
+    @pytest.mark.parametrize(
+        "backend_type", [BackendType.Ascend910, BackendType.Ascend950], ids=["a2a3", "a5"]
+    )
+    def test_canonical_aligned_shifted_integer_col_expand_avoids_illegal_a2a3_lazy_textract(
+        self, dtype, carrier, backend_type
+    ):
+        """A canonical 3-arg aligned contiguous shifted INT16/INT32 Vec slice
+        feeding ``tile.col_expand_mul`` must materialize via equal-width carrier
+        ``tile.extract`` on A2/A3 (never falling through to illegal lazy
+        ``i16``/``i32`` ``pto.textract`` or inplace-safe ``tile.adds``), while
+        staying zero-copy on A5."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], dtype],
+                c: pl.Tensor[[2, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 32], dtype]],
+            ) -> pl.Tensor[[8, 32], dtype]:
+                x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[2, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [2, 32], target_memory=pl.Mem.Vec
+                )
+                row: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.slice(c_t, [1, 32], [1, 0])
+                prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, row)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class ExpectedA2A3:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], dtype],
+                c: pl.Tensor[[2, 32], dtype],
+                out: pl.Out[pl.Tensor[[8, 32], dtype]],
+            ) -> pl.Tensor[[8, 32], dtype]:
+                x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    x, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[2, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [2, 32], target_memory=pl.Mem.Vec
+                )
+                src_carrier = pl.tile.reinterpret_view(c_t, dtype=carrier)
+                ext: pl.Tile[[1, 32], carrier, pl.Mem.Vec] = pl.tile.extract(
+                    src_carrier, 1, 0, shape=[1, 32], target_memory=pl.Mem.Vec
+                )
+                reinterp = pl.tile.reinterpret_view(ext, dtype=dtype)
+                prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, reinterp)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        reset_for_testing()
+        set_backend_type(backend_type)
+        try:
+            expected = ExpectedA2A3 if backend_type == BackendType.Ascend910 else Before
+            ir.assert_structural_equal(_run_pass(Before), expected)
+        finally:
+            reset_for_testing()
+
+    def test_non_contiguous_aligned_int32_col_expand_a2a3_uses_not_inplace_safe_carrier_extract(self):
+        """A non-contiguous aligned INT32 window (`[8, 16]` at `[0, 8]` of
+        `[8, 32]`) on A2/A3 must not use inplace-safe ``tile.adds`` (whose
+        result MemoryReuse can overlap onto base, #2010); it must use the
+        ``.not_inplace_safe()`` equal-width carrier ``tile.extract``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                t_in: pl.Tensor[[8, 32], pl.INT32],
+                c: pl.Tensor[[1, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
+            ) -> pl.Tensor[[8, 16], pl.INT32]:
+                t: pl.Tile[[8, 32], pl.INT32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [1, 16], target_memory=pl.Mem.Vec
+                )
+                sub: pl.Tile[[8, 16], pl.INT32, pl.Mem.Vec] = pl.tile.slice(t, [8, 16], [0, 8])
+                prod: pl.Tile[[8, 16], pl.INT32, pl.Mem.Vec] = pl.tile.col_expand_mul(sub, c_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                t_in: pl.Tensor[[8, 32], pl.INT32],
+                c: pl.Tensor[[1, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
+            ) -> pl.Tensor[[8, 16], pl.INT32]:
+                t: pl.Tile[[8, 32], pl.INT32, pl.Mem.Vec] = pl.tile.load(
+                    t_in, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+                )
+                c_t: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec] = pl.tile.load(
+                    c, [0, 0], [1, 16], target_memory=pl.Mem.Vec
+                )
+                src_carrier = pl.tile.reinterpret_view(t, dtype=pl.FP32)
+                ext: pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec] = pl.tile.extract(
+                    src_carrier, 0, 8, shape=[8, 16], target_memory=pl.Mem.Vec
+                )
+                reinterp = pl.tile.reinterpret_view(ext, dtype=pl.INT32)
+                prod: pl.Tile[[8, 16], pl.INT32, pl.Mem.Vec] = pl.tile.col_expand_mul(reinterp, c_t)
+                out = pl.store(prod, [0, 0], out)
+                return out
+
+        reset_for_testing()
+        set_backend_type(BackendType.Ascend910)
+        try:
+            ir.assert_structural_equal(_run_pass(Before), Expected)
+        finally:
+            reset_for_testing()
+
+    @staticmethod
+    def _build_four_arg_slice_chain_program(
+        chain_len: int,
+        consumer_count: int,
+        *,
+        col_offset: int,
+        prefix_canonical: bool = False,
+    ) -> ir.Program:
+        """Build an InCore program with a chain of ``chain_len`` tracked 4-arg
+        Vec slices followed by ``consumer_count`` ordinary ``tile.muls`` uses of
+        the final slice."""
+        lines = [
+            "@pl.program",
+            "class Program:",
+            "    @pl.function(type=pl.FunctionType.InCore)",
+            "    def kernel(",
+            "        self,",
+            "        table: pl.Tensor[[1, 32], pl.FP32],",
+            "        out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],",
+            "    ) -> pl.Tensor[[1, 16], pl.FP32]:",
+            "        table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(",
+            "            table, [0, 0], [1, 32], target_memory=pl.Mem.Vec",
+            "        )",
+        ]
+        prev = "table_t"
+        first_col = col_offset
+        if prefix_canonical:
+            lines.append(
+                f"        c0: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = "
+                f"pl.tile.slice(table_t, [1, 16], [0, {col_offset}])"
+            )
+            prev = "c0"
+            first_col = 0
+        for idx in range(chain_len):
+            step_col = first_col if idx == 0 else 0
+            valid_cols = 8 if idx == chain_len - 1 else 16
+            cur = f"s_{idx}"
+            lines.append(
+                f"        {cur}: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = "
+                f"pl.tile.slice({prev}, [1, 16], [0, {step_col}], valid_shape=[1, {valid_cols}])"
+            )
+            prev = cur
+        for idx in range(consumer_count):
+            lines.append(
+                f"        m_{idx}: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls({prev}, 0.5)"
+            )
+        lines.append(f"        out = pl.store(m_{consumer_count - 1}, [0, 0], out)")
+        lines.append("        return out")
+        return pl.parse_program("\n".join(lines) + "\n")
+
+    @pytest.mark.parametrize("prefix_canonical", [False, True], ids=["direct", "with-canonical-ancestor"])
+    def test_unaligned_four_arg_slice_chain_materializes_once_and_drops_chain(self, prefix_canonical):
+        """A chain of tracked 4-arg Vec slices with many ordinary consumers of
+        the tail slice materializes once at the tail definition and drops every
+        dead slice in the chain."""
+        before = self._build_four_arg_slice_chain_program(
+            chain_len=16,
+            consumer_count=16,
+            col_offset=1,
+            prefix_canonical=prefix_canonical,
+        )
+        after = _run_pass(before)
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        assert isinstance(kernel.body, ir.SeqStmts)
+
+        tile_slice_op = ir.get_op("tile.slice").name
+        tile_extract_op = ir.get_op("tile.extract").name
+        tile_set_validshape_op = ir.get_op("tile.set_validshape").name
+        tile_muls_op = ir.get_op("tile.muls").name
+
+        op_names = [
+            stmt.value.op.name
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+        ]
+        assert op_names.count(tile_slice_op) == 0
+        assert op_names.count(tile_extract_op) == 1
+        assert op_names.count(tile_set_validshape_op) == 1
+        assert op_names.count(tile_muls_op) == 16
+
+        set_valid_stmts = [
+            stmt
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == tile_set_validshape_op
+        ]
+        assert len(set_valid_stmts) == 1
+        materialized_var = set_valid_stmts[0].var
+        muls_stmts = [
+            stmt
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == tile_muls_op
+        ]
+        for stmt in muls_stmts:
+            assert isinstance(stmt.value, ir.Call)
+            ir.assert_structural_equal(stmt.value.args[0], materialized_var)
+
+    def test_aligned_four_arg_slice_chain_left_untouched_and_scales_linearly(self):
+        """An aligned chain of K tracked 4-arg Vec slices with K ordinary
+        consumers (no canonical ancestor) stays untouched and runs without
+        quadratic ancestor-walk blowup."""
+
+        def run_timed(size: int, repeats: int = 3) -> float:
+            before = self._build_four_arg_slice_chain_program(
+                chain_len=size,
+                consumer_count=size,
+                col_offset=0,
+                prefix_canonical=False,
+            )
+            best = float("inf")
+            for _ in range(repeats):
+                with passes.PassContext([], passes.VerificationLevel.NONE):
+                    start = time.perf_counter()
+                    after = passes.canonicalize_tile_slice()(before)
+                    best = min(best, time.perf_counter() - start)
+            if size <= 100:
+                ir.assert_structural_equal(after, before)
+            return best
+
+        run_timed(32, repeats=1)
+        small = run_timed(100)
+        large = run_timed(800)
+        # An 8x size increase is ~8x under O(N) vs ~64x under O(N^2).
+        assert large < small * 24 + 0.1, (small, large)
 
 
 class TestVecExtractPlacement:
