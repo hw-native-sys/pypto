@@ -33,13 +33,13 @@ are the only dep consumers this pass inspects.
 ## Position in the pipeline
 
 ```text
-... -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> Simplify (final)
+... -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ExpandManualPhaseFence -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> ...
 ```
 
 `DeriveCallDirections` must run first so call-like nodes carry resolved
 `arg_directions` and parser/outline-produced `Submit::deps_` edges are already
-visible. `ExpandManualPhaseFence` runs before the final distributed metadata
-collection and before orchestration codegen observes the dep edges (codegen
+visible. `ExpandManualPhaseFence` runs before HOST collective lowering
+and before orchestration codegen observes the dep edges (codegen
 reads them through the transient `SubmitToCallView`, which surfaces `deps_`
 as a synthesised `manual_dep_edges` attr).
 

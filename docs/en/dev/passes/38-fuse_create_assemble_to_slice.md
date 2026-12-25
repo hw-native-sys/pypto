@@ -13,7 +13,7 @@ This pass detects that pattern and rewrites it: the `tensor.create` becomes a `t
 - The pass requires `IRProperty::SplitIncoreOrch` — Orchestration functions must already be split out from InCore code (`OutlineHierarchyScopes` / `OutlineIncoreScopes` / `OutlineClusterScopes` have run).
 - Only Orchestration functions are scanned; InCore, AIC, AIV, and Opaque functions are returned unchanged.
 
-**When to use**: In the `Default` strategy, after `AllocateMemoryAddr` (so memory addresses are already assigned for any tensors that survive) and before `DeriveCallDirections` and the trailing `Simplify`. It is the last tensor-shape rewrite before call-direction inference.
+The default pipeline fuses orchestration views before [LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) checks operand layouts and before [InitMemRef](44-init_memref.md) assigns storage.
 
 ## API
 

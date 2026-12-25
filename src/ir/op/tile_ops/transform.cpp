@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/tile_layout_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -241,28 +242,13 @@ TypePtr DeduceTileSliceType(const std::vector<ExprPtr>& args,
         << "this geometry is reserved for a K-packed GEMV vector";
   }
 
-  // Slice produces a window over the source tile.  PTO's pto.subview semantics
-  // require the result tile_buf to share dtype, memory space, and the five
-  // tile-config fields (blayout, slayout, fractal, pad, compact) with the source.
-  // Inherit only those fields from the source TileView; recompute the
-  // window-specific fields (valid_shape and physical stride/start_offset are
-  // inherent to the slice itself, not the parent buffer).  Tiles without an
-  // explicit TileView fall back to inferring layout from shape (covers
-  // intermediate IR built before backend-level allocation).
+  // A subview shares the parent's tile configuration but has its own window.
   TileView tile_view;
-  if (tile_type->tile_view_.has_value()) {
-    const auto& src_v = *tile_type->tile_view_;
-    tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::From(src_v));
-    tile_view.pad = src_v.pad;
-    tile_view.compact = src_v.compact;
-  } else if (tile_type->dtype_.IsPackedFp4() || tile_type->memory_space_ == MemorySpace::Left ||
-             tile_type->memory_space_ == MemorySpace::Right) {
-    // A view preserves its L0 operand's physical layout and the packing axis
-    // of a packed column, even when that layout is implicit on the source.
-    tile_view_semantics::SetTileLayout(
-        tile_view, tile_view_semantics::GetImplicitTileLayout(tile_type->shape_, tile_type->memory_space_));
-  } else {
-    tile_view_semantics::SetTileLayout(tile_view, tile_view_semantics::GetImplicitTileLayout(new_shape));
+  tile_view_semantics::SetTileLayout(tile_view,
+                                     tile_layout_inference::InferSliceLayout(*tile_type, new_shape));
+  if (tile_type->tile_view_) {
+    tile_view.pad = tile_type->tile_view_->pad;
+    tile_view.compact = tile_type->tile_view_->compact;
   }
   tile_view.valid_shape = valid_shape;
 
@@ -945,14 +931,8 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
         << "tile.extract FIXPIPE destination rows must span whole 32-byte blocks";
   }
 
-  // TEXTRACT has its own L0 formats. Only FP4 keeps the usual Left NZ order.
-  auto layout = tile_view_semantics::GetImplicitTileLayout(dst_shape, target);
-  if (target == MemorySpace::Left) {
-    layout = src_type->dtype_.IsPackedFp4() ? TileLayoutSpec::NZ() : TileLayoutSpec::ZZ();
-  } else if (target == MemorySpace::Right) {
-    layout = TileLayoutSpec::ZN();
-  }
-  tile_view_semantics::SetTileLayout(tile_view, layout);
+  tile_view_semantics::SetTileLayout(
+      tile_view, tile_layout_inference::InferExtractLayout(dst_shape, target, src_type->dtype_));
 
   if (src_type->dtype_.IsPackedFp4()) {
     const auto src_view = tile_view_semantics::GetEffectiveTileView(*src_type);

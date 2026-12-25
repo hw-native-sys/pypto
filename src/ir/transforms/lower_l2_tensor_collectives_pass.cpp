@@ -66,8 +66,8 @@
  * pass. The HOST rail therefore drops that scalar too, and the two argument
  * layouts coincide.
  *
- * Runs immediately before ``DeriveCallDirections`` so the emitted call gets its
- * argument directions and task dependencies derived like any other kernel call.
+ * Runs before domain grouping so the generated wrappers expose their engine
+ * requirements. DeriveCallDirections later handles the emitted kernel calls.
  */
 
 #include <any>

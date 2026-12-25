@@ -704,6 +704,11 @@ class TileView:
     def __hash__(self) -> int:
         """Hash consistent with __eq__ (ConstInt fields by value, others by pointer identity)."""
 
+def _get_implicit_tile_layout(
+    shape: Sequence[Expr | int], memory_space: MemorySpace | None = None
+) -> tuple[TileLayout, TileLayout, int]:
+    """Return the implicit (blayout, slayout, fractal) for a physical tile shape and memory space."""
+
 class TileType(ShapedType):
     """Tile type representation (multi-dimensional tensor)."""
 

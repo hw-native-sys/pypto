@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -42,6 +41,7 @@
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/tile_layout.h"
 
 namespace pypto {
 namespace ir {
@@ -60,15 +60,24 @@ StmtPtr MakeSeqOrSingle(std::vector<StmtPtr> stmts, const Span& span) {
   return std::make_shared<SeqStmts>(std::move(stmts), span);
 }
 
-bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
-
-bool IsColumnVectorColMajor(const TileTypePtr& tile_type) {
-  return tile_type && tile_type->shape_.size() == 2 && IsConstOne(tile_type->shape_[1]) &&
-         tile_view_semantics::GetEffectiveTileLayout(*tile_type).blayout == TileLayout::col_major;
+bool IsColumnVector(const TileTypePtr& tile) {
+  return tile->shape_.size() == 2 && IsConstValue(tile->shape_[1], 1);
 }
 
-bool IsColumnVector(const TileTypePtr& tile_type) {
-  return tile_type && tile_type->shape_.size() == 2 && IsConstOne(tile_type->shape_[1]);
+std::vector<ExprPtr> MakeRowVectorShape(const TileTypePtr& tile) {
+  return {std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown()), tile->shape_[0]};
+}
+
+CallPtr Reshape(const ExprPtr& input, const std::vector<ExprPtr>& shape, const Span& span) {
+  return OpRegistry::GetInstance().Create(
+      "tile.reshape", {input, tile_conversion_utils::MakeShapeTuple(shape, span)}, {}, span);
+}
+
+CallPtr MoveWithinSpace(const ExprPtr& input, const TileTypePtr& tile, const TileLayoutSpec& layout,
+                        const Span& span) {
+  INTERNAL_CHECK_SPAN(tile->memory_space_.has_value(), span)
+      << "ResolveBackendOpLayouts expects synthesized tile.move repairs to preserve memory space";
+  return tile_layout::CreateMove(input, *tile->memory_space_, span, tile_layout::MoveOrder::From(layout));
 }
 
 bool RequiresRowMajor(const std::optional<TileLayout>& required_layout) {
@@ -79,47 +88,15 @@ bool IsRowMajor(const TileTypePtr& tile_type) {
   return !tile_type || tile_view_semantics::GetEffectiveTileLayout(*tile_type).IsRowMajor();
 }
 
-CallPtr CreateReshapeCall(const ExprPtr& input, const std::vector<ExprPtr>& shape, const Span& span) {
-  return OpRegistry::GetInstance().Create("tile.reshape",
-                                          {input, tile_conversion_utils::MakeShapeTuple(shape, span)}, span);
-}
-
-std::vector<ExprPtr> MakeRowVectorShape(const TileTypePtr& tile_type) {
-  INTERNAL_CHECK(IsColumnVector(tile_type))
-      << "ResolveBackendOpLayouts expects a [N,1] tile for vector repair";
-  return {std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown()), tile_type->shape_[0]};
-}
-
-MemorySpace GetRepairTargetMemory(const TileTypePtr& tile_type) {
-  INTERNAL_CHECK(tile_type)
-      << "ResolveBackendOpLayouts expects synthesized tile.move repairs to use tile inputs";
-  const auto& memory_space = tile_type->memory_space_;
-  INTERNAL_CHECK(memory_space.has_value())
-      << "ResolveBackendOpLayouts expects synthesized tile.move repairs to preserve memory space";
-  return *memory_space;
-}
-
-CallPtr CreateLayoutMoveCall(const ExprPtr& input, MemorySpace target_memory, const TileLayoutSpec& layout,
-                             const Span& span) {
-  // tile.move accepts order overrides. Its destination determines the box size.
-  auto expr = OpRegistry::GetInstance().Create(
-      "tile.move", {input},
-      {{"target_memory", target_memory}, {"blayout", layout.blayout}, {"slayout", layout.slayout}}, span);
-  auto call = As<Call>(expr);
-  INTERNAL_CHECK_SPAN(call, span) << "ResolveBackendOpLayouts: tile.move must produce a Call";
-  return call;
-}
-
 bool NeedsRowMajorInput(const backend::BackendTileLayoutSpec& spec, size_t i, const TileTypePtr& type) {
   if (!type || IsRowMajor(type)) return false;
   if (i == 0 && spec.row_major_matrix && IsFlatVecMatrix(*type)) return true;
-  return i < spec.input_layouts.size() && RequiresRowMajor(spec.input_layouts[i]);
+  return RequiresRowMajor(tile_layout::InputOrder(&spec, i));
 }
 
 bool NeedsInputRepair(const CallPtr& call, const backend::BackendTileLayoutSpec& spec) {
-  if (IsDensePackedFp4DnCast(call) ||
-      (IsDirectFp4E2M1ToFp8Cast(call) &&
-       HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
+  if (IsDirectFp4E2M1ToFp8Cast(call) &&
+      HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType()))) {
     return false;
   }
   for (size_t i = 0; i < call->args_.size(); ++i) {
@@ -136,9 +113,8 @@ bool NeedsOutputRepair(const TileTypePtr& result_tile_type, const backend::Backe
 
 bool NeedsRepair(const CallPtr& call, const TileTypePtr& result_tile_type,
                  const backend::BackendTileLayoutSpec& spec) {
-  if (IsDensePackedFp4DnCast(call) ||
-      (IsDirectFp4E2M1ToFp8Cast(call) &&
-       HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
+  if (IsDirectFp4E2M1ToFp8Cast(call) &&
+      HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType()))) {
     return false;
   }
   return NeedsInputRepair(call, spec) || NeedsOutputRepair(result_tile_type, spec);
@@ -176,12 +152,12 @@ std::optional<TileLayout> StoreRepair(const CallPtr& call) {
 
 // Layout requirements alone do not imply that an op is pure or preserves
 // coordinates. Only forward between these shape-preserving unary operations.
-bool IsRowMajorUnary(const CallPtr& call) {
+bool IsRowMajorUnary(const backend::Backend* target, const CallPtr& call) {
   if (!call || call->args_.size() != 1 ||
       !(IsOp(call, "tile.exp") || IsOp(call, "tile.sqrt") || IsOp(call, "tile.abs"))) {
     return false;
   }
-  const auto* spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+  const auto* spec = tile_layout::GetConsumerSpec(target, call);
   return spec && !spec->input_layouts.empty() && RequiresRowMajor(spec->input_layouts[0]) &&
          RequiresRowMajor(spec->output_layout);
 }
@@ -198,6 +174,7 @@ bool CanForwardND(const TileTypePtr& original, const TileTypePtr& repaired) {
 // still require that binding even if the very next operation consumes ND.
 class LayoutUses : public IRVisitor {
  public:
+  explicit LayoutUses(const backend::Backend* target) : target_(target) {}
   struct Counts {
     size_t total = 0;
     size_t stores = 0;
@@ -212,6 +189,7 @@ class LayoutUses : public IRVisitor {
   }
 
  private:
+  const backend::Backend* target_;
   std::unordered_map<const Var*, Counts> uses_;
   void VisitStmt_(const SeqStmtsPtr& op) override {
     // Adjacency within one sequence rules out intervening writes and crossing
@@ -220,7 +198,7 @@ class LayoutUses : public IRVisitor {
     for (const auto& stmt : op->stmts_) {
       auto assign = As<AssignStmt>(stmt);
       auto call = assign ? As<Call>(assign->value_) : nullptr;
-      const bool unary = IsRowMajorUnary(call);
+      const bool unary = IsRowMajorUnary(target_, call);
       if (previous && call && call->args_.size() == 1 && call->args_[0] == previous) {
         // A gather bridge may request ND immediately after an ND unary op.
         // Forward only into an unbound, shape-preserving conversion.
@@ -256,7 +234,8 @@ class LayoutUses : public IRVisitor {
 
 class BackendLayoutRepairMutator : public IRMutator {
  public:
-  explicit BackendLayoutRepairMutator(const LayoutUses& uses) : uses_(uses) {}
+  BackendLayoutRepairMutator(const backend::Backend* target, const LayoutUses& uses)
+      : target_(target), uses_(uses) {}
 
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
@@ -307,7 +286,7 @@ class BackendLayoutRepairMutator : public IRMutator {
       }
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    const auto* layout_spec = tile_layout::GetConsumerSpec(target_, call);
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
       return op;
     }
@@ -382,11 +361,10 @@ class BackendLayoutRepairMutator : public IRMutator {
         restore_call = ConvertFlatVec(row_major_var, TileLayout::col_major, rewritten, call->span_,
                                       result_tile_type->memref_);
       } else if (IsColumnVector(result_tile_type)) {
-        restore_call = CreateReshapeCall(row_major_var, result_tile_type->shape_, call->span_);
+        restore_call = Reshape(row_major_var, result_tile_type->shape_, call->span_);
       } else {
         const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
-        restore_call = CreateLayoutMoveCall(row_major_var, GetRepairTargetMemory(result_tile_type),
-                                            target_layout, call->span_);
+        restore_call = MoveWithinSpace(row_major_var, result_tile_type, target_layout, call->span_);
       }
       auto replacement = MutableCopy(op);
       replacement->value_ = restore_call;
@@ -414,7 +392,7 @@ class BackendLayoutRepairMutator : public IRMutator {
       rewritten.push_back(replacement);
       return MakeSeqOrSingle(std::move(rewritten), op->span_);
     }
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    const auto* layout_spec = tile_layout::GetConsumerSpec(target_, call);
     if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
       return op;
     }
@@ -524,13 +502,13 @@ class BackendLayoutRepairMutator : public IRMutator {
       }
       const auto name = NextTempName(base, {auto_name::RowMajorQualifier(), auto_name::ArgQualifier(i)});
       CallPtr repair;
-      if (allow_vector_reshape && IsColumnVectorColMajor(type)) {
-        repair = CreateReshapeCall(args[i], MakeRowVectorShape(type), call->span_);
+      if (allow_vector_reshape && IsColumnVector(type) &&
+          tile_view_semantics::GetEffectiveTileLayout(*type).IsDN()) {
+        repair = Reshape(args[i], MakeRowVectorShape(type), call->span_);
       } else if (IsFlatVecMatrix(*type)) {
         repair = ConvertFlatVec(args[i], TileLayout::row_major, stmts, call->span_);
       } else {
-        repair =
-            CreateLayoutMoveCall(args[i], GetRepairTargetMemory(type), TileLayoutSpec::ND(), call->span_);
+        repair = MoveWithinSpace(args[i], type, TileLayoutSpec::ND(), call->span_);
       }
       auto result = Bind(repair, name, stmts);
       if (src) converted.emplace(src.get(), result);
@@ -554,6 +532,7 @@ class BackendLayoutRepairMutator : public IRMutator {
     return store;
   }
 
+  const backend::Backend* target_;
   const LayoutUses& uses_;
   std::unordered_map<const Var*, VarPtr> nd_results_;
   size_t temp_var_id_ = 0;
@@ -563,13 +542,12 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   if (!IsInCoreType(func->func_type_)) {
     return func;
   }
-  if (!backend::BackendConfig::IsConfigured()) {
-    return func;
-  }
+  const auto* target = tile_layout::TryGetBackend();
+  if (!target) return func;
 
-  LayoutUses uses;
+  LayoutUses uses(target);
   uses.VisitStmt(func->body_);
-  BackendLayoutRepairMutator mutator(uses);
+  BackendLayoutRepairMutator mutator(target, uses);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;

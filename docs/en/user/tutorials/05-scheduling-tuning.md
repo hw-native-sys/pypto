@@ -98,7 +98,7 @@ recompiling, use a fresh worker or a one-shot call for each configuration.
 | Knob | Units | Constraint |
 | ---- | ----- | ---------- |
 | `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
-| `ring_heap` | **Bytes** | Power of two, `>= 1024` |
+| `ring_heap` | **Bytes** | Multiple of 1024 in `[1024, UINT64_MAX]` |
 | `ring_dep_pool` | Dependency-edge capacity | `[4, INT32_MAX]` |
 
 ```python

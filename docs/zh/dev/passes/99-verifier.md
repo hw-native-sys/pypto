@@ -67,7 +67,7 @@
 | **SimtSpecialized** | SimtSpecialized | 每个 launch 的辅助函数资源与块维度及目标匹配。 |
 | **TypeCheck** | TypeChecked | 类型种类/数据类型/形状/大小一致性；调用边界 layout 一致性 |
 | **AsyncHandleProvenance** | AsyncHandleProvenance | 在 `MaterializeCommDomainScopes` 后追溯事件的提交来源，按 SSA 身份匹配显式 session。沿别名、分支和循环追踪 session 策略，以提交时的状态判断能否等待。每次可等待的 Tensor GET 或 PUT 在降级后的分支与循环迭代内必须恰好等待或移交一次，提前退出也须满足该条件。即使在 `FlattenCallExpr` 之前，yield 表达式中的等待也属于当前分支或当前迭代。完成操作可以显式指定发起传输的 session。Prefetch 等待要求每条到达路径的事件与 session 均来自 prefetch。 |
-| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式配置、异步传输和完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](51-materialize_async_sessions.md)。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
+| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式配置、异步传输和完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](43-materialize_async_sessions.md)。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
 | **NoNestedCall** | NoNestedCalls | 参数、条件、范围中无嵌套调用表达式 |
 | **BreakContinueCheck** | BreakContinueValid | break/continue 仅在顺序/while 循环中 |
 | **UseAfterDefCheck** | UseAfterDef | 每个 Var 使用均由定义支配（参数、AssignStmt、循环变量、iter_arg、return_var） |
@@ -172,10 +172,9 @@ diagnostics = passes.DiagnosticCheckRegistry.run_checks(
 )
 ```
 
-**为何不是属性。** 属性是编译器可以担保的论断，而这一条担保不了。该检查必须在
-`DeriveCallDirections`（pass 42）之后运行——在那之前 wrapper 的签名读作 `In` 是合法的；
-而 `InitMemRef`（pass 34）声明了 `.invalidated = {IRProperty::SSAForm}`，此后无人重建。
-**流水线中不存在既在 pass 42 之后、又处于 SSA 形式的位置。** 下文的 buffer lineage 在汇合点
+**为何用警告报告。** 在 `DeriveCallDirections` 运行之前，wrapper 签名中的 `In` 可能是合法的。
+推导调用方向时，`InitMemRef` 已使 `SSAForm` 失效，后续 pass 也不会恢复该属性。
+下文的 buffer lineage 在汇合点
 不做合并，其精确性只在"每个名字一个定义"时成立，因此在它实际收到的 IR 上，两个方向都可能出错：
 
 - 分支内建立的 view 会把 lineage 泄漏过汇合点，分支之后的写入可能被归咎于只有该路径才命名的

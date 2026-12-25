@@ -330,7 +330,7 @@ Two allocations are deliberately left where they are:
 | Left in place | Why |
 | ------------- | --- |
 | `tensor.full` | Orchestration codegen has no lowering for it at the call site either, so hoisting would only move the failure. Step D rejects it outright |
-| A create under a loop | It is a *fresh* buffer per iteration. Collapsing N buffers into one parameter would make iterations alias, and the cross-task edges that would have to re-serialise them were derived by [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md), well upstream of here |
+| A create under a loop | It is a *fresh* buffer per iteration. Collapsing N buffers into one parameter would make iterations alias, and the cross-task edges that would have to re-serialise them were derived by [`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md), well upstream of here |
 
 Outside loops and conditionals, Step C can hoist a create whose shape the caller can derive from boundary inputs. Literal-shaped creates can also hoist from conditionals. A conditional create with a runtime shape stays under its guard. Its extent must be replay-invariant or derived from inputs in the Graph key. Each compatible recording retains its own shape and layout.
 

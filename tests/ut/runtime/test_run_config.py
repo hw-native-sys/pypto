@@ -360,10 +360,16 @@ class TestRunConfigRingSizing:
         with pytest.raises(ValueError, match="ring_task_window must be a power of 2 >= 4"):
             RunConfig(platform="a2a3sim", ring_task_window=bad)
 
-    @pytest.mark.parametrize("bad", [512, 1000, 1536, 0])
-    def test_ring_heap_must_be_pow2_ge1024(self, bad):
-        with pytest.raises(ValueError, match="ring_heap must be a power of 2 >= 1024"):
+    @pytest.mark.parametrize("bad", [-1, 0, 512, 1000, 1023, 1536, 2**64 - 1, 2**64])
+    def test_ring_heap_must_be_multiple_of_1024_and_uint64(self, bad):
+        with pytest.raises(ValueError, match=r"ring_heap must be a multiple of 1024 in \[1024, UINT64_MAX\]"):
             RunConfig(platform="a2a3sim", ring_heap=bad)
+
+    @pytest.mark.parametrize("good", [3072, 384 * 1024 * 1024, 6 * 1024**3, 2**64 - 1024])
+    def test_ring_heap_need_not_be_pow2(self, good):
+        # Simpler packs ring outputs on 1024-byte boundaries without inter-ring padding.
+        cfg = RunConfig(platform="a2a3sim", ring_heap=good)
+        assert cfg.ring_heap == good
 
     @pytest.mark.parametrize("bad", [3, 0, -1, 2**31])
     def test_ring_dep_pool_must_be_in_int32_range(self, bad):
@@ -371,7 +377,7 @@ class TestRunConfigRingSizing:
             RunConfig(platform="a2a3sim", ring_dep_pool=bad)
 
     def test_ring_dep_pool_need_not_be_pow2(self):
-        # Unlike task_window / heap, the dep pool is a plain int range.
+        # Unlike task_window, the dep pool is a plain int range.
         cfg = RunConfig(platform="a2a3sim", ring_dep_pool=100)
         assert cfg.ring_dep_pool == 100
 
@@ -404,11 +410,11 @@ class TestRunConfigPerRingList:
         cfg = RunConfig(
             platform="a2a3sim",
             ring_task_window=[16, 32, 128, 256],
-            ring_heap=[1024, 2048, 4096, 8192],
+            ring_heap=[1024, 3072, 384 * 1024 * 1024, 6 * 1024**3],
             ring_dep_pool=[8, 16, 100, 256],
         )
         assert cfg.ring_task_window == [16, 32, 128, 256]
-        assert cfg.ring_heap == [1024, 2048, 4096, 8192]
+        assert cfg.ring_heap == [1024, 3072, 384 * 1024 * 1024, 6 * 1024**3]
         assert cfg.ring_dep_pool == [8, 16, 100, 256]
 
     def test_zero_entry_is_per_ring_unset_sentinel(self):

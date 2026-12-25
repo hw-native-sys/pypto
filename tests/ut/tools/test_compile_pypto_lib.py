@@ -811,6 +811,22 @@ def test_default_cases_cover_selected_operator_families():
         assert entry.stem not in {"decode_csa", "decode_hca", "decode_swa", "decode_moe", "moe", "vision"}
 
 
+def test_a5_o_proj_cases_have_independent_compile_budgets():
+    cases = json.loads(audit.DEFAULT_CASES.read_text(encoding="utf-8"))
+    projection = [case for case in cases if case["entry"] == "models/deepseek_v4_1_flash/o_proj.py"]
+    # Mirror the default o_proj.py matrix. Each case name owns a separate build directory and timeout.
+    shapes = {
+        (): (0, 1, 17, 129),
+        ("--unpadded",): (16, 32, 64, 72, 80, 81, 128, 256, 257, 384, 512),
+        ("--prefill",): (33, 129, 257),
+        ("--unpadded", "--prefill"): (32, 80, 256, 1025, 2049),
+    }
+    expected = {("--tokens", str(n), *flags) for flags, counts in shapes.items() for n in counts}
+    assert len(projection) == len({case["name"] for case in projection}) == len(expected)
+    assert all(case["platforms"] == ["a5"] for case in projection)
+    assert {tuple(case["args"]) for case in projection} == expected
+
+
 def test_duplicate_case_name_fails(library, case_config):
     cases = json.loads(case_config.read_text())
     case_config.write_text(json.dumps(cases * 2))

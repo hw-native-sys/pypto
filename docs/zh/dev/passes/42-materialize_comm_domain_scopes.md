@@ -4,7 +4,7 @@
 
 `MaterializeCommDomainScopes` 扫描每个 host-orchestration 函数，组装出分布式 runtime
 为分配 / 填充 per-rank 通信窗口所需要的 host 侧元数据。它与
-[`InitMemRef`](38-init_memref.md) 在结构上完全同构：追溯一次分配到所有
+[`InitMemRef`](44-init_memref.md) 在结构上完全同构：追溯一次分配到所有
 消费点，构造反向引用对象，再把该对象挂到 IR 类型上，让下游 codegen 能 O(1)
 访问。
 
@@ -64,18 +64,15 @@ signal 和 send counts 使用 MTE。本地 input、receive counts 和 index 不�
 ## 流水线位置
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify（最终）
+... -> LegalizeSpmdLaunches -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> InitMemRef -> ...
 ```
 
-本 pass 跑在默认 pipeline 的末尾阶段，位于
-[`MaterializeAsyncSessions`](51-materialize_async_sessions.md)、
-[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 和最后一次
-`Simplify` 之前。`MaterializeAsyncSessions` 根据这些 HOST 作用域识别共享 URMA 工作区的远端窗口。合并 session 后，各窗口及其上下文值保持独立。
-从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
-host_orch 的 alloc / window / dispatch 链：host_orch 本身不会被 tile lower，
-L2（chip 级）orchestration 也永远不会被 inline 进 L3，所以本 pass 需要的
-alloc / view / dispatch 点在此时仍然可见。放在较晚阶段还能让产生 IR 在描述符
-分析之前先被充分规范化，最后的 `Simplify` 也能统一对收集到的 size 表达式做常量折叠。
+[LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) 已生成 CHIP 集合通信包装函数，
+[SynthesizeAllReduceSignals](41-synthesize_allreduce_signals.md) 已补齐 HOST 信号窗口。
+此时仍可沿 HOST 分发链追踪每个分配的使用者。
+[MaterializeAsyncSessions](43-materialize_async_sessions.md) 根据通信域判断哪些窗口共享
+URMA 工作区，随后 [InitMemRef](44-init_memref.md) 为每个特化后的 kernel 初始化存储。
+每次传输仍保留自身远端窗口的上下文。
 
 ## 算法
 
@@ -162,7 +159,7 @@ pass 运行之后：
   slice/assemble 仅接受普通 Tensor，view/reshape 没有注册 host lowering。
 - comm-domain 分析和 `LowerHostTensorCollectives` 看到的每个 host-level
   `pld.tensor.allreduce` 都已经有两个位置参数（在
-  [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md) 运行之后）。
+  [`SynthesizeAllReduceSignals`](41-synthesize_allreduce_signals.md) 运行之后）。
   用户省略 signal 时，第二个参数是前置
   `pld.tensor.window` 赋值语句产生的合成 Var。
 - 同一 alloc 的多个 view 共享同一 `shared_ptr<const WindowBuffer>`——指针
@@ -307,7 +304,7 @@ Device 临时缓冲区、信号缓冲区都会保留上轮内容。初始化仅�
 本 Pass 将 CCU 模式传递到 allgather 的输入、目标和信号窗口。使用不同模式的独立窗口分到不同的域，
 即使它们使用同一组 worker。同一域内的请求必须使用相同的模式。物化绑定时为使用到的域添加
 `ccu` 工作区及对应模式。
-详见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+详见 [CCU lowering](39-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 ### 显式 CCU 绑定
 
@@ -316,4 +313,4 @@ Device 临时缓冲区、信号缓冲区都会保留上轮内容。初始化仅�
 注册句柄的 SSA 引用。固定 worker 使用 `ccu_bindings`；rank 循环内同一提交点
 匹配多个 worker 时使用 `ccu_bindings_by_worker`。同一 worker 上，使用相同域、CHIP callable 和原生 CCU 模块的调用复用注册句柄。
 注册携带 dispatch 的 device，返回本地 handle。注册先于首次任务提交。保留的 rank 循环在提交处选择
-对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时注册和提交流程见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时注册和提交流程见 [CCU lowering](39-lower_l2_tensor_collectives.md#ccu-allgather)。

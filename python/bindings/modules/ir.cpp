@@ -744,6 +744,16 @@ void BindIR(nb::module_& m) {
                              "Create a distributed tensor type preserving all optional metadata.");
   BindFields<DistributedTensorType>(dist_tensor_type_class);
 
+  ir.def(
+      "_get_implicit_tile_layout",
+      [](const nb::sequence& shape, std::optional<MemorySpace> memory_space) {
+        const auto layout =
+            tile_view_semantics::GetImplicitTileLayout(NormalizeShapeSequence(shape), memory_space);
+        return nb::make_tuple(layout.blayout, layout.slayout, layout.fractal);
+      },
+      nb::arg("shape"), nb::arg("memory_space") = nb::none(),
+      "Return the implicit (blayout, slayout, fractal) for a physical tile shape and memory space.");
+
   // TileType - const shared_ptr
   auto tile_type_class =
       nb::class_<TileType, ShapedType>(ir, "TileType", "Tile type representation (multi-dimensional tensor)");

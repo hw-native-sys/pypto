@@ -268,7 +268,7 @@ verifier 都拒绝的 IR。
 | 留在原地 | 原因 |
 | -------- | ---- |
 | `tensor.full` | orchestration codegen 在调用点同样没有它的降级路径，外提只是把失败挪个地方。Step D 直接拒绝它 |
-| 循环内的 create | 它是**每次迭代一份**的新 buffer。把 N 份塌缩成一个形参会让各迭代互相别名，而本该重新串行化它们的跨任务依赖边，是更早的 [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md) 推导出来的 |
+| 循环内的 create | 它是**每次迭代一份**的新 buffer。把 N 份塌缩成一个形参会让各迭代互相别名，而本该重新串行化它们的跨任务依赖边，是更早的 [`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md) 推导出来的 |
 
 在循环和条件分支外，Step C 可以外提形状能由调用方从边界输入推导的分配。条件分支内的字面量形状也可以外提。运行时形状的分配保留在原分支下，其 extent 必须在每份录制中保持不变，或者由 Graph key 中的输入推导。每份匹配的录制都保留自己的形状和布局。
 

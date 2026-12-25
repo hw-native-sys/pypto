@@ -590,6 +590,11 @@ producing a tile in a known space **must pass that space** — deducing against
 twice, against two different implicit layouts, making the result depend on
 whether the view happened to collapse (i.e. on `valid_shape` and `pad`).
 
+The Python parser and tracer call `implicit_tile_view_defaults` to fill omitted
+layout fields. It delegates to C++ `tile_view_semantics::GetImplicitTileLayout`,
+using the physical tile shape and memory space. An explicit field still takes
+precedence, even when it equals the bare `TileView()` default.
+
 In C++, use `tile_view_semantics::GetEffectiveTileLayout(tile)` when only the
 layout matters. It resolves implicit defaults without copying view extents.
 For an existing view, `TileLayoutSpec::From(view)` reads the same three fields
@@ -598,6 +603,12 @@ that `SetTileLayout(view, layout)` writes. `SameOrder()` and predicates such as
 `layout == TileLayoutSpec::NZ(kAccFractal)` to also require the accumulator's
 1024-byte box. `Transpose()` interchanges ND/DN, NZ/ZN and ZZ/NN while
 preserving `fractal`.
+
+Operator-specific rules live in `src/ir/op/tile_layout_inference.h`. For
+example, both `tile.move` and `tile.extract` default to ZN for a Right column
+vector. For Left, a move defaults to NZ and an extract uses ZZ unless the
+source is packed FP4. Each operator validates the operands and sets the
+result's valid shape, padding and compact mode separately.
 
 ### ArrayType
 

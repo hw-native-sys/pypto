@@ -67,7 +67,7 @@ in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
 PUT and GET require dense GM views of matching shape and dtype. Each post selects one peer.
 L3 checks the URMA domain of the remote window (PUT destination or GET source).
-[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) merges URMA sessions
+[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) merges URMA sessions
 on one AIV only when they provably share a domain and the earlier constructor dominates the
 later one and still owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
 its own address, offset and event. Standalone InCore IR requires the same originating window.
@@ -527,7 +527,7 @@ provenance, so distinctness is the caller's obligation.
 
 On the managed CHIP/L2 rail, an operand built in the orchestration must be
 provably row-major, or `LowerL2TensorCollectives` rejects it (see the
-[pass reference](passes/44-lower_l2_tensor_collectives.md#current-limitations)
+[pass reference](passes/39-lower_l2_tensor_collectives.md#current-limitations)
 for what is proven and why). As a backstop, orchestration codegen emits one
 `is_contiguous` check per operand ahead of its `rt_submit_aiv_task`.
 The first non-contiguous operand latches `SIMPLER_ERROR_INVALID_ARGS` naming it
@@ -645,7 +645,7 @@ naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts either
 form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` with `P = signal.shape[0]`. The signal view must have exactly one row per rank in the target domain.
 Literal limits fold during lowering; dynamic limits are evaluated before submit.
 See
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md).
 
 **CHIP builtin** (`LowerL2TensorCollectives`): the same call written one level
 down, in a CHIP `Orchestration` body rather than in `host_orch`. It is rewritten
@@ -654,7 +654,7 @@ template the HOST rail uses, so the wire behaviour is identical and only the
 dispatch structure differs: the collective becomes one AIV task of the caller's
 own pipeline — no per-device fan-out, no nested L2 dispatch — ordered against
 the surrounding compute by ordinary TensorMap dependencies. See
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md).
 
 **HOST builtin** (`LowerHostTensorCollectives`): the same 5-arg call, made
 from a `host_orch` function, lowers per-device to `builtin.tensor.all_to_all_v`
@@ -734,7 +734,7 @@ dynamic physical target dimension is bound from that tensor parameter.
   every row of the signal afterward.
 
 Only HOST mesh calls may omit `signal`, including in `for` and `while` loops.
-[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+[`SynthesizeAllReduceSignals`](passes/41-synthesize_allreduce_signals.md)
 hoists one INT32 signal window per data buffer outside loops and sizes it for
 the widest implicit launch on that buffer. The self-clearing
 [barrier protocol](#barrier-signal-protocol) permits ordered reuse.
@@ -750,8 +750,8 @@ HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
 
 `core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
 a builtin orchestration task per rank. In CHIP orchestration,
-[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
-submits a mesh or [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce)
+[`LowerL2TensorCollectives`](passes/39-lower_l2_tensor_collectives.md#mesh-allreduce)
+submits a mesh or [ring](passes/39-lower_l2_tensor_collectives.md#ring-allreduce)
 kernel as one task inside the existing pipeline. CHIP requires separate,
 fully valid, contiguous data and signal windows.
 
@@ -761,7 +761,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | Constraint | Rule |
 | ---------- | ---- |
-| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/39-lower_l2_tensor_collectives.md#allreduce-launch-width) |
 | Schedule | HOST and CHIP support multiple blocks in both modes. HOST requires a static width |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |
@@ -818,7 +818,7 @@ Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `Di
 | `CCU_SCHED`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU writes directly to peer HBM |
 | `CCU_MS`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU stages data in MS before writing to peer HBM |
 
-**CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
+**CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/39-lower_l2_tensor_collectives.md#ccu-allgather).
 
 **Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
 
@@ -958,7 +958,7 @@ than a PTO tensor view.
 ## Pipeline integration
 
 Comm domains and their slot allocations are materialised by the
-[`MaterializeCommDomainScopes`](passes/50-materialize_comm_domain_scopes.md) pass, which wraps each
+[`MaterializeCommDomainScopes`](passes/42-materialize_comm_domain_scopes.md) pass, which wraps each
 host_orch body in nested `CommDomainScopeStmt` nodes (one per inferred comm domain) and produces the
 per-window `WindowBuffer` records that the runtime binds physical buffers to.
 Distributed codegen rounds each slot's physical allocation up to 64 bytes and

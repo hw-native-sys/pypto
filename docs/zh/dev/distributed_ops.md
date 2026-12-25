@@ -63,7 +63,7 @@ RDMA 仅支持这些显式 Tensor 事件操作与 `defer_wait_event` 配对，�
 
 PUT 和 GET 均接受形状及数据类型匹配的连续 GM 视图，每次提交指定一个 peer。
 L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
-在同一 AIV 上，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md)
+在同一 AIV 上，[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md)
 仅在已证明共域、前一个构造点支配后一个构造点且前一个 session 仍持有队列时，才合并两次构造。
 跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的地址、偏移和事件。
 独立 InCore IR 仍要求来源窗口相同。
@@ -459,7 +459,7 @@ CHIP 通路上，操作数是以函数参数的形式到达的，没有这样的
 
 在托管 CHIP/L2 通路上，于 orchestration 中构建的操作数必须可证明为行主序，否则
 `LowerL2TensorCollectives` 会拒绝它（证明范围及原因见
-[pass 参考](passes/44-lower_l2_tensor_collectives.md#当前限制)）。作为兜底，orchestration
+[pass 参考](passes/39-lower_l2_tensor_collectives.md#当前限制)）。作为兜底，orchestration
 codegen 在其 `rt_submit_aiv_task` 之前为每个操作数生成一条 `is_contiguous` 检查。第一个不连续的
 操作数会锁存 `SIMPLER_ERROR_INVALID_ARGS` 并给出其名称
 （`__builtin_all_to_all_v__fp32: signal must be a contiguous row-major view`），
@@ -549,14 +549,14 @@ block 会触发缓存行写回互相覆盖的缺陷类）。屏障、credit 与�
 InCore 复合路径只接受编译期的 `core_num = 1`，其他取值会被直接拒绝，并在诊断
 信息中指明 CHIP 路径。下文的 CHIP/L2 路径两种形式都接受。CHIP 编排取 `P = signal.shape[0]` 计算
 `B = CalAllToAllVBlocks(P, L)`，signal 视图行数须等于目标通信域的 rank 数。字面量上限在降级时折叠，动态上限在提交前计算。详见
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md)。
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md)。
 
 **CHIP builtin**（`LowerL2TensorCollectives`）：同样的调用写在下一层——CHIP
 `Orchestration` 函数体中，而不是 `host_orch` 中。它会被改写成对合成 AIV kernel 的
 调用，该 kernel 由 HOST 路径使用的*同一份* builtin 模板渲染而来，因此链路行为完全
 一致，差别只在派发结构：该集合通信成为调用方自身 pipeline 中的一个 AIV task——不按
 设备扇出，也不产生嵌套 L2 dispatch——并通过普通 TensorMap 依赖与前后计算排序。参见
-[`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md)。
+[`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md)。
 
 **HOST builtin**（`LowerHostTensorCollectives`）：同样的 5 参数调用，在
 `host_orch` 函数中发起时，会按设备下降为 `builtin.tensor.all_to_all_v`——
@@ -621,7 +621,7 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
   尾声随后把本次调用的总信用数从 signal 的每一行中减去。
 
 只有 HOST mesh 可以省略 `signal`，包括在 `for` 和 `while` 循环中。
-[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+[`SynthesizeAllReduceSignals`](passes/41-synthesize_allreduce_signals.md)
 在循环外为每个数据缓冲区合成一个 INT32 信号窗口，其宽度取该缓冲区上所有
 省略信号的调用中最大的 `core_num`。[自清理屏障协议](#屏障-信号协议)允许按序复用信号。
 
@@ -635,8 +635,8 @@ InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32�
 
 `core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 为每个 rank 下发一个
 内置编排任务。在 CHIP 编排中，
-[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
-将 mesh 或 [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce) 内核作为一个任务插入当前流水线。CHIP 要求数据和信号使用独立、完整且连续的窗口。
+[`LowerL2TensorCollectives`](passes/39-lower_l2_tensor_collectives.md#mesh-allreduce)
+将 mesh 或 [ring](passes/39-lower_l2_tensor_collectives.md#ring-allreduce) 内核作为一个任务插入当前流水线。CHIP 要求数据和信号使用独立、完整且连续的窗口。
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -644,7 +644,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | 约束 | 规则 |
 | ---- | ---- |
-| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INT16]`](passes/39-lower_l2_tensor_collectives.md#allreduce-launch-width) |
 | 调度 | HOST 和 CHIP 的两种模式均支持多核。HOST 要求静态核数 |
 | 容量 | 不超过 backend 的 AIV 核数（经 `rt_submit_aiv_task` 提交，一个 block 对应一个 AIV 核） |
 | InCore | 必须保持 `1`。InCore collective 是单 block 的；位于多 block `pl.spmd` launch 中的会被 `LowerCompositeOps` 拒绝。位于 launch wrapper 函数体（被 launch 的 kernel 之外）的集合通信无论宽度为何（包括 `1`）都会被拒绝，因为 codegen 只发出 wrapper 的内层调用 |
@@ -696,7 +696,7 @@ target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngi
 | `CCU_SCHED`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 直接写入对端 HBM |
 | `CCU_MS`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 经 MS 暂存后写入对端 HBM |
 
-**CCU 通信域。** Ascend950（`a5`）通过 Simpler 的域绑定 ABI v2 支持 2–64 个 rank 上的 CHIP 直线调用。输入、目标和信号必须是同域、形状为静态正整数的完整连续 ND 窗口。信号窗口参与任务依赖，跨 rank 握手由 CCU 通道完成。在同一组 worker 上使用两种 CCU 模式时，每种模式各用一组独立的三个窗口。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
+**CCU 通信域。** Ascend950（`a5`）通过 Simpler 的域绑定 ABI v2 支持 2–64 个 rank 上的 CHIP 直线调用。输入、目标和信号必须是同域、形状为静态正整数的完整连续 ND 窗口。信号窗口参与任务依赖，跨 rank 握手由 CCU 通道完成。在同一组 worker 上使用两种 CCU 模式时，每种模式各用一组独立的三个窗口。详见 [CCU 降低与执行](passes/39-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 **默认路径的形状约定。** 目标形状为 `[NR, SIZE]`。目标末维与输入末维必须结构相等，可以是两者共用的运行时分块宽度。输入行宽为 `width * D` 时使用 `[TP, width * D]`。`[TP * width, D]` 会在 IR 构造时报 *“target SIZE must equal input SIZE”*。
 
@@ -801,7 +801,7 @@ peer 算术；而*远程*操作数
 ## 流水线集成
 
 通信域与其槽位分配由
-[`MaterializeCommDomainScopes`](passes/50-materialize_comm_domain_scopes.md) pass 完成。该 pass 将每个
+[`MaterializeCommDomainScopes`](passes/42-materialize_comm_domain_scopes.md) pass 完成。该 pass 将每个
 host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断出的通信域逐层嵌套），并产生运行时据以
 绑定物理缓冲的按窗口 `WindowBuffer` 记录。
 分布式 codegen 将每个槽位的物理分配向上取整到 64 字节，并对补齐后的大小求和作为通信域窗口大小。

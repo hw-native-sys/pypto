@@ -432,7 +432,7 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
 文件在**编译后**打开，按域内 rank 顺序排列。初始化从文件偏移零开始读取逻辑窗口大小，
 之后恢复文件原有位置。文件由调用者管理。启用 `persistent=True` 后只在创建域时加载一次，
 Host 和 Device 窗口都会保留上轮内容。
-完整生命周期与错误约定见 [Host DDR 窗口](../../dev/passes/50-materialize_comm_domain_scopes.md)。
+完整生命周期与错误约定见 [Host DDR 窗口](../../dev/passes/42-materialize_comm_domain_scopes.md)。
 
 Rank 列表也可以包含连续 CPU `torch.Tensor`，例如
 `window_sources={"engram_l1": [rank0_tensor, rank1_tensor]}`，或混合文件与 tensor。

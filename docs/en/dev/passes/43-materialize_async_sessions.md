@@ -54,7 +54,11 @@ For example, calls with `(a, b)` in domain A and `(c, d)` in domain B both use o
 
 ## Pipeline position
 
-Runs immediately after [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) and before [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md). The internal domains and HOST dispatch sites are available at this point. External domain bindings arrive at runtime.
+Runs immediately after [MaterializeCommDomainScopes](42-materialize_comm_domain_scopes.md)
+and before [InitMemRef](44-init_memref.md). Pipeline replication has finished and
+HOST dispatches still identify the internal domains. Storage planning sees each
+specialized kernel with its surviving constructors and final consumer bindings.
+External domains are bound at runtime.
 
 It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProvenance`. The first is produced by `FlattenCallExpr` in the common tensor prefix and is what guarantees every session operand is already a `Var`; the other two are produced by `MaterializeCommDomainScopes`, and `AsyncHandleProvenance` is what guarantees each waitable event has a unique, statically traceable consumer, whose completion mode is stamped in stage 2.
 

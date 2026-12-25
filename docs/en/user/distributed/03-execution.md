@@ -510,7 +510,7 @@ Open the files **after compilation**, in domain rank order. Initialization reads
 file from offset zero, restores its position, and copies the logical window size.
 The caller owns the files. With `persistent=True`, initialization runs once per
 allocation. Both Host and Device windows preserve their contents across Runs.
-See [Host DDR windows](../../dev/passes/50-materialize_comm_domain_scopes.md)
+See [Host DDR windows](../../dev/passes/42-materialize_comm_domain_scopes.md)
 for the full lifecycle and error contract.
 
 The rank list may also contain contiguous CPU `torch.Tensor` objects, for example

@@ -23,7 +23,7 @@ placement is selected by `MemoryPlanner`:
 - Allocate aligned addresses within each independent memory space
 - Under `DSA_RP`, preserve correctness constraints and minimize recognized
   costly reuse among capacity-fitting placements
-- Update MemRef addresses in all variable types
+- Update MemRefs in variable types and preserve call attributes such as `completion_mode` when rewriting scratch operands
 - Preserve `tile.alloc` pointer declarations while updating every MemRef use
 
 **When to use**: Final memory-management pass before code generation. Under

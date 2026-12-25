@@ -1,9 +1,7 @@
 # LegalizeSpmdLaunches
 
-文档编号为 **41**，位于 LowerL2TensorCollectives 之后、
-DeriveCallDirections 和 AutoDeriveTaskDependencies 之前。计入实用 pass
-NormalizeStmtStructure 后，它是默认流水线的第 **42** 个执行项；
-文档编号不计入该实用 pass。
+默认流水线在 `LowerL2TensorCollectives` 之后为 CHIP launch 添加保护。
+通信域分组和内存规划随后会看到保护条件的两个分支。
 
 零块 SPMD 计算任务可能触发 AICPU 异常。此 pass 使用 `arith::Analyzer`
 证明 `core_num >= 1`，包括纯标量 SSA 绑定、循环范围和外层分支约束。
@@ -72,8 +70,7 @@ result = passes.legalize_spmd_launches()(program)
 
 要求 NoNestedCalls 和 ReturnParamsExplicit；保留 NoNestedCalls，建立
 NormalizedStmtStructure。改写每个 Orchestration 函数前后都会验证其 SSA。
-此 pass 不要求或重新建立整个 Program 的 SSAForm：InitMemRef 已使该属性
-在后期设备 IR 中失效。控制流改写使调用方向、runtime
+单独运行此 pass 时也会执行上述验证。控制流改写使调用方向、runtime
 scope 和循环 carry 分类失效，这些分析必须随后运行。此 pass 具有幂等性，
 无需配置开关。遍历和缓存查找的复杂度与 IR 及调用参数总大小呈线性关系。
 结果活跃性分析（result liveness）通过绑定边索引和工作列表处理传递的元组

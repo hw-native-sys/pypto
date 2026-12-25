@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -38,20 +37,19 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/loop_invariant_mat_residency.h"
+#include "src/ir/transforms/utils/tile_layout.h"
 
 namespace pypto {
 namespace ir {
@@ -720,6 +718,64 @@ class MoveCollector : public IRVisitor {
 // Phase 3: Mutate - set memory_space_, insert tile.move, substitute args
 // ============================================================================
 
+// Only replace physical layout. Valid extents, strides, offset, padding and
+// compact mode belong to this value, even when the layout comes from another.
+TileTypePtr WithTileLayout(const TileTypePtr& tile, std::optional<MemorySpace> space,
+                           const tile_view_semantics::TileLayoutSpec& layout) {
+  auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  tile_view_semantics::SetTileLayout(view, layout);
+  return std::make_shared<TileType>(tile->shape_, tile->dtype_, tile->memref_, std::move(view), space);
+}
+
+TileTypePtr RetargetedType(const CallPtr& call, const TileTypePtr& original, const TileTypePtr& deduced,
+                           MemorySpace target) {
+  // Trust the operator's layout when it still describes this tile. In
+  // particular, a single-row Mat load can be ND rather than the usual NZ.
+  if (deduced && tile_view_semantics::ShapeExprListsEquivalent(deduced->shape_, original->shape_)) {
+    return WithTileLayout(original, target, tile_view_semantics::GetEffectiveTileLayout(*deduced));
+  }
+
+  // Changing the FP4 packing axis changes both carrier shape and valid extents.
+  // Only accept that geometry if the original region still describes the tile.
+  if (deduced && original->dtype_.IsPackedFp4() && IsOp(call, "tile.load")) {
+    auto before = OpRegistry::GetInstance().Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
+    auto previous = As<TileType>(before->GetType());
+    if (previous && tile_view_semantics::ShapeExprListsEquivalent(previous->shape_, original->shape_)) {
+      return std::make_shared<TileType>(deduced->shape_, original->dtype_, original->memref_,
+                                        tile_view_semantics::GetEffectiveTileView(*deduced), target);
+    }
+  }
+
+  // FlattenTileNdTo2D keeps ND region arguments on a load with a 2D result.
+  // Its physical shape takes precedence over a fresh deduction from those args.
+  return WithTileLayout(original, target,
+                        tile_view_semantics::GetImplicitTileLayout(original->shape_, target));
+}
+
+CallPtr RetargetProducer(const CallPtr& call, MemorySpace target) {
+  auto& registry = OpRegistry::GetInstance();
+  const auto& name = call->op_->name_;
+  if (!registry.IsRegistered(name) || !registry.GetEntry(name).HasRetargetableMemoryKwarg()) return call;
+  auto original = As<TileType>(call->GetType());
+  if (!original) return call;
+
+  // Preserve kwarg order, including the position of an existing target.
+  auto kwargs = call->kwargs_;
+  bool found = false;
+  for (auto& [key, value] : kwargs) {
+    if (key != "target_memory") continue;
+    if (!found && AnyCast<MemorySpace>(value, key) == target) return call;
+    value = target;
+    found = true;
+  }
+  if (!found) kwargs.emplace_back("target_memory", target);
+
+  auto probe = registry.Create(name, call->args_, kwargs, call->span_);
+  auto type = RetargetedType(call, original, As<TileType>(probe->GetType()), target);
+  return std::make_shared<Call>(call->op_, call->args_, std::move(kwargs), call->attrs_, std::move(type),
+                                call->span_);
+}
+
 class TileMemorySpaceMutator : public IRMutator {
  public:
   TileMemorySpaceMutator(const std::map<VarPtr, MemorySpace>& var_memory,
@@ -731,30 +787,20 @@ class TileMemorySpaceMutator : public IRMutator {
         params_(std::move(params)) {}
 
  protected:
-  // When promoting to a new memory_space, refresh the layout pieces (blayout/
-  // slayout/fractal) to the target's implicit view — the source's layout
-  // (e.g. Vec defaults from tile.create) becomes a mismatch once the space
-  // changes (Acc expects col_major/row_major). Other metadata (valid_shape,
-  // stride, start_offset, pad, compact) reflects the actual data and is preserved.
   std::optional<TypePtr> ComputeRewrittenType(const VarPtr& op) const {
-    auto tile_type = As<TileType>(op->GetType());
-    auto mem_it = var_memory_.find(op);
-    if (!tile_type || mem_it == var_memory_.end()) return std::nullopt;
+    auto tile = As<TileType>(op->GetType());
+    auto it = var_memory_.find(op);
+    if (!tile || it == var_memory_.end()) return std::nullopt;
 
-    std::optional<TileView> new_view = tile_type->tile_view_;
-    if (tile_type->memory_space_ != mem_it->second) {
-      TileView source = tile_view_semantics::GetEffectiveTileView(*tile_type);
-      auto target_layout = tile_view_semantics::GetImplicitTileLayout(tile_type->shape_, mem_it->second);
-      // Vec FP4 layouts identify the carrier packing axis. Preserve an
-      // explicit ND/DN producer view when resolving the memory space.
-      if (tile_type->dtype_.IsPackedFp4() && mem_it->second == MemorySpace::Vec) {
-        target_layout.blayout = source.blayout;
-      }
-      tile_view_semantics::SetTileLayout(source, target_layout);
-      new_view = std::move(source);
+    const auto target = it->second;
+    if (tile->memory_space_ == target) return tile;
+
+    auto layout = tile_view_semantics::GetImplicitTileLayout(tile->shape_, target);
+    // The Vec block order also identifies the FP4 carrier packing axis.
+    if (tile->dtype_.IsPackedFp4() && target == MemorySpace::Vec) {
+      layout.blayout = tile_view_semantics::GetEffectiveTileLayout(*tile).blayout;
     }
-    return std::make_shared<TileType>(tile_type->shape_, tile_type->dtype_, tile_type->memref_,
-                                      std::move(new_view), mem_it->second);
+    return WithTileLayout(tile, target, layout);
   }
 
   ExprPtr VisitExpr_(const VarPtr& op) override {
@@ -939,97 +985,9 @@ class TileMemorySpaceMutator : public IRMutator {
       return std::make_shared<AssignStmt>(As<Var>(new_var_expr), new_value, op->span_);
     }
 
-    // Rewrite retargetable producers' target_memory kwarg so it matches the
-    // resolved memory space. Covers tile.create / tile.load / any op registered
-    // with HasRetargetableMemoryKwarg(): if Phase 1 resolved the output to a
-    // different space than the kwarg says (or the kwarg is absent because the
-    // converter let the pass decide), we rewrite the call so codegen reads a
-    // consistent value and the result type gets a fresh implicit TileView.
-    if (auto call = As<Call>(new_value); call) {
-      auto& registry = OpRegistry::GetInstance();
-      const std::string& call_op_name = call->op_->name_;
-      if (registry.IsRegistered(call_op_name) &&
-          registry.GetEntry(call_op_name).HasRetargetableMemoryKwarg()) {
-        auto mem_it = var_memory_.find(op->var_);
-        auto old_call_type = As<TileType>(call->GetType());
-        if (mem_it != var_memory_.end() && old_call_type) {
-          MemorySpace promoted = mem_it->second;
-          std::optional<MemorySpace> kwarg_target;
-          for (const auto& [key, value] : call->kwargs_) {
-            if (key == "target_memory") {
-              kwarg_target = AnyCast<MemorySpace>(value, "target_memory");
-              break;
-            }
-          }
-          if (!kwarg_target.has_value() || *kwarg_target != promoted) {
-            std::vector<std::pair<std::string, std::any>> new_kwargs;
-            new_kwargs.reserve(call->kwargs_.size() + 1);
-            bool saw_target_memory = false;
-            for (const auto& [key, value] : call->kwargs_) {
-              if (key == "target_memory") {
-                saw_target_memory = true;
-                new_kwargs.emplace_back(key, std::any(promoted));
-              } else {
-                new_kwargs.emplace_back(key, value);
-              }
-            }
-            if (!saw_target_memory) {
-              new_kwargs.emplace_back("target_memory", std::any(promoted));
-            }
-            // Refresh the layout for the new space, keeping every field that
-            // describes the *data* (valid_shape, stride, start_offset, pad,
-            // compact). Rebuilding the view from scratch would drop a dynamic
-            // valid extent silently and leave the tile looking fully valid.
-            TileView promoted_view = tile_view_semantics::GetEffectiveTileView(*old_call_type);
-
-            // Where the layout comes from matters. The space->layout table is not
-            // the whole story: a single-row 2-D Mat operand is the ND row-vector
-            // form (row_major / none_box), not canonical NZ, and which shape entry
-            // is the row dim depends on the source layout. Only the op's own
-            // deducer knows that, so ask it -- and then take just the layout.
-            //
-            // It can only be asked when the deduction still describes this call.
-            // After FlattenTileNdTo2D a `tile.load` keeps its ND region arguments
-            // while its result has been rewritten to 2D, so re-deducing would
-            // report the pre-flattening ND shape. Detect that by comparing shapes
-            // and fall back to the table, which at least sees the real 2-D shape.
-            auto probe = registry.Create(call_op_name, call->args_, new_kwargs, call->span_);
-            auto probe_type = As<TileType>(probe->GetType());
-            const bool probe_describes_this_call =
-                probe_type &&
-                tile_view_semantics::ShapeExprListsEquivalent(probe_type->shape_, old_call_type->shape_);
-            // Packed FP4 changes carrier geometry when Mat promotion changes
-            // its packing axis. That shape difference is intentional, not an
-            // ND-to-2D flattening mismatch. Re-deduce the original load first
-            // to establish that its region arguments still describe this tile.
-            bool packed_load_geometry_changed = false;
-            if (!probe_describes_this_call && probe_type && IsOp(call, "tile.load") &&
-                old_call_type->dtype_.IsPackedFp4()) {
-              auto original_probe = registry.Create(call_op_name, call->args_, call->kwargs_, call->span_);
-              auto original_type = As<TileType>(original_probe->GetType());
-              packed_load_geometry_changed =
-                  original_type &&
-                  tile_view_semantics::ShapeExprListsEquivalent(original_type->shape_, old_call_type->shape_);
-            }
-            auto promoted_shape = old_call_type->shape_;
-            if (packed_load_geometry_changed) {
-              promoted_shape = probe_type->shape_;
-              promoted_view = tile_view_semantics::GetEffectiveTileView(*probe_type);
-            } else if (probe_describes_this_call) {
-              tile_view_semantics::SetTileLayout(promoted_view,
-                                                 tile_view_semantics::GetEffectiveTileLayout(*probe_type));
-            } else {
-              tile_view_semantics::SetTileLayout(
-                  promoted_view, tile_view_semantics::GetImplicitTileLayout(old_call_type->shape_, promoted));
-            }
-
-            auto promoted_type = std::make_shared<TileType>(promoted_shape, old_call_type->dtype_,
-                                                            old_call_type->memref_, promoted_view, promoted);
-            new_value = std::make_shared<Call>(call->op_, call->args_, std::move(new_kwargs), call->attrs_,
-                                               std::move(promoted_type), call->span_);
-          }
-        }
-      }
+    if (auto call = As<Call>(new_value)) {
+      auto it = var_memory_.find(op->var_);
+      if (it != var_memory_.end()) new_value = RetargetProducer(call, it->second);
     }
 
     // Sync LHS Var type with the rewritten RHS type, including Var/IterArg aliases.
@@ -1173,7 +1131,7 @@ class TileMemorySpaceMutator : public IRMutator {
       value = std::move(var);
     }
     if (tile->memory_space_ == target) return value;
-    auto move = registry.Create("tile.move", {value}, {{"target_memory", target}}, span);
+    auto move = tile_layout::CreateMove(value, target, span);
     auto var = std::make_shared<Var>(auto_name::AddQualifier(name, MemorySpaceToString(target)),
                                      move->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(var, move, span));
@@ -1190,10 +1148,7 @@ class TileMemorySpaceMutator : public IRMutator {
 
     const auto layout = tile_view_semantics::GetEffectiveTileLayout(*source);
     if (tile_view_semantics::GetEffectiveTileLayout(*tile) == layout) return type;
-    auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    tile_view_semantics::SetTileLayout(view, layout);
-    return std::make_shared<TileType>(tile->shape_, tile->dtype_, tile->memref_, std::move(view),
-                                      tile->memory_space_);
+    return WithTileLayout(tile, tile->memory_space_, layout);
   }
 
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -1223,7 +1178,8 @@ class TileMemorySpaceMutator : public IRMutator {
   const std::map<VarPtr, MemorySpace>& operand_joins_;
   std::set<VarPtr> params_;
   std::map<VarPtr, ExprPtr> var_cache_;
-  std::map<MoveKey, ExprPtr, MoveKeyLess> created_moves_;
+  const backend::Backend* backend_ = tile_layout::TryGetBackend();
+  std::map<MoveKey, VarPtr, MoveKeyLess> created_moves_;
   // One entry per active SeqStmts scope holding the keys inserted into
   // created_moves_ within that scope. Popping a scope erases only those keys,
   // avoiding a full-map copy on every SeqStmts visit (O(N^2) on nested IR).
@@ -1263,12 +1219,8 @@ class TileMemorySpaceMutator : public IRMutator {
     const auto* constraints = GetInputConstraints(call->op_->name_);
     if (!constraints) return;
 
-    // Look up backend layout spec so tile.move carries the correct layout for the consumer.
-    // This avoids a later ResolveBackendOpLayouts repair pass needing to insert tile.reshape.
-    const backend::BackendTileLayoutSpec* layout_spec = nullptr;
-    if (backend::BackendConfig::IsConfigured() && !IsDensePackedFp4DnCast(call)) {
-      layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
-    }
+    // Satisfy the consumer during placement when the transfer allows it.
+    const auto* layout_spec = tile_layout::GetConsumerSpec(backend_, call);
 
     for (size_t i = 0; i < constraints->size() && i < call->args_.size(); ++i) {
       if ((*constraints)[i].empty()) continue;
@@ -1282,120 +1234,53 @@ class TileMemorySpaceMutator : public IRMutator {
         continue;
       }
 
-      // Get required layout for this input from backend spec.
-      // blayout comes from the spec; slayout is set to none_box only for Vec targets
-      // because Vec/scalar-processing spaces use ND format (no scatter layout).
-      // For other memory spaces (Mat, Left, Right), the scatter layout is preserved.
-      std::optional<TileLayout> required_blayout;
-      std::optional<TileLayout> required_slayout;
-      if (layout_spec && i < layout_spec->input_layouts.size() && layout_spec->input_layouts[i].has_value()) {
-        required_blayout = layout_spec->input_layouts[i];
-        if (key.second == MemorySpace::Vec) {
-          required_slayout = TileLayout::none_box;
-        }
-      }
-
-      // ISA constraint on the Acc→Vec data path: the destination tile is ND
-      // (row_major, none_box). The hardware cube→vec pipe (tpush_to_aiv /
-      // tpop_from_aic) un-fractalizes the data during transfer, so the tile
-      // arriving in Vec is physically ND regardless of the source's NZ form
-      // in Acc. Label the move's dst accordingly so downstream consumers see
-      // the correct layout without a redundant repair tmov.
-      auto producer_mem_it = var_memory_.find(var);
-      if (producer_mem_it != var_memory_.end() && producer_mem_it->second == MemorySpace::Acc &&
-          key.second == MemorySpace::Vec) {
-        constexpr auto nd = tile_view_semantics::TileLayoutSpec::ND();
-        required_blayout = nd.blayout;
-        required_slayout = nd.slayout;
-      }
-
-      const bool needs_mx_scale_staging =
-          producer_mem_it != var_memory_.end() && producer_mem_it->second == MemorySpace::Vec &&
-          (key.second == MemorySpace::LeftScale || key.second == MemorySpace::RightScale);
-      if (needs_mx_scale_staging) {
-        InsertScaleMxMoveStmt(stmts, var, key.second, span, required_blayout, required_slayout);
+      // MoveCollector only records producers with resolved placement.
+      const auto source = var_memory_.at(var);
+      const auto target = key.second;
+      const auto order =
+          tile_layout::MoveOrder::ForTransfer(source, target, tile_layout::InputOrder(layout_spec, i));
+      if (source == MemorySpace::Vec &&
+          (target == MemorySpace::LeftScale || target == MemorySpace::RightScale)) {
+        // MX scales must pass through Mat in their final scale order. Cache the
+        // two legs and the original producer's alias in the same lexical scope.
+        auto tile = As<TileType>(var->GetType());
+        INTERNAL_CHECK_SPAN(tile, span) << "Internal error: MX scale staging requires a TileType producer";
+        const auto layout = tile_view_semantics::GetImplicitTileLayout(tile->shape_, target);
+        auto staged =
+            GetOrInsertMove(stmts, {var, MemorySpace::Mat}, span, tile_layout::MoveOrder::From(layout));
+        RecordMove(key, GetOrInsertMove(stmts, {staged, target}, span, order));
       } else {
-        InsertMoveStmt(stmts, var, key.second, span, required_blayout, required_slayout);
+        GetOrInsertMove(stmts, key, span, order);
       }
       changed = true;
     }
   }
 
-  void InsertScaleMxMoveStmt(std::vector<StmtPtr>& stmts, const VarPtr& original_var,
-                             MemorySpace scale_target, const Span& span,
-                             std::optional<TileLayout> required_blayout = std::nullopt,
-                             std::optional<TileLayout> required_slayout = std::nullopt) {
-    auto producer_type = As<TileType>(original_var->GetType());
-    INTERNAL_CHECK_SPAN(producer_type, span)
-        << "Internal error: MX scale staging requires a TileType producer";
-
-    MoveKey mat_key = {original_var, MemorySpace::Mat};
-    auto mat_it = created_moves_.find(mat_key);
-    if (mat_it == created_moves_.end()) {
-      const auto layout = tile_view_semantics::GetImplicitTileLayout(producer_type->shape_, scale_target);
-      InsertMoveStmt(stmts, original_var, MemorySpace::Mat, span, layout.blayout, layout.slayout);
-      mat_it = created_moves_.find(mat_key);
-    }
-    INTERNAL_CHECK_SPAN(mat_it != created_moves_.end(), span)
-        << "Internal error: failed to create the Mat staging move for an MX scale";
-    auto staged = AsVarLike(mat_it->second);
-    INTERNAL_CHECK_SPAN(staged, span) << "Internal error: the Mat-staged MX scale is not a Var expression";
-
-    MoveKey staged_scale_key = {staged, scale_target};
-    auto scale_it = created_moves_.find(staged_scale_key);
-    if (scale_it == created_moves_.end()) {
-      InsertMoveStmt(stmts, staged, scale_target, span, required_blayout, required_slayout);
-      scale_it = created_moves_.find(staged_scale_key);
-    }
-    INTERNAL_CHECK_SPAN(scale_it != created_moves_.end(), span)
-        << "Internal error: failed to create the final MX scale move";
-
-    MoveKey original_scale_key = {original_var, scale_target};
-    created_moves_[original_scale_key] = scale_it->second;
-    if (!scope_inserted_stack_.empty()) {
-      scope_inserted_stack_.back().push_back(original_scale_key);
-    }
+  void RecordMove(const MoveKey& key, const VarPtr& moved) {
+    created_moves_[key] = moved;
+    if (!scope_inserted_stack_.empty()) scope_inserted_stack_.back().push_back(key);
   }
 
-  void InsertMoveStmt(std::vector<StmtPtr>& stmts, const VarPtr& original_var, MemorySpace target,
-                      const Span& span, std::optional<TileLayout> required_blayout = std::nullopt,
-                      std::optional<TileLayout> required_slayout = std::nullopt) {
-    auto mutated_producer = IRMutator::VisitExpr(original_var);
-    // AsVarLike: an IterArg producer stays an IterArg through the mutator, and
-    // As<Var> would trip the check below on a perfectly valid loop carry.
-    auto mutated_producer_var = AsVarLike(mutated_producer);
-    INTERNAL_CHECK_SPAN(mutated_producer_var, span)
+  VarPtr GetOrInsertMove(std::vector<StmtPtr>& stmts, const MoveKey& key, const Span& span,
+                         tile_layout::MoveOrder order) {
+    auto it = created_moves_.find(key);
+    if (it != created_moves_.end()) return it->second;
+
+    const auto& [original, target] = key;
+    // An IterArg producer stays an IterArg through the mutator.
+    auto producer = AsVarLike(IRMutator::VisitExpr(original));
+    INTERNAL_CHECK_SPAN(producer, span)
         << "Internal error: inferred tile-memory producer is not a Var expression";
 
-    // Create tile.move call via OpRegistry
-    auto& op_reg = OpRegistry::GetInstance();
-    std::vector<std::pair<std::string, std::any>> kwargs = {{"target_memory", std::any(target)}};
-    if (required_blayout.has_value()) {
-      kwargs.emplace_back("blayout", std::any(*required_blayout));
-    }
-    if (required_slayout.has_value()) {
-      kwargs.emplace_back("slayout", std::any(*required_slayout));
-    }
-    auto move_call = op_reg.Create("tile.move", {mutated_producer}, kwargs, span);
-
-    // Create moved var with memory_space_ set
-    auto move_type = As<TileType>(move_call->GetType());
-    INTERNAL_CHECK_SPAN(move_type, span) << "Internal error: tile.move return type is not TileType";
-    auto moved_type = std::make_shared<TileType>(move_type->shape_, move_type->dtype_, move_type->memref_,
-                                                 move_type->tile_view_, target);
-    auto moved_var = std::make_shared<Var>(
-        mutated_producer_var->name_hint_ + "_" + MemorySpaceToString(target), std::move(moved_type), span);
-
-    // Register for substitution and in var_cache_ so VisitExpr_(VarPtr) returns it as-is.
-    // Record the key in the current scope so it is erased when the SeqStmts exits.
-    MoveKey key = {original_var, target};
-    created_moves_[key] = moved_var;
-    if (!scope_inserted_stack_.empty()) {
-      scope_inserted_stack_.back().push_back(key);
-    }
-    var_cache_[moved_var] = moved_var;
-
-    stmts.push_back(std::make_shared<AssignStmt>(moved_var, move_call, span));
+    auto move = tile_layout::CreateMove(producer, target, span, order);
+    auto type = As<TileType>(move->GetType());
+    INTERNAL_CHECK_SPAN(type && type->memory_space_ == target, span)
+        << "Internal error: tile.move must produce a tile in its target memory";
+    auto moved = std::make_shared<Var>(producer->name_hint_ + "_" + MemorySpaceToString(target), type, span);
+    RecordMove(key, moved);
+    var_cache_[moved] = moved;
+    stmts.push_back(std::make_shared<AssignStmt>(moved, move, span));
+    return moved;
   }
 };
 

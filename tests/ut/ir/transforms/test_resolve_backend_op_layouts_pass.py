@@ -895,6 +895,51 @@ class Program:
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
 
+    @pytest.mark.parametrize("source_space", ["Mat", "Vec"])
+    def test_scatter_matrix_gets_one_unboxed_move(self, source_space):
+        """Mat placement and in-Vec repair should produce the same scatter input.
+
+        Only the boxed source needs conversion. Its partial valid region must
+        survive and the row-major indices should pass through unchanged.
+        """
+        signature = f"""
+import pypto.language as pl
+
+
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        src: pl.Tile[[16, 32], pl.FP32, pl.Mem.{source_space}, pl.TileView(
+            blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, valid_shape=[8, 32]
+        )],
+        indices: pl.Tensor[[16, 32], pl.INT32],
+        out: pl.Out[pl.Tensor[[512], pl.FP32]],
+    ):
+        idx = pl.load(indices, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+"""
+        before = pl.parse_program(signature + "        pl.tile.mscatter(src, idx, out)")
+        expected = pl.parse_program(
+            signature
+            + """
+        row = pl.move(
+            src, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box
+        )
+        pl.tile.mscatter(row, idx, out)
+"""
+        )
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        try:
+            placed = passes.infer_tile_memory_space()(before)
+            ir.assert_structural_equal(placed, expected if source_space == "Mat" else before)
+            repaired = passes.resolve_backend_op_layouts()(placed)
+            ir.assert_structural_equal(repaired, expected)
+            ir.assert_structural_equal(passes.resolve_backend_op_layouts()(repaired), repaired)
+        finally:
+            backend.reset_for_testing()
+
     def test_non_incore_function_is_left_unchanged(self):
         """Non-`InCore` functions are skipped entirely (`RewriteFunction` guard).
 
