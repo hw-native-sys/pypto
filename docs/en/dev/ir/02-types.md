@@ -604,6 +604,12 @@ that `SetTileLayout(view, layout)` writes. `SameOrder()` and predicates such as
 1024-byte box. `Transpose()` interchanges ND/DN, NZ/ZN and ZZ/NN while
 preserving `fractal`.
 
+Operator-specific rules live in `src/ir/op/tile_layout_inference.h`. For
+example, both `tile.move` and `tile.extract` default to ZN for a Right column
+vector. For Left, a move defaults to NZ and an extract uses ZZ unless the
+source is packed FP4. Each operator validates the operands and sets the
+result's valid shape, padding and compact mode separately.
+
 ### ArrayType
 
 On-core fixed-size homogeneous 1-D array. Lives on the scalar register file /

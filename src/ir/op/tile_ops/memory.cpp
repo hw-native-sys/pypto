@@ -44,28 +44,33 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/tile_layout_inference.h"
 
 namespace pypto {
 namespace ir {
 
 using tile_view_semantics::TileLayoutSpec;
 
-// Helper to get kwargs value with default (uses vector to preserve order)
+namespace {
+
+template <typename T>
+std::optional<T> GetOptionalKwarg(const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                  const std::string& key) {
+  for (const auto& [k, v] : kwargs) {
+    if (k == key) return AnyCast<T>(v, "kwarg key: " + key);
+  }
+  return std::nullopt;
+}
+
 template <typename T>
 T GetKwarg(const std::vector<std::pair<std::string, std::any>>& kwargs, const std::string& key,
            const std::optional<T>& default_value = std::nullopt) {
-  for (const auto& [k, v] : kwargs) {
-    if (k == key) {
-      return AnyCast<T>(v, "kwarg key: " + key);
-    }
-  }
+  if (auto value = GetOptionalKwarg<T>(kwargs, key)) return *value;
   if (default_value) {
     return *default_value;
   }
   throw ValueError("Missing kwarg: " + key);
 }
-
-namespace {
 
 /// Validate that every element of a window-geometry tuple is an integer scalar.
 ///
@@ -189,22 +194,15 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   // InferTileMemorySpace will pick it from consumer demand. Layout is deferred in
   // that case — the pass recomputes TileView via GetImplicitTileView once the
   // space is known.
-  std::optional<MemorySpace> target_memory_opt;
-  for (const auto& [k, v] : kwargs) {
-    if (k == "target_memory") {
-      target_memory_opt = AnyCast<MemorySpace>(v, "target_memory");
-      break;
-    }
-  }
+  const auto target_memory_opt = GetOptionalKwarg<MemorySpace>(kwargs, "target_memory");
   CHECK_SPAN(target_memory_opt != MemorySpace::Scaling, args[0]->span_)
       << "tile.load cannot target Scaling. Load into Mat, then use tile.move to Scaling.";
-  const bool is_mx_load =
-      tensor_type->tensor_view_.has_value() && IsMxTensorLayout(tensor_type->tensor_view_->layout);
-  if (is_mx_load) {
+  const auto source_layout = tensor_view_semantics::GetTensorLayout(*tensor_type);
+  if (IsMxTensorLayout(source_layout)) {
     CHECK(tensor_type->dtype_ == DataType::FP8E8M0 || tensor_type->dtype_ == DataType::UINT8)
         << "The operator " << op_name << " of an MX-layout tensor requires FP8E8M0 or UINT8 dtype, but got "
         << tensor_type->dtype_.ToString();
-    if (tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN) {
+    if (source_layout == TensorLayout::MX_B_DN) {
       CHECK_SPAN(tensor_type->dtype_ == DataType::FP8E8M0 && tensor_type->shape_.size() == 2, args[0]->span_)
           << "MX_B_DN tile.load requires a rank-2 FP8E8M0 source";
     }
@@ -274,40 +272,10 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(target_memory_opt.has_value() && *target_memory_opt == MemorySpace::Mat, args[0]->span_)
         << "The operator " << op_name << " of an MX-layout tensor requires target_memory=MemorySpace.Mat";
   }
-  const auto source_layout = tensor_view_semantics::GetTensorLayout(*tensor_type);
-  const bool source_is_dn = source_layout == TensorLayout::DN;
-  TileLayoutSpec layout;
-  if (is_mx_load) {
-    const bool is_mx_b = source_layout == TensorLayout::MX_B_NN || source_layout == TensorLayout::MX_B_DN;
-    layout = is_mx_b ? TileLayoutSpec::NN(tile_view_semantics::kMXScaleFractal)
-                     : TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal);
-  } else if (target_memory_opt == MemorySpace::Mat) {
-    // DN denotes the transposed Mat order. A matmul operand transpose is
-    // handled separately by tile.transpose_view at the use site.
-    layout = source_is_dn ? TileLayoutSpec::ZN() : TileLayoutSpec::NZ();
-    // A single-row 2-D Mat operand (cube GEMV lhs / bias) is an ND row
-    // vector, not the NZ fractal used by multi-row matmul operands. PTO-ISA
-    // declares it as Tile<Mat, 1, K, BLayout::RowMajor, ...,
-    // SLayout::NoneBox>; that pair routes the Mat->Left move through the
-    // rows==1 vector path instead of the regular extraction path, whose row
-    // alignment excludes M=1. In a rank-3+ Mat load, shape[0] is a batch
-    // dimension, so keep the canonical NZ view.
-    const auto& shape = shapes_tuple->elements_;
-    if (shape.size() == 2) {
-      const ExprPtr& row_dim = source_is_dn ? shape[1] : shape[0];
-      if (auto rows = As<ConstInt>(row_dim); rows && rows->value_ == 1) {
-        layout = TileLayoutSpec::ND();
-      }
-    }
-  } else {
-    // An unresolved load also needs the shape default until memory inference
-    // retargets it. FP4 packs pairs along the GM axis even for a single carrier.
-    layout = tensor_type->dtype_.IsPackedFp4()
-                 ? (source_is_dn ? TileLayoutSpec::DN() : TileLayoutSpec::ND())
-                 : tile_view_semantics::GetImplicitTileLayout(shapes_tuple->elements_);
-  }
   TileView tile_view;
-  tile_view_semantics::SetTileLayout(tile_view, layout);
+  tile_view_semantics::SetTileLayout(
+      tile_view, tile_layout_inference::InferLoadLayout(shapes_tuple->elements_, source_layout,
+                                                        tensor_type->dtype_, target_memory_opt));
 
   // Build tile shape from shapes tuple (always in source-tensor coordinates).
   std::vector<ExprPtr> tile_shape(shapes_tuple->elements_.begin(), shapes_tuple->elements_.end());
@@ -353,6 +321,7 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name << " has invalid CachePolicy value " << cache
       << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
 
+  const bool source_is_dn = source_layout == TensorLayout::DN;
   RetargetPackedFp4Geometry(tensor_type->dtype_, source_is_dn ? TileLayout::col_major : TileLayout::row_major,
                             tile_view.blayout, tile_shape, tile_view, args[0]->span_, op_name);
 
@@ -469,13 +438,6 @@ void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_op
 }
 
 namespace {
-TileLayoutSpec GetMoveLayout(const std::vector<std::pair<std::string, std::any>>& kwargs,
-                             TileLayoutSpec layout) {
-  layout.blayout = GetKwarg<TileLayout>(kwargs, "blayout", layout.blayout);
-  layout.slayout = GetKwarg<TileLayout>(kwargs, "slayout", layout.slayout);
-  return layout;
-}
-
 TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
                               TileLayoutSpec layout, const Span& span, const std::string& op_name) {
   if (!layout.IsBoxed()) {
@@ -854,6 +816,9 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   const auto phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
   CHECK_SPAN(IsValidSTPhase(phase), args[0]->span_) << op_name << " requires a valid store phase";
   const bool relu = GetKwarg<bool>(kwargs, "pre_relu", false);
+  const auto requested = tile_layout_inference::InferMoveLayout(
+      *tile_type, space, GetOptionalKwarg<TileLayout>(kwargs, "blayout"),
+      GetOptionalKwarg<TileLayout>(kwargs, "slayout"));
   const bool has_dtype =
       std::any_of(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "dtype"; });
   if (args.size() == 2 || scalar_scale || relu || phase != static_cast<int>(STPhase::kUnspecified) ||
@@ -874,45 +839,21 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(scale || scalar_scale || CubeWritebackSupportsDataType(tile_type->dtype_, dtype),
                args[0]->span_)
         << op_name << " has no unscaled FIXPIPE conversion for this dtype pair";
-    return DeduceFixpipeMoveType(tile_type, scalar ? nullptr : scale, dtype,
-                                 GetMoveLayout(kwargs, TileLayoutSpec::NZ()), args[0]->span_, op_name);
+    return DeduceFixpipeMoveType(tile_type, scalar ? nullptr : scale, dtype, requested, args[0]->span_,
+                                 op_name);
   }
   const auto& input_shape = tile_type->shape_;
 
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
 
   const auto source_layout = TileLayoutSpec::From(source_view);
-  auto dst_layout = tile_view_semantics::GetImplicitTileLayout(input_shape, space);
-  // Flat destinations inherit the source order, but use the destination's
-  // box size. L0B always requires ZN for TMATMUL, even for [N, 1].
-  if (dst_layout == tile_view_semantics::GetImplicitTileLayout(input_shape)) {
-    dst_layout = {source_layout.blayout, source_layout.slayout, dst_layout.fractal};
-  } else if (space == MemorySpace::Right) {
-    dst_layout = TileLayoutSpec::ZN();
-  }
-
   // ScaleLeft and ScaleRight share loc=scaling, so their order is fixed.
-  auto requested = GetMoveLayout(kwargs, dst_layout);
-  if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
-    CHECK(requested == dst_layout)
+  const bool is_scale = space == MemorySpace::LeftScale || space == MemorySpace::RightScale;
+  if (is_scale) {
+    CHECK(requested == tile_view_semantics::GetImplicitTileLayout(input_shape, space))
         << "The operator " << op_name
         << " does not allow blayout/slayout to override the hardware-fixed layout for "
         << MemorySpaceToString(space);
-  }
-
-  // TQUANT produces its exponent bytes as row/row/32 and the MX_B_NN path
-  // materializes col/col/32 with a Vec-to-Vec TMOV. Preserve that scale boxing
-  // while staging a public FP8E8M0 scale through Mat for a cross-core transfer.
-  const bool is_mx_scale_payload =
-      tile_type->dtype_ == DataType::UINT8 || tile_type->dtype_ == DataType::FP8E8M0;
-  const bool is_vec_move = space == MemorySpace::Vec;
-  const bool is_vec_to_mat_staging =
-      space == MemorySpace::Mat &&
-      (!tile_type->memory_space_.has_value() || tile_type->memory_space_ == MemorySpace::Vec);
-  const bool preserves_mx_scale_boxes = (is_vec_move && is_mx_scale_payload) ||
-                                        (is_vec_to_mat_staging && tile_type->dtype_ == DataType::FP8E8M0);
-  if (preserves_mx_scale_boxes && source_layout.IsMxScale() && (requested.IsZZ() || requested.IsNN())) {
-    requested.fractal = tile_view_semantics::kMXScaleFractal;
   }
 
   std::vector<ExprPtr> output_shape = input_shape;
@@ -937,7 +878,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   // MX LeftScale/RightScale must be !pto.f8E8M0 so EmitC maps loc=scaling → ScaleLeft
   // (ui8+scaling wrongly becomes Fixpipe TileType::Scaling). Host-prequant may load UINT8.
   DataType out_dtype = tile_type->dtype_;
-  if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
+  if (is_scale) {
     CHECK(input_shape.size() == 2) << "The operator " << op_name
                                    << " into LeftScale/RightScale requires a 2D tile, got rank "
                                    << input_shape.size();
@@ -947,7 +888,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     CHECK(out_dtype == DataType::UINT8 || out_dtype == DataType::FP8E8M0)
         << "The operator " << op_name
         << " into LeftScale/RightScale requires UINT8 or FP8E8M0 dtype, but got " << out_dtype.ToString();
-    CHECK(source_layout == dst_layout)
+    CHECK(source_layout == requested)
         << "The operator " << op_name << " into " << MemorySpaceToString(space)
         << " requires the source Mat tile to use the matching "
         << (space == MemorySpace::LeftScale ? "row/row/32" : "col/col/32") << " layout";
@@ -1070,13 +1011,7 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
   // matches what tile.matmul / tile.matmul_acc produce.  This keeps Acc-typed
   // iter-arg / yield chains structurally consistent in passes such as
   // AutoTileMatmulL0.
-  std::optional<MemorySpace> target_memory_opt;
-  for (const auto& [k, v] : kwargs) {
-    if (k == "target_memory") {
-      target_memory_opt = AnyCast<MemorySpace>(v, "target_memory");
-      break;
-    }
-  }
+  const auto target_memory_opt = GetOptionalKwarg<MemorySpace>(kwargs, "target_memory");
   CHECK(!target_memory_opt.has_value() ||
         (*target_memory_opt != MemorySpace::LeftScale && *target_memory_opt != MemorySpace::RightScale))
       << "The operator " << op_name
@@ -1127,28 +1062,15 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
       << " supports compact=true only for target_memory=Acc (L0C), which is the only space whose "
          "fractal pitch a matmul derives from the valid row count";
 
-  // A flat L1 tile keeps the canonical flat view (blayout=row_major,
-  // slayout=none_box, fractal default) — it is deliberately NOT boxed. We also
-  // stamp memory_space_=Mat at creation so InferTileMemorySpace sees the space
-  // is already resolved and preserves the none_box view instead of overwriting
-  // it with Mat's implicit boxed layout (see ComputeRewrittenType).
-  std::optional<MemorySpace> creation_space = std::nullopt;
-  if (flat_layout) {
-    creation_space = MemorySpace::Mat;
-  } else if (target_memory_opt.has_value() && *target_memory_opt == MemorySpace::Acc) {
-    // Acc's boxed NZ layout, stamped so the view is canonicalized against the
-    // space it is a view of rather than against nullopt (see 02-types.md).
-    tile_view_semantics::SetTileLayout(
-        tile_view, tile_view_semantics::GetImplicitTileLayout(tile_shape, MemorySpace::Acc));
-    if (compact_layout) {
-      tile_view.compact = CompactMode::normal;
-    }
-    creation_space = MemorySpace::Acc;
-  } else if (transpose_layout) {
-    tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::ZN());
-  } else {
-    tile_view_semantics::SetTileLayout(tile_view, tile_view_semantics::GetImplicitTileLayout(tile_shape));
-  }
+  tile_view_semantics::SetTileLayout(
+      tile_view,
+      tile_layout_inference::InferCreateLayout(tile_shape, target_memory_opt, flat_layout, transpose_layout));
+  if (compact_layout) tile_view.compact = CompactMode::normal;
+
+  // Resolve flat Mat now so memory inference preserves its unboxed layout.
+  // Acc also needs its space for canonicalization. Other targets stay deferred.
+  const auto creation_space =
+      flat_layout || target_memory_opt == MemorySpace::Acc ? target_memory_opt : std::nullopt;
   tile_view.valid_shape = tile_shape;
   return std::make_shared<TileType>(tile_shape, dtype, std::nullopt, tile_view, creation_space);
 }
