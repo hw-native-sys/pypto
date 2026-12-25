@@ -9986,6 +9986,31 @@ class Before:
         pto_backend._run_ptoas(str(source), str(tmp_path / "select_rows.cpp"), flags)
 
 
+def _assert_conditional_gather_uses_carry_window(after: ir.Program) -> None:
+    """Both paths through the row update must yield the window selected before the loop."""
+    function = after.get_function("kernel")
+    assert function is not None
+    (loop,) = (stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
+    (branch,) = (stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
+    (updated,) = branch.then_body.yield_values
+    (gather,) = (
+        stmt.value
+        for stmt in branch.then_body.stmts
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(updated)
+    )
+    assert isinstance(gather, ir.Call) and gather.op.name == ir.get_op("tile.gather_row").name
+    (carry,) = loop.iter_args
+    assert gather.args[0].same_as(carry)
+    assert branch.else_body.yield_values[0].same_as(carry)
+    assert loop.body.yield_values[0].same_as(branch.return_vars[0])
+    window = _carry_memref(carry.initValue)
+    assert window is not None
+    for value in (carry, updated, branch.return_vars[0], loop.return_vars[0]):
+        memref = _carry_memref(value)
+        assert memref is not None
+        ir.assert_structural_equal(memref, window)
+
+
 class TestChainedInPlaceIfPhis:
     """An in-place producer must never be anchored onto an unsettled `if` phi.
 
@@ -10039,53 +10064,95 @@ class Projection:
         _assert_if_phi_arms_write_the_phi_buffer(after)
 
     @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
-    @pytest.mark.parametrize("keep_scratch_live", [False, True], ids=["reuse", "live-scratch"])
-    def test_conditional_vec_gather_through_loop_carry(self, ascend_backend, keep_scratch_live):
+    @pytest.mark.parametrize(
+        "live_source", [None, "scratch", "other"], ids=["reuse", "live-scratch", "live-else"]
+    )
+    def test_conditional_vec_gather_through_loop_carry(self, ascend_backend, live_source):
         """A partial row write and the unchanged row must survive the loop backedge (#3993)."""
         store_scratch = "pl.tile.store(scratch, [2, 0], out)"
+        distinct_else = live_source == "other"
+        else_arm = "else:\n            tile = other" if distinct_else else ""
         before = pl.parse_program(f"""
 @pl.program
 class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(
         self, src: pl.Tensor[[4, 16], pl.BF16], idx: pl.Tensor[[2], pl.INT32],
-        out: pl.Out[pl.Tensor[[4, 16], pl.BF16]],
-    ) -> pl.Tensor[[4, 16], pl.BF16]:
+        out: pl.Out[pl.Tensor[[6, 16], pl.BF16]],
+    ) -> pl.Tensor[[6, 16], pl.BF16]:
         scratch = pl.tile.full([2, 16], dtype=pl.BF16, value=2.0)
-        {"" if keep_scratch_live else store_scratch}
+        {"" if live_source == "scratch" else store_scratch}
         tile = pl.tile.full([2, 16], dtype=pl.BF16, value=0.0)
+        {"other = pl.tile.full([2, 16], dtype=pl.BF16, value=3.0)" if distinct_else else ""}
         if pl.tensor.read(idx, [0]) > 0:
             tile = pl.tile.gather_row(tile, src, [0, 0], [0, 0], [1, 16])
+        {else_arm}
         for r in pl.range(2):
             row = pl.tensor.read(idx, [r])
             if row >= 0:
                 tile = pl.tile.gather_row(tile, src, [r, 0], [pl.cast(row, pl.INDEX), 0], [1, 16])
         pl.tile.store(tile, [0, 0], out)
-        {store_scratch if keep_scratch_live else ""}
+        {store_scratch if live_source == "scratch" else ""}
+        {"pl.tile.store(other, [4, 0], out)" if distinct_else else ""}
         return out
 """)
         after = _run_pipeline(passes.convert_to_ssa()(before))
-        function = after.get_function("kernel")
-        assert function is not None
-        (loop,) = (stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
-        (branch,) = (stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
-        (updated,) = branch.then_body.yield_values
-        (gather,) = (
-            stmt.value
-            for stmt in branch.then_body.stmts
-            if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(updated)
+        _assert_conditional_gather_uses_carry_window(after)
+        if distinct_else:
+            # The independent else source still needs one copy into the pre-loop result.
+            function = after.get_function("kernel")
+            assert function is not None
+            (join,) = (stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.IfStmt))
+            (moved,) = join.else_body.yield_values
+            (copy,) = (
+                stmt.value
+                for stmt in join.else_body.stmts
+                if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(moved)
+            )
+            assert isinstance(copy, ir.Call) and copy.op.name == ir.get_op("tile.move").name
+            destination = _carry_memref(join.return_vars[0])
+            copied_window = _carry_memref(moved)
+            assert destination is not None and copied_window is not None
+            ir.assert_structural_equal(copied_window, destination)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_conditional_l1_gather_through_loop_carry(self, ascend_backend, tmp_path):
+        """Packing reuses the consumed L1 tile. A stale loop carry would require a Mat-to-Mat move."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(
+                self,
+                src: pl.Tensor[[32, 16], pl.BF16],
+                idx: pl.Tensor[[2], pl.INT32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ) -> pl.Tensor[[32, 16], pl.FP32]:
+                scratch = pl.tile.load(src, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                left = pl.tile.extract(scratch, 0, 0, shape=[16, 16], target_memory=pl.Mem.Left)
+                right = pl.tile.extract(scratch, 0, 0, shape=[16, 16], target_memory=pl.Mem.Right)
+                pl.tile.store(pl.tile.matmul(left, right), [0, 0], out)
+                tile = pl.tile.load(src, [16, 0], [16, 16], target_memory=pl.Mem.Mat)
+                if pl.tensor.read(idx, [0]) > 0:
+                    tile = pl.tile.gather_row(tile, src, [0, 0], [0, 0], [1, 16])
+                for r in pl.range(2):
+                    row = pl.tensor.read(idx, [r])
+                    if row >= 0:
+                        tile = pl.tile.gather_row(tile, src, [r, 0], [pl.cast(row, pl.INDEX), 0], [1, 16])
+                result = pl.tile.extract(tile, 0, 0, shape=[16, 16], target_memory=pl.Mem.Left)
+                pl.tile.store(pl.tile.matmul(result, right), [16, 0], out)
+                return out
+
+        after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+        _assert_conditional_gather_uses_carry_window(after)
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        source = tmp_path / "gather.pto"
+        source.write_text(codegen.PTOCodegen().generate(after, emit_tile_addr=True))
+        pto_backend._run_ptoas(
+            str(source), str(tmp_path / "gather.cpp"), ["--pto-level=level3", "--pto-arch=a5"]
         )
-        assert isinstance(gather, ir.Call) and gather.op.name == ir.get_op("tile.gather_row").name
-        (carry,) = loop.iter_args
-        assert gather.args[0].same_as(carry)
-        assert branch.else_body.yield_values[0].same_as(carry)
-        assert loop.body.yield_values[0].same_as(branch.return_vars[0])
-        window = _carry_memref(carry.initValue)
-        assert window is not None
-        for value in (carry, updated, branch.return_vars[0], loop.return_vars[0]):
-            memref = _carry_memref(value)
-            assert memref is not None
-            ir.assert_structural_equal(memref, window)
 
     def test_chained_conditional_gather_row_shares_one_l1_buffer(self, ascend_backend):
         """Two chained `if`s over one in-place `gather_row` keep a single L1 buffer.
