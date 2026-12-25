@@ -14,13 +14,13 @@
 
 内存空间从 `TileType::memory_space_` 读取（由 InferTileMemorySpace 设置）。无 `memory_space` 的变量默认为 DDR。
 
-**需要**：SSAForm、SplitIncoreOrch、IncoreTileOps、TileOps2D、TileMemoryInferred。
+**需要**：SSAForm、SplitIncoreOrch、IncoreTileOps、TileOps2D、TileMemoryInferred、SimtOutputsMaterialized。
 
 **产生**：HasMemRefs、NormalizedStmtStructure。
 
 **失效**：SSAForm（引入了新的 MemRef 变量）。
 
-**使用时机**：在静态单赋值 (SSA) 转换、提取和块操作转换之后运行。在 MemoryReuse 和 AllocateMemoryAddr 之前必须运行。
+默认流水线在本 pass 之前运行 [MaterializeAsyncSessions](43-materialize_async_sessions.md)，以便为各特化 kernel 独立规划存储。
 
 ## API
 
@@ -81,7 +81,7 @@ program_with_memrefs = init_pass(program)
 
 `pl.Tile[[...], dtype, <alloc>, pl.Mem.Vec]` 将一个 tile 绑定到由 kernel 作者声明的分配
 上，其中 `<alloc>` 是一个按变量引用的 `pl.MemRef("name")`（或同样的单参数内联形式，也就是
-打印器输出的形式）。引用同一块分配的 tile 共享它，且 `MemoryReuse` 绝不会把其他 tile 塞进去。这是手工复用控制——作者为何需要它,见 [MemoryReuse](40-memory_reuse.md#声明式分配)。
+打印器输出的形式）。引用同一块分配的 tile 共享它，且 `MemoryReuse` 绝不会把其他 tile 塞进去。这是手工复用控制——作者为何需要它,见 [MemoryReuse](46-memory_reuse.md#声明式分配)。
 
 **声明如何抵达本 pass。** 解析器把单参数 `pl.MemRef` 解析为一个 `MemRef`，其 `base_` Ptr 按
 名字 intern（因此命名同一块分配的两处注解共享同一个 base），`byte_offset = 0`、不带大小，并且
@@ -150,7 +150,7 @@ for row in pl.range(8):
 绑定；同一变量名之前推导出的绑定不会约束新的定义。
 
 第四条规则——绑定到**同一槽位**的 tile 生命周期不得重叠——需要生命周期信息，因此在
-[MemoryReuse](40-memory_reuse.md#声明式分配) 中检查。位于*不同*槽位的 tile 本来就应该同时
+[MemoryReuse](46-memory_reuse.md#声明式分配) 中检查。位于*不同*槽位的 tile 本来就应该同时
 存活，这正是多槽位声明的用途。
 
 ```python

@@ -20,7 +20,7 @@ Memory space is read from `TileType::memory_space_` (set by InferTileMemorySpace
 
 **Invalidates**: SSAForm (new MemRef variables are introduced).
 
-**When to use**: Run after SSA conversion, outlining, and block-op conversion. Required before MemoryReuse and AllocateMemoryAddr.
+The default pipeline runs [MaterializeAsyncSessions](43-materialize_async_sessions.md) before this pass so each specialized kernel gets its own storage plan.
 
 ## API
 
@@ -87,7 +87,7 @@ relationships that the memory passes are about to analyze.
 author declared, where `<alloc>` is a `pl.MemRef("name")` referenced by variable (or the
 same one-argument form inline, which is what the printer emits). Tiles referencing the
 same allocation share it; `MemoryReuse` never packs anything else into it. This is manual reuse control — see
-[MemoryReuse](40-memory_reuse.md#declared-allocations) for why an author would want it.
+[MemoryReuse](46-memory_reuse.md#declared-allocations) for why an author would want it.
 
 **How the declaration reaches this pass.** The parser resolves a one-argument
 `pl.MemRef` to a `MemRef` whose `base_` Ptr is interned by name (so two annotations
@@ -174,7 +174,7 @@ binding on the same variable name does not constrain the new definition.
 
 A fourth rule — tiles bound to **one slot** must not be live at the same time — needs
 lifetime information and is therefore checked in
-[MemoryReuse](40-memory_reuse.md#declared-allocations). Tiles on *different* slots are
+[MemoryReuse](46-memory_reuse.md#declared-allocations). Tiles on *different* slots are
 meant to be live together; that is what a multi-slot declaration is for.
 
 ```python

@@ -217,7 +217,7 @@ Potentially non-positive dynamic SPMD counts are guarded automatically: a count
 caller unless arithmetic analysis proves the count positive. Missing outputs
 are compile-time errors naming the tensor and parameter index. On the empty
 path, returned tensors keep their existing contents; no output is initialized.
-See [LegalizeSpmdLaunches](../passes/45-legalize_spmd_launches.md).
+See [LegalizeSpmdLaunches](../passes/40-legalize_spmd_launches.md).
 
 Optional `optimizations=[...]`. Mixed kernels use `pl.split_aiv` regions with
 explicit shard/gather and authored per-lane computation. Set pipe capacity

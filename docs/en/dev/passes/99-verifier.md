@@ -67,7 +67,7 @@ The `run_verifier()` utility creates a standalone `Pass` for ad-hoc use in custo
 | **SimtSpecialized** | SimtSpecialized | Each launched helper has derived resources matching its block dimensions and target. |
 | **TypeCheck** | TypeChecked | Type kind/dtype/shape/size consistency; call-boundary layout agreement |
 | **AsyncHandleProvenance** | AsyncHandleProvenance | After `MaterializeCommDomainScopes`, trace each distributed event to its submission and match explicit sessions by SSA identity. Track session policy through aliases, branches and loops to determine waitability at submission. Each waitable Tensor GET or PUT in the lowered control flow must reach exactly one wait or defer in its branch and iteration, including across early exits. A wait inside a yield belongs to that arm or iteration, including before `FlattenCallExpr`. A completion may name the submitting session explicitly. Prefetch waits require a prefetch event and session on every incoming path. |
-| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | Session operands of explicit configuration, transfer and completion operations resolve to a prior `make_session` result in the same function; after `MaterializeAsyncSessions`, every submission also carries a completion mode agreeing with its event's consumer, a wait names the session it was submitted on, and the remote endpoint satisfies the [URMA domain rules](51-materialize_async_sessions.md). Produced-only — not in `GetDefaultVerifyProperties()`, so pre-lowering verification still accepts an authored one-operand `wait_event`. |
+| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | Session operands of explicit configuration, transfer and completion operations resolve to a prior `make_session` result in the same function; after `MaterializeAsyncSessions`, every submission also carries a completion mode agreeing with its event's consumer, a wait names the session it was submitted on, and the remote endpoint satisfies the [URMA domain rules](43-materialize_async_sessions.md). Produced-only — not in `GetDefaultVerifyProperties()`, so pre-lowering verification still accepts an authored one-operand `wait_event`. |
 | **NoNestedCall** | NoNestedCalls | No nested call expressions in args, conditions, ranges |
 | **BreakContinueCheck** | BreakContinueValid | Break/continue only in sequential/while loops |
 | **UseAfterDefCheck** | UseAfterDef | Every Var use dominated by a definition (param, AssignStmt, loop var, iter_arg, return_var) |
@@ -187,12 +187,9 @@ diagnostics = passes.DiagnosticCheckRegistry.run_checks(
 )
 ```
 
-**Why it is not a property.** A property is a claim the compiler can stand
-behind, and this one cannot be. The check has to run after `DeriveCallDirections`
-(pass 42) — a wrapper's signature legitimately reads `In` until then — and
-`InitMemRef` (pass 34) declares `.invalidated = {IRProperty::SSAForm}` with
-nothing re-establishing it. **No pipeline position is both after pass 42 and in
-SSA form.** The buffer lineage below has no merging at a join, which is exact
+**Why the check emits a warning.** A wrapper's signature may legitimately
+read `In` until `DeriveCallDirections` runs. By then `InitMemRef` has invalidated
+`SSAForm` and no later pass restores it. The buffer lineage below has no merging at a join, which is exact
 only when each name has one definition, so on the IR it actually receives it can
 both miss a write and attribute one to a buffer the write reaches on no path:
 

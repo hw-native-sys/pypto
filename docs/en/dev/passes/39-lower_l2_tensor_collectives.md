@@ -32,16 +32,18 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ## Position in the pipeline
 
 ```text
-... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
+... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> ...
 ```
 
 Run `FlattenCallExpr` and then `NormalizeReturnOrder` before this pass. They lift calls out of
 return expressions and make tensor writebacks explicit, establishing
 `NoNestedCalls` and `ReturnParamsExplicit`.
 
-The position is load-bearing. The emitted call must reach
-[`DeriveCallDirections`](46-derive_call_directions.md) and
-[`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md) like any
+[`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) uses the
+generated wrappers to identify CCU engines and register the correct modules.
+The resulting calls also reach
+[`DeriveCallDirections`](49-derive_call_directions.md) and
+[`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md) like any
 other kernel call: those two passes are what turn the synthesized kernel's
 parameter directions into the TensorMap edges that order
 `compute -> collective -> consume`. Running the rewrite after them would leave
@@ -116,7 +118,7 @@ to the launch specification, keeping the AIV kernel ABI unchanged.
 
 A single constant block needs no launch attributes. Other widths use the same
 `core_num` and `sync_start=True` attributes as indexed AllToAllV.
-[LegalizeSpmdLaunches](45-legalize_spmd_launches.md) guards a runtime width
+[LegalizeSpmdLaunches](40-legalize_spmd_launches.md) guards a runtime width
 unless it can prove the value positive. A width already folded to a
 nonpositive constant (such as `w - w`) is rejected by LowerL2TensorCollectives.
 A nonpositive value only known at runtime skips
@@ -269,11 +271,9 @@ generated entry.
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
 
-The residual check runs over every orchestration body except a HOST
-orchestrator (which defers to its own rail, five passes later). InCore bodies
-are not checked: the composite rail
-([`LowerCompositeOps`](15-lower_composite_ops.md)) owns those and already ran 26
-passes earlier, so re-reporting them here would blame the wrong pass.
+The residual check covers non-HOST orchestration bodies. HOST collectives
+are handled by [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md).
+[LowerCompositeOps](15-lower_composite_ops.md) already handled InCore bodies.
 
 ## What this pass does *not* do
 
@@ -300,8 +300,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   expression* as `target`. It does **not** reject two distinct `pld.window()`
   views of one allocation — deduction runs when the Call is built, and
   `DistributedTensorType::window_buffer_` is not bound until
-  [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)
-  (pass 46). Whole-allocation distinctness is a **HOST-rail** guarantee:
+  [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md). Whole-allocation distinctness is a **HOST-rail** guarantee:
   `LowerHostTensorCollectives` resolves each operand back to its `WindowBuffer`
   within the same `host_orch` body and runs `CheckPairwiseDistinctWindows` over
   all five. This rail — like the InCore composite rail — sees the operands as

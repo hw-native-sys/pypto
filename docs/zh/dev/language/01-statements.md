@@ -151,7 +151,7 @@ IR 结构相等和哈希契约，因此不会被规范化删除。与提取作�
 除非算术分析能证明个数为正，否则每个 Out/InOut Tensor 都必须由调用方提供。
 遗漏输出会产生包含 Tensor 名称和参数位置的编译错误。空路径保留返回 Tensor
 已有的内容，不执行初始化。参见
-[LegalizeSpmdLaunches](../passes/45-legalize_spmd_launches.md)。
+[LegalizeSpmdLaunches](../passes/40-legalize_spmd_launches.md)。
 
 可选 `optimizations=[...]`。混合 kernel 使用 `pl.split_aiv` 区域、显式
 shard/gather 和用户编写的每 lane 计算；通过

@@ -591,7 +591,7 @@ rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提�
 名称、native 源文件路径及入口符号，以及以字节为单位的参数区大小和对齐。
 C++ 根据这些描述构造渲染规格；Python 序列化运行时配置，不再重新收集 entry
 或分配 ID。ABI 及运行时接入边界见
-[CCU allgather 源码生成](../passes/44-lower_l2_tensor_collectives.md)。
+[CCU allgather 源码生成](../passes/39-lower_l2_tensor_collectives.md)。
 
 `OrchestrationResult.builtin_sources` 统一描述普通 AIV builtin、CCU 提交 wrapper、
 native module 和共享头文件。每个 `BuiltinSourceSpec` 提供 `template_dir`、
@@ -630,7 +630,7 @@ parser：parser 把用户的 `pl.submit(..., deps=[tid1, tid2])` kwarg 写入类
 `manual_dep_edges` 的形态已不存在——ManualDepsOnSubmitOnly 结构性属性会校验
 任何跨函数 `Call` 都不携带它；只有 `system.task_dummy` barrier op 作为 fanin
 契约保留该 attr。编译器推导的依赖边来自
-[`AutoDeriveTaskDependencies`](../passes/47-auto_derive_task_dependencies.md)，
+[`AutoDeriveTaskDependencies`](../passes/50-auto_derive_task_dependencies.md)，
 保存在 `Call.attrs["compiler_manual_dep_edges"]`（独立的 key，允许出现在普通
 call 上）。该 pass 从不分析用户写的 MANUAL scope——在 `pl.manual_scope()` 内，
 显式的 `deps=[...]` 仍是唯一的依赖边来源。它只分析 AUTO 区域，且仅当编译期开关
@@ -695,7 +695,7 @@ yield 读取的。把它恢复掉会让该 yield 把 Array 值误判为标量 Ta
 
 来源由 attr key 判定。注意 `attrs["dummy_task"]` **不是**作者身份标记：parser 会把
 它打在用户书写的 `pl.system.task_dummy(deps=[...])` 上，与
-[`ExpandManualPhaseFence`](../passes/48-expand_manual_phase_fence.md) 给自己合成的
+[`ExpandManualPhaseFence`](../passes/51-expand_manual_phase_fence.md) 给自己合成的
 barrier 打的完全相同，因此所有 `manual_dep_edges` 载体一律强制校验。合成的 barrier
 只会引用其所改写的 manual scope 内仍然活跃的 TaskId，故其 fanin 必然可解析。
 

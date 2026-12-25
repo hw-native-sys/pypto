@@ -13,7 +13,7 @@ Orchestration 代码常见模式：用 `tensor.create` 分配一个小的暂存�
 - 该 Pass 要求 IR 属性 (IRProperty) `SplitIncoreOrch` —— Orchestration 函数已从 InCore 代码中拆分出来（已运行 `OutlineHierarchyScopes` / `OutlineIncoreScopes` / `OutlineClusterScopes`）。
 - 仅扫描 Orchestration 函数；InCore、AIC、AIV、Opaque 函数原样返回。
 
-**使用时机**：在 `Default` 策略中位于 `AllocateMemoryAddr` 之后（保证存活张量已经分配地址）、`DeriveCallDirections` 与尾部 `Simplify` 之前。这是 Call 方向 (Direction) 推断之前最后一个张量形状改写 Pass。
+默认流水线先融合编排层视图，随后由 [LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) 检查操作数布局，再由 [InitMemRef](44-init_memref.md) 初始化存储。
 
 ## API
 

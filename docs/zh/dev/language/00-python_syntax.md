@@ -252,8 +252,8 @@ for stack, (out_outer,) in pl.pipeline(STACKS, stage=2, init_values=(out,)):
         pong: pl.Tile[[K, STEP], pl.BF16, l0b_pong, pl.Mem.Right] = ...
 ```
 
-参见 [InitMemRef](../passes/38-init_memref.md#声明式分配) 与
-[MemoryReuse](../passes/40-memory_reuse.md#声明式分配)。
+参见 [InitMemRef](../passes/44-init_memref.md#声明式分配) 与
+[MemoryReuse](../passes/46-memory_reuse.md#声明式分配)。
 
 ### Tile 视图 (TileView)
 

@@ -773,8 +773,7 @@ void BindPass(nb::module_& m) {
              "host_orch function, materialise WindowBuffer instances back-referenced from\n"
              "DistributedTensorType.window_buffer_ on view Vars, and wrap the host_orch\n"
              "body in nested CommDomainScopeStmts (one per inferred comm domain). Runs\n"
-             "late in the default pipeline after phase-fence expansion and before\n"
-             "LowerHostTensorCollectives, while the host dispatch chain is still intact.");
+             "after signal synthesis and before MaterializeAsyncSessions and InitMemRef.");
   passes.def("materialize_async_sessions", &pass::MaterializeAsyncSessions,
              "Reuse dominating URMA sessions and bind waits to their submitting sessions.\n\n"
              "L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven\n"
@@ -786,7 +785,7 @@ void BindPass(nb::module_& m) {
              "local. ScopeStmt and SimtScopeStmt boundaries block reuse in both directions.\n"
              "The pass never hoists a constructor. It stamps each submission's completion\n"
              "mode and supplies the submitting session to event-only waits. Runs after\n"
-             "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
+             "MaterializeCommDomainScopes and before InitMemRef.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
              "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,

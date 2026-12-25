@@ -70,6 +70,18 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   pipeline.AddPass(ir::pass::MaterializeTensorStrides());
   pipeline.AddPass(ir::pass::MaterializeSimtOutputs());
   pipeline.AddPass(ir::pass::SpecializeSimtHelpers());
+  // Finalize orchestration views and CHIP launches before tracing HOST
+  // windows. Domain grouping needs the lowered collective wrappers (including
+  // CCU modes) and the signal windows of implicit HOST allreduces.
+  pipeline.AddPass(ir::pass::FuseCreateAssembleToSlice());
+  pipeline.AddPass(ir::pass::LowerL2TensorCollectives());
+  pipeline.AddPass(ir::pass::LegalizeSpmdLaunches());
+  pipeline.AddPass(ir::pass::SynthesizeAllReduceSignals());
+  // Check event ownership after pipeline replication and before deduplication.
+  // Each specialized kernel must enter storage planning with its final session
+  // constructors and consumers so the planner sees their actual lifetimes.
+  pipeline.AddPass(ir::pass::MaterializeCommDomainScopes());
+  pipeline.AddPass(ir::pass::MaterializeAsyncSessions());
   pipeline.AddPass(ir::pass::InitMemRef());
   // MaterializeSemanticAliases forces loop-carried / in-place buffers to
   // share one MemRef (semantics-required aliasing). It always runs; only
@@ -88,37 +100,11 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
     if (options.enable_buffer_ir) pipeline.AddPass(ir::pass::VerifyTileStorage(true));
   }
   pipeline.AddPass(ir::pass::FoldNoOpReshape());
-  pipeline.AddPass(ir::pass::FuseCreateAssembleToSlice());
-  // Rewrite a managed collective written in a CHIP/L2 orchestration
-  // body into one local builtin AIV task. It runs here,
-  // before DeriveCallDirections, because the emitted call must get its
-  // argument directions and TensorMap task edges derived like any
-  // other kernel call — that is what orders compute -> collective ->
-  // consume inside a single per-rank pipeline. HOST orchestrators are
-  // untouched; they keep the per-device fan-out rail below.
-  pipeline.AddPass(ir::pass::LowerL2TensorCollectives());
-  // Guard dynamic launches before deriving directions and dependencies
-  // so both branches participate in storage/task lineage analysis.
-  pipeline.AddPass(ir::pass::LegalizeSpmdLaunches());
+  // Derive directions for the specialized calls and keep MemRef alias
+  // information available to task dependency analysis.
   pipeline.AddPass(ir::pass::DeriveCallDirections());
   pipeline.AddPass(ir::pass::AutoDeriveTaskDependencies(options.analyze_auto_scopes_for_deps));
   pipeline.AddPass(ir::pass::ExpandManualPhaseFence());
-  // First normalize host allreduce calls that omit signal into the
-  // explicit internal allreduce(data, signal, op=...) form. Then
-  // trace pld.tensor.alloc_window_buffer -> pld.tensor.window ->
-  // dispatch(device=r) / allreduce in each host_orch, materialize
-  // WindowBuffer back-references on every DistributedTensorType view,
-  // and wrap the host_orch body in nested CommDomainScopeStmts.
-  // This sequence runs late, immediately before
-  // LowerHostTensorCollectives, because host_orch is never
-  // tile-lowered and the alloc/window/dispatch/allreduce chain is
-  // still discoverable.
-  pipeline.AddPass(ir::pass::SynthesizeAllReduceSignals());
-  pipeline.AddPass(ir::pass::MaterializeCommDomainScopes());
-  // Collapse redundant pld.system.make_session calls now that comm
-  // domains are materialized, while the host dispatch chain built
-  // above is still the layer about to be lowered away.
-  pipeline.AddPass(ir::pass::MaterializeAsyncSessions());
   pipeline.AddPass(ir::pass::LowerHostTensorCollectives());
   pipeline.AddPass(ir::pass::MaterializeDistTensorCtx());
   pipeline.AddPass(ir::pass::Simplify());

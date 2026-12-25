@@ -19,7 +19,7 @@
 - 在每个函数中把 `system.reserve_buffer` 的 base 解析成显式地址
 - 在每个独立内存空间内分配对齐地址
 - `DSA_RP` 在满足容量的放置中保持正确性约束并最小化已识别的高代价复用
-- 更新所有变量类型 (Type) 中的 MemRef 地址
+- 更新变量类型中的 MemRef，在改写 scratch 操作数时保留 `completion_mode` 等调用属性
 - 保留 `tile.alloc` 指针声明，同时更新所有 MemRef 使用点
 
 **使用时机**：代码生成前的最后一个内存管理 pass。`PYPTO` 下它在

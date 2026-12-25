@@ -286,8 +286,8 @@ for stack, (out_outer,) in pl.pipeline(STACKS, stage=2, init_values=(out,)):
         pong: pl.Tile[[K, STEP], pl.BF16, l0b_pong, pl.Mem.Right] = ...
 ```
 
-See [InitMemRef](../passes/38-init_memref.md#declared-allocations) and
-[MemoryReuse](../passes/40-memory_reuse.md#declared-allocations).
+See [InitMemRef](../passes/44-init_memref.md#declared-allocations) and
+[MemoryReuse](../passes/46-memory_reuse.md#declared-allocations).
 
 ### Tile Views (TileView)
 

@@ -16,10 +16,10 @@ signal，并继续由 [`LowerCompositeOps`](15-lower_composite_ops.md) lower。
 ## Pipeline 位置
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> Simplify（最终）
+... -> LegalizeSpmdLaunches -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> InitMemRef -> ...
 ```
 
-它运行在 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)
+它运行在 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md)
 之前，此时 host 侧 `alloc_window_buffer` / `window` / dispatch 链路仍然可见。
 随后 comm-domain materialization 会把合成的 signal buffer 当成普通 window
 allocation 处理，并放入 allreduce data buffer 所属的通信域。
