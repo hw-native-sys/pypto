@@ -14,8 +14,8 @@ TMR 指 `tensormap_and_ringbuffer`，HBG 指 `host_build_graph`。只有 HBG 录
 | -------- | ------------ | ------ | ---------- | -------------- | -------- |
 | 通过 `external_source` 或 `@pl.jit.extern` 接入[手写 C++](04-external-kernels.md) | A2/A3 或 A5，须有兼容的 kernel 和运行时 | AIC、AIV、MIX | 遵循普通 HBG 规则 | kernel 须处理声明的形状与视图描述符 | JIT 键包含源码及头文件。持久化复用要求依赖可打包 |
 | PyPTO Pro 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG 或 TMR | AIC、AIV、MIX | 遵循 HBG 外部调用限制，TMR 内联 | 静态、紧密连续的 ND，首地址按 64 字节对齐且覆盖完整缓存行 | 按内容标识复用 JIT、GENERATED 和 BINARY_READY，各运行时键独立 |
-| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，TMR | AIC、AIV、MIX | 内联 | 静态、紧密连续的 ND，首地址按 64 字节对齐且覆盖完整缓存行 | 进程内导出、JIT 对象、持久化 GENERATED 和 BINARY_READY |
-| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG | AIC、AIV、MIX | 无条件、单 block，操作数可从合法化后的边界取得 | 静态约束相同，每次回放都检查实际视图 | 产物阶段相同，运行时键独立 |
+| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，TMR | AIC、AIV、MIX | 内联 | 静态紧密连续 ND，或动态长度和外层步长、最内层步长为 1。每次提交都检查是否覆盖完整的 64 字节缓存行 | 进程内导出、JIT 对象、持久化 GENERATED 和 BINARY_READY |
+| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG | AIC、AIV、MIX | 无条件、单 block，操作数可从合法化后的边界取得 | 支持与 TMR 相同的静态和动态视图，每次回放都执行检查 | 产物阶段相同，运行时键独立 |
 | CANNBotDSL 直接桥接 | A5/CCEC，TMR 批量提交 | AIC、AIV、MIX | 不支持 | 动态长度、正步长、最内层步长为 1，检查偏移和冲突 | 导出器可复用结果。`compile_task` 每次都编译 |
 | `ProviderRegistry` + `TMRBridge`（`c_pointer` v1） | A5/CCEC，TMR | AIC、AIV、MIX | 不支持 | ND 1–5 维，ABI 元数据支持动态长度、正步长及偏移 | 完整捕获可复用 PREPARED。JIT 复用另需按内容标识的绑定 |
 
@@ -218,10 +218,17 @@ PyPTO 不遍历原生函数体，导入 PyPTO 也不会导入 CANNBotDSL。
 包含一个 AIC 和双 lane AIV 成员的 Group。调用前后可以使用普通 PyPTO 生产者与消费者。
 
 使用 `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` 或携带相同配置的普通 JIT 执行，
-运行时可选择 TMR 或 A5 默认 HBG（`host_build_graph`）。绑定不支持 `specialize()`/`lower()`；可查看新编译生成的程序。JIT 要求正的静态
-ND shape、连续紧凑 strides、首元素地址 64 字节对齐，且整个视图占据完整的 64 字节缓存行。
-每次提交前均检查 shape/stride/alignment/存储边界，包括已加载程序的复用；签名不是实际
-存储的证明。启动检查要求单 block 且无同步启动。动态 shape、非连续或非对齐视图会明确失败。
+运行时可选择 TMR 或 A5 默认 HBG（`host_build_graph`）。绑定不支持 `specialize()` 或 `lower()`。
+可查看新编译生成的程序。仅启动一个 block，不使用同步启动。
+
+静态 ND 视图各维长度须为正整数，布局紧密连续，总字节数为 64 的倍数。
+只要有一个动态维度（例如切片 `output[0:valid, :]`），描述符就会在运行时独立绑定每个外层步长。
+最内层步长保持为 1。PyPTO Pro 仍要求静态、紧密连续的 ND 视图。
+
+每次提交前（包括复用已加载程序和 HBG 图回放），JIT 都会检查形状、正步长、存储边界和首元素指针的
+64 字节对齐。允许空视图。对于非空视图，校验器按步长递增的顺序遍历各轴，跳过长度为 1 的轴，
+将相邻元素合并为最大的内层连续块。块大小和其余各轴的步长都须为 64 字节的倍数。
+紧密连续的 FP32 `(4, 4)` 视图恰好占一条缓存行。若步长为 `(8, 1)`，各行与间隙会共享缓存行，检查失败。
 
 使用 HBG 时，在 `with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):` 作用域内编译。
 录制图中的原生调用须无条件执行，使用单个静态 block，所有 tensor 操作数都能映射到编译后的图边界。标量须为 Graph 参数或字面量。
@@ -664,7 +671,7 @@ schema 5，若摘要缺失或不一致，也需要从源码重新构建 HBG 产�
 
 | 症状 | 检查位置与原因 | 处理方法 |
 | ---- | -------------- | -------- |
-| 完整缓存行相关的 `ContractError` 或运行时对齐错误 | JIT 准备时检查大小，提交时检查首元素地址 | 使用正的静态形状和紧密连续的布局。大小和相对对齐基址的起始字节偏移均须为 64 的倍数。偏移一个 BF16 元素即移动两字节 |
+| 缓存行不完整或对齐错误 | JIT 准备时检查静态大小，提交时检查动态连续块、步长和所有首元素地址 | 首地址按 64 字节对齐。连续块须占据完整缓存行，块间距须为 64 字节的倍数 |
 | 重叠或别名许可错误 | 规范化阶段检查已知别名。CANNBotDSL 参数区间相交且至少一个写入时，主机校验器拒绝提交 | 为输入输出提供互不重叠的区域，回放时也须满足 |
 | 无法校验原生 tensor，或 Graph 内存在条件或重复调用 | HBG 无法将操作数或控制流映射到录制边界 | 在边界传入最终视图和标量参数。将分支和循环移到 Graph 外，仅使用一个静态 block |
 | 要求未配置的 kernel | 发现阶段收到已配置的主机启动对象 | 按名称调用原始 `@cb.kernel` 对象 |

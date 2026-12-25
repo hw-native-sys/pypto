@@ -238,8 +238,17 @@ def pipeline(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]
 ```
 
 Compile for `BackendType.Ascend950` with `ExecutionMode.ONBOARD` and TMR or
-`host_build_graph` (HBG). Use packed tensors aligned to 64 bytes whose sizes
-are multiples of 64 bytes. For complete examples, see
+`host_build_graph` (HBG). Launch one block without synchronized start.
+Static ND views must be packed and occupy whole 64-byte cache lines. Dynamic
+views such as `output[0:valid, :]` can have runtime outer strides and must have
+innermost stride 1.
+
+Before each submission, including HBG Graph replay, PyPTO checks that the first
+element is 64-byte aligned. For nonempty views, the contiguous inner block size
+and each outer stride on a non-singleton axis must be multiples of 64 bytes.
+For example, `output[0:valid, 0:16]` on a packed FP32 tensor with 32 columns
+has 64-byte rows spaced 128 bytes apart. A runtime extent of zero is allowed.
+For complete examples, see
 [QK scores](../../../../examples/a5/cannbotdsl/qk_scores.py) and
 [PV context](../../../../examples/a5/cannbotdsl/pv_context.py).
 

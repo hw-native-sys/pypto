@@ -14,8 +14,8 @@ and submits the individual tasks.
 | ----------- | -------------------- | ----- | -------------- | ------------------------ | ----------- |
 | [Hand-written C++](04-external-kernels.md) via `external_source` or `@pl.jit.extern` | A2/A3 or A5 with a compatible kernel and runtime | AIC, AIV, MIX | Ordinary HBG rules | Kernel must handle declared shapes and view descriptors | JIT keys include source and headers. Persistent reuse requires packageable dependencies |
 | PyPTO Pro automatic `@pl.jit` discovery | A5/CCEC, HBG or TMR | AIC, AIV, MIX | Ordinary HBG external-call restrictions, inlined on TMR | Static packed ND, 64-byte alignment and whole lines | Content-identified JIT, GENERATED and BINARY_READY per runtime |
-| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, TMR | AIC, AIV, MIX | Inlined | Static packed ND, 64-byte alignment and whole lines | In-process export, JIT object, persistent GENERATED and BINARY_READY |
-| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, HBG | AIC, AIV, MIX | Unconditional, single block, operands available at the legalized boundary | Same static constraints, actual views checked at every replay | Same artifact stages, separate runtime key |
+| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, TMR | AIC, AIV, MIX | Inlined | Packed static ND or dynamic extents and outer strides with unit inner stride. Whole 64-byte lines checked per submit | In-process export, JIT object, persistent GENERATED and BINARY_READY |
+| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, HBG | AIC, AIV, MIX | Unconditional, single block, operands available at the legalized boundary | Same static and dynamic views as TMR. Checks run on every replay | Same artifact stages, separate runtime key |
 | Direct CANNBotDSL bridge | A5/CCEC, TMR batch submission | AIC, AIV, MIX | No | Dynamic extents and positive strides with unit inner stride, checked offsets and conflicts | Exporter may reuse work. `compile_task` compiles each time |
 | `ProviderRegistry` + `TMRBridge` (`c_pointer` v1) | A5/CCEC, TMR | AIC, AIV, MIX | No | ND rank 1–5, dynamic extents, positive strides and offsets with ABI metadata | PREPARED for complete captures. JIT reuse requires a separate content binding |
 
@@ -272,12 +272,22 @@ member. Ordinary PyPTO producers and consumers can surround the call.
 
 Use `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` or ordinary JIT execution
 with that configuration and either TMR or A5 default HBG (`host_build_graph`). `specialize()` and `lower()`
-are unsupported for these bindings. Inspect the program from a fresh compile. JIT requires positive
-static ND shapes, packed strides, a 64-byte-aligned first element, and an extent
-that occupies whole 64-byte cache lines. Shape/stride/alignment/bounds checks run
-before every submission, including loaded-program reuse; a signature is not
-proof about actual caller storage. Launch checks require one block without
-synchronized start. Unaligned or strided views and dynamic shapes fail explicitly.
+are unsupported for these bindings. Inspect the program from a fresh compile.
+Launch one block without synchronized start.
+
+Static ND views retain positive extents, packed strides and a size divisible by
+64 bytes. With any dynamic extent, including a slice such as `output[0:valid, :]`,
+the descriptor binds each outer stride independently at runtime. The innermost
+stride stays 1. PyPTO Pro continues to require static packed ND views.
+
+Before every submission, including loaded-program reuse and HBG Graph replay,
+the JIT checks shapes, positive strides, bounds and 64-byte alignment of the
+first-element pointer. Empty views are allowed. For nonempty views, the checker
+visits axes in increasing stride order, ignoring singleton axes. It combines
+adjacent elements into the largest contiguous inner block. The block size and
+every remaining stride must be multiples of 64 bytes. A packed FP32 `(4, 4)`
+view occupies one line. With strides `(8, 1)`, its rows would share lines
+with the gaps, so the check fails.
 
 For HBG, compile inside `with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):`.
 An unconditional native call inside a recorded Graph must take its tensor operands from the
@@ -862,7 +872,7 @@ Use [JIT cache counters](../10-jit-cache.md) to distinguish `generated_hits`,
 
 | Symptom | Where and why | Remedy |
 | ------- | ------------- | ------ |
-| `ContractError` about whole cache lines or a runtime alignment error | JIT checks size at preparation and the first element at submission | Use packed positive static shapes and a 64-byte multiple for size and starting byte offset from an aligned base. One BF16 element shifts the address by two bytes |
+| Whole cache line or alignment error | JIT checks static sizes at preparation, dynamic blocks and strides at submission, and every first-element address | Align the start to 64 bytes. Use whole lines for contiguous blocks and space them by multiples of 64 bytes |
 | Overlap or alias permission error | Normalization catches known aliases. The host checker rejects intersecting CANNBotDSL argument intervals if either writes | Supply disjoint input and output regions, including on replay |
 | Cannot validate a native tensor, conditional or repeated Graph call | HBG cannot project operands or control flow onto the recorded boundary | Pass the final view and scalar arguments at the boundary. Move branches and loops outside the Graph and use one static block |
 | Expected an unconfigured kernel | Discovery received a configured host launch | Call the original `@cb.kernel` object by name |

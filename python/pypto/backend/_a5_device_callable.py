@@ -26,7 +26,7 @@ from pypto.jit.external.validation import ContractError
 from pypto.jit.specializer import SpecializeContext
 
 from .external_bridge import ExternalTask
-from .tmr_bridge import _file, publish
+from .tmr_bridge import _file, _slots, publish
 
 
 def packed_nd_view(spec: TensorSpec, provider: str) -> TensorSpec:
@@ -52,6 +52,46 @@ def static_nd_request(context: SpecializeContext, provider: str) -> KernelReques
     return replace(request, parameters=tuple(parameters))
 
 
+def dynamic_nd_request(context: SpecializeContext, provider: str) -> KernelRequest:
+    """Keep static views packed and bind each dynamic view's outer strides independently."""
+    request = request_from_context(context, CompileTarget("a5", "ccec", "consumer-selected"))
+    # A stride sharing a symbol with any extent would constrain that extent to
+    # be positive and equal to the stride, even across unrelated parameters.
+    used_symbols = {
+        dim
+        for parameter in request.parameters
+        if isinstance(parameter.type, TensorSpec)
+        for dim in parameter.type.shape
+        if isinstance(dim, str)
+    }
+
+    def stride_symbol(index: int, axis: int) -> str:
+        name = f"stride_{index}_{axis}"
+        while name in used_symbols:
+            name += "_"
+        used_symbols.add(name)
+        return name
+
+    parameters: list[ParameterSpec] = []
+    for index, parameter in enumerate(request.parameters):
+        spec = parameter.type
+        if isinstance(spec, TensorSpec):
+            if not spec.shape or not all(
+                type(dim) is str or (type(dim) is int and dim > 0) for dim in spec.shape
+            ):
+                raise ContractError(
+                    f"{provider} JIT requires positive static dimensions or symbols in a nonempty shape, "
+                    f"got {spec.shape!r} for {parameter.name}"
+                )
+            if all(type(dim) is int for dim in spec.shape):
+                spec = packed_nd_view(spec, provider)
+            else:
+                outer = tuple(stride_symbol(index, axis) for axis in range(len(spec.shape) - 1))
+                spec = replace(spec, strides=(*outer, 1), alignment=64)
+        parameters.append(replace(parameter, type=spec))
+    return replace(request, parameters=tuple(parameters))
+
+
 def task_identity(task: ExternalTask) -> tuple[str, ...]:
     """Key downstream reuse on the prepared content and the selected bridge."""
     return (
@@ -63,8 +103,59 @@ def task_identity(task: ExternalTask) -> tuple[str, ...]:
     )
 
 
+def _cache_line_checks(task: ExternalTask, provider: str) -> str:
+    """Check the actual contiguous blocks and the spacing between them on every submit."""
+    tensors, _ = _slots(task.prepared)
+    if not tensors:
+        return ""
+    # The binding checker has already proved rank <= 5, aligned first pointers,
+    # non-overlap and a representable byte span. Each contiguous product and
+    # each non-singleton stride in bytes is bounded by that span.
+    # Only the initial gap-free axes can form one block. After the first
+    # gap, every step must independently preserve the block's alignment.
+    checks = f"""
+    const auto check_cache_lines = [](const auto& t, uint64_t itemsize) {{
+        for (unsigned i = 0; i < t.ndims; ++i) {{
+            if (t.shapes[i] == 0) return;
+        }}
+        unsigned axes[5];
+        for (unsigned i = 0; i < t.ndims; ++i) {{
+            unsigned j = i;
+            while (j > 0 && t.strides[axes[j - 1]] > t.strides[i]) {{
+                axes[j] = axes[j - 1];
+                --j;
+            }}
+            axes[j] = i;
+        }}
+        uint64_t contig_elems = 1;
+        bool in_contig = true;
+        for (unsigned i = 0; i < t.ndims; ++i) {{
+            const unsigned axis = axes[i];
+            if (t.shapes[axis] <= 1) continue;
+            if (in_contig && t.strides[axis] == contig_elems) {{
+                contig_elems *= t.shapes[axis];
+            }} else {{
+                in_contig = false;
+                always_assert((uint64_t(t.strides[axis]) * itemsize) % 64 == 0 &&
+                              "{provider}: strided view outer stride must be a multiple of 64 bytes");
+            }}
+        }}
+        always_assert((contig_elems * itemsize) % 64 == 0 &&
+                      "{provider}: tensor view must occupy whole 64-byte cache lines");
+    }};"""
+    for index, slot in tensors.items():
+        spec = task.prepared.contract.parameters[index].type
+        checks += f"\n    check_cache_lines(args.tensor({slot}).ref(), {spec.dtype.get_byte()});"
+    return checks
+
+
 def attach_single_block(
-    context: SpecializeContext, task: ExternalTask, output_dir: str, provider: str
+    context: SpecializeContext,
+    task: ExternalTask,
+    output_dir: str,
+    provider: str,
+    *,
+    check_cache_lines: bool = False,
 ) -> None:
     """Publish the validated source and enforce launch constraints at every submit."""
     prepared = task.prepared
@@ -88,7 +179,7 @@ def attach_single_block(
 inline void {symbol}(const CoreTaskArgs& args) {{
     always_assert(args.launch_spec.block_num() == 1 && "{provider}: one block required");
     always_assert(!args.launch_spec.require_sync_start() && "{provider}: no sync start");
-    {task.preflight_symbol}(args);
+    {task.preflight_symbol}(args);{_cache_line_checks(task, provider) if check_cache_lines else ""}
 }}
 """
     )

@@ -214,8 +214,14 @@ def pipeline(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]
 ```
 
 编译时选择 `BackendType.Ascend950`、`ExecutionMode.ONBOARD` 和 TMR 或
-`host_build_graph`（HBG）运行时。张量须紧密连续，首地址按 64 字节对齐，总字节数为
-64 的倍数。完整示例见 [QK 分数](../../../../examples/a5/cannbotdsl/qk_scores.py)
+`host_build_graph`（HBG）运行时。仅启动一个 block，不使用同步启动。静态 ND 视图须紧密连续，
+占据完整的 64 字节缓存行。对于 `output[0:valid, :]` 等动态视图，外层步长可在运行时确定，
+最内层步长须为 1。
+
+每次提交前（包括 HBG 图回放），PyPTO 都会检查首元素地址是否按 64 字节对齐。
+对于非空视图，内层连续块大小和长度大于 1 的各外层轴的步长都须为 64 字节的倍数。
+例如，对每行 32 列的紧密连续 FP32 张量取 `output[0:valid, 0:16]`，每行占 64 字节，
+行间距为 128 字节。运行时长度可为零。完整示例见 [QK 分数](../../../../examples/a5/cannbotdsl/qk_scores.py)
 和 [PV 上下文](../../../../examples/a5/cannbotdsl/pv_context.py)。
 
 ### 在 PyPTO 中调用 PyPTO Pro
