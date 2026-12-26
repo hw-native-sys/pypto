@@ -156,15 +156,16 @@ def _retire_l2_host_imports(worker: Any, args: Any) -> None:
             handle = handles.get(base)
             if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
                 continue
-            if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
-                continue
             active = any(handle.identity in used for used in worker._chip_run_touched_identities.values())
             if active or any(base <= address < base + handle.nbytes for address in unreleased):
                 # Simpler can clear its buffer table before native teardown.
                 # Retain these owners separately through a failed close.
-                recovery[handle.identity] = storage
+                # A pending peer can disappear before reaching dispatch.
+                recovery.setdefault(handle.identity, storage)
                 continue
             recovery.pop(handle.identity, None)
+            if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
+                continue
             del handles[base]
             retired.append(handle.identity)
     registry = state.get("_chip_import_registry")
@@ -745,9 +746,9 @@ class ChipWorker(Worker):
         runtime's ``[STRACE]`` log markers, simpler PR #1177); this method
         returns ``None`` as well.
         """
-        if not self._initialized:
-            raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
         try:
+            if not self._initialized:
+                raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
             if cid is None:
                 cid = self._register_chip(chip_callable, host_tensor_indices)
             self._impl.run(cid, orch_args, cfg)

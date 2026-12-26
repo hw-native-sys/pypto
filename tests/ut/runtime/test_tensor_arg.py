@@ -372,9 +372,13 @@ def test_l2_failed_launch_retains_only_affected_storage_through_close_retry():
     storage = weakref.ref(tensor.untyped_storage())
     args = _coerced_to_orch_args([tensor], worker)
     run_id, *_ = worker._reserve_l2_args(0, args, None)
+    pending = _coerced_to_orch_args([tensor], worker)
     worker._discard_l2_reservation(run_id, safe=False)
     _retire_l2_host_imports(worker, args)
-    del tensor, args
+    # A second packet can be abandoned before it ever reaches submission.
+    del tensor, args, pending
+    gc.collect()
+    assert storage() is not None
 
     raw = bytearray(512)
     fresh = torch.frombuffer(raw, dtype=torch.float32)
