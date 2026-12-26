@@ -468,7 +468,7 @@ PTOAS 继续检查两端配置和切分方式。预留缓冲区与 FIFO 槽位�
 
 | PyPTO 类型 | MLIR 参数类型 | 后处理 |
 | ---------- | ------------- | ------ |
-| `TensorType` | `!pto.ptr<dtype>` | 生成 `pto.make_tensor_view` |
+| `TensorType` | `!pto.ptr<dtype>` | 零秩张量直接使用指针，其他张量按需生成 `pto.make_tensor_view`。 |
 | `ScalarType` | `dtype` (如 `f32`) | 直接用作 `%argN` |
 | `TileType` | 不允许作为参数 | 必须在内部计算 |
 
@@ -476,9 +476,9 @@ PTOAS 继续检查两端配置和切分方式。预留缓冲区与 FIFO 槽位�
 
 ### 张量视图生成
 
-Tile 与 Buffer 路径共用入口视图准备逻辑。准备阶段筛选函数体引用的 GM 参数，
-并确定入口视图。需要原始指针的运行时工作区参数不生成视图。代码生成器读取已准备的
-布局和步幅，将形状和步幅发射为 `pto.make_tensor_view` 的操作数：
+Tile 与 Buffer 路径均跳过原始工作区指针和零秩 GM 张量的入口视图。
+对于零秩张量，`pl.read(t, [])` 和 `pl.write(t, [], value)` 直接访问参数指针的零偏移位置。
+对于函数体引用的其他 GM 张量，代码生成器使用已准备的形状、步幅和布局构建视图。
 
 ```mlir
 %0 = pto.make_tensor_view %arg0,

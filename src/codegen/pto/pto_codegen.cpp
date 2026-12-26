@@ -785,9 +785,10 @@ void PTOCodegen::BindTensorParameters(const FunctionPtr& func,
         continue;
       }
       if (ffts_workspace_vars.count(var.get()) > 0) continue;
-      // Remember the base pointer so mid-body pl.read/pl.write resolve to !pto.ptr
-      // even after a slice-assign rebinds the var to its tensor_view.
+      // Scalar accesses always need the base pointer, even after a view rebind.
+      // Rank-zero parameters have no dimensions or strides to materialize.
       RegisterBasePtr(var, GetVarName(var));
+      if (tensor_type->shape_.empty()) continue;
       // LegalizeMxScaleTensorViews keeps MX TensorTypes in logical rank-2 form;
       // bind a parameter view like NZ so EmitMakeTensorViews / tile.load share
       // the same make_tensor_view (no hand-rolled EmitMxPhysicalView).
@@ -1486,19 +1487,20 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   // consumers (pl.read / pl.write / pto.store) resolve to the backing
   // pointer rather than the view SSA — as the IfStmt in-place-return path
   // (VisitStmt_(IfStmtPtr)) does for merged tensors.
-  // Non-fatal: if the RHS has no registered view, fall through to the generic
-  // handling rather than throwing eagerly on a view that may never be consumed.
+  // A rank-zero alias carries just the base pointer as its SSA value.
   if (rhs_var) {
     if (As<TileType>(op->var_->GetType()) && As<TileType>(rhs_var->GetType())) {
       // Keep this provenance even for emit_tile_addr_ codegen. RegScope may
       // occur later in the function and needs to canonicalize this alias.
       tile_storage_emitter_->RecordTileAlias(op->var_.get(), rhs_var);
     }
-    if (ir::AsTensorTypeLike(op->var_->GetType())) {
+    if (auto tensor_type = ir::AsTensorTypeLike(op->var_->GetType())) {
       const std::string view = TryGetTensorView(rhs_var);
-      if (!view.empty()) {
-        BindTensorView(op->var_, view);
-        BindVarToMlir(op->var_, view);  // view name == SSA name, as in ForStmt
+      const std::string base_ptr =
+          view.empty() && tensor_type->shape_.empty() ? GetTensorBasePtr(rhs_var) : "";
+      if (!view.empty() || !base_ptr.empty()) {
+        if (!view.empty()) BindTensorView(op->var_, view);
+        BindVarToMlir(op->var_, view.empty() ? base_ptr : view);
         InheritTensorBasePtr(op->var_, rhs_var);
         const std::string comm_ctx = GetCommCtxSSAFor(rhs_var.get());
         if (As<ir::DistributedTensorType>(op->var_->GetType())) {
@@ -1868,15 +1870,15 @@ std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_typ
   std::ostringstream oss;
   oss << "!pto.tensor_view<";
   const bool is_entry = cross_core_emitter_->IsFifoEntryView(view);
-  for (size_t i = 0; i < tensor_type->shape_.size(); i++) {
-    if (i > 0) oss << "x";
+  for (const auto& dim : tensor_type->shape_) {
     if (is_entry) {
-      oss << GetConstIntValue(tensor_type->shape_[i]);
+      oss << GetConstIntValue(dim);
     } else {
       oss << "?";
     }
+    oss << "x";
   }
-  oss << "x" << GetTypeString(tensor_type->dtype_);
+  oss << GetTypeString(tensor_type->dtype_);
   if (tensor_type->tensor_view_ && ir::IsConvTensorLayout(tensor_type->tensor_view_->layout)) {
     oss << ", #pto.conv_layout<" << LayoutSpelling(tensor_type->tensor_view_->layout) << ">";
   }
