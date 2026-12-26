@@ -41,6 +41,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
@@ -48,8 +49,10 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -320,16 +323,6 @@ bool IsNoSplitSharedPipeSetupCall(const CallPtr& call) {
          IsOp(call, "system.aiv_initialize_pipe") || IsOp(call, "system.aic_initialize_pipe");
 }
 
-bool IsNoSplitSharedPipeSetupStmt(const StmtPtr& stmt) {
-  CallPtr call;
-  if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
-    call = std::dynamic_pointer_cast<const Call>(assign->value_);
-  } else if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) {
-    call = std::dynamic_pointer_cast<const Call>(eval->expr_);
-  }
-  return IsNoSplitSharedPipeSetupCall(call);
-}
-
 struct NoSplitSharedPrefix {
   std::vector<StmtPtr> shared_setup_stmts;
   std::vector<StmtPtr> branch_stmts;
@@ -342,7 +335,8 @@ NoSplitSharedPrefix SplitNoSplitSharedPipeSetupPrefix(const std::vector<StmtPtr>
   while (prefix_len < stmts.size()) {
     const auto assign = As<AssignStmt>(stmts[prefix_len]);
     const auto alias = assign ? AsVarLike(assign->value_) : nullptr;
-    if (!IsNoSplitSharedPipeSetupStmt(stmts[prefix_len]) && !setup_values.count(alias.get())) break;
+    const auto call = transform_utils::GetCallFromStmt(stmts[prefix_len]);
+    if (!IsNoSplitSharedPipeSetupCall(call) && !setup_values.count(alias.get())) break;
     if (assign) setup_values.insert(assign->var_.get());
     result.shared_setup_stmts.push_back(stmts[prefix_len]);
     ++prefix_len;
@@ -692,69 +686,381 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
   return new_func;
 }
 
-// Native C2V construction synchronizes both AIV lanes even when the FIFO
-// payload has one consumer. Keep setup outside lane control, and dispatch the
-// second lane only for that setup. Unlike GM-backed replay, it must not pop or
-// free a slot: the native no-split producer signals only the primary consumer.
-FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const ProgramPtr& program) {
-  if (func->func_type_ != FunctionType::AIV || !backend::BackendConfig::IsConfigured() ||
-      PassContext::CurrentBackend()
-          ->RequireExtension<backend::AscendCrossCoreSpec>()
-          .requires_gm_pipe_buffer ||
-      func->GetAttr<bool>(kAttrDualAivDispatch, false)) {
-    return nullptr;
-  }
-  auto stmts = transform_utils::FlattenToStmts(func->body_);
-  auto prefix = SplitNoSplitSharedPipeSetupPrefix(stmts);
-  bool has_c2v_init = false;
-  for (const auto& stmt : prefix.shared_setup_stmts) {
-    CallPtr call;
-    if (auto eval = As<EvalStmt>(stmt)) call = As<Call>(eval->expr_);
-    if (auto assign = As<AssignStmt>(stmt)) call = As<Call>(assign->value_);
-    if (call && IsOp(call, "system.aiv_initialize_pipe")) {
-      if (call->GetKwarg<int>("dir_mask", 0) != 1) return nullptr;
-      has_c2v_init = true;
+// Classify which AIV functions belong to mixed (AIC+AIV) Groups versus
+// non-mixed callers (standalone Spmd, Orchestration, Graph, InCore, AIV-only
+// Group). A mixed Group launches a cluster so its hard vector barriers require
+// both AIV lanes; a function shared with a non-mixed caller must have been
+// isolated into a Group-private adapter by ExpandMixedKernel first.
+struct VectorMembership {
+  std::unordered_set<const Function*> mixed_group_members;
+  std::unordered_set<const Function*> non_mixed_callees;
+};
+
+VectorMembership ClassifyVectorMembership(const ProgramPtr& program) {
+  VectorMembership result;
+  for (const auto& [name, fn] : program->functions_) {
+    if (!fn || !fn->body_) continue;
+    const auto callees = DirectCallees(fn, program);
+    const bool is_mixed_group = fn->func_type_ == FunctionType::Group &&
+                                std::any_of(callees.begin(), callees.end(), [](const auto& callee) {
+                                  return callee->func_type_ == FunctionType::AIC;
+                                });
+    auto& target = is_mixed_group ? result.mixed_group_members : result.non_mixed_callees;
+    for (const auto& callee : callees) {
+      if (callee->func_type_ == FunctionType::AIV) target.insert(callee.get());
     }
   }
-  if (!has_c2v_init) return nullptr;
+  return result;
+}
+
+// A pure C2V pipe needs both lanes for initialization even without a barrier.
+// A V2C transfer on any pipe ID rules out this setup-only dispatch.
+bool NeedsNativeC2VSetup(const NoSplitSharedPrefix& prefix, const std::vector<StmtPtr>& stmts) {
+  bool has_c2v_init = false;
+  for (const auto& stmt : prefix.shared_setup_stmts) {
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    if (!IsOp(call, "system.aiv_initialize_pipe")) continue;
+    if (call->GetKwarg<int>("dir_mask", 0) != core_affinity::kDirMaskC2V) return false;
+    has_c2v_init = true;
+  }
+  if (!has_c2v_init) return false;
   cross_core_pipe::CrossCorePipes pipes;
   cross_core_pipe::CollectCrossCorePipeMetadata(stmts, pipes);
   const auto has_v2c = [](const auto& pipe) { return pipe.second.v2c.has_ops; };
-  if (std::any_of(pipes.begin(), pipes.end(), has_v2c)) return nullptr;
+  return std::none_of(pipes.begin(), pipes.end(), has_v2c);
+}
 
-  class SubblockControlFinder : public IRVisitor {
-   public:
-    bool found = false;
+bool IsLaneControlCall(const CallPtr& call) {
+  return IsOp(call, "tile.get_subblock_idx") || IsOp(call, "buffer.get_subblock_idx") ||
+         IsOp(call, "tensor.get_subblock_idx");
+}
 
-   protected:
-    void VisitExpr_(const CallPtr& call) override {
-      if (IsOp(call, "tile.get_subblock_idx")) found = true;
-      IRVisitor::VisitExpr_(call);
+bool IsUniformBlockQueryCall(const CallPtr& call) {
+  return IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num") ||
+         IsOp(call, "buffer.get_block_idx") || IsOp(call, "buffer.get_block_num") ||
+         IsOp(call, "tensor.get_block_idx") || IsOp(call, "tensor.get_block_num");
+}
+
+// Single O(N) pre-scan over an AIV function body collecting:
+//  - authored lane-control calls (`get_subblock_idx`),
+//  - hard vector barrier count and every enclosing Stmt* whose subtree holds one,
+//  - ReturnStmt count (to reject early returns),
+//  - loops targeted directly by a BreakStmt or ContinueStmt.
+class HardBarrierAnalysis : public IRVisitor {
+ public:
+  bool lane_control = false;
+  size_t barriers = 0;
+  size_t returns = 0;
+  std::unordered_set<const Stmt*> stmts_with_barriers;
+  std::unordered_set<const LoopStmt*> loops_with_early_exit;
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!stmt) return;
+    const size_t before = barriers;
+    IRVisitor::VisitStmt(stmt);
+    if (barriers > before) stmts_with_barriers.insert(stmt.get());
+  }
+
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsLaneControlCall(call)) lane_control = true;
+    if (core_affinity::IsHardVectorBarrier(call)) ++barriers;
+    IRVisitor::VisitExpr_(call);
+  }
+
+  void VisitStmt_(const ReturnStmtPtr& stmt) override {
+    ++returns;
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const ForStmtPtr& stmt) override {
+    active_loops_.push_back(stmt.get());
+    IRVisitor::VisitStmt_(stmt);
+    active_loops_.pop_back();
+  }
+
+  void VisitStmt_(const WhileStmtPtr& stmt) override {
+    active_loops_.push_back(stmt.get());
+    IRVisitor::VisitStmt_(stmt);
+    active_loops_.pop_back();
+  }
+
+  void VisitStmt_(const BreakStmtPtr& stmt) override {
+    if (!active_loops_.empty()) loops_with_early_exit.insert(active_loops_.back());
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const ContinueStmtPtr& stmt) override {
+    if (!active_loops_.empty()) loops_with_early_exit.insert(active_loops_.back());
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+ private:
+  std::vector<const LoopStmt*> active_loops_;
+};
+
+// Pure scalar expressions that evaluate identically on AIV0 and AIV1 within
+// the same cluster without touching tiles, FIFOs, or GM state.
+bool IsPureUniformScalarExpr(const ExprPtr& expr, const std::unordered_set<const Var*>& uniform_vars) {
+  if (!expr || !As<ScalarType>(expr->GetType())) return false;
+  if (As<ConstInt>(expr) || As<ConstFloat>(expr) || As<ConstBool>(expr)) return true;
+  if (auto var = AsVarLike(expr)) return uniform_vars.count(var.get()) != 0;
+  if (auto bin = As<BinaryExpr>(expr)) {
+    return IsPureUniformScalarExpr(bin->left_, uniform_vars) &&
+           IsPureUniformScalarExpr(bin->right_, uniform_vars);
+  }
+  if (auto un = As<UnaryExpr>(expr)) {
+    return IsPureUniformScalarExpr(un->operand_, uniform_vars);
+  }
+  if (auto call = As<Call>(expr)) {
+    return IsUniformBlockQueryCall(call) && call->args_.empty();
+  }
+  return false;
+}
+
+void CollectExprVarUses(const ExprPtr& expr, std::unordered_set<const Var*>& out) {
+  if (!expr) return;
+  var_collectors::VarDefUseCollector collector;
+  collector.VisitExpr(expr);
+  out.insert(collector.var_uses.begin(), collector.var_uses.end());
+}
+
+struct SkeletonBlockResult {
+  std::vector<StmtPtr> stmts;
+  std::unordered_set<const Var*> free_vars;
+};
+
+constexpr const char* kUnsupportedBarrierControlMessage =
+    "Hard syncall in an unsplit mixed kernel requires either top-level barriers or uniform "
+    "scalar/block-indexed For/If control flow without early returns, break/continue, while loops, "
+    "or lane-dependent control. Move the barrier out of non-uniform control flow, split the payload "
+    "with pl.split_aiv (UP_DOWN/LEFT_RIGHT), or author explicit dual-lane control.";
+
+SkeletonBlockResult BuildAiv1BarrierSkeletonBlock(const std::vector<StmtPtr>& stmts,
+                                                  const HardBarrierAnalysis& analysis,
+                                                  const std::unordered_set<const Var*>& incoming_uniform,
+                                                  size_t& kept_barriers) {
+  struct Candidate {
+    StmtPtr stmt;
+    const Var* def_var = nullptr;  // Non-null only for pure uniform scalar AssignStmts.
+    bool kept = false;
+  };
+
+  auto scope_uniform = incoming_uniform;
+  std::vector<Candidate> candidates;
+  candidates.reserve(stmts.size());
+  std::unordered_set<const Var*> needed_vars;
+
+  for (const auto& stmt : stmts) {
+    if (!stmt) continue;
+    if (auto seq = As<SeqStmts>(stmt)) {
+      auto nested = BuildAiv1BarrierSkeletonBlock(seq->stmts_, analysis, scope_uniform, kept_barriers);
+      needed_vars.insert(nested.free_vars.begin(), nested.free_vars.end());
+      for (auto& s : nested.stmts) candidates.push_back({std::move(s), nullptr, true});
+      continue;
     }
-  } control;
-  control.VisitStmt(func->body_);
-  if (control.found) return nullptr;
 
-  auto returned = return_lineage::ReturnedParamIndices(func, program);
-  CHECK_SPAN(returned.size() == func->return_types_.size(), func->span_)
-      << "Native no-split C2V initialization requires returns to alias parameters; "
-         "use explicit split_aiv control for data-valued returns";
-  std::vector<ExprPtr> inactive_returns;
-  for (const auto& index : returned) {
-    CHECK_SPAN(index && *index < func->params_.size(), func->span_)
-        << "Native no-split C2V initialization requires returns to alias parameters; "
+    if (auto eval = As<EvalStmt>(stmt)) {
+      if (core_affinity::IsHardVectorBarrier(As<Call>(eval->expr_))) {
+        ++kept_barriers;
+        candidates.push_back({stmt, nullptr, true});
+      }
+      continue;
+    }
+
+    if (auto assign = As<AssignStmt>(stmt)) {
+      CHECK_SPAN(analysis.stmts_with_barriers.count(stmt.get()) == 0, stmt->span_)
+          << kUnsupportedBarrierControlMessage;
+      if (As<ScalarType>(assign->var_->GetType()) && IsPureUniformScalarExpr(assign->value_, scope_uniform)) {
+        scope_uniform.insert(assign->var_.get());
+        candidates.push_back({stmt, assign->var_.get(), false});
+      }
+      continue;
+    }
+
+    if (auto for_stmt = As<ForStmt>(stmt)) {
+      if (analysis.stmts_with_barriers.count(stmt.get()) == 0) continue;
+      CHECK_SPAN(analysis.loops_with_early_exit.count(for_stmt.get()) == 0, for_stmt->span_)
+          << "Hard syncall inside a loop with break/continue in an unsplit mixed kernel is unsupported. "
+          << kUnsupportedBarrierControlMessage;
+      CHECK_SPAN(IsPureUniformScalarExpr(for_stmt->start_, scope_uniform) &&
+                     IsPureUniformScalarExpr(for_stmt->stop_, scope_uniform) &&
+                     IsPureUniformScalarExpr(for_stmt->step_, scope_uniform),
+                 for_stmt->span_)
+          << "Hard syncall inside a loop with non-uniform bounds in an unsplit mixed kernel is unsupported. "
+          << kUnsupportedBarrierControlMessage;
+
+      auto child_uniform = scope_uniform;
+      child_uniform.insert(for_stmt->loop_var_.get());
+      auto body_result = BuildAiv1BarrierSkeletonBlock(
+          transform_utils::FlattenToStmts(for_stmt->body_->stmts_), analysis, child_uniform, kept_barriers);
+      body_result.free_vars.erase(for_stmt->loop_var_.get());
+      needed_vars.insert(body_result.free_vars.begin(), body_result.free_vars.end());
+      CollectExprVarUses(for_stmt->start_, needed_vars);
+      CollectExprVarUses(for_stmt->stop_, needed_vars);
+      CollectExprVarUses(for_stmt->step_, needed_vars);
+
+      auto skeleton_body = std::make_shared<ControlFlowBody>(std::move(body_result.stmts),
+                                                             std::vector<ExprPtr>{}, for_stmt->body_->span_);
+      // Always demote AIV1's barrier-only skeleton loop to Sequential with no
+      // pipeline attrs or iter_args so SkewCrossCorePipeline / LowerPipelineLoops
+      // never rewrite it independently of AIV0's dataflow loop.
+      auto skeleton_for = std::make_shared<ForStmt>(
+          for_stmt->loop_var_, for_stmt->start_, for_stmt->stop_, for_stmt->step_, std::vector<IterArgPtr>{},
+          std::move(skeleton_body), std::vector<VarPtr>{}, for_stmt->span_, ForKind::Sequential);
+      candidates.push_back({std::move(skeleton_for), nullptr, true});
+      continue;
+    }
+
+    if (auto if_stmt = As<IfStmt>(stmt)) {
+      if (analysis.stmts_with_barriers.count(stmt.get()) == 0) continue;
+      CHECK_SPAN(IsPureUniformScalarExpr(if_stmt->condition_, scope_uniform), if_stmt->span_)
+          << "Hard syncall inside a non-uniform conditional in an unsplit mixed kernel is unsupported. "
+          << kUnsupportedBarrierControlMessage;
+
+      const bool then_has = analysis.stmts_with_barriers.count(if_stmt->then_body_->stmts_.get()) != 0;
+      const bool else_has =
+          if_stmt->HasElse() && analysis.stmts_with_barriers.count(if_stmt->else_body_->stmts_.get()) != 0;
+      SkeletonBlockResult then_res;
+      SkeletonBlockResult else_res;
+      if (then_has) {
+        then_res = BuildAiv1BarrierSkeletonBlock(transform_utils::FlattenToStmts(if_stmt->then_body_->stmts_),
+                                                 analysis, scope_uniform, kept_barriers);
+        needed_vars.insert(then_res.free_vars.begin(), then_res.free_vars.end());
+      }
+      if (else_has) {
+        else_res = BuildAiv1BarrierSkeletonBlock(transform_utils::FlattenToStmts(if_stmt->else_body_->stmts_),
+                                                 analysis, scope_uniform, kept_barriers);
+        needed_vars.insert(else_res.free_vars.begin(), else_res.free_vars.end());
+      }
+      CollectExprVarUses(if_stmt->condition_, needed_vars);
+
+      ExprPtr cond = if_stmt->condition_;
+      ControlFlowBodyPtr then_body;
+      ControlFlowBodyPtr else_body;
+      const auto cond_scalar = As<ScalarType>(cond->GetType());
+      if (!then_has && else_has && cond_scalar && cond_scalar->dtype_ == DataType::BOOL) {
+        cond = MakeNot(cond, if_stmt->span_);
+        then_body = std::make_shared<ControlFlowBody>(std::move(else_res.stmts), std::vector<ExprPtr>{},
+                                                      if_stmt->else_body_->span_);
+        else_body = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, std::vector<ExprPtr>{},
+                                                      if_stmt->then_body_->span_);
+      } else {
+        then_body = std::make_shared<ControlFlowBody>(std::move(then_res.stmts), std::vector<ExprPtr>{},
+                                                      if_stmt->then_body_->span_);
+        else_body = std::make_shared<ControlFlowBody>(std::move(else_res.stmts), std::vector<ExprPtr>{},
+                                                      if_stmt->else_body_->span_);
+      }
+      auto skeleton_if = std::make_shared<IfStmt>(std::move(cond), std::move(then_body), std::move(else_body),
+                                                  std::vector<VarPtr>{}, if_stmt->span_);
+      candidates.push_back({std::move(skeleton_if), nullptr, true});
+      continue;
+    }
+
+    if (As<WhileStmt>(stmt)) {
+      CHECK_SPAN(analysis.stmts_with_barriers.count(stmt.get()) == 0, stmt->span_)
+          << "Hard syncall inside a while loop in an unsplit mixed kernel is unsupported. "
+          << kUnsupportedBarrierControlMessage;
+      continue;
+    }
+
+    CHECK_SPAN(analysis.stmts_with_barriers.count(stmt.get()) == 0, stmt->span_)
+        << kUnsupportedBarrierControlMessage;
+  }
+
+  // Backward liveness pass over this block's pure uniform scalar AssignStmts:
+  // keep only definitions transitively needed by kept control flow.
+  for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+    if (!it->def_var) continue;
+    if (needed_vars.erase(it->def_var) == 0) continue;
+    it->kept = true;
+    const auto assign = As<AssignStmt>(it->stmt);
+    CollectExprVarUses(assign->value_, needed_vars);
+  }
+
+  SkeletonBlockResult out;
+  out.free_vars = std::move(needed_vars);
+  for (auto& candidate : candidates) {
+    if (candidate.kept) out.stmts.push_back(std::move(candidate.stmt));
+  }
+  return out;
+}
+
+// Keep all FIFO transactions and values live across barriers on the primary
+// lane (AIV0). The second lane (AIV1) participates only in shared setup and
+// matched hard-barrier control-flow skeletons.
+FunctionPtr ProcessNativeAivParticipation(const FunctionPtr& func, const ProgramPtr& program, bool mixed,
+                                          bool shared_with_non_mixed) {
+  if (func->func_type_ != FunctionType::AIV || !func->body_ || func->HasAttr(kAttrDualAivDispatch)) {
+    return nullptr;
+  }
+  const auto stmts = transform_utils::FlattenToStmts(func->body_);
+  const auto prefix = SplitNoSplitSharedPipeSetupPrefix(stmts);
+  HardBarrierAnalysis analysis;
+  analysis.VisitStmt(func->body_);
+
+  const bool needs_barrier_participation = mixed && analysis.barriers != 0;
+  const bool is_native_fifo_backend =
+      backend::BackendConfig::IsConfigured() && !PassContext::CurrentBackend()
+                                                     ->RequireExtension<backend::AscendCrossCoreSpec>()
+                                                     .requires_gm_pipe_buffer;
+  const bool needs_c2v_setup = !needs_barrier_participation && is_native_fifo_backend &&
+                               !analysis.lane_control && NeedsNativeC2VSetup(prefix, stmts);
+  if (!needs_barrier_participation && !needs_c2v_setup) {
+    return nullptr;
+  }
+
+  std::vector<StmtPtr> secondary;
+  if (needs_barrier_participation) {
+    CHECK_SPAN(!shared_with_non_mixed, func->span_)
+        << "AIV kernel '" << func->name_
+        << "' with a hard barrier is shared between a mixed Group and a non-mixed caller; "
+           "run ExpandMixedKernel first so the mixed Group receives a private AIV adapter.";
+    const bool terminal =
+        analysis.returns == 0 || (analysis.returns == 1 && !stmts.empty() && As<ReturnStmt>(stmts.back()));
+    CHECK_SPAN(!analysis.lane_control && terminal, func->span_) << kUnsupportedBarrierControlMessage;
+
+    std::unordered_set<const Var*> uniform_vars;
+    for (const auto& param : func->params_) {
+      if (As<ScalarType>(param->GetType())) uniform_vars.insert(param.get());
+      const auto type_vars = var_collectors::CollectTypeVars(param->GetType());
+      uniform_vars.insert(type_vars.begin(), type_vars.end());
+    }
+    size_t kept_barriers = 0;
+    auto skeleton = BuildAiv1BarrierSkeletonBlock(prefix.branch_stmts, analysis, uniform_vars, kept_barriers);
+    INTERNAL_CHECK_SPAN(kept_barriers == analysis.barriers, func->span_)
+        << "Internal error: AIV1 barrier skeleton preserved " << kept_barriers << " of " << analysis.barriers
+        << " hard barriers in '" << func->name_ << "'";
+    secondary = std::move(skeleton.stmts);
+  }
+
+  const bool has_terminal_return = !stmts.empty() && As<ReturnStmt>(stmts.back()) != nullptr;
+  if (has_terminal_return || !func->return_types_.empty()) {
+    auto returned = return_lineage::ReturnedParamIndices(func, program);
+    CHECK_SPAN(returned.size() == func->return_types_.size(), func->span_)
+        << "Native no-split AIV participation requires returns to alias parameters; "
            "use explicit split_aiv control for data-valued returns";
-    inactive_returns.push_back(func->params_[*index]);
+    std::vector<ExprPtr> inactive_returns;
+    for (const auto& index : returned) {
+      CHECK_SPAN(index && *index < func->params_.size(), func->span_)
+          << "Native no-split AIV participation requires returns to alias parameters; "
+             "use explicit split_aiv control for data-valued returns";
+      inactive_returns.push_back(func->params_[*index]);
+    }
+    secondary.push_back(std::make_shared<ReturnStmt>(inactive_returns, func->span_));
   }
 
   auto injected = InjectSubblockIdx(func, /*is_aiv=*/true);
   auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, func->span_);
   auto primary = std::make_shared<ControlFlowBody>(prefix.branch_stmts, std::vector<ExprPtr>{}, func->span_);
-  auto inactive = std::make_shared<ReturnStmt>(inactive_returns, func->span_);
-  auto branch = std::make_shared<IfStmt>(
-      MakeEq(injected.subblock_idx_expr, zero, func->span_), primary,
-      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{inactive}, std::vector<ExprPtr>{}, func->span_),
-      std::vector<VarPtr>{}, func->span_);
+  auto secondary_body =
+      std::make_shared<ControlFlowBody>(std::move(secondary), std::vector<ExprPtr>{}, func->span_);
+  // Clone secondary_body first so any replicated uniform scalar defs and
+  // ForStmt loop_vars in AIV1 have fresh Var identities disjoint from AIV0.
+  auto [secondary_cloned, secondary_clone_unused] = DeepClone(secondary_body);
+  (void)secondary_clone_unused;
+  auto branch = std::make_shared<IfStmt>(MakeEq(injected.subblock_idx_expr, zero, func->span_), primary,
+                                         secondary_cloned, std::vector<VarPtr>{}, func->span_);
   std::vector<StmtPtr> body{injected.body_stmts.front()};
   body.insert(body.end(), prefix.shared_setup_stmts.begin(), prefix.shared_setup_stmts.end());
   body.push_back(branch);
@@ -762,9 +1068,6 @@ FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const Progra
   (void)unused;
   auto result = MutableCopy(func);
   result->body_ = cloned;
-  result->attrs_.erase(std::remove_if(result->attrs_.begin(), result->attrs_.end(),
-                                      [](const auto& attr) { return attr.first == kAttrDualAivDispatch; }),
-                       result->attrs_.end());
   result->attrs_.emplace_back(kAttrDualAivDispatch, true);
   return result;
 }
@@ -776,6 +1079,7 @@ namespace pass {
 Pass SplitVectorKernel() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
     return_lineage::ScopedTraceCache return_cache;
+    const auto membership = ClassifyVectorMembership(program);
     std::vector<FunctionPtr> new_functions;
     bool changed = false;
 
@@ -874,17 +1178,21 @@ Pass SplitVectorKernel() {
         }
       }
 
-      if (auto native_c2v = ProcessNativeC2VInitialization(func, program)) {
-        new_functions.push_back(native_c2v);
+      // No-split dual-AIV dispatch: the orthogonal Ascend910 path that replays
+      // cross-core handshakes on lane 1 of a non-split AIV function. Run this
+      // before mixed hard-barrier participation so 910 FIFO kernels stamped
+      // dual_aiv_dispatch=True by ExpandMixedKernel keep their full FIFO replay.
+      if (RequiresNoSplitDualAivSync(func)) {
+        new_functions.push_back(ProcessNoSplitDualAivFunction(func));
         changed = true;
         continue;
       }
 
-      // No-split dual-AIV dispatch: the orthogonal Ascend910 path that replays
-      // cross-core handshakes on lane 1 of a non-split AIV function. Untouched by
-      // the convergence refactor.
-      if (RequiresNoSplitDualAivSync(func)) {
-        new_functions.push_back(ProcessNoSplitDualAivFunction(func));
+      const bool is_mixed_member = membership.mixed_group_members.count(func.get()) != 0;
+      const bool shared_with_non_mixed = membership.non_mixed_callees.count(func.get()) != 0;
+      if (auto native =
+              ProcessNativeAivParticipation(func, program, is_mixed_member, shared_with_non_mixed)) {
+        new_functions.push_back(native);
         changed = true;
       } else {
         new_functions.push_back(func);

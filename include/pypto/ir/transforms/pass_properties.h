@@ -398,16 +398,12 @@ inline const PassProperties kLowerAutoVectorSplitProperties{
 
 // -- Mixed kernel expansion pass ----------------------------------------------
 
-// HardSyncallOccupancyValid is produced here (not by a transformation ExpandMixedKernel
-// performs, but because this pass resolves each kernel's FunctionType to AIV/AIC/Group —
-// the precondition the hard-syncall occupancy verifier depends on). The verifier fires
-// once, right after this pass.
 inline const PassProperties kExpandMixedKernelProperties{
     .required = {IRProperty::SSAForm, IRProperty::IncoreTileOps, IRProperty::SplitIncoreOrch,
                  IRProperty::TileOps2D, IRProperty::TileMemoryInferred, IRProperty::NormalizedStmtStructure,
                  IRProperty::AivSplitLoweredValid},
     .produced = {IRProperty::SSAForm, IRProperty::MixedKernelExpanded, IRProperty::NormalizedStmtStructure,
-                 IRProperty::HardSyncallOccupancyValid, IRProperty::AccCompactValid},
+                 IRProperty::AccCompactValid},
     // The Cube->Vector boundary `tile.move` is rebuilt here as a tpush/tpop
     // pair with a freshly built consumer type, so the Acc compact contract has
     // to be re-checked on that new IR rather than trusted from pass 20.
@@ -421,9 +417,14 @@ inline const PassProperties kInjectGMPipeBufferProperties{
 
 // -- Split vector kernel pass -------------------------------------------------
 
+// HardSyncallOccupancyValid is produced here, once both kernel FunctionTypes
+// (AIV/AIC/Group, from ExpandMixedKernel) and final dual_aiv_dispatch geometry
+// (from SplitVectorKernel) are settled. The verifier fires once right after
+// this pass so it checks the exact dispatch shape orchestration codegen emits.
 inline const PassProperties kSplitVectorKernelProperties{
     .required = {IRProperty::SSAForm, IRProperty::MixedKernelExpanded},
-    .produced = {IRProperty::SSAForm, IRProperty::VectorKernelSplit, IRProperty::NormalizedStmtStructure}};
+    .produced = {IRProperty::SSAForm, IRProperty::VectorKernelSplit, IRProperty::NormalizedStmtStructure,
+                 IRProperty::HardSyncallOccupancyValid}};
 
 // -- Memory / codegen passes --------------------------------------------------
 

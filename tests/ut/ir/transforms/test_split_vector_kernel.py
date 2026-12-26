@@ -1195,6 +1195,363 @@ def test_native_c2v_data_return_has_actionable_diagnostic():
         passes.split_vector_kernel()(passes.convert_to_ssa()(Before))
 
 
+def test_native_standalone_and_soft_barriers_keep_their_dispatch():
+    """A standalone block uses one AIV. A soft barrier has its own participant count."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def standalone(self):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.MIX, gm_workspace=ws, used_cores=2
+            )
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(self, ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.MIX, gm_workspace=ws, used_cores=2
+            )
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(self, ws: pl.Tensor[[16], pl.INT32]):
+            self.cube(ws)
+            self.vector(ws)
+
+    _assert_split_matches_expected(Before, Before)
+
+
+def test_native_mixed_barriers_preserve_order_and_primary_dataflow():
+    """Both lanes enter hard barriers. Only the primary loads and stores the tile."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            tile = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+            result = pl.tile.store(tile, [0, 0], out)
+            return result
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            self.cube()
+            result = self.vector(x, out)
+            return result
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            pl.func_attr({"dual_aiv_dispatch": True})
+            lane = pl.tile.get_subblock_idx()
+            if lane == 0:
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                tile = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+                pl.system.syncall(core_type=pl.KernelType.MIX)
+                result = pl.tile.store(tile, [0, 0], out)
+                return result
+            else:
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                pl.system.syncall(core_type=pl.KernelType.MIX)
+                return out
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            self.cube()
+            result = self.vector(x, out)
+            return result
+
+    _assert_split_matches_expected(Before, Expected)
+
+
+def test_native_mixed_barriers_preserve_uniform_control_flow_skeleton():
+    """Uniform scalar/block-indexed For and If control flow around hard barriers is replicated on AIV1."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, ready: pl.Scalar[pl.BOOL], steps: pl.Scalar[pl.INDEX]):
+            for _step in pl.range(steps):
+                if ready:
+                    pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self,
+            ready: pl.Scalar[pl.BOOL],
+            steps: pl.Scalar[pl.INDEX],
+            x: pl.Tensor[[16, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            block_idx = pl.tile.get_block_idx()
+            block_num = pl.tile.get_block_num()
+            unused_stride = block_num * 64
+            for step in pl.range(block_idx, steps, block_num):
+                row = step * unused_stride
+                tile = pl.tile.load(x, [row, 0], [16, 64], target_memory=pl.Mem.Vec)
+                if ready:
+                    pl.system.syncall(core_type=pl.KernelType.MIX)
+                else:
+                    pl.system.syncall(core_type=pl.KernelType.AIV)
+                out = pl.tile.store(tile, [row, 0], out)
+            return out
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(
+            self,
+            ready: pl.Scalar[pl.BOOL],
+            steps: pl.Scalar[pl.INDEX],
+            x: pl.Tensor[[16, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            self.cube(ready, steps)
+            result = self.vector(ready, steps, x, out)
+            return result
+
+    after = _run_split_vector_kernel(Before)
+    vector = after.get_function("vector")
+    assert vector is not None
+    assert vector.attrs.get("dual_aiv_dispatch") is True
+
+    stmts = ir.flatten_to_stmts(vector.body)
+    (lane_if,) = [s for s in stmts if isinstance(s, ir.IfStmt)]
+    else_stmts = ir.flatten_to_stmts(lane_if.else_body.stmts)
+    # Only the two block queries needed by the ForStmt bounds, the stripped ForStmt, and return out.
+    assert isinstance(else_stmts[-1], ir.ReturnStmt)
+    else_assigns = [s for s in else_stmts if isinstance(s, ir.AssignStmt)]
+    assert len(else_assigns) == 2
+    assert {s.value.op.name for s in else_assigns if isinstance(s.value, ir.Call)} == {
+        ir.get_op("tile.get_block_idx").name,
+        ir.get_op("tile.get_block_num").name,
+    }
+    (else_for,) = [s for s in else_stmts if isinstance(s, ir.ForStmt)]
+    assert else_for.kind == ir.ForKind.Sequential
+    assert not else_for.iter_args and not else_for.return_vars
+    (else_inner_if,) = ir.flatten_to_stmts(else_for.body.stmts)
+    assert isinstance(else_inner_if, ir.IfStmt)
+    assert not else_inner_if.return_vars
+    (then_barrier,) = ir.flatten_to_stmts(else_inner_if.then_body.stmts)
+    (else_barrier,) = ir.flatten_to_stmts(else_inner_if.else_body.stmts)
+    assert isinstance(then_barrier, ir.EvalStmt) and isinstance(then_barrier.expr, ir.Call)
+    assert then_barrier.expr.op.name == ir.get_op("system.syncall").name
+    assert then_barrier.expr.kwargs["core_type"] == "mix"
+    assert isinstance(else_barrier, ir.EvalStmt) and isinstance(else_barrier.expr, ir.Call)
+    assert else_barrier.expr.op.name == ir.get_op("system.syncall").name
+    assert else_barrier.expr.kwargs["core_type"] == "aiv_only"
+
+
+def test_native_mixed_barriers_void_else_only_if_stays_symmetric():
+    """Void mixed AIV omits stray ReturnStmt and normalizes else-only barrier conditionals."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, skip: pl.Scalar[pl.BOOL]):
+            if not skip:
+                pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(self, skip: pl.Scalar[pl.BOOL], x: pl.Tensor[[16, 64], pl.FP32]):
+            if skip:
+                _t = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+            else:
+                pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(self, skip: pl.Scalar[pl.BOOL], x: pl.Tensor[[16, 64], pl.FP32]):
+            self.cube(skip)
+            self.vector(skip, x)
+
+    after = _run_split_vector_kernel(Before)
+    vector = after.get_function("vector")
+    assert vector is not None
+    assert vector.attrs.get("dual_aiv_dispatch") is True
+    (lane_if,) = [s for s in ir.flatten_to_stmts(vector.body) if isinstance(s, ir.IfStmt)]
+    else_stmts = ir.flatten_to_stmts(lane_if.else_body.stmts)
+    assert all(not isinstance(s, ir.ReturnStmt) for s in else_stmts)
+    (cond_if,) = else_stmts
+    assert isinstance(cond_if, ir.IfStmt)
+    assert isinstance(cond_if.condition, ir.Not)
+    assert not cond_if.has_else()
+    (barrier,) = ir.flatten_to_stmts(cond_if.then_body.stmts)
+    assert isinstance(barrier, ir.EvalStmt) and isinstance(barrier.expr, ir.Call)
+    assert barrier.expr.op.name == ir.get_op("system.syncall").name
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        pytest.param(
+            "flag_val = pl.tensor.read(flags, [0])\n        if flag_val != 0:\n"
+            "            pl.system.syncall(core_type=pl.KernelType.MIX)",
+            "non-uniform conditional",
+            id="non-uniform-if",
+        ),
+        pytest.param(
+            "for (k,) in pl.while_(init_values=(pl.const(0, pl.INT32),)):\n"
+            "            pl.cond(k < pl.const(2, pl.INT32))\n"
+            "            pl.system.syncall(core_type=pl.KernelType.MIX)\n"
+            "            _k_final = pl.yield_(k + pl.const(1, pl.INT32))",
+            "while loop",
+            id="while-loop",
+        ),
+        pytest.param(
+            "for i in pl.range(2):\n"
+            "            if ready:\n"
+            "                break\n"
+            "            pl.system.syncall(core_type=pl.KernelType.MIX)",
+            "break/continue",
+            id="for-with-break",
+        ),
+        pytest.param(
+            "if ready:\n            return\n        pl.system.syncall(core_type=pl.KernelType.MIX)",
+            "without early returns",
+            id="early-return",
+        ),
+        pytest.param(
+            "lane = pl.tile.get_subblock_idx()\n"
+            "        if lane == 0:\n"
+            "            pl.system.syncall(core_type=pl.KernelType.MIX)",
+            "lane-dependent control",
+            id="lane-control",
+        ),
+    ],
+)
+def test_native_mixed_barriers_reject_non_uniform_and_early_exit_control_flow(body, match):
+    program = pl.parse(f"""
+import pypto.language as pl
+
+@pl.program
+class UnsupportedBarrier:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, ready: pl.Scalar[pl.BOOL], flags: pl.Tensor[[16], pl.INT32]):
+        pl.system.syncall(core_type=pl.KernelType.MIX)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, ready: pl.Scalar[pl.BOOL], flags: pl.Tensor[[16], pl.INT32]):
+        {body}
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, ready: pl.Scalar[pl.BOOL], flags: pl.Tensor[[16], pl.INT32]):
+        self.cube(ready, flags)
+        self.vector(ready, flags)
+""")
+    assert isinstance(program, ir.Program)
+    with pytest.raises(ValueError, match=match):
+        passes.split_vector_kernel()(passes.convert_to_ssa()(program))
+
+
+def test_native_mixed_barriers_preserve_explicit_dual_dispatch_false():
+    """Explicit dual_aiv_dispatch=False on a mixed AIV member is not silently overwritten."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(self):
+            pl.func_attr({"dual_aiv_dispatch": False})
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(self):
+            self.cube()
+            self.vector()
+
+    after = _run_split_vector_kernel(Before)
+    vector = after.get_function("vector")
+    assert vector is not None
+    assert vector.attrs.get("dual_aiv_dispatch") is False
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(Before))
+
+
+def test_ascend910_handwritten_no_fifo_mixed_barrier_gets_dual_dispatch():
+    """Hand-written no-FIFO mixed Groups also need AIV1 hard-barrier participation on Ascend910."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend910)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            tile = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+            result = pl.tile.store(tile, [0, 0], out)
+            return result
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            self.cube()
+            return self.vector(x, out)
+
+    after = _run_split_vector_kernel(Before)
+    vector = after.get_function("vector")
+    assert vector is not None
+    assert vector.attrs.get("dual_aiv_dispatch") is True
+    (lane_if,) = [s for s in ir.flatten_to_stmts(vector.body) if isinstance(s, ir.IfStmt)]
+    secondary, exit_stmt = ir.flatten_to_stmts(lane_if.else_body.stmts)
+    assert isinstance(secondary, ir.EvalStmt) and isinstance(secondary.expr, ir.Call)
+    assert secondary.expr.op.name == ir.get_op("system.syncall").name
+    assert isinstance(exit_stmt, ir.ReturnStmt)
+
+
+def test_native_mixed_barriers_reject_unisolated_shared_aiv():
+    """Running SplitVectorKernel standalone rejects an unisolated shared AIV rather than mutating it."""
+
+    @pl.program
+    class SharedUnisolated:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def shared_vec(self):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def paired(self):
+            self.cube()
+            self.shared_vec()
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def standalone_wrap(self):
+            self.shared_vec()
+
+    with pytest.raises(ValueError, match="shared between a mixed Group and a non-mixed caller"):
+        _run_split_vector_kernel(SharedUnisolated)
+
+
 def test_native_c2v_preserves_authored_dual_dispatch():
     @pl.program
     class Before:

@@ -50,6 +50,10 @@ bool IsBufferToken(const CallPtr& call);
 /// scheduling rejects them, exactly as it rejects explicit flags.
 bool IsPipeBarrier(const CallPtr& call);
 
+/// True when `call` is a hard (FFTS) `system.syncall` that involves vector
+/// cores (`core_type` is `"mix"` or `"aiv_only"`, excluding `"aic_only"`).
+bool IsHardVectorBarrier(const CallPtr& call);
+
 /// True when the call's execution lane is stated by its operator or attributes:
 ///
 ///   * the registry declares it (`set_core_affinity`) — `pld.tile.put` / `get`,
