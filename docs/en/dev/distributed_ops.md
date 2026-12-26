@@ -667,10 +667,10 @@ window-bound or tile args) — all five operands (`input`, `target`, `signal`,
 allocations (aliasing any pair is a cross-process race: data-vs-data is a TPUT
 overwrite, data-vs-control is a notify/count write racing a kernel read,
 control-vs-control is a notify racing a count publish). The kernel derives
-`MAX_RECV` at entry as `target.shape[0] / nranks` (the runtime comm-domain
-size), so the block layout is always consistent with the devices actually
-running — no exact `signal.shape[0]` == device-count requirement and no
-per-`MAX_RECV` variant mangling. Not supported inside a `for`/`while` loop in
+`MAX_RECV` as `target.shape[0] / nranks` without a per-`MAX_RECV` variant.
+The shared HOST and CHIP kernel requires `signal.shape[0] == nranks` and matching
+signal and data domain sizes. It reports `INVALID_ARGS` for either mismatch,
+including extra signal rows. Not supported inside a `for`/`while` loop in
 `host_orch` yet — `MaterializeCommDomainScopes` rejects it because loop-carried
 comm-domain window lifetime management is not modeled. The credit barrier is
 reusable across sequential calls, and InCore calls support rank-uniform loops.
