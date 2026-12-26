@@ -1242,7 +1242,8 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     }
     auto result = std::make_shared<MemRef>(memref->name_hint_, std::move(new_base), std::move(new_offset),
                                            memref->size_, memref->span_, memref->is_pinned_,
-                                           memref->slot_count_, std::move(new_index));
+                                           memref->slot_count_, std::move(new_index), memref->declared_space_,
+                                           memref->scope_, memref->slot_bytes_);
     rebound_memrefs_[memref] = result;
     return result;
   }

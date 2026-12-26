@@ -174,11 +174,12 @@ class DeepCloneMutator : public IRMutator {
       return op;
     }
     // A clone denotes the same storage as its source, so it keeps
-    // is_pinned_ and its slot fields: dropping them would silently un-bind every tile in a cloned
-    // region — e.g. the per-stage bodies LowerPipelineLoops produces.
-    auto fresh =
-        std::make_shared<MemRef>(op->name_hint_, std::move(new_base), std::move(new_offset), op->size_,
-                                 op->span_, op->is_pinned_, op->slot_count_, std::move(new_slot_index));
+    // is_pinned_, its slot fields, and cross-core declaration metadata: dropping
+    // them would silently un-bind every tile in a cloned region — e.g. the
+    // per-stage bodies LowerPipelineLoops produces.
+    auto fresh = std::make_shared<MemRef>(
+        op->name_hint_, std::move(new_base), std::move(new_offset), op->size_, op->span_, op->is_pinned_,
+        op->slot_count_, std::move(new_slot_index), op->declared_space_, op->scope_, op->slot_bytes_);
     expr_map_[op.get()] = fresh;
     return fresh;
   }

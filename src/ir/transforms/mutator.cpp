@@ -406,12 +406,13 @@ ExprPtr IRMutator::VisitExpr_(const MemRefPtr& op) {
       !slot_index_changed) {
     return op;
   }
-  // Carry is_pinned_ / slot_count_ / slot_index_ through: a substituted MemRef
-  // denotes the same storage as its source, and dropping them would silently turn
-  // an author's declaration into a compiler allocation mid-pipeline.
-  auto fresh =
-      std::make_shared<const MemRef>(op->name_hint_, std::move(new_base), std::move(new_offset), op->size_,
-                                     op->span_, op->is_pinned_, op->slot_count_, std::move(new_slot_index));
+  // Carry is_pinned_ / slot_count_ / slot_index_ and cross-core declaration
+  // metadata through: a substituted MemRef denotes the same storage as its
+  // source, and dropping them would silently turn an author's declaration into
+  // a compiler allocation mid-pipeline.
+  auto fresh = std::make_shared<const MemRef>(
+      op->name_hint_, std::move(new_base), std::move(new_offset), op->size_, op->span_, op->is_pinned_,
+      op->slot_count_, std::move(new_slot_index), op->declared_space_, op->scope_, op->slot_bytes_);
   return visit.RecordFresh(var_remap_, rebuilt_vars_, fresh);
 }
 

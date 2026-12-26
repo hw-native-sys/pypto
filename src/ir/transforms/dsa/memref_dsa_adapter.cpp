@@ -25,6 +25,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_allocator_policy.h"
@@ -33,6 +34,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -75,6 +77,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
   const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
+  const auto shared_mat_owner_bases = CollectSharedMatOwnerBases(func->body_);
   PreparedProblem prepared;
   std::vector<std::optional<dsa::BufferId>> buffer_by_interval(allocation_plan.intervals.size());
   std::map<MemorySpace, dsa::Pool> pools;
@@ -95,9 +98,11 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         << "DSA-RP expected representative '" << lifetime.variable->name_hint_ << "' to carry a MemRef";
     const MemRefPtr memref = GetDefinedMemRef(tile_type);
 
-    const uint64_t alignment =
-        std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
-                           policy.AlignAddress(1, lifetime.memory_space));
+    uint64_t alignment = std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
+                                            policy.AlignAddress(1, lifetime.memory_space));
+    if (shared_mat_owner_bases.count(memref->base_.get()) != 0) {
+      alignment = std::max(alignment, CrossCoreBaseAlignment(MemorySpace::Mat));
+    }
     prepared.strict_problem.buffers.push_back(
         {id, lifetime.size, alignment, ToPoolId(lifetime.memory_space), ConvertLifetime(lifetime)});
     buffer_by_interval[index] = id;
@@ -113,9 +118,10 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
       pool.reserved_ranges.push_back({0, reserved->second});
       fallback_capacity[lifetime.memory_space] = reserved->second;
     }
-    const uint64_t aligned_size = (lifetime.size + alignment - 1) & ~(alignment - 1);
+    const uint64_t pad = alignment > 0 ? alignment - 1 : 0;
+    const uint64_t aligned_size = (lifetime.size + pad) & ~pad;
     fallback_capacity[lifetime.memory_space] =
-        SaturatingAdd(fallback_capacity[lifetime.memory_space], aligned_size);
+        SaturatingAdd(SaturatingAdd(fallback_capacity[lifetime.memory_space], pad), aligned_size);
   }
 
   for (auto& [space, pool] : pools) {
@@ -196,7 +202,14 @@ dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared) {
 std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
     const PreparedProblem& prepared, const dsa::DsaSolution& solution,
     const std::vector<MemRefWithSpace>& memrefs, const MemoryAllocatorPolicy& policy,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const RelativeMemRefOffsets& relative_offsets, std::map<const Var*, uint64_t>* out_base_addrs) {
+  if (out_base_addrs != nullptr) {
+    for (const auto& [base, buffer_id] : prepared.buffer_id_by_base) {
+      if (const uint64_t* offset = solution.Find(buffer_id)) {
+        (*out_base_addrs)[base] = *offset;
+      }
+    }
+  }
   std::vector<std::pair<const MemRef*, MemRefPtr>> replacements;
   replacements.reserve(memrefs.size());
   for (const auto& [old_memref, memory_space] : memrefs) {
@@ -215,7 +228,8 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
     auto new_memref = std::make_shared<MemRef>(
         old_memref->name_hint_, old_memref->base_,
         MakeAbsoluteMemRefAddress(*offset, old_memref, relative_offsets), old_memref->size_,
-        old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
+        old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_,
+        old_memref->declared_space_, old_memref->scope_, old_memref->slot_bytes_);
     replacements.emplace_back(old_memref.get(), std::move(new_memref));
   }
 

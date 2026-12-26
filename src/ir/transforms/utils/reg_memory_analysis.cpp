@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,6 +40,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
@@ -630,8 +632,11 @@ class InitializationChecker : public RegMemoryVisitor {
  public:
   explicit InitializationChecker(const RegisterRoots& collector) : collector_(collector) {
     for (auto root : collector_.dynamic_roots) {
-      if (collector_.roots.count(root)) initialized_[root].runs = {{0, kByteLimit, 0}};
+      InitializeRoot(root);
     }
+  }
+  void InitializeRoot(const Var* root) {
+    if (collector_.roots.count(root)) initialized_[root].runs = {{0, kByteLimit, 0}};
   }
   void Initialize(const ExprPtr& expr) {
     if (!collector_.roots.count(TileRoot(expr))) return;
@@ -1036,9 +1041,83 @@ class InitializationChecker : public RegMemoryVisitor {
     if (!loops_.empty()) MergeLoop(loops_.back(), std::move(frame));
   }
 };
+class RemoteSharedWriteCollector : public IRVisitor {
+ public:
+  explicit RemoteSharedWriteCollector(const std::map<const Var*, std::string>& base_to_shared_id)
+      : base_to_shared_id_(base_to_shared_id) {}
+
+  std::set<std::string> written_shared_ids;
+
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    ExprPtr target = nullptr;
+    if (IsOp(call, "tile.assemble") && !call->args_.empty()) {
+      target = call->args_[0];
+    } else if (IsOp(call, "tile.tpush_to_aiv_direct") && call->args_.size() >= 2) {
+      target = call->args_[1];
+    }
+    if (target) {
+      if (auto memref = GetTypeMemRef(target->GetType()); memref && (*memref)->base_) {
+        auto it = base_to_shared_id_.find((*memref)->base_.get());
+        if (it != base_to_shared_id_.end()) {
+          written_shared_ids.insert(it->second);
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  const std::map<const Var*, std::string>& base_to_shared_id_;
+};
 }  // namespace
 
-void VerifyRegMemoryInitialization(const FunctionPtr& function, const ProgramPtr& program) {
+void VerifyProgramRegMemoryInitialization(const ProgramPtr& program) {
+  // Read the same allocation metadata at InitMemRef and codegen. Only a
+  // write through a remote proxy can initialize its sibling's local root.
+  std::map<std::string, std::pair<const Function*, const Var*>> owners;
+  std::set<std::string> written;
+  for (const auto& [_, func] : program->functions_) {
+    if (!func || !func->body_ || !IsInCoreType(func->func_type_)) continue;
+    std::map<const Var*, std::string> proxies;
+    auto collect = [&, kernel = func.get()](const StmtPtr& stmt) {
+      auto id = GetSharedAllocId(stmt);
+      if (!id) return;
+      const auto* root = As<AssignStmt>(stmt)->var_.get();
+      if (IsRemoteAllocStmt(stmt)) {
+        proxies.emplace(root, *id);
+      } else {
+        owners.emplace(*id, std::make_pair(kernel, root));
+      }
+    };
+    if (auto seq = As<SeqStmts>(func->body_)) {
+      for (const auto& stmt : seq->stmts_) collect(stmt);
+    } else {
+      collect(func->body_);
+    }
+    if (proxies.empty()) continue;
+    RemoteSharedWriteCollector collector(proxies);
+    collector.VisitStmt(func->body_);
+    written.merge(collector.written_shared_ids);
+  }
+
+  std::map<const Function*, std::set<const Var*>> initialized;
+  for (const auto& id : written) {
+    if (auto it = owners.find(id); it != owners.end()) {
+      const auto& [func, root] = it->second;
+      initialized[func].insert(root);
+    }
+  }
+  const std::set<const Var*> empty;
+  for (const auto& [_, func] : program->functions_) {
+    if (!func || func->func_type_ == FunctionType::SIMT) continue;
+    const auto it = initialized.find(func.get());
+    VerifyRegMemoryInitialization(func, program, it == initialized.end() ? empty : it->second);
+  }
+}
+
+void VerifyRegMemoryInitialization(const FunctionPtr& function, const ProgramPtr& program,
+                                   const std::set<const Var*>& remote_written_bases) {
   if (!function || !function->body_ || function->func_type_ == FunctionType::VF) return;
   RegisterRoots collector;
   collector.program = program;
@@ -1046,6 +1125,9 @@ void VerifyRegMemoryInitialization(const FunctionPtr& function, const ProgramPtr
   collector.Propagate();
   if (collector.roots.empty()) return;
   InitializationChecker checker(collector);
+  for (const Var* root : remote_written_bases) {
+    checker.InitializeRoot(root);
+  }
   for (size_t i = 0; i < function->params_.size(); ++i) {
     if (function->param_directions_[i] != ParamDirection::Out) checker.Initialize(function->params_[i]);
   }

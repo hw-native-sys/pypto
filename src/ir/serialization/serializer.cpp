@@ -98,6 +98,8 @@ class FieldSerializerVisitor {
 
   result_type VisitLeafField(const ScopeKind& field);
   result_type VisitLeafField(const MemorySpace& field);
+  result_type VisitLeafField(const std::optional<MemorySpace>& field);
+  result_type VisitLeafField(const MemRefScope& field);
   result_type VisitLeafField(const Level& field);
   result_type VisitLeafField(const Role& field);
   result_type VisitLeafField(const std::optional<Level>& field);
@@ -299,6 +301,15 @@ class IRSerializer::Impl {
     }
     if (memref.slot_index_.has_value() && *memref.slot_index_) {
       memref_map["slot_index"] = SerializeNode(*memref.slot_index_, zone);
+    }
+    if (memref.declared_space_.has_value()) {
+      memref_map["declared_space"] = msgpack::object(MemorySpaceToString(*memref.declared_space_), zone);
+    }
+    if (memref.scope_ != MemRefScope::kLocal) {
+      memref_map["scope"] = msgpack::object(MemRefScopeToString(memref.scope_), zone);
+    }
+    if (memref.slot_bytes_ != 0) {
+      memref_map["slot_bytes"] = msgpack::object(memref.slot_bytes_, zone);
     }
     return msgpack::object(memref_map, zone);
   }
@@ -683,6 +694,17 @@ msgpack::object FieldSerializerVisitor::VisitLeafField(const ScopeKind& field) {
 
 msgpack::object FieldSerializerVisitor::VisitLeafField(const MemorySpace& field) {
   return msgpack::object(static_cast<uint8_t>(field), zone_);
+}
+
+msgpack::object FieldSerializerVisitor::VisitLeafField(const std::optional<MemorySpace>& field) {
+  if (field.has_value()) {
+    return msgpack::object(MemorySpaceToString(*field), zone_);
+  }
+  return msgpack::object();  // null
+}
+
+msgpack::object FieldSerializerVisitor::VisitLeafField(const MemRefScope& field) {
+  return msgpack::object(MemRefScopeToString(field), zone_);
 }
 
 msgpack::object FieldSerializerVisitor::VisitLeafField(const Level& field) {

@@ -948,6 +948,9 @@ class TypeResolver:
             self._get_span(node),
             slots=declared.slot_count_,
             slot=declared.slot_index_,
+            declared_space=declared.declared_space_,
+            scope=declared.scope_,
+            slot_bytes=declared.slot_bytes_,
         )
 
     def _resolve_memref_slot_ref(self, node: ast.expr) -> "ir.MemRef | None":
@@ -988,6 +991,9 @@ class TypeResolver:
                 return None
             decl_name = self._declared_alloc_name(declared, node.value)
             slot_count = declared.slot_count_
+            declared_space = declared.declared_space_
+            scope = declared.scope_
+            slot_bytes = declared.slot_bytes_
         elif self._is_memref_node(node.value):
             inline = self.resolve_memref(node.value)
             if not inline.is_pinned_:
@@ -998,6 +1004,9 @@ class TypeResolver:
                 return self._resolve_slot_of_resolved_memref(inline, node, span)
             decl_name = inline.base_.name_hint
             slot_count = inline.slot_count_
+            declared_space = inline.declared_space_
+            scope = inline.scope_
+            slot_bytes = inline.slot_bytes_
         else:
             return None
         if slot_count <= 1:
@@ -1020,8 +1029,27 @@ class TypeResolver:
                 hint=f"Subscript within [0, {slot_count}), or declare more slots",
             )
         if inline is not None:
-            return ir.MemRef(inline.base_, 0, 0, span, is_pinned=True, slots=slot_count, slot=index)
-        return self._make_declared_memref(decl_name, span, slots=slot_count, slot=index)
+            return ir.MemRef(
+                inline.base_,
+                0,
+                0,
+                span,
+                is_pinned=True,
+                slots=slot_count,
+                slot=index,
+                declared_space=declared_space,
+                scope=scope,
+                slot_bytes=slot_bytes,
+            )
+        return self._make_declared_memref(
+            decl_name,
+            span,
+            slots=slot_count,
+            slot=index,
+            declared_space=declared_space,
+            scope=scope,
+            slot_bytes=slot_bytes,
+        )
 
     def _resolve_slot_of_resolved_memref(
         self, inline: "ir.MemRef", node: ast.Subscript, span: "ir.Span"
@@ -1069,6 +1097,9 @@ class TypeResolver:
             span,
             slots=inline.slot_count_,
             slot=index,
+            declared_space=inline.declared_space_,
+            scope=inline.scope_,
+            slot_bytes=inline.slot_bytes_,
         )
 
     def _declared_alloc_name(self, declared: "ir.MemRef", node: ast.Name) -> str:
@@ -1124,39 +1155,92 @@ class TypeResolver:
             )
         return name
 
-    def _resolve_slots_kwarg(self, node: ast.Call, span: "ir.Span") -> int:
-        """Read `slots=N` off a declaration, defaulting to a single slot.
+    _MEMREF_METADATA_KWARGS: frozenset[str] = frozenset({"slots", "declared_space", "scope", "slot_bytes"})
 
-        Args:
-            node: The `pl.MemRef(...)` call node
-            span: Source location
+    def _resolve_memref_scope(self, node: ast.expr, span: "ir.Span") -> "ir.MemRefScope":
+        """Resolve ``pl.MemRefScope.Local`` / ``pl.MemRefScope.Group`` (or ``ir.MemRefScope.*``)."""
+        if isinstance(node, ast.Attribute) and node.attr in ("Local", "Group"):
+            value = node.value
+            valid_owner = (isinstance(value, ast.Attribute) and value.attr == "MemRefScope") or (
+                isinstance(value, ast.Name) and value.id == "MemRefScope"
+            )
+            if valid_owner:
+                return ir.MemRefScope.Group if node.attr == "Group" else ir.MemRefScope.Local
+        raise ParserTypeError(
+            f"MemRef scope must be pl.MemRefScope.Local or pl.MemRefScope.Group, got {ast.unparse(node)}",
+            span=span,
+            hint="Use scope=pl.MemRefScope.Group or scope=pl.MemRefScope.Local",
+        )
+
+    def _resolve_memref_kwargs(
+        self, node: ast.Call, span: "ir.Span"
+    ) -> "tuple[int, ir.MemorySpace | None, ir.MemRefScope, int]":
+        """Read optional metadata kwargs off a ``pl.MemRef(...)`` call.
 
         Returns:
-            The declared slot count
+            Tuple ``(slots, declared_space, scope, slot_bytes)`` with defaults
+            ``(1, None, ir.MemRefScope.Local, 0)``.
 
         Raises:
-            ParserTypeError: If `slots` is not a positive integer literal
+            ParserTypeError: If an unknown keyword or invalid value is given
         """
+        slots = 1
+        declared_space: ir.MemorySpace | None = None
+        scope = ir.MemRefScope.Local
+        slot_bytes = 0
         for keyword in node.keywords:
-            if keyword.arg != "slots":
-                continue
+            arg = keyword.arg
             value = keyword.value
-            if not (
-                isinstance(value, ast.Constant)
-                and isinstance(value.value, int)
-                and not isinstance(value.value, bool)
-                and value.value >= 1
-            ):
+            if arg == "slots":
+                if not (
+                    isinstance(value, ast.Constant)
+                    and isinstance(value.value, int)
+                    and not isinstance(value.value, bool)
+                    and value.value >= 1
+                ):
+                    raise ParserTypeError(
+                        f"slots must be a positive integer literal, got {ast.unparse(value)}",
+                        span=span,
+                        hint='Use pl.MemRef("scratch", slots=2)',
+                    )
+                slots = value.value
+            elif arg == "declared_space":
+                if isinstance(value, ast.Constant) and value.value is None:
+                    declared_space = None
+                else:
+                    declared_space = self._resolve_memory_space(value)
+            elif arg == "scope":
+                scope = self._resolve_memref_scope(value, span)
+            elif arg == "slot_bytes":
+                if not (
+                    isinstance(value, ast.Constant)
+                    and isinstance(value.value, int)
+                    and not isinstance(value.value, bool)
+                    and value.value >= 0
+                ):
+                    raise ParserTypeError(
+                        f"slot_bytes must be a non-negative integer literal, got {ast.unparse(value)}",
+                        span=span,
+                        hint='Use pl.MemRef("scratch", slot_bytes=4096)',
+                    )
+                slot_bytes = value.value
+            else:
                 raise ParserTypeError(
-                    f"slots must be a positive integer literal, got {ast.unparse(value)}",
+                    f"Unsupported pl.MemRef keyword argument: {arg}",
                     span=span,
-                    hint='Use pl.MemRef("scratch", slots=2)',
+                    hint="Supported keywords are slots, declared_space, scope, and slot_bytes",
                 )
-            return value.value
-        return 1
+        return slots, declared_space, scope, slot_bytes
 
     def _make_declared_memref(
-        self, name: str, span: "ir.Span", slots: int = 1, slot: "ir.Expr | None" = None
+        self,
+        name: str,
+        span: "ir.Span",
+        slots: int = 1,
+        slot: "ir.Expr | None" = None,
+        declared_space: "ir.MemorySpace | None" = None,
+        scope: "ir.MemRefScope" = ir.MemRefScope.Local,
+        slot_bytes: int = 0,
     ) -> "ir.MemRef":
         """Build the unresolved MemRef for a declared allocation's name.
 
@@ -1173,12 +1257,26 @@ class TypeResolver:
             span: Source location
             slots: How many slots the declaration holds
             slot: Index expression selecting the slot, or None when unsubscripted
+            declared_space: Optional explicit on-chip memory space
+            scope: Ownership scope (Local or Group)
+            slot_bytes: Optional fixed slot capacity in bytes (0 means auto-inferred)
 
         Returns:
             A MemRef with ``is_pinned_`` set, on the interned base Ptr
         """
         base_var = self._intern_base_ptr(name, span, skip_scope_lookup=True)
-        return ir.MemRef(base_var, 0, 0, span, is_pinned=True, slots=slots, slot=slot)
+        return ir.MemRef(
+            base_var,
+            0,
+            0,
+            span,
+            is_pinned=True,
+            slots=slots,
+            slot=slot,
+            declared_space=declared_space,
+            scope=scope,
+            slot_bytes=slot_bytes,
+        )
 
     def _resolve_tuple_type(self, subscript_node: ast.Subscript) -> list[ir.Type]:
         """Resolve tuple[T1, T2, ...] return type annotation.
@@ -2534,15 +2632,24 @@ class TypeResolver:
         # One argument: a declared allocation. The author names it and nothing
         # else — InitMemRef derives the size from the tiles bound to it and the
         # allocator assigns the address — so there is no offset/size to give.
-        # `slots=N` is the only keyword, and it is what the printer emits for a
-        # multi-slot declaration so the dump reparses.
-        if len(node.args) == 1 and all(kw.arg == "slots" for kw in node.keywords):
+        # Optional metadata kwargs (`slots`, `declared_space`, `scope`,
+        # `slot_bytes`) ride along so printed dumps round-trip losslessly.
+        if len(node.args) == 1 and all(kw.arg in self._MEMREF_METADATA_KWARGS for kw in node.keywords):
+            slots, declared_space, scope, slot_bytes = self._resolve_memref_kwargs(node, span)
             name_node = node.args[0]
             if isinstance(name_node, ast.Name) and self.scope_lookup is not None:
                 base = self.scope_lookup(name_node.id)
                 if isinstance(base, ir.Var) and isinstance(base.type, ir.PtrType):
                     return ir.MemRef(
-                        base, 0, 0, span, is_pinned=True, slots=self._resolve_slots_kwarg(node, span)
+                        base,
+                        0,
+                        0,
+                        span,
+                        is_pinned=True,
+                        slots=slots,
+                        declared_space=declared_space,
+                        scope=scope,
+                        slot_bytes=slot_bytes,
                     )
             if not (
                 isinstance(name_node, ast.Constant) and isinstance(name_node.value, str) and name_node.value
@@ -2554,7 +2661,12 @@ class TypeResolver:
                     hint='Use pl.MemRef("scratch")',
                 )
             return self._make_declared_memref(
-                name_node.value, span, slots=self._resolve_slots_kwarg(node, span)
+                name_node.value,
+                span,
+                slots=slots,
+                declared_space=declared_space,
+                scope=scope,
+                slot_bytes=slot_bytes,
             )
 
         if len(node.args) == 3:
@@ -2567,13 +2679,19 @@ class TypeResolver:
                 byte_offset = self._resolve_memref_byte_offset(node.args[1])
                 size = self._resolve_int_literal(node.args[2], "size", non_negative=True)
                 base_var = self._intern_base_ptr(base_name, span)
-                # `slots=N` on a resolved MemRef: InitMemRef has already turned the
-                # subscript into the offset above, but which slot of what this is
-                # outlives that resolution — PTO codegen reads it to emit one ptoas
-                # multi-buffer rather than N unrelated allocs. The subscript that
-                # carries the index is handled by `_resolve_memref_slot_ref`.
+                slots, declared_space, scope, slot_bytes = self._resolve_memref_kwargs(node, span)
+                # `slots=N` and cross-core metadata on a resolved MemRef: InitMemRef
+                # has already turned the subscript into the offset above, but slot
+                # geometry and scope outlive resolution for codegen and round-trips.
                 return ir.MemRef(
-                    base_var, byte_offset, size, span, slots=self._resolve_slots_kwarg(node, span)
+                    base_var,
+                    byte_offset,
+                    size,
+                    span,
+                    slots=slots,
+                    declared_space=declared_space,
+                    scope=scope,
+                    slot_bytes=slot_bytes,
                 )
 
             # Legacy fallback: pl.MemRef(addr_int, size, id)

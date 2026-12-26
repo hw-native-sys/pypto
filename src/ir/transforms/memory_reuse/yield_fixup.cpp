@@ -535,10 +535,10 @@ class YieldFixupMutator : public StorageBoundaryMutator {
           var_remap_[if_stmt->return_vars_[i].get()] = new_return_vars[i];
           body_changed = true;
         }
-        // A forwarding phi inherits the canonical arm's repaired storage even
-        // if its own descriptor already names that window.
-        if ((!fixup_if_stmts_ && !shares_target) ||
-            repaired_tile_aliases_.count((then_tile ? then_var : else_var).get())) {
+        // Reanchor dependent views and renames before the next join decides
+        // whether it needs a transfer. A forwarding phi can also inherit a
+        // repair even when its own descriptor already names that window.
+        if (!shares_target || repaired_tile_aliases_.count((then_tile ? then_var : else_var).get())) {
           repaired_tile_aliases_.insert(new_return_vars[i].get());
         }
       }

@@ -128,11 +128,17 @@ std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefP
   auto source_tile = GetTileTypeWithMemRef(source->GetType());
   INTERNAL_CHECK_SPAN(source_tile, source->span_)
       << "Internal error: YieldFixup tile.move source must be a TileType with MemRef";
-  INTERNAL_CHECK_SPAN(
-      !(source_tile->GetMemorySpace() == MemorySpace::Acc && target_memory.value() == MemorySpace::Acc),
-      source->span_)
+  const auto source_memory = source_tile->GetMemorySpace();
+  INTERNAL_CHECK_SPAN(source_memory.has_value(), source->span_)
+      << "Internal error: source TileType must have memory_space for tile.move";
+  INTERNAL_CHECK_SPAN(!(*source_memory == MemorySpace::Acc && *target_memory == MemorySpace::Acc),
+                      source->span_)
       << "Internal error: MemoryReuse cannot reconcile divergent L0C accumulator buffers with "
          "tile.move; accumulator control-flow values must be coalesced before YieldFixup.";
+  CHECK_SPAN(IsTileMoveEverSupported(*source_memory, *target_memory), source->span_)
+      << "Cannot copy '" << source->name_hint_ << "' between distinct buffers: unsupported tile.move "
+      << "memory-space pair " << MemorySpaceToString(*source_memory) << " -> "
+      << MemorySpaceToString(*target_memory) << ". Produce the value in the destination buffer instead.";
   auto& op_reg = OpRegistry::GetInstance();
   std::vector<std::pair<std::string, std::any>> kwargs = {{"target_memory", std::any(target_memory.value())}};
   auto move_call = op_reg.Create("tile.move", {source}, kwargs, source->span_);
