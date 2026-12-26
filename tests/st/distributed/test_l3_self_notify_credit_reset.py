@@ -172,7 +172,7 @@ class TestL3SelfNotifyCreditReset:
         outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
         tensors = {exported.parameter_names[0]: outputs}
         if exported.alloc_intermediates is not None:
-            exported.alloc_intermediates(tensors, world_size=2)
+            exported.alloc_intermediates(tensors)
 
         device_ids = compiled._distributed_config.device_ids
         children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]

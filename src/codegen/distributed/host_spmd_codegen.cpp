@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -367,19 +366,23 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   CHECK_SPAN(current_func_->level_ == ir::Level::HOST && current_func_->role_ == ir::Role::Orchestrator,
              call->span_)
       << "pld.spmd requires a HOST orchestrator";
-  CHECK_SPAN(!call->HasAttr(ir::kAttrWorker) && !call->HasAttr(ir::kAttrCoreNum) &&
+  CHECK_SPAN(call->HasAttr(ir::kAttrWorkers) && !call->HasAttr(ir::kAttrWorker) &&
+                 !call->HasAttr(ir::kAttrCoreNum) &&
                  (!submit || (!submit->predicate_ && !submit->allow_early_resolve_ && !submit->sync_start_)),
              call->span_)
       << "pld.spmd supports group placement and explicit dependencies only";
   INTERNAL_CHECK_SPAN(wrapper->params_.size() == call->args_.size(), call->span_)
       << "Invalid HOST wrapper arity";
-  const auto ids = call->GetAttr<std::vector<int32_t>>(ir::kAttrWorkers);
-  ir::CheckHostWorkers(ids, call->span_);
   const auto plan = ir::InspectHostSpmd(wrapper, program_);
+  const auto ids = call->GetAttr<std::vector<int32_t>>(ir::kAttrWorkers);
+  // Only compiler-generated collectives may use the all-workers sentinel.
+  // Their arguments need no rank-dependent slicing or scalar expansion.
+  if (!plan.collective || !ids.empty()) ir::CheckHostWorkers(ids, call->span_);
   const auto args = NextTaskArgsVar();
   const auto workers = args + "_workers";
-  const auto chip_name = QuotePythonString(plan.chip->name_);
-  emitter_.EmitLine(workers + " = " + WorkerList(ids));
+  const auto chip_name =
+      QuotePythonString(plan.collective ? ResolveBuiltinCollective(plan.dispatch) : plan.chip->name_);
+  emitter_.EmitLine(workers + " = " + (ids.empty() ? "[*range(" + world_size_var_ + ")]" : WorkerList(ids)));
   const auto helper = args + "_spmd";
   auto& body = spmd_helpers_;
   std::string parameters = workers;
@@ -432,8 +435,6 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   const auto outer_dirs = call->GetArgDirections();
   const auto inner_dirs = plan.dispatch->GetArgDirections();
   std::vector<std::string> scalar_lines, contexts;
-  std::set<std::string> seen;
-  std::string tokens;
   size_t tensor_index = 0;
   size_t ctx_index = 0;
   for (size_t i = 0; i < plan.dispatch->args_.size(); ++i) {
@@ -452,7 +453,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto source = plan.Source(arg);
     const auto actual = call->args_[source];
     const auto name = QuotePythonString(GetExprAsCode(actual));
-    auto dir = plan.chip->param_directions_.at(i);
+    auto dir = plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
     std::string tag = ParamDirectionToTensorArgType(dir);
     if (dir == ir::ParamDirection::Out &&
         ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
@@ -462,27 +463,25 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     if (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep) tag = "TensorArgType.NO_DEP";
     const auto index = tensor_index++;
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
-      std::string domain, slot, order;
+      std::string domain, slot;
       const auto external = external_windows_.find(ir::AsVarLike(actual).get());
       if (external != external_windows_.end()) {
         auto suffix = std::to_string(external->second);
         domain = "__domain_" + suffix;
         slot = "__slot_" + suffix;
-        order = "tensors['.domain_tokens'][__ref_" + suffix + "]";
       } else {
         CHECK_SPAN(dist->window_buffer_, arg->span_) << "pld.spmd requires a live window";
         auto buffer = *dist->window_buffer_;
         domain = GetCommDomainHandleVar(buffer);
         slot = QuotePythonString(SanitizeName(buffer->name_hint_));
-        order = "tensors[" + QuotePythonString(domain + "_ord") + "]";
       }
       contexts.push_back(domain);
-      if (seen.insert(domain).second) tokens += "(" + domain + ", " + order + "),";
-      body.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
-                    FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
-                    "), " + tag + ", name=" + name + ")");
+      body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
+                    workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", DataType." +
+                    DataTypeToSimplerEnum(dist->dtype_) + "), " + tag + ", name=" + name + ")");
       continue;
     }
+    CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";
     const auto& binding = tensors.Get(arg);
     const auto tensor = args + "_t" + std::to_string(index);
     const auto slots = host_tensor_indices_.find(plan.chip->name_);
@@ -517,8 +516,23 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     }
     body.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields + ")");
   }
-  if (!tokens.empty()) body.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
   scalars.EmitRankValues();
+  if (plan.collective) {
+    // Template entries take contexts for remote operands only, in kernel ABI
+    // order. AllToAll reads the rank count directly from its target context.
+    const auto& remote = plan.collective->context_args;
+    if (!ir::IsOp(plan.dispatch, "builtin.tensor.all_to_all")) {
+      body.EmitLine(args + ".add_scalar(" + contexts.at(remote.front()) + "[" + workers +
+                    "[0]].domain_size)");
+    }
+    for (auto index : remote) body.EmitLine(args + ".add_domain_context(" + contexts.at(index) + ")");
+    // AllToAllV forwards its scalar limit through scalar_lines. The other
+    // multicore builtins carry a static block count as a call attribute.
+    if (plan.dispatch->HasAttr(ir::kAttrCoreNum)) {
+      scalar_lines.push_back(args + ".add_scalar(" +
+                             std::to_string(plan.dispatch->GetAttr<int>(ir::kAttrCoreNum)) + ")");
+    }
+  }
   for (const auto& line : scalar_lines) body.EmitLine(line);
   body.EmitLine("return " + args);
   body.DecreaseIndent();

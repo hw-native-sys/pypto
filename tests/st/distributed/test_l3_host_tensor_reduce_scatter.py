@@ -159,14 +159,21 @@ def _build_host_reduce_scatter_signal_reuse_program():
             signal_buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
             signal = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
 
+            for r in pl.range(pld.world_size()):
+                data = pld.window(data_buf, [NR, SIZE], dtype=pl.FP32)
+                self.publish_orch(inputs[0, r], data, worker=r)
+
             for rd in pl.range(ROUNDS):
-                for r in pl.range(pld.world_size()):
-                    data = pld.window(data_buf, [NR, SIZE], dtype=pl.FP32)
-                    self.publish_orch(inputs[rd, r], data, device=r)
                 data = pld.window(data_buf, [NR, SIZE], dtype=pl.FP32)
                 data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
                 for r in pl.range(pld.world_size()):
-                    self.consume_orch(data, outputs[rd, r], r, device=r)
+                    _out, read_done = pl.submit(self.consume_orch, data, outputs[rd, r], r, worker=r)
+                    # Finish reading this rank's result before overwriting its window.
+                    if rd + 1 < ROUNDS:
+                        next_data = pld.window(data_buf, [NR, SIZE], dtype=pl.FP32)
+                        _data, _published = pl.submit(
+                            self.publish_orch, inputs[rd + 1, r], next_data, worker=r, deps=[read_done]
+                        )
             return outputs
 
     return HostTensorReduceScatterSignalReuse

@@ -219,7 +219,7 @@ A3 SDK 自带 IN_DIE 后端编译选项。`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`
 不据此宣称 CQ 绕回、跨 task 共享 CQ 或 A5 已验证。
 
 被拒绝的请求可能使原生 run lane 进入 poisoned 状态，此时域释放和 Worker 关闭可能
-报告回收尚未确认，原生句柄及排序令牌继续保留。失败资源恢复由
+报告回收尚未确认。Worker 会保留未释放的原生句柄。失败资源恢复由
 [simpler #2823](https://github.com/hw-native-sys/simpler/issues/2823) 跟踪。
 隔离运行的负例验证错误传递、后继阻断及所有权保留，不据此宣称失败资源已回收。
 

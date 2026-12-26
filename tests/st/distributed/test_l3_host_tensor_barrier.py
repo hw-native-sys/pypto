@@ -48,10 +48,10 @@ def publish_step(
 @pl.jit
 def publish_orch(
     inp: pl.Tensor[[1, SIZE], pl.FP32],
-    sig: pld.DistributedTensor[[NR], pl.INT32],
+    sig: pl.InOut[pld.DistributedTensor[[NR], pl.INT32]],
     data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
-) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
-    return publish_step(inp, data)
+) -> None:
+    publish_step(inp, data)
 
 
 @pl.jit.incore
@@ -67,6 +67,7 @@ def consume_step(
 @pl.jit
 def consume_orch(
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
+    sig: pld.DistributedTensor[[NR], pl.INT32],
     out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     peer: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[1, SIZE], pl.FP32]:
@@ -82,16 +83,19 @@ def host_orch(
     signal_buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
     signal = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
 
+    # The barrier only sees the signal. Publish hands it to the barrier,
+    # and each remote load must wait for its local barrier to return.
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-        publish_orch(inputs[r], signal, data, device=r)
+        sig = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
+        publish_orch(inputs[r], sig, data, worker=r)
 
     signal = pld.tensor.barrier(signal)
 
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         peer = (r + 1) % pld.world_size()
-        consume_orch(data, outputs[r], peer, device=r)
+        consume_orch(data, signal, outputs[r], peer, worker=r)
 
     return outputs
 
@@ -116,10 +120,10 @@ def _build_host_barrier_signal_reuse_program():
     @pl.jit
     def publish_orch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        sig: pld.DistributedTensor[[NR], pl.INT32],
+        sig: pl.InOut[pld.DistributedTensor[[NR], pl.INT32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
-        return publish_step(inp, data)
+    ) -> None:
+        publish_step(inp, data)
 
     @pl.jit.incore
     def consume_step(
@@ -133,6 +137,7 @@ def _build_host_barrier_signal_reuse_program():
     @pl.jit
     def consume_orch(
         data: pld.DistributedTensor[[1, SIZE], pl.FP32],
+        sig: pld.DistributedTensor[[NR], pl.INT32],
         out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         peer: pl.Scalar[pl.INT32],
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
@@ -153,12 +158,13 @@ def _build_host_barrier_signal_reuse_program():
         # barrier-result var, which MaterializeCommDomainScopes rejects.
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[0, r], signal, data, device=r)
+            sig = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
+            publish_orch(inputs[0, r], sig, data, worker=r)
         pld.tensor.barrier(signal)
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             peer = (r + 1) % pld.world_size()
-            consume_orch(data, outputs[0, r], peer, device=r)
+            consume_orch(data, signal, outputs[0, r], peer, worker=r)
 
         # Round 2 reuses the signal, but needs separate data storage: the
         # first barrier orders publish-before-consume, not every peer's
@@ -167,12 +173,13 @@ def _build_host_barrier_signal_reuse_program():
         next_data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(next_data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[1, r], signal, data, device=r)
+            sig = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
+            publish_orch(inputs[1, r], sig, data, worker=r)
         pld.tensor.barrier(signal)
         for r in pl.range(pld.world_size()):
             data = pld.window(next_data_buf, [1, SIZE], dtype=pl.FP32)
             peer = (r + 1) % pld.world_size()
-            consume_orch(data, outputs[1, r], peer, device=r)
+            consume_orch(data, signal, outputs[1, r], peer, worker=r)
 
         return outputs
 

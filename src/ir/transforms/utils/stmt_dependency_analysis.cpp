@@ -28,6 +28,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
+#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
 
 namespace pypto {
@@ -210,6 +211,11 @@ class InOutUseDisciplineChecker : public IRVisitor {
       if (dir != ParamDirection::InOut && dir != ParamDirection::Out) continue;
       VarPtr var = AsVarLike(op->args_[i]);
       if (!var) continue;
+      // A resultless HOST group borrows materialized window handles. The
+      // member writes the underlying buffer, but there is no replacement SSA
+      // handle for the caller to read. Ordinary value arguments still expire.
+      auto window = As<DistributedTensorType>(var->GetType());
+      if (window && window->window_buffer_ && IsHostSpmd(callee) && callee->return_types_.empty()) continue;
       const Var* raw = var.get();
       dead_.insert(raw);
       // Only record the first origin span per var — subsequent InOut/Out

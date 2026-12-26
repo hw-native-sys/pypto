@@ -66,10 +66,11 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_artifact_metadata`` (both feed the build-kind marker table there) and is
 # re-exported here, where the rest of the L3 metadata contract lives. Bump
 # ``_META_SCHEMA`` on any incompatible format change.
-# Generated HOST code in each format can import Simpler's GroupTaskArgs API.
-_META_SCHEMA = 9
-_EXTERNAL_META_SCHEMA = 10
-_TENSOR_ARRAY_META_SCHEMA = 11
+# Generated HOST code in each format can import Simpler's GroupTaskArgs API
+# and shares the scratch allocator and window binding ABI.
+_META_SCHEMA = 12
+_EXTERNAL_META_SCHEMA = 13
+_TENSOR_ARRAY_META_SCHEMA = 14
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable
@@ -85,7 +86,7 @@ class SimplerHostCallable:
     """Generated HOST entry and the dependencies needed by a Simpler caller."""
 
     entry: Callable[..., None]
-    alloc_intermediates: Callable[..., None] | None
+    alloc_intermediates: Callable[[dict[str, Any]], None] | None
     parameter_names: tuple[str, ...]
     chip_callables: Mapping[str, "ChipCallable"]
     sub_workers: Mapping[str, Callable[..., None]]

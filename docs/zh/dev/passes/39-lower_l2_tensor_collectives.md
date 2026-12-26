@@ -11,17 +11,15 @@
 普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制 Graph 时，运行期上限须在 Graph 边界可用。调用方计算实际启动块数，并将其纳入 Graph 配置。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
-在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
-`builtin.tensor.*` chip dispatch。每次这样的 dispatch 都是一个完整的 L2
-orchestration task，而它唯一的工作就是提交一个 AIV kernel，因此
-`compute -> collective -> consume` 序列每张卡要花三次 L3 -> L2 往返。在本通路上
-只需一次。
+为所有参与的 worker 提交一个 `builtin.tensor.*` Group。每个成员执行一个 L2 编排任务，
+该任务提交一个 AIV kernel。因此 `compute -> collective -> consume` 序列在 HOST 通路
+上每个 rank 需要三次 L3 -> L2 派发，在 CHIP 通路上只需一次。
 
 ```text
 HOST 通路                                 CHIP 通路（本 pass）
 ─────────                                ─────────────────────
 L3 -> L2  stage task                     L3 -> L2  chip_pipeline
-L3 -> L2  builtin collective dispatch              ├── stage         (AIV task)
+L3 -> L2  builtin collective Group                 ├── stage         (AIV task)
           └── rt_submit_aiv_task                   ├── collective    (AIV task)
 L3 -> L2  consume task                             └── consume       (AIV task)
 ```

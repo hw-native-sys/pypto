@@ -103,6 +103,9 @@ class DistributedCodegen : public CodegenBase {
   /// codegen functions that emit their own submit path.
   [[nodiscard]] std::string NextTaskArgsVar();
 
+  /// Keep runtime helpers distinct from names bound in the HOST program.
+  [[nodiscard]] std::string LocalImportName(std::string name) const;
+
   /// Format the call shared by regular and builtin CHIP submissions.
   [[nodiscard]] std::string ChipSubmitExpr(const std::string& name, const std::string& args,
                                            const std::string& rank, const std::string& options = "") const;
@@ -120,9 +123,8 @@ class DistributedCodegen : public CodegenBase {
 
   /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
   /// the runtime device_ctx expression for the current dispatch rank.
-  /// External HOST contexts contribute their domain to the ordering-token list.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                              const ir::Span& span, std::vector<size_t>& external_args) const;
+                                              const ir::Span& span) const;
 
   /// Return the emitted Python handle variable for the comm domain that owns
   /// ``wb``.
@@ -228,13 +230,15 @@ class DistributedCodegen : public CodegenBase {
   // Call-site lowering
   void EmitCallToWorker(const ir::CallPtr& call, const ir::FunctionPtr& callee,
                         const ir::SubmitPtr& submit = nullptr);
+  // Resolve a template-backed CHIP target for a HOST SPMD dispatch.
+  std::string ResolveBuiltinCollective(const ir::CallPtr& op);
+  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   /**
    * @brief Emit a same-level worker / next-level orchestrator call if @p expr
    *        is one. Returns true if it emitted; false if @p expr is not a
    *        hierarchy call (caller should fall back to standard lowering).
    *        Triggers UNREACHABLE if the call targets an invalid level/role.
    */
-  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
@@ -293,7 +297,6 @@ class DistributedCodegen : public CodegenBase {
 
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string LocalImportName(std::string name) const;
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;

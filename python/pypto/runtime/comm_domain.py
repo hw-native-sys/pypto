@@ -152,7 +152,7 @@ class DomainState(Enum):
 
 
 class CommDomain:
-    """Own a retained native domain and its per-member ordering buffers."""
+    """Own a retained native domain and its exported window views."""
 
     def __init__(
         self,
@@ -168,7 +168,6 @@ class CommDomain:
         self._views = {s.name: DomainTensor._from_slot(self, i) for i, s in enumerate(self._buffers)}
         self._memory_source = memory_source
         self._engines = engines
-        self._tokens: dict[int, Any] = {}
         self._native: Any = None
         self._creation_run: Any = None
         self._ref: CommDomainRef | None = None
@@ -227,9 +226,6 @@ class CommDomain:
                 self._native.release()
                 if not self._native.freed:
                     raise RuntimeError("communication domain release has not completed")
-            for rank, token in list(self._tokens.items()):
-                self._worker._w.release_buffer(token)
-                del self._tokens[rank]
         except BaseException:
             self._state = DomainState.CLEANUP_FAILED
             raise
@@ -241,7 +237,6 @@ class CommDomain:
         if self._native is not None and not self._native.freed:
             raise RuntimeError("worker closed without confirming external domain reclamation")
         self._creation_run = None
-        self._tokens.clear()
         self._state = DomainState.RELEASED
 
 
@@ -307,8 +302,6 @@ def allocate_external_domain(
         domain._ref = domain._native.ref
 
     try:
-        for member in ordered:
-            domain._tokens[member] = worker._w.create_buffer(64)
         before = worker._accepted_native_handles()
         try:
             domain._creation_run = worker._root.submit(create)

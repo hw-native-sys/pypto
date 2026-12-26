@@ -20,7 +20,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -36,6 +35,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -44,6 +44,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
@@ -602,9 +603,8 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
       emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
-      emitter_.EmitLine(
-          "from simpler.group import array_element, view_fields, "
-          "window_members, add_order_tokens, require_host");
+      emitter_.EmitLine("from simpler.group import array_element, view_fields, " +
+                        ImportAs("window_members") + ", require_host");
     }
 
     // Recover pl.dynamic() shape dims into local bindings before the body walk
@@ -1044,12 +1044,6 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   emitter_.DecreaseIndent();
   emitter_.EmitLine(")");
 
-  // The per-rank comm ordering token for this scope is allocated in
-  // ``_intermediate_specs`` (see EmitIntermediateSpecs), NOT here: it must
-  // exist as a POSIX shared mapping BEFORE ``w.init()`` forks the chip
-  // children, or the children cannot see it and staging the arg fails with
-  // "Failed to stage tensor N to device".
-
   // Push this scope so EmitCallToWorker can resolve DistributedTensor args
   // inside the body to the correct handle var. Pop on exit so a sibling
   // scope's body never sees this one.
@@ -1468,6 +1462,8 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
 
   CHECK_SPAN(!ir::IsOp(op, "tensor.create"), op->span_)
       << "pl.create_tensor in HOST orchestrator must be a top-level assignment";
+  CHECK_SPAN(!ir::GetCollectiveOperandRoles(op->op_), op->span_)
+      << "HOST collective dispatch requires a lowered HOST SPMD wrapper";
 
   // ``pld.system.world_size()`` lowers to the ``world_size`` kwarg bound in
   // every emitted orchestrator's signature (see EmitFunction / EmitEntryFunction).
@@ -1602,32 +1598,17 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   CHECK_SPAN(is_sub || !rank_expr.empty(), call->span_)
       << "Dispatch to '" << callee->name_ << "' requires an explicit worker= argument";
 
-  // Every comm domain whose window buffers this dispatch references, in first-reference
-  // order and deduplicated. One ordering token is appended per domain below.
-  //
-  // Keyed on each buffer's OWNING scope (``ScopeForWindowBuffer``), not on the innermost
-  // lexical scope: a dispatch nested inside an inner domain may consume an outer domain's
-  // buffer. Both user kernels and builtin collectives may consume several domains.
-  // Attaching the WAW edge to the lexically-innermost scope would chain the dispatch into a domain it
-  // does not actually touch while leaving the domain it *does* touch unordered.
-  std::vector<ir::CommDomainScopeStmtPtr> comm_arg_scopes;
-  std::vector<size_t> external_args;
-
   // Build TaskArgs from callee's parameter directions
   emitter_.EmitLine(ta_var + " = TaskArgs()");
 
-  // ``TaskArgs`` requires every tensor to precede every scalar ("cannot add
-  // tensor after scalar"), so scalar emission is buffered and flushed once the
-  // tensor list is complete — otherwise the trailing comm ordering token below
-  // would be rejected at run time. Order within the scalar list is preserved,
-  // so the layout still matches the callee parameter list.
+  // TaskArgs requires tensors before scalars. Preserve the callee order within each list.
   std::vector<std::string> scalar_lines;
   size_t tensor_index = 0;
 
   for (size_t i = 0; i < call->args_.size(); ++i) {
     if (ir::IsA<ir::CommCtxType>(call->args_[i]->GetType())) {
       scalar_lines.push_back(ta_var + ".add_scalar(" +
-                             ResolveCommCtxArg(call->args_[i], rank_expr, call->span_, external_args) + ")");
+                             ResolveCommCtxArg(call->args_[i], rank_expr, call->span_) + ")");
       continue;
     }
 
@@ -1651,7 +1632,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       std::string domain, slot;
       if (external != external_windows_.end()) {
         const auto index = external->second;
-        external_args.push_back(index);
         domain = "__domain_" + std::to_string(index);
         slot = "__slot_" + std::to_string(index);
         if (arg != current_func_->params_[index]) EmitExternalWindowCapacityCheck(index, dist_type);
@@ -1659,11 +1639,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
         CHECK_SPAN(dist_type->window_buffer_.has_value(), call->span_)
             << "DistributedTensor must originate from an external parameter or a local window";
         const auto& window = dist_type->window_buffer_.value();
-        const auto scope = ScopeForWindowBuffer(window);
-        if (std::find(comm_arg_scopes.begin(), comm_arg_scopes.end(), scope) == comm_arg_scopes.end()) {
-          comm_arg_scopes.push_back(scope);
-        }
-        domain = HandleVarForScope(scope);
+        domain = GetCommDomainHandleVar(window);
         slot = "\"" + SanitizeName(window->name_hint_) + "\"";
       }
       emitter_.EmitLine(ta_var + ".add_tensor(" + domain + "[" + rank_expr + "].buffers[" + slot +
@@ -1774,32 +1750,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       CHECK_SPAN(has_writable_param && (is_sub || returned_params.empty()), call->span_)
           << "Distributed HOST cannot bind unresolved explicit tensor returns in '" << callee->name_
           << "'; return caller-supplied tensor parameters with fixed identities";
-    }
-  }
-
-  // Append the per-rank comm ordering token as the LAST TENSOR — after every
-  // real tensor (so their indices are unchanged) but before the scalars, which
-  // TaskArgs requires. Tensor and scalar args are indexed independently, so a
-  // trailing tensor shifts nothing. The chip side never reads it:
-  // `aicpu_orchestration_config` validates `actual_arg_count <
-  // expected_arg_count`, so an extra arg is accepted and the generated
-  // orchestration entry simply does not index it. That is what keeps this fix
-  // host-side only — no chip .cpp regeneration, no `expected_arg_count` change.
-  if (!is_sub) {
-    if (!external_args.empty()) {
-      std::string refs;
-      std::set<size_t> seen;
-      for (auto index : external_args) {
-        if (seen.insert(index).second) refs += "__ref_" + std::to_string(index) + ",";
-      }
-      emitter_.EmitLine("for __ref in dict.fromkeys((" + refs + ")):");
-      emitter_.EmitLine("    __token = tensors['.domain_tokens'][__ref][" + rank_expr + "]");
-      emitter_.EmitLine("    " + ta_var + ".add_tensor(__token, TensorArgType.INOUT)");
-    }
-    for (const auto& scope : comm_arg_scopes) {
-      const std::string ord_key = HandleVarForScope(scope) + "_ord";
-      emitter_.EmitLine(ta_var + ".add_tensor(tensors[\"" + ord_key + "\"][" + rank_expr +
-                        "], TensorArgType.INOUT)");
     }
   }
 
@@ -1967,23 +1917,19 @@ void DistributedCodegen::EmitTensorCreateSpec(const ir::AssignStmtPtr& assign) {
   std::string shape = "(";
   for (size_t i = 0; i < result_type->shape_.size(); ++i) {
     if (i > 0) shape += ", ";
-    const auto& dim = result_type->shape_[i];
-    if (auto const_int = std::dynamic_pointer_cast<const ir::ConstInt>(dim)) {
-      shape += std::to_string(const_int->value_);
-    } else if (auto var = std::dynamic_pointer_cast<const ir::Var>(dim)) {
-      // Dynamic shape: reference the parameter name in the generated Python.
-      shape += SanitizeName(var->name_hint_);
-    } else {
-      CHECK(false) << "tensor.create shape dim " << i
-                   << " must be a ConstInt or Var (dynamic shape variable), "
-                   << "got expression of unsupported kind";
-    }
+    // The pre-fork allocator has no access to the entry's tensor or scalar bindings.
+    const auto extent = ir::arith::TryEvaluateIntConstant(result_type->shape_[i]);
+    CHECK_SPAN(extent.has_value(), assign->span_)
+        << "HOST scratch '" << assign->var_->name_hint_ << "' dimension " << i
+        << " must be known before Worker startup. Use a static pl.create_tensor shape or pass "
+           "the tensor as a HOST argument.";
+    shape += std::to_string(*extent);
   }
   if (result_type->shape_.size() == 1) shape += ",";  // trailing comma for 1-tuple
   shape += ")";
 
   emitter_.EmitLine("yield " + QuotePythonString(target) + ", " + shape + ", " +
-                    QuotePythonString(DataTypeToPythonDType(result_type->dtype_)) + ", None");
+                    QuotePythonString(DataTypeToPythonDType(result_type->dtype_)));
 }
 
 // ========================================================================
@@ -2023,34 +1969,6 @@ void RejectNestedTensorCreate(const ir::StmtPtr& stmt, const std::string& contai
     RejectNestedTensorCreate(while_stmt->body_->stmts_, "while-loop");
   } else if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(stmt)) {
     for (const auto& s : seq->stmts_) RejectNestedTensorCreate(s, container);
-  }
-}
-
-// Collects every CommDomainScopeStmt reachable in a body, in source order.
-// Used to allocate each scope's per-rank comm ordering token inside
-// ``_intermediate_specs`` — those allocations must happen pre-fork, so they
-// cannot be emitted from VisitStmt_(CommDomainScopeStmtPtr), which runs while
-// emitting host_orch's body.
-void CollectCommDomainScopes(const ir::StmtPtr& stmt, std::vector<ir::CommDomainScopeStmtPtr>* out) {
-  if (!stmt) return;
-  if (auto scope = std::dynamic_pointer_cast<const ir::CommDomainScopeStmt>(stmt)) {
-    out->push_back(scope);
-    CollectCommDomainScopes(scope->body_, out);
-    return;
-  }
-  if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(stmt)) {
-    for (const auto& s : seq->stmts_) CollectCommDomainScopes(s, out);
-    return;
-  }
-  if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    CollectCommDomainScopes(for_stmt->body_->stmts_, out);
-    return;
-  }
-  if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    CollectCommDomainScopes(if_stmt->then_body_->stmts_, out);
-    if (if_stmt->HasElse()) {
-      CollectCommDomainScopes(if_stmt->else_body_->stmts_, out);
-    }
   }
 }
 
@@ -2097,48 +2015,11 @@ void DistributedCodegen::CollectHostOrchHoistableAllocs(const ir::FunctionPtr& h
 }
 
 void DistributedCodegen::EmitIntermediateSpecs(const ir::FunctionPtr& host_orch) {
-  // ``world_size`` is passed by the runtime (distributed_runner) and defaults
-  // to 1 so an older caller still loads. It sizes the per-rank comm ordering
-  // tokens below, which cannot be sized at codegen time when a domain's worker
-  // list is `*range(world_size)`.
-  emitter_.EmitLine("def _intermediate_specs(world_size=1):");
+  emitter_.EmitLine("def _intermediate_specs():");
   emitter_.IncreaseIndent();
-
-  // Per-rank comm ordering tokens, one per comm domain scope.
-  //
-  // A chip dispatch becomes one `submit_next_level` DAG node whose edges come
-  // ONLY from tensor tags. A comm window carries no such edge, so dispatches
-  // that interact solely through `remote_store`/`notify`/`wait` are independent
-  // to the scheduler and the program order written in host_orch is discarded.
-  // The runtime routes a task to its per-worker FIFO as soon as it is READY
-  // (runtime/docs/scheduler.md: immediately-ready submissions and
-  // dependency-released consumers share one router), and a dispatch whose only
-  // job is to wait usually has NO producer — so it is routed ahead of the same
-  // rank's still-pending send. One task per worker means that spin-wait then
-  // owns the core and the send never runs: deadlock.
-  //
-  // Threading this token through every comm dispatch as INOUT gives a rank's
-  // comm dispatches a WAW chain in program order. It costs no parallelism: a
-  // worker executes one task at a time regardless, so it constrains ORDER, not
-  // concurrency.
-  //
-  // One SEPARATE allocation per rank, held in a list -- not rows of a single tensor. The
-  // runtime memoizes a host-tensor handle by its storage base and keys dependencies on that
-  // identity, so every view of one storage collapses into a single dependency node
-  // (``Worker.make_tensor_arg``: "every ref over the same storage shares one canonical
-  // identity and dependencies key on it"). Slicing one tensor per rank would therefore chain
-  // ALL ranks into one order, not each rank into its own -- and a program whose ranks must be
-  // in flight together, such as a barrier, cannot make progress under that.
-  std::vector<ir::CommDomainScopeStmtPtr> comm_scopes;
-  if (host_orch) CollectCommDomainScopes(host_orch->body_, &comm_scopes);
-  for (const auto& scope : comm_scopes) {
-    emitter_.EmitLine("yield " + QuotePythonString(HandleVarForScope(scope) + "_ord") +
-                      ", (1,), 'int32', max(world_size, 1)");
-  }
-
-  if (hoisted_allocs_.empty() && comm_scopes.empty()) {
+  if (hoisted_allocs_.empty()) {
     emitter_.EmitLine("return ()");
-  } else if (!hoisted_allocs_.empty()) {
+  } else {
     // Only the pre-fork specs function may yield scratch allocations.
     for (const auto& stmt : TopLevelStmts(UnwrapLeadingCommDomainScopes(host_orch->body_))) {
       auto assign = std::dynamic_pointer_cast<const ir::AssignStmt>(stmt);
@@ -2224,8 +2105,7 @@ std::string DistributedCodegen::ResolveRankExpr(const ir::CallPtr& call) const {
 }
 
 std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                                  const ir::Span& span,
-                                                  std::vector<size_t>& external_args) const {
+                                                  const ir::Span& span) const {
   ir::ExprPtr cur = arg;
   std::unordered_set<const ir::Var*> visited;
   while (auto var = ir::As<ir::Var>(cur)) {
@@ -2242,7 +2122,6 @@ std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const 
       if (it != external_windows_.end()) {
         CHECK_SPAN(!rank_expr.empty(), span)
             << "Dispatching an external communication context requires device=";
-        external_args.push_back(it->second);
         return "__domain_" + std::to_string(it->second) + ".device_context(" + rank_expr + ")";
       }
       return SanitizeName(var->name_hint_);

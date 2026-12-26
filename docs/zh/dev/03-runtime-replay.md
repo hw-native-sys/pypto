@@ -163,7 +163,7 @@ L3 构建按 L2 重放；旧 L3 的 sidecar 会让 `DistributedCompiledProgram.f
 
 ## 重放 L3 / 分布式构建
 
-Worker 在调用 HOST 入口前将输入、输出、临时张量和保序 Token 绑定为 Simpler 描述符。
+Worker 在调用 HOST 入口前将输入、输出和临时张量绑定为 Simpler 描述符。
 动态维度从 `x.shapes` 恢复。沿首维选取完整分片时生成 `x[r]`，循环中包含通信窗口操作时也适用。
 通用切片沿用源 Buffer 标识，根据起始字节偏移和元素步长计算视图。
 只有读写 CPU 数据的入口才导入 PyTorch 并创建 `ImportRegistry`。每次回调在首次访问操作数时建立映射，
@@ -177,15 +177,24 @@ Worker 假定共享存储在其生命周期内保持注册。
 更换存储或改变视图元数据会触发重新绑定。任务完成后，用 `copy_()` 原地更新数据仍可保留原绑定。
 注销程序时，Worker 会清除该程序缓存的 HOST 描述符。
 
-如果旧版 HOST 入口接收 PyTorch 张量，请先重新生成产物再重放。
+请重新编译旧的分布式程序再重放。HOST 入口不再接收通信域顺序张量，分配临时张量时也不再需要 rank 数。
+`from_dir` 在派发前检查 `distributed_meta.json`。普通签名使用 schema 12，带外部窗口的签名使用
+schema 13，带张量数组的签名使用 schema 14。
 
-生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs` 描述共享临时张量，
-由调用方在 Worker 启动前分配。入口直接调用 `TaskArgs.add_tensor` 和
-`orch.submit_next_level`。编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
+生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs()` 为每个共享临时张量
+列出一组 `(name, shape, dtype_name)`，由调用方在 Worker 启动前分配。
+HOST 中 `pl.create_tensor` 的每一维都必须在编译期确定。如果形状取决于本次调用，
+请将该张量作为 HOST 参数传入。
+
+向显式指定的单个逻辑 worker 派发 CHIP 任务时，入口直接调用 `TaskArgs.add_tensor`
+和 `orch.submit_next_level`。
+编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
 `transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
 入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
-HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必须显式指定逻辑
-worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
+HOST 为 H2D，DEVICE 为 NONE。
+
+对于 HOST 内置集合通信，入口从通信域获取 worker 列表，通过
+`orch.submit_next_level_group` 提交一份 `GroupTaskArgs`。同层 SubWorker 调用使用
 `orch.submit_sub`，无需指定芯片编号。
 
 在 A5 和 A5 仿真的 `host_build_graph` 模式下，顶层 CHIP 编排在每次绑定时调用
@@ -262,7 +271,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 
 ### 重载后重新绑定数组
 
-含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 11。`array_extent`
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 14。`array_extent`
 记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 

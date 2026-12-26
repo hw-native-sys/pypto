@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/collective_operand_utils.h"
 
 namespace pypto::ir {
 
@@ -30,7 +32,10 @@ namespace pypto::ir {
 /// signature and remain valid when context suffixes are added.
 struct HostSpmdPlan {
   CallPtr dispatch;
+  // Exactly one target is present. A builtin's CHIP entry comes from a
+  // template and has no corresponding CHIP Function in the program.
   FunctionPtr chip;
+  std::optional<CollectiveOperandRoles> collective;
   std::vector<AssignStmtPtr> preparation;
   std::unordered_map<const Var*, size_t> sources;
 
