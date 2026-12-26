@@ -391,6 +391,28 @@ def test_l2_packing_failure_allows_a_narrower_retry():
         assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
 
 
+@pytest.mark.parametrize("fail_packing", [False, True])
+def test_l2_pending_packet_keeps_its_identity_across_another_calls_cleanup(fail_packing):
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    tensor = torch.ones(128)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        first = _coerced_to_orch_args([tensor], worker)
+        pending = _coerced_to_orch_args([tensor], worker)
+        _retire_l2_host_imports(worker, first)
+        if fail_packing:
+            with pytest.raises(ValueError, match="not contiguous"):
+                _coerced_to_orch_args([tensor, tensor[::2]], worker)
+        next_args = _coerced_to_orch_args([tensor], worker)
+        assert next_args.tensor(0).buffer.identity == pending.tensor(0).buffer.identity
+        _retire_l2_host_imports(worker, next_args)
+        _retire_l2_host_imports(worker, pending)
+        narrower = torch.frombuffer(tensor.numpy(), dtype=tensor.dtype, count=64)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
 def test_l2_active_host_binding_survives_another_calls_cleanup():
     from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
     from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
@@ -406,7 +428,7 @@ def test_l2_active_host_binding_survives_another_calls_cleanup():
             assert other.tensor(0).buffer.identity == args.tensor(0).buffer.identity
         finally:
             getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
-        _retire_l2_host_imports(worker, args)
+        _retire_l2_host_imports(worker, other)
         narrower = torch.frombuffer(tensor.numpy(), dtype=tensor.dtype, count=64)
         assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
 

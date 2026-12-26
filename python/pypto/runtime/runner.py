@@ -1252,9 +1252,7 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     spec_path.unlink(missing_ok=True)
 
 
-def _l2_host_views(
-    orch_args: Any, args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]"
-) -> dict[int, torch.Tensor]:
+def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]") -> dict[int, torch.Tensor]:
     """Bind nested CPU storage wrappers through the same Simpler buffer.
 
     Separate frombuffer calls can expose different regions of one allocation.
@@ -1304,10 +1302,6 @@ def _l2_host_views(
                 views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
                     origin, offset, arg.shape, arg.stride()
                 )
-    if views:
-        # TaskArgs holds descriptors only. Keep the aligned storage alive
-        # so concurrent calls can still find its identity in Simpler's weak set.
-        weakref.finalize(orch_args, views.clear)
     return views
 
 
@@ -1333,14 +1327,31 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     from .worker import _retire_l2_host_imports  # noqa: PLC0415
 
     orch_args = TaskArgs()
-    attempted: list[torch.Tensor] = []
     try:
-        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices), attempted)
+        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices))
     except BaseException:
         # Simpler can publish a storage before descriptor construction fails.
-        _retire_l2_host_imports(worker, orch_args, attempted=attempted)
+        _retire_l2_host_imports(worker, orch_args)
         raise
     return orch_args
+
+
+def _retain_l2_host_storage(worker: Any, args: Any, tensor: torch.Tensor) -> None:
+    """Cover the gap between binding the first tensor and Simpler reserving a run."""
+    state: dict[str, Any] = getattr(worker, "__dict__", {})
+    if "_fork_tensor_handles" not in state:
+        return
+    storage = tensor.untyped_storage()
+    with worker._registry_lock:
+        # TaskArgs owns descriptors only. Keep the actual storage (including
+        # an aligned suffix) live even when there is no user-owned wrapper.
+        pending: weakref.WeakKeyDictionary[Any, dict[int, torch.UntypedStorage]] | None = state.get(
+            "_pypto_l2_storages"
+        )
+        if pending is None:
+            pending = weakref.WeakKeyDictionary()
+            state["_pypto_l2_storages"] = pending
+        pending.setdefault(args, {}).setdefault(storage.data_ptr(), storage)
 
 
 def _pack_l2_args(
@@ -1348,12 +1359,11 @@ def _pack_l2_args(
     worker: Any,
     coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
     host_slots: set[int],
-    attempted: list[torch.Tensor],
 ) -> None:
     from .task_interface import scalar_to_uint64  # noqa: PLC0415
     from .tensor_arg import make_tensor_arg  # noqa: PLC0415
 
-    views = _l2_host_views(orch_args, coerced) if len(coerced) > 1 else {}
+    views = _l2_host_views(coerced) if len(coerced) > 1 else {}
     tensor_slot = 0
     for i, arg in enumerate(coerced):
         if isinstance(arg, torch.Tensor):
@@ -1372,7 +1382,7 @@ def _pack_l2_args(
             if arg.data_ptr() == 0:
                 raise ValueError(f"Tensor at position {i} has a null host address")
             view = views.get(i, arg)
-            attempted.append(view)
+            _retain_l2_host_storage(worker, orch_args, view)
             tensor = make_tensor_arg(worker, view)
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415

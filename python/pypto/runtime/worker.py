@@ -119,47 +119,32 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
-def _retire_l2_host_imports(worker: Any, args: Any, *, attempted: Sequence[torch.Tensor] = ()) -> None:
-    """Retire only inactive direct Host registrations, including on failed dispatch."""
-    # The pinned Worker has no public release for make_tensor_arg. Its
-    # direct L2 mappings borrow an address only. Retaining either side of
-    # this cache leaks identities or makes future views conflict. Never
-    # release the caller's storage, owned buffers or device allocations.
+def _retire_l2_host_imports(worker: Any, args: Any) -> None:
+    """Retire borrowed Host registrations on completion or failed packing."""
     state: dict[str, Any] = getattr(worker, "__dict__", {})
-    handles = state.get("_fork_tensor_handles")
-    if handles is None:
+    pending = state.get("_pypto_l2_storages")
+    if pending is None:
         return
-    # Packing may fail between publication and descriptor construction.
-    # In that case only the storage proves which handle the call borrowed.
-    if attempted:
-        for tensor in attempted:
-            storage = tensor.untyped_storage()
-            base = storage.data_ptr()
-            with worker._registry_lock:
-                handle = handles.get(base)
-                if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
-                    continue
-                if not any(handle.identity in used for used in worker._chip_run_touched_identities.values()):
-                    del handles[base]
-        return
-
-    registry = state.get("_chip_import_registry")
-    from simpler.buffer import BackendKind  # noqa: PLC0415
-
-    for i in range(args.tensor_count()):
-        desc = args.tensor(i).buffer
-        if desc.backend_kind not in (BackendKind.OWNER_HOST, BackendKind.FORK_SHM, BackendKind.FORK_COW):
-            continue
-        # wrap_fork_inherited encodes the base VA as a little-endian u64.
-        base = int.from_bytes(desc.body, "little")
-        with worker._registry_lock:
-            if any(desc.identity in used for used in worker._chip_run_touched_identities.values()):
-                continue
+    # Simpler has no public release for make_tensor_arg. Check the same
+    # storage under the publication lock, including when descriptor creation
+    # failed after publication. Never free caller storage or device buffers.
+    retired: list[Any] = []
+    with worker._registry_lock:
+        handles = worker._fork_tensor_handles
+        for base, storage in pending.pop(args, {}).items():
             handle = handles.get(base)
-            if handle is not None and handle.identity == desc.identity:
-                del handles[base]
-        if registry is not None:
-            registry.unregister(desc.identity)
+            if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
+                continue
+            if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
+                continue
+            if any(handle.identity in used for used in worker._chip_run_touched_identities.values()):
+                continue
+            del handles[base]
+            retired.append(handle.identity)
+    registry = state.get("_chip_import_registry")
+    if registry is not None:
+        for identity in retired:
+            registry.unregister(identity)
 
 
 class ChipWorker(Worker):
