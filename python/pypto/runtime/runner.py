@@ -43,6 +43,7 @@ import subprocess
 import sys
 import uuid
 import warnings
+import weakref
 from collections.abc import Callable
 from ctypes import _SimpleCData
 from dataclasses import dataclass, field, replace
@@ -1251,7 +1252,9 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     spec_path.unlink(missing_ok=True)
 
 
-def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]") -> dict[int, torch.Tensor]:
+def _l2_host_views(
+    orch_args: Any, args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]"
+) -> dict[int, torch.Tensor]:
     """Bind nested CPU storage wrappers through the same Simpler buffer.
 
     Separate frombuffer calls can expose different regions of one allocation.
@@ -1301,6 +1304,10 @@ def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]"
                 views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
                     origin, offset, arg.shape, arg.stride()
                 )
+    if views:
+        # TaskArgs holds descriptors only. Keep the aligned storage alive
+        # so concurrent calls can still find its identity in Simpler's weak set.
+        weakref.finalize(orch_args, views.clear)
     return views
 
 
@@ -1346,7 +1353,7 @@ def _pack_l2_args(
     from .task_interface import scalar_to_uint64  # noqa: PLC0415
     from .tensor_arg import make_tensor_arg  # noqa: PLC0415
 
-    views = _l2_host_views(coerced) if len(coerced) > 1 else {}
+    views = _l2_host_views(orch_args, coerced) if len(coerced) > 1 else {}
     tensor_slot = 0
     for i, arg in enumerate(coerced):
         if isinstance(arg, torch.Tensor):

@@ -348,6 +348,12 @@ def test_l2_mixed_width_views_can_share_an_aligned_suffix():
         for i, tensor in enumerate((second, first)):
             view = args.tensor(i)
             assert int.from_bytes(view.buffer.body, "little") + view.byte_offset == tensor.data_ptr()
+        run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
+        try:
+            other = _coerced_to_orch_args([first, second], worker)
+            assert other.tensor(0).buffer.identity == args.tensor(0).buffer.identity
+        finally:
+            getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
 
 
 def test_l2_descriptor_failure_rolls_back_the_unpacked_tensor():
