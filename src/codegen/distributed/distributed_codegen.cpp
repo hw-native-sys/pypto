@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scope_outline_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
@@ -848,8 +849,8 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
   std::unordered_map<const ir::Var*, DimSource> dyn_var_best;
 
   for (const auto& param : func->params_) {
-    const auto array = ir::As<ir::TensorArrayType>(param->GetType());
-    auto tensor_type = array ? array->element_type_ : ir::AsTensorTypeLike(param->GetType());
+    const bool array = ir::IsA<ir::TensorArrayType>(param->GetType());
+    const auto tensor_type = ir::outline_utils::CaptureTensorShapeType(param->GetType());
     if (!tensor_type) continue;
     const std::string param_name = SanitizeName(param->name_hint_);
     for (size_t dim_idx = 0; dim_idx < tensor_type->shape_.size(); ++dim_idx) {
@@ -859,8 +860,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         auto it = dyn_var_best.find(key);
         if (it == dyn_var_best.end()) {
           dyn_var_order.push_back(key);
-          dyn_var_best.emplace(
-              key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr});
+          dyn_var_best.emplace(key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array});
           continue;
         }
         // Upgrade source if the previously-seen dim is non-invertible and this
@@ -869,7 +869,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         const bool prev_invertible = !InvertShapeDimForVar(it->second.expr, it->second.var, "S").empty();
         const bool cur_invertible = !InvertShapeDimForVar(dim, dyn_var, "S").empty();
         if (!prev_invertible && cur_invertible) {
-          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr};
+          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array};
         }
       }
     }
@@ -1105,7 +1105,7 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   }
   for (const auto& param : func->params_) {
     local_names_.insert(SanitizeName(param->name_hint_));
-    if (auto type = ir::AsTensorTypeLike(param->GetType())) {
+    if (auto type = ir::outline_utils::CaptureTensorShapeType(param->GetType())) {
       for (const auto& dim : type->shape_) {
         for (const auto& var : CollectVarsFromShapeExpr(dim)) {
           local_names_.insert(SanitizeName(var->name_hint_));
