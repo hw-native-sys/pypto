@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <utility>
@@ -54,8 +55,24 @@ struct LayoutPattern {
 };
 
 struct OneOf {
+  OneOf() = default;
+  explicit OneOf(std::vector<LayoutPattern> patterns) : layouts(std::move(patterns)) {}
+
+  // Combine constraints such as OneOf{ND(), DN()} into one flat list.
+  // Each alternative keeps its own order-only or exact fractal match.
+  OneOf(std::initializer_list<OneOf> alternatives) {
+    layouts.reserve(alternatives.size());
+    for (const auto& choice : alternatives) {
+      layouts.insert(layouts.end(), choice.layouts.begin(), choice.layouts.end());
+    }
+  }
+
   std::vector<LayoutPattern> layouts;
 };
+
+inline OneOf ND() { return OneOf{{LayoutPattern::Order(TileLayoutSpec::ND())}}; }
+inline OneOf DN() { return OneOf{{LayoutPattern::Order(TileLayoutSpec::DN())}}; }
+
 struct SameAs {
   LayoutSlot slot;
 };

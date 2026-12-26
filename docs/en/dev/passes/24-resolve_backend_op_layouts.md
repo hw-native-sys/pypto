@@ -145,7 +145,7 @@ class After:
 | `tile.transpose_view` | Any layout supported by the view | Transposed layout of the source |
 | `tile.store` | Layout selected by the GM destination for flat matrices | No Vec result |
 
-`OneOf` checks both order axes. An exact pattern also checks the fractal size, such as the 32-byte ZZ result of `tile.tmov_x2zz`. `SameAs` and `TransposeOf` relate slots without implying storage sharing. `Any` requires a reason. The registry validates fixed signatures at registration and generated signatures at query time. The Ascend inventory audit covers both table entries and custom emitters.
+`ND()` and `DN()` each require one unboxed order. Use `OneOf{ND(), DN()}` to allow either order for the same slot, as in the scale operand of `tile.dequant`. An exact pattern also checks the fractal size, such as the 32-byte ZZ result of `tile.tmov_x2zz`. `SameAs` and `TransposeOf` relate slots without implying storage sharing. `Any` requires a reason. The registry validates fixed signatures at registration and generated signatures at query time. The Ascend inventory audit covers both table entries and custom emitters.
 
 The resolver checks physical dimensions. A physical `[16, 32]` matrix with one valid row retains its matrix pitch. A physical `[1, 32]` vector can use either flat order where the instruction permits it.
 
@@ -176,8 +176,7 @@ C++ extensions using the old layout API must update their registrations and rebu
 using namespace pypto::backend;
 const LayoutSlot input{LayoutSlot::Kind::Input, 0, pypto::ir::MemorySpace::Vec};
 const LayoutSlot output{LayoutSlot::Kind::Output, 0, pypto::ir::MemorySpace::Vec};
-const OneOf nd{{LayoutPattern::Order(TileLayoutSpec::ND())}};
-entry.set_layout_contract(LayoutContract{{{input, nd}, {output, nd}}});
+entry.set_layout_contract(LayoutContract{{{input, ND()}, {output, ND()}}});
 ```
 
 Replace `GetTileLayoutSpec(name)` with `GetLayoutContract(call, assigned_result)` to inspect the applicable signatures. Use `GetInputTileLayout(name, index)` only for unconditional input orders. In Python, `None` from `get_input_tile_layout` does not guarantee that every layout is legal. For example, A5 `tile.cast` accepts DN for specific dense FP4 conversions. Query `get_layout_contract(call)` with the actual operands to select the applicable rule.

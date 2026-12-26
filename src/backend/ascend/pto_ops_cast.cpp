@@ -422,7 +422,7 @@ void RegisterCastOps(Backend& backend, AscendPtoTarget target) {
       })
       .set_layout_contract([target](const LayoutContext& ctx) -> LayoutContract {
         // With only an input index, A5 cannot rule out a dense DN FP4 cast.
-        if (!ctx.call && target == AscendPtoTarget::kA5) return {{{VecIn(0), FlatOrders()}}};
+        if (!ctx.call && target == AscendPtoTarget::kA5) return {{{VecIn(0), OneOf{ND(), DN()}}}};
         const Any scratch{"TCVT scratch is checked by capacity when used"};
         if (target == AscendPtoTarget::kA5 && ir::IsDensePackedFp4DnCast(ctx.call)) {
           return {{{VecIn(0), DN()}, {VecIn(1), scratch}, {VecOut(), DN()}}};

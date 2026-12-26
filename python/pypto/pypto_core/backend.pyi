@@ -52,6 +52,8 @@ class LayoutPattern:
     def fractal(self) -> int | None: ...
 
 class LayoutOneOf:
+    """A flat list of alternative patterns for a single layout slot."""
+
     @property
     def layouts(self) -> list[LayoutPattern]: ...
 

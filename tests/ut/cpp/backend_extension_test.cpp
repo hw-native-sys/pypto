@@ -362,8 +362,8 @@ void TestVecLayoutContracts() {
   constexpr auto vec = ir::MemorySpace::Vec;
   constexpr LayoutSlot src{LayoutSlot::Kind::Input, 0, vec};
   constexpr LayoutSlot dst{LayoutSlot::Kind::Output, 0, vec};
-  const b::OneOf nd{{LayoutPattern::Order(TileLayoutSpec::ND())}};
-  const b::OneOf dn{{LayoutPattern::Order(TileLayoutSpec::DN())}};
+  const auto nd = b::ND();
+  const auto dn = b::DN();
   const auto tile = Tile(DataType::FP32, vec);
   const auto call = Call("tile.exp", {tile}, {}, tile->GetType());
 
@@ -410,6 +410,12 @@ void TestVecLayoutContracts() {
   assert(b::RequiredFlatOrder(related, other) == ir::TileLayout::row_major);
   assert(b::RequiredFlatOrder(related, dst) == ir::TileLayout::col_major);
   const b::OneOf boxed{{LayoutPattern::Exact(TileLayoutSpec::ZZ(32))}};
+  // Combining alternatives preserves each pattern's fractal matching rule.
+  const b::LayoutExpr mixed = b::OneOf{nd, boxed};
+  assert(b::MatchesLayout(mixed, TileLayoutSpec::ND(), {}));
+  assert(b::MatchesLayout(mixed, TileLayoutSpec::ZZ(32), {}));
+  assert(!b::MatchesLayout(mixed, TileLayoutSpec::ZZ(512), {}));
+  assert(!b::MatchesLayout(mixed, TileLayoutSpec::DN(), {}));
   fixed.RegisterOp("custom.boxed").set_layout_contract(LayoutContract{{{src, boxed}}}).f_codegen({});
   assert(!fixed.GetInputTileLayout("custom.boxed", 0));
   assert(LayoutPattern::Order(TileLayoutSpec::NZ()).Matches(TileLayoutSpec::NZ(1024)));

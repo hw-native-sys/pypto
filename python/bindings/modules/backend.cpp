@@ -196,7 +196,9 @@ void BindBackend(nb::module_& m) {
         if (p.match_fractal) return p.layout.fractal;
         return std::nullopt;
       });
-  nb::class_<backend::OneOf>(backend_mod, "LayoutOneOf").def_ro("layouts", &backend::OneOf::layouts);
+  nb::class_<backend::OneOf>(backend_mod, "LayoutOneOf",
+                             "A flat list of alternative patterns for a single layout slot.")
+      .def_ro("layouts", &backend::OneOf::layouts);
   nb::class_<backend::SameAs>(backend_mod, "LayoutSameAs").def_ro("slot", &backend::SameAs::slot);
   nb::class_<backend::TransposeOf>(backend_mod, "LayoutTransposeOf")
       .def_ro("slot", &backend::TransposeOf::slot);

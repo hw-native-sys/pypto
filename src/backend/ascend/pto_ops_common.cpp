@@ -154,7 +154,7 @@ LayoutContract VecSlots(size_t inputs, const LayoutExpr& expr, size_t outputs) {
 LayoutExpr MatrixOrder(const LayoutContext& ctx, LayoutSlot slot) {
   auto tile = ctx.GetTile(slot);
   if (tile && ir::IsMatrixTransferShape(tile->shape_)) return ND();
-  return FlatOrders();
+  return OneOf{ND(), DN()};
 }
 
 }  // namespace backend

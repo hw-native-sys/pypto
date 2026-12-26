@@ -144,7 +144,7 @@ class After:
 | `tile.transpose_view` | 视图支持的任意布局 | 输入布局的转置 |
 | `tile.store` | 非分形矩阵的布局由 GM 目标确定 | 无 Vec 结果 |
 
-`OneOf` 比较两个布局轴。精确匹配还检查分形大小，例如 `tile.tmov_x2zz` 要求结果使用 32 字节分形的 ZZ 布局。`SameAs` 和 `TransposeOf` 只描述槽位之间的布局关系，存储是否共享由 IR 决定。`Any` 必须给出原因。注册表在注册时校验固定签名，在查询时校验动态生成的签名。Ascend 的注册检查同时覆盖表驱动算子与自定义算子。
+`ND()` 和 `DN()` 分别要求一种非分形布局。若同一槽位允许这两种布局，可写成 `OneOf{ND(), DN()}`，例如 `tile.dequant` 的缩放系数。精确匹配还检查分形大小，例如 `tile.tmov_x2zz` 要求结果使用 32 字节分形的 ZZ 布局。`SameAs` 和 `TransposeOf` 只描述槽位之间的布局关系，存储是否共享由 IR 决定。`Any` 必须给出原因。注册表在注册时校验固定签名，在查询时校验动态生成的签名。Ascend 的注册检查同时覆盖表驱动算子与自定义算子。
 
 解析函数依据物理形状判断。物理形状为 `[16, 32]` 的矩阵即使只有一行有效，仍保留矩阵跨度。物理形状为 `[1, 32]` 的向量可在指令允许时使用任一非分形布局。
 
@@ -175,8 +175,7 @@ DN 切片保留父矩阵的跨度。对于零拷贝的 `transpose_view`，Pass �
 using namespace pypto::backend;
 const LayoutSlot input{LayoutSlot::Kind::Input, 0, pypto::ir::MemorySpace::Vec};
 const LayoutSlot output{LayoutSlot::Kind::Output, 0, pypto::ir::MemorySpace::Vec};
-const OneOf nd{{LayoutPattern::Order(TileLayoutSpec::ND())}};
-entry.set_layout_contract(LayoutContract{{{input, nd}, {output, nd}}});
+entry.set_layout_contract(LayoutContract{{{input, ND()}, {output, ND()}}});
 ```
 
 将 `GetTileLayoutSpec(name)` 替换为 `GetLayoutContract(call, assigned_result)`，查询本次调用可用的签名。只有查询固定输入顺序时才使用 `GetInputTileLayout(name, index)`。Python 的 `get_input_tile_layout` 返回 `None` 并不表示任意布局都合法。例如，A5 的 `tile.cast` 只在特定的紧凑 FP4 转换中接受 DN。请用实际操作数构造的调用查询 `get_layout_contract(call)`。

@@ -918,7 +918,7 @@ static LayoutContract ReductionLayouts(const LayoutContext& ctx) {
 
 static LayoutContract BroadcastLayouts(const LayoutContext& ctx) {
   return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
-           {VecIn(1), FlatOrders()},
+           {VecIn(1), OneOf{ND(), DN()}},
            {VecIn(2), Any{"Optional row expansion workspace is checked by capacity"}},
            {VecOut(), MatrixOrder(ctx, VecOut())}}};
 }
@@ -1108,8 +1108,10 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.dequant")) {
     backend.RegisterOp("tile.dequant")
-        .set_layout_contract(LayoutContract{
-            {{VecIn(0), ND()}, {VecIn(1), FlatOrders()}, {VecIn(2), SameAs{VecIn(1)}}, {VecOut(), ND()}}})
+        .set_layout_contract(LayoutContract{{{VecIn(0), ND()},
+                                             {VecIn(1), OneOf{ND(), DN()}},
+                                             {VecIn(2), SameAs{VecIn(1)}},
+                                             {VecOut(), ND()}}})
         .f_check_support([pto_target](const CallPtr& op) { return CheckDequantSupport(pto_target, op); })
         .f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen) {
           const auto support = AsPto(codegen).GetBackend().CheckOpSupport(op);

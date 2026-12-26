@@ -154,6 +154,12 @@ def test_vec_layout_contracts(target):
     scale = ir.Var("scale", column, span)
     dequant = ir.op.tile.dequant(quantized, scale, ir.Var("offset", column, span))
     (signature,) = selected.get_layout_contract(dequant)
+    scale_order = next(expr for slot, expr in signature if slot.is_input and slot.index == 1)
+    assert isinstance(scale_order, backend.LayoutOneOf)
+    assert [(p.blayout, p.slayout, p.fractal) for p in scale_order.layouts] == [
+        (ir.TileLayout.row_major, ir.TileLayout.none_box, None),
+        (ir.TileLayout.col_major, ir.TileLayout.none_box, None),
+    ]
     offset = next(expr for slot, expr in signature if slot.is_input and slot.index == 2)
     assert isinstance(offset, backend.LayoutSameAs) and offset.slot.index == 1
     assert selected.get_input_tile_layout("tile.dequant", 2) is None

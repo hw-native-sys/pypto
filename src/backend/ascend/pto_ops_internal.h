@@ -61,11 +61,6 @@ namespace backend {
 // A slot only applies when the actual operand is a tile in that memory space.
 inline LayoutSlot VecIn(size_t index) { return {LayoutSlot::Kind::Input, index, ir::MemorySpace::Vec}; }
 inline LayoutSlot VecOut(size_t index = 0) { return {LayoutSlot::Kind::Output, index, ir::MemorySpace::Vec}; }
-inline OneOf ND() { return {{LayoutPattern::Order(TileLayoutSpec::ND())}}; }
-inline OneOf DN() { return {{LayoutPattern::Order(TileLayoutSpec::DN())}}; }
-inline OneOf FlatOrders() {
-  return {{LayoutPattern::Order(TileLayoutSpec::ND()), LayoutPattern::Order(TileLayoutSpec::DN())}};
-}
 
 LayoutContract VecSlots(size_t inputs, const LayoutExpr& expr, size_t outputs = 1);
 LayoutExpr MatrixOrder(const LayoutContext& ctx, LayoutSlot slot);
