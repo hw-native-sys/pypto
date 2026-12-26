@@ -58,13 +58,16 @@ class AsyncHandleDefinitions {
 
   // Policy and event ownership use the logical identity. Only engine and
   // workspace queries look through a view to its physical constructor.
-  CallPtr SessionBuilder(const ExprPtr& operand) {
-    auto call = As<Call>(Resolve(operand).value);
+  Definition PhysicalSession(const ExprPtr& operand) {
+    auto session = Resolve(operand);
+    auto call = As<Call>(session.value);
     if (IsOp(call, "pld.system.session_view") && !call->args_.empty()) {
-      return As<Call>(Resolve(call->args_[0]).value);
+      return Resolve(call->args_[0]);
     }
-    return call;
+    return session;
   }
+
+  CallPtr SessionBuilder(const ExprPtr& operand) { return As<Call>(PhysicalSession(operand).value); }
 
   // Diagnostics point through aliases to the constructor, even when two
   // handles have identical contexts. The use site is the diagnostic span.

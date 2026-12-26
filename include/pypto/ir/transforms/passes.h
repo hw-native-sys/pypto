@@ -280,7 +280,8 @@ Pass MaterializeCommDomainScopes();
  * in both directions because the executing lane may change.
  *
  * A second stage stamps each submission's completion mode and gives an event-only
- * ``pld.system.wait_event`` the session its transfer was issued on.
+ * ``pld.system.wait_event`` the session its transfer was issued on. Each physical
+ * URMA queue with tile submissions gets a private Vec tile for WQE staging.
  */
 Pass MaterializeAsyncSessions();
 
@@ -856,11 +857,10 @@ Pass ExpandMixedKernel();
 Pass LowerAutoVectorSplit();
 
 /**
- * @brief Materialize per-dispatch GM workspace for cross-core pipes and URMA Scatter.
+ * @brief Materialize per-dispatch GM workspace for cross-core pipes.
  *
- * Ascend910 pipes use __gm_pipe_buffer. Ascend950 Scatter GET uses per-sender
- * descriptor storage. Orchestration allocates the workspace and passes it
- * through the callee chain, including members of a shared MIX payload.
+ * Ascend910 pipes use __gm_pipe_buffer. Orchestration allocates the workspace
+ * and passes it through the callee chain, including members of a shared MIX payload.
  *
  * Must run after ExpandMixedKernel.
  */

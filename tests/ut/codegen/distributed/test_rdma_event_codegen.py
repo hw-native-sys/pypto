@@ -108,6 +108,13 @@ def test_urma_rejects_explicit_ub_scratch():
         pl.parse_program(source)
 
 
+def test_urma_rejects_user_supplied_wqe_tile():
+    source = _program_source().replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA").replace("512", "2048")
+    with pytest.raises((ValueError, InvalidOperationError), match="URMA scratch is compiler-managed"):
+        before = passes.flatten_call_expr()(passes.convert_to_ssa()(pl.parse_program(source)))
+        passes.convert_tensor_to_tile_ops()(before)
+
+
 def _calls(program, name):
     calls = []
     op_name = ir.get_op(name).name
@@ -198,7 +205,10 @@ def test_rdma_branch_local_session_keeps_workspace_in_branch():
     ir.assert_structural_equal(after, pl.parse_program(str(after)))
 
 
-def test_urma_codegen_and_gm_scratch_follow_session_without_ub():
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+def test_urma_merged_sessions_share_planned_ub(planner):
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
     text = _program_source(
@@ -207,16 +217,65 @@ def test_urma_codegen_and_gm_scratch_follow_session_without_ub():
         "        later = pld.tensor.get_async_event(dst, peer, src, other)\n"
         "        pld.system.defer_wait_event(later[1])",
     ).replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA")
-    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
-    mlir = codegen.PTOCodegen().generate(optimized)
+    with passes.PassContext([], memory_planner=planner):
+        optimized = PassManager.get_strategy().run_passes(pl.parse_program(text))
+        mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
     (constructor,) = _calls(optimized, "pld.system.make_session")
-    assert len(constructor.args) == 1
+    scratch = constructor.args[1]
+    assert scratch.type.dtype == pl.UINT8
+    assert [dim.value for dim in scratch.type.shape] == [1, 2048]
     first, second = _calls(optimized, "pld.tile.get_async")
-    assert len(first.args) == len(second.args) == 4
+    assert first.args[4].same_as(scratch) and second.args[4].same_as(scratch)
     assert first.args[3].same_as(second.args[3])
     assert mlir.count("pto.comm.build_urma_session") == 1
-    assert "pypto_urma_scatter_get" in mlir
+    assert "pypto_urma_deferred_get" in mlir
     assert "pypto_rdma_get" not in mlir
+
+
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+def test_urma_live_queues_get_independent_wqe_tiles(planner, pass_verification_instruments):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            local: pl.Tensor[[32], pl.FP32],
+            buf: pl.Tensor[[32], pl.FP32],
+        ):
+            first = pld.system.make_session(pld.get_comm_ctx(dst))
+            first.set_config(
+                cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
+            )
+            pld.tensor.put_async_event(dst, 1, local, first)
+            second = pld.system.make_session(pld.get_comm_ctx(src))
+            read = pld.tensor.get_async_event(buf, 1, src, second)[1]
+            pld.system.wait_event(read, second)
+            first.set_config(
+                cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
+            )
+            done = pld.tensor.put_async_event(dst, 1, local, first)[1]
+            pld.system.wait_event(done, first)
+
+    with passes.PassContext(pass_verification_instruments, memory_planner=planner):
+        optimized = PassManager.get_strategy().run_passes(P)
+        mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+    first, second = (call.args[1] for call in _calls(optimized, "pld.system.make_session"))
+    assert not first.same_as(second)
+    prefix, final = _calls(optimized, "pld.tile.put_async")
+    (get,) = _calls(optimized, "pld.tile.get_async")
+    assert prefix.args[4].same_as(first) and final.args[4].same_as(first)
+    assert get.args[4].same_as(second)
+    if planner != passes.MemoryPlanner.PTOAS:
+        offsets = [tile.type.memref.byte_offset_.value for tile in (first, second)]
+        assert abs(offsets[0] - offsets[1]) >= 2048
+    assert mlir.count("pto.comm.build_urma_session") == 2
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])

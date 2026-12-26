@@ -12,7 +12,7 @@
 /**
  * @file inject_gm_pipe_buffer_pass.cpp
  * @brief Inject the __gm_pipe_buffer workspace parameter for cross-core pipes on backends
- *        that route slot data through GM, and per-dispatch A5 URMA Scatter descriptor scratch.
+ *        that route slot data through GM.
  *
  * On 910, cross-core tpush/tpop rides through a shared GM buffer instead of a
  * direct inter-core fabric. This pass runs after ExpandMixedKernel has split
@@ -23,10 +23,6 @@
  *      the parameter upward through callers except Graph and Orchestration,
  *      which instead get a per-call-site placeholder tensor.create. Codegen
  *      owns the real hardware workspace size and per-pipe offsets.
- *
- * For A5 URMA transfers, the backend supplies the exact size of the sender slots.
- * Orchestration allocates that tensor before each dispatch. MIX members share
- * the same argument layout and select their slot by physical sender ID.
  */
 
 #include <any>
@@ -43,7 +39,6 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
-#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
@@ -66,8 +61,6 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
-#include "src/ir/op/distributed/async_transfer.h"
-#include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/call_argument_attrs.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
@@ -91,10 +84,9 @@ struct ScratchSpec {
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
                                op_predicates::IsTilePipeInitializer};
 
-class AsyncTransferFinder : public IRVisitor {
+class RdmaScratchChecker : public IRVisitor {
  public:
-  AsyncTransferFinder(const FunctionPtr& func, std::unordered_set<const Call*>& calls)
-      : definitions_(func->body_), calls_(calls), incore_(IsInCoreType(func->func_type_)) {}
+  explicit RdmaScratchChecker(const FunctionPtr& func) : incore_(IsInCoreType(func->func_type_)) {}
 
  private:
   void VisitExpr_(const CallPtr& op) override {
@@ -107,16 +99,8 @@ class AsyncTransferFinder : public IRVisitor {
       CHECK_SPAN(scratch && scratch->GetMemorySpace() == MemorySpace::Vec, op->span_)
           << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
     }
-    if (IsAsyncEventTransfer(op)) {
-      const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
-      if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kURMA)) {
-        calls_.insert(op.get());
-      }
-    }
     IRVisitor::VisitExpr_(op);
   }
-  AsyncHandleDefinitions definitions_;
-  std::unordered_set<const Call*>& calls_;
   bool incore_;
 };
 
@@ -409,23 +393,10 @@ Pass InjectGMPipeBuffer() {
     }
     const auto* backend = PassContext::CurrentBackend();
     const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
-    const auto* urma = backend->GetExtension<backend::AscendUrmaSpec>();
-    bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
-    std::unordered_set<const Call*> urma_calls;
     for (const auto& func : functions) {
-      if (func->body_) AsyncTransferFinder(func, urma_calls).VisitStmt(func->body_);
+      if (func->body_) RdmaScratchChecker(func).VisitStmt(func->body_);
     }
-    const auto bytes = urma ? urma->scatter_scratch_bytes : 0;
-    if (bytes > 0) {
-      changed |= InjectScratchInPlace(functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_",
-                                                  bytes, DataType::UINT8, [&urma_calls](const CallPtr& op) {
-                                                    // One shared scratch serves both directions: the slot is
-                                                    // per physical AIV and a Gather pair fits the same
-                                                    // 64-byte line.
-                                                    return urma_calls.count(op.get()) != 0;
-                                                  }});
-    }
-    if (!changed) return program;
+    if (!cc || !cc->requires_gm_pipe_buffer || !InjectScratchInPlace(functions, kPipeScratch)) return program;
     return std::make_shared<Program>(functions, program->name_, program->span_);
   };
 
