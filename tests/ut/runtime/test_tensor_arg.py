@@ -345,6 +345,8 @@ def test_l2_packing_failure_allows_a_narrower_retry():
     with Worker(WorkerSpec(2, device_id=0)) as worker:
         with pytest.raises(ValueError, match="not contiguous"):
             _coerced_to_orch_args([first, torch.ones(128)[::2]], worker)
+        with pytest.raises(ValueError, match="null host address"):
+            _coerced_to_orch_args([first[:0]], worker)
         assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
 
 

@@ -1344,6 +1344,10 @@ def _pack_l2_args(
                     f"Tensor at position {i} is on {arg.device}, expected CPU. "
                     f"Call .cpu() before packing into orch_args."
                 )
+            # Empty slices can have live storage but a null view address.
+            # Simpler would publish the storage before rejecting the descriptor.
+            if arg.data_ptr() == 0:
+                raise ValueError(f"Tensor at position {i} has a null host address")
             tensor = make_tensor_arg(worker, views.get(i, arg))
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415
