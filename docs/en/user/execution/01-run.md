@@ -71,6 +71,13 @@ with ChipWorker(config=cfg) as w:
 `torch.Tensor` is accepted. The runtime treats the buffer as already resident and skips
 both H2D and D2H for that argument.
 
+When several L2 arguments share a CPU buffer, create one tensor with
+`torch.frombuffer` and slice it. For example, pass `base[:64]` and `base[64:]`.
+This preserves the storage identity and each view's byte offset across calls.
+Separately wrapping overlapping regions can make the storage ambiguous, even
+when the tensor elements you use are disjoint. Keep the backing alive until
+the call finishes.
+
 ## Mechanics
 
 ### The `CompiledProgram` contract

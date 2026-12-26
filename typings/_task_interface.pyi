@@ -106,6 +106,16 @@ class BackendKind(enum.IntEnum):
 
     FORK_COW = 5
 
+    VMM_SHAREABLE = 6
+
+    SHARED_FD_SLICE = 7
+
+    POSIX_SHM_WINDOW = 8
+
+    FORK_SHM_WINDOW = 9
+
+    OWNER_HOST = 10
+
 class CanonicalIdentity:
     def __init__(self, owner_instance_id: bytes, buffer_id: int, generation: int = 1) -> None: ...
     @property
@@ -420,6 +430,8 @@ class ChipCallable:
         children: Sequence[tuple[int, CoreCallable]],
         config_name: str = "",
         ccu_modules: Sequence[bytes] = (),
+        *,
+        platform: str = "",
     ) -> ChipCallable:
         """
         Build a ChipCallable from signature, func_name, binary, and list of (func_id, CoreCallable) children.

@@ -1251,6 +1251,45 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     spec_path.unlink(missing_ok=True)
 
 
+def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]") -> dict[int, torch.Tensor]:
+    """Bind nested CPU storage wrappers through the same Simpler buffer.
+
+    Separate frombuffer calls can expose different regions of one allocation.
+    Keep each byte offset and let the runtime check read/write overlap using
+    the chip signature. Never extend a storage or replace the caller's results.
+    """
+    spans: list[tuple[int, int, int, torch.Tensor]] = []
+    for i, arg in enumerate(args):
+        if (
+            isinstance(arg, torch.Tensor)
+            and arg.device.type == "cpu"
+            and not arg.is_nested
+            and arg.is_contiguous()
+        ):
+            storage = arg.untyped_storage()
+            start = storage.data_ptr()
+            spans.append((start, start + storage.nbytes(), i, arg))
+    if len(spans) < 2:
+        return {}
+
+    # A containing interval sorts before every strictly nested interval.
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    base, limit, _, owner = spans[0]
+    views: dict[int, torch.Tensor] = {}
+    for start, end, i, arg in spans[1:]:
+        if end > limit:
+            base, limit, owner = start, end, arg
+            continue
+        if (start, end) == (base, limit):
+            continue
+        offset, remainder = divmod(arg.data_ptr() - base, arg.element_size())
+        if not remainder:
+            views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
+                owner.untyped_storage(), offset, arg.shape, arg.stride()
+            )
+    return views
+
+
 # Reached only through function-scope lazy imports (pyright's unused analysis
 # discounts cross-module references to private symbols).
 def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
@@ -1269,14 +1308,29 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     Used by both :func:`_execute_compiled` and the extraction path on
     :class:`pypto.ir.CompiledProgram` (``_build_orch_args``).
     """
-    from .task_interface import (  # noqa: PLC0415
-        TaskArgs,
-        scalar_to_uint64,
-    )
-    from .tensor_arg import make_tensor_arg  # noqa: PLC0415
+    from .task_interface import TaskArgs  # noqa: PLC0415
+    from .worker import _retire_l2_host_imports  # noqa: PLC0415
 
     orch_args = TaskArgs()
-    host_slots = set(host_tensor_indices)
+    try:
+        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices))
+    except BaseException:
+        # A later argument can fail after earlier Host views were registered.
+        _retire_l2_host_imports(worker, orch_args)
+        raise
+    return orch_args
+
+
+def _pack_l2_args(
+    orch_args: Any,
+    worker: Any,
+    coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
+    host_slots: set[int],
+) -> None:
+    from .task_interface import scalar_to_uint64  # noqa: PLC0415
+    from .tensor_arg import make_tensor_arg  # noqa: PLC0415
+
+    views = _l2_host_views(coerced) if len(coerced) > 1 else {}
     tensor_slot = 0
     for i, arg in enumerate(coerced):
         if isinstance(arg, torch.Tensor):
@@ -1290,7 +1344,7 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
                     f"Tensor at position {i} is on {arg.device}, expected CPU. "
                     f"Call .cpu() before packing into orch_args."
                 )
-            tensor = make_tensor_arg(worker, arg)
+            tensor = make_tensor_arg(worker, views.get(i, arg))
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415
 
@@ -1322,7 +1376,6 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     for arg in coerced:
         if isinstance(arg, _SimpleCData):
             orch_args.add_scalar(scalar_to_uint64(arg))
-    return orch_args
 
 
 def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions | None") -> None:

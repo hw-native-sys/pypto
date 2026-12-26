@@ -143,6 +143,35 @@ def _register_through_worker(rt: Worker, compiled):
 
 
 @pytest.mark.stages("compile")
+@st.precompile(_FWD_CASE)
+def test_l2_repeated_frombuffer_dispatch(test_runner, test_config):
+    """Fresh storage wrappers at a reused address must not accumulate imports."""
+    compiled = test_runner.compile(_FWD_CASE)
+    config = RunConfig(platform=test_config.platform, device_id=test_config.device_id)
+    nbytes = M * M * 4
+    raw = bytearray(6 * nbytes)
+    with ChipWorker(config=config, runtime=_RUNTIME) as worker:
+        for step in range(4):
+            chunk = memoryview(raw)[step * nbytes :]
+            # The first storage covers the complete allocation. The input
+            # and output wrappers name disjoint subranges of the same bytes.
+            first = torch.nn.Parameter(
+                torch.frombuffer(chunk, dtype=torch.float32)[: M * M].view(M, M), requires_grad=False
+            )
+            second = torch.frombuffer(chunk, dtype=torch.float32, offset=nbytes, count=M * M).view(M, M)
+            out = torch.frombuffer(chunk, dtype=torch.float32, offset=2 * nbytes, count=M * M).view(M, M)
+            first.fill_(step)
+            second.fill_(2)
+            worker.run(compiled, second, first, out)
+            assert torch.equal(out, first + second)
+            # The owner stays live while only the two narrower views are passed.
+            worker.run(compiled, second, torch.ones_like(first), out)
+            assert torch.equal(out, second + 1)
+            assert len(worker._impl._chip_import_registry._by_identity) == 0
+            assert not worker._impl._fork_tensor_handles
+
+
+@pytest.mark.stages("compile")
 @st.precompile(_FWD_CASE, _BWD_CASE)
 def test_l2_training_loop_explicit_dispatch(test_runner, test_config, _no_leak_warning):
     """Weights uploaded once, two callables registered, sustained dispatch loop."""

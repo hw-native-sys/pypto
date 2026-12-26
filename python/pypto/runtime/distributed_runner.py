@@ -712,8 +712,7 @@ def _load_required_callbacks(output_dir: Path) -> set[str]:
 
 
 def _uses_internal_domains(entry_fn: Any) -> bool:
-    # Generated scopes index local rank contexts. MPI domains instead require
-    # a request opened outside Worker.run() and use member-based addressing.
+    # Generated scopes index local rank contexts. Direct MPI domains use member-based addressing.
     return getattr(entry_fn, "_has_internal_domains", False) is True
 
 

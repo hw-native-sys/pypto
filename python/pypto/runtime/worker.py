@@ -119,6 +119,35 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
+def _retire_l2_host_imports(worker: Any, args: Any) -> None:
+    """Retire only inactive direct Host registrations, including on failed dispatch."""
+    # The pinned Worker has no public release for make_tensor_arg. Its
+    # direct L2 mappings borrow an address only. Retaining either side of
+    # this cache leaks identities or makes future views conflict. Never
+    # release the caller's storage, owned buffers or device allocations.
+    state: dict[str, Any] = getattr(worker, "__dict__", {})
+    handles = state.get("_fork_tensor_handles")
+    if handles is None:
+        return
+    registry = state.get("_chip_import_registry")
+    from simpler.buffer import BackendKind  # noqa: PLC0415
+
+    for i in range(args.tensor_count()):
+        desc = args.tensor(i).buffer
+        if desc.backend_kind not in (BackendKind.OWNER_HOST, BackendKind.FORK_SHM, BackendKind.FORK_COW):
+            continue
+        # wrap_fork_inherited encodes the base VA as a little-endian u64.
+        base = int.from_bytes(desc.body, "little")
+        with worker._registry_lock:
+            if any(desc.identity in used for used in worker._chip_run_touched_identities.values()):
+                continue
+            handle = handles.get(base)
+            if handle is not None and handle.identity == desc.identity:
+                del handles[base]
+        if registry is not None:
+            registry.unregister(desc.identity)
+
+
 class ChipWorker(Worker):
     """L2 single-chip execution handle, bound to one ``(platform, device_id, runtime)``.
 
@@ -606,16 +635,12 @@ class ChipWorker(Worker):
             dfx_dir = runtime_output_directory(compiled) / "dfx_outputs"
             dfx_dir.mkdir(parents=True, exist_ok=True)
 
-        orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(
-            compiled.chip_callable,
-            orch_args,
-            cfg,
-            host_tensor_indices=compiled.runtime_config.get("host_tensor_indices", ()),
-            cid=cid,
-        )
+        chip_callable = compiled.chip_callable
+        host_indices = compiled.runtime_config.get("host_tensor_indices", ())
+        orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
+        self._run_chip(chip_callable, orch_args, cfg, host_tensor_indices=host_indices, cid=cid)
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -696,9 +721,12 @@ class ChipWorker(Worker):
         """
         if not self._initialized:
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
-        if cid is None:
-            cid = self._register_chip(chip_callable, host_tensor_indices)
-        self._impl.run(cid, orch_args, cfg)
+        try:
+            if cid is None:
+                cid = self._register_chip(chip_callable, host_tensor_indices)
+            self._impl.run(cid, orch_args, cfg)
+        finally:
+            _retire_l2_host_imports(self._impl, orch_args)
 
     # ------------------------------------------------------------------
     # Context manager — publishes ``self`` on the active stack
