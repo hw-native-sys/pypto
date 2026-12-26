@@ -58,7 +58,11 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 ### 多核（`core_num`）
 
 对于 HOST 和 CHIP 的 mesh、ring 模式，`core_num` 指定**每个 rank**
-使用多少个 AIV block，最多支持 16 个 rank。所有 block 同步启动，按轮转方式处理每块 256 个元素的 tile。
+使用多少个 AIV block，最多支持 16 个 rank。所有 block 同步启动，按轮转方式分配连续的分块（tile）。
+每个 tile 默认处理 256 个元素。在 Ascend 910（A2/A3）上，若逻辑张量大小在编译期已知、
+总量至少为 64 KiB 且平均每个 block 至少分到 16 KiB，HOST mesh 的 FP32 `Sum` 会将
+每个 tile 的元素数增至 4,096。ring 和 CHIP 仍保持 256 个元素。
+
 在 CHIP 编排（`@pl.jit`）中，集合通信作为一个任务插入已有流水线的生产者和消费者之间。
 数据和信号窗口都必须完整且连续。
 
@@ -122,6 +126,8 @@ data = pld.tensor.broadcast(data, signal, root=ROOT_RANK)
 
 Root 必须在调用前写入数据；非 root rank 的输入槽位会被忽略。调用结束后，
 每个 rank 都持有 root 的数据。
+HOST FP32 Broadcast 与 HOST mesh 的 FP32 `Sum` 采用相同的分块规则，
+按单个 rank 上的整个逻辑张量计算数据量。
 
 ## AllGather
 
@@ -152,7 +158,7 @@ data = pld.tensor.allgather(stage, data, sig)
 Reduce-scatter：每个 rank 写入全部 NR 个分片，接收自己的规约结果分片。
 
 ```python
-# 屏障用 signal（host builtin 要求一维）。
+# One HOST block can use [NR]. For multiple blocks use [NR, core_num] or wider.
 sig_buf = pld.alloc_window_buffer(NR * pl.INT32.get_byte())
 sig = pld.window(sig_buf, [NR], dtype=pl.INT32)
 
@@ -162,6 +168,11 @@ for j in pl.range(nranks):
 data = pld.tensor.reduce_scatter(data, sig, op=pld.ReduceOp.Sum)
 # data[my_rank, 0:SIZE] 持有本 rank 的规约结果分片。
 ```
+
+HOST FP32 ReduceScatter 的 `Sum` 按**一行输出**的数据量判断是否达到同一阈值。
+例如，在 Ascend 910 上启动 4 个 block 时，形状为 `[2, 8192]` 的 FP32 视图共占
+64 KiB，每行只有 32 KiB。此时 Broadcast 每个 tile 处理 4,096 个元素，
+ReduceScatter 每个 tile 处理 256 个元素。
 
 ## AllToAll
 

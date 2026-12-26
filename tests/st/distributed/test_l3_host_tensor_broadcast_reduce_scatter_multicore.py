@@ -326,6 +326,8 @@ class TestL3HostTensorBroadcastMulticore:
         _make_mc_broadcast_param(2, 4, 4127, 6, 1, "p2-c4-wide-stride"),
         _make_mc_broadcast_param(4, 2, 1041, 2, 2, "p4-c2-multichunk"),
         _make_mc_broadcast_param(4, 2, 260, 2, 0, "p4-c2-tail-260"),
+        _make_mc_broadcast_param(2, 4, 16384, 4, 1, "p2-c4-at-cutoff"),
+        _make_mc_broadcast_param(2, 4, 16385, 6, 1, "p2-c4-wide-tail"),
     )
     def test_multicore_output_and_signal_lanes(self, case_run):
         case_run.assert_passed()
@@ -337,6 +339,8 @@ class TestL3HostTensorReduceScatterMulticore:
         _make_mc_reduce_scatter_param(2, 4, 4127, 6, "p2-c4-wide-stride"),
         _make_mc_reduce_scatter_param(4, 2, 1041, 2, "p4-c2-multichunk"),
         _make_mc_reduce_scatter_param(4, 2, 260, 2, "p4-c2-tail-260"),
+        _make_mc_reduce_scatter_param(2, 4, 16384, 4, "p2-c4-at-cutoff"),
+        _make_mc_reduce_scatter_param(2, 4, 16385, 6, "p2-c4-wide-tail"),
     )
     def test_multicore_output_and_signal_lanes(self, case_run):
         case_run.assert_passed()

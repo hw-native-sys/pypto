@@ -29,6 +29,10 @@
 
 namespace pypto::ir {
 
+// The mesh template has both HOST and CHIP producers. Keep one portable
+// default so the two generate identical kernels in the absence of tuning.
+inline constexpr int64_t kDefaultCollectiveTileElements = 256;
+
 // HOST dispatch and CHIP task synthesis must specialize the same kernel
 // template with the same reduction names and instructions.
 struct AllReduceOpVariant {

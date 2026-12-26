@@ -377,6 +377,10 @@ class TestL3HostTensorAllReduceMulticore:
         _make_mc_allreduce_param(2, 2, 1, 2, "p2-c2-idle-lane"),
         _make_mc_allreduce_param(2, 4, 4127, 6, "p2-c4-wide-stride"),
         _make_mc_allreduce_param(4, 2, 1041, 2, "p4-c2-multichunk"),
+        # 64 KiB is four full 4,096-element stripes. Eight blocks still use the small tile.
+        _make_mc_allreduce_param(2, 4, 16383, 4, "p2-c4-below-cutoff"),
+        _make_mc_allreduce_param(4, 4, 16384, 4, "p4-c4-at-cutoff"),
+        _make_mc_allreduce_param(2, 8, 16384, 8, "p2-c8-too-few-stripes"),
     )
     def test_multicore_output_and_signal_lanes(self, case_run):
         case_run.assert_passed()
@@ -384,6 +388,8 @@ class TestL3HostTensorAllReduceMulticore:
     @st.cases(
         _make_mc_allreduce_reuse_param(2, 2, 1, 2, "reuse-p2-c2-idle-lane"),
         _make_mc_allreduce_reuse_param(2, 4, 4127, 6, "reuse-p2-c4-wide-stride"),
+        # Only block zero processes a second tile. Its extra credit must also be cleared.
+        _make_mc_allreduce_reuse_param(2, 4, 16385, 6, "reuse-p2-c4-wide-tail"),
     )
     def test_multicore_allreduce_signal_reuse(self, case_run):
         """Reuse ONE multicore signal across 2 back-to-back allreduce calls."""
