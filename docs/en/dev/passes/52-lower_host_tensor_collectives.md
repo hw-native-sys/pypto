@@ -82,6 +82,31 @@ consistent with the devices actually running.
 Assignments preserve the user-facing rebind idiom by appending
 `<result> = <original expr>` after the generated builtin calls.
 
+### HOST kernel tile selection
+
+After lowering, distributed codegen selects the tile width for each call
+from the target specification and the logical view. On Ascend 910 (A2/A3),
+the following FP32 operations use 4,096-element tiles (16 KiB) when the
+static payload is at least `max(64 KiB, core_num × 16 KiB)`.
+
+| HOST builtin | Payload used for tile selection |
+| ------------ | ------------------------------- |
+| Mesh AllReduce (Sum), Broadcast | Entire logical tensor on one rank |
+| ReduceScatter (Sum) | One output row, even when the rank count is dynamic |
+
+The threshold gives every block at least one full tile. For example, a
+64 KiB payload qualifies with four blocks but needs 256-element tiles with
+eight blocks. Dynamic or smaller payloads and other supported dtypes,
+reductions and targets keep the 256-element default. Ring, AllToAllV and
+CHIP retain their existing tile sizes.
+
+Codegen adds the selected nondefault width to the builtin key before
+deduplication. Two views of one window can therefore use different kernels.
+Views with the same specialization reuse a kernel regardless of their exact
+length. The launch count, signal layout and calling convention are unchanged.
+Mesh AllReduce drains pending remote reads before notifying peers that they
+may overwrite their inputs.
+
 ## Printed form
 
 The `builtin.tensor.*` operators are `internal_only` in the registry: no DSL
@@ -118,10 +143,12 @@ The pass requires materialized `DistributedTensorType` views. Each remote
 operand uses its own communication context, including signals and send counts.
 The data/target domain selects the launch ranks (the signal domain for a barrier).
 Domain compatibility is the caller's responsibility. Dispatch includes ordering
-tokens for every domain touched, including local-only input/output domains. The host allreduce builtin supports
+tokens for every domain touched, including local-only input/output domains.
+
+The HOST mesh AllReduce builtin supports
 `ReduceOp.Sum`, `Max`, `Min`, and `Prod` over FP16 or FP32 data and arbitrary
-positive element counts. It processes 256-element chunks and rounds ragged FP16
-and FP32 load spans to 32 bytes without changing the logical tensor shape.
+positive element counts. At either [tile width](#host-kernel-tile-selection),
+it rounds tail loads up to a multiple of 32 bytes and stores only valid elements.
 Its INT32 signal tensor may be rank-1 `[world_size]` or rank-2
 `[world_size, signal_stride]`, with enough static capacity when the
 participating device count is statically known. Because the signal is produced

@@ -8,6 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Consumed surface of ``simpler.worker``."""
 
+from collections.abc import Sequence
+from typing import Literal
+
 from _task_interface import (
     DeviceMemoryInfo,
     RuntimeEnv,
@@ -29,8 +32,26 @@ class RunHandle:
     def wait(self, timeout: float | None = ...) -> None: ...
     def result(self, timeout: float | None = ...) -> None: ...
 
+class WorkerSpec:
+    def __init__(
+        self,
+        level: int | None = ...,
+        *,
+        kind: Literal["worker", "sub"] = ...,
+        name: str | None = ...,
+        worker_id: int | None = ...,
+        host: str | None = ...,
+        device_id: int | None = ...,
+        children: Sequence[WorkerSpec] | None = ...,
+    ) -> None: ...
+
+class WorkerRef: ...
+class WorkerTopology: ...
+
 class Worker:
-    def __init__(self, level: int, *, disable_pgo: bool = ..., **config: object) -> None: ...
+    def __init__(self, spec: WorkerSpec, *, disable_pgo: bool = ..., **config: object) -> None: ...
+    def __enter__(self) -> Worker: ...
+    def __exit__(self, *_: object) -> None: ...
     def init(
         self,
         runtime_env: RuntimeEnv | None = ...,
@@ -43,7 +64,8 @@ class Worker:
         target: object,
         *,
         kind: str | None = ...,
-        workers: list[int] | None = ...,
+        level: int | None = ...,
+        children: Sequence[WorkerRef | WorkerTopology] | None = ...,
         disable_pgo: bool = ...,
     ) -> CallableHandle: ...
     def unregister(self, handle_or_slot: object) -> None: ...
@@ -99,4 +121,4 @@ class Worker:
     def aicpu_dlopen_count(self) -> int: ...
     def host_dlopen_count(self) -> int: ...
 
-__all__ = ["CallableHandle", "RunHandle", "Worker"]
+__all__ = ["CallableHandle", "RunHandle", "Worker", "WorkerSpec"]

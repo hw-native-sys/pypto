@@ -9,6 +9,7 @@
 
 """Target architecture and execution-mode normalization shared by compiler and runtime."""
 
+import operator
 import warnings
 from enum import Enum, auto
 
@@ -47,6 +48,21 @@ def _arch_name(arch: BackendType) -> str:
     second copy in Python is a second thing to keep in step.
     """
     return _backend_core.get_backend_instance(arch).get_target_name()
+
+
+def _normalize_device_id(value: int, field: str = "device_id") -> int:
+    """Canonicalize integer indices for Simpler's exact-int WorkerSpec contract."""
+    # int() would also truncate floats and parse strings. bool implements
+    # __index__ but cannot name a device.
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be an integer index, got {value!r}")
+    try:
+        index = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{field} must be an integer index, got {value!r}") from exc
+    if not 0 <= index < 2**31:
+        raise ValueError(f"{field} must be non-negative and fit in int32, got {value!r}")
+    return index
 
 
 def _platform_string(arch: BackendType, execution_mode: ExecutionMode) -> str:
@@ -102,6 +118,7 @@ def _warn_deprecated_platform(api: str) -> None:
 
 __all__ = [
     "ExecutionMode",
+    "_normalize_device_id",
     "_parse_platform",
     "_platform_string",
     "_resolve_target",

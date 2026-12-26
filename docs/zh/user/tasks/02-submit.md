@@ -138,6 +138,9 @@ a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 
 ### Device timing slot
 
+在 worker 启动前设置 `SIMPLER_DEVICE_STRACE_ENABLE=1` 即可采集设备计时。
+`benchmark()` 会自动开启采集。
+
 `timing_slot=N`（`N` 必须是 `0` 到 `15` 的整数文本）把一个 task 标记为 device timing 的成员。runtime 对每个 slot 输出一个 span：同 slot 所有 task 的最早 dispatch 到最晚 completion。把两个相关的 task 标到同一个 slot，就可以测量二者合成的 device 区间；warmup 与对齐 barrier 不标记即可排除：
 
 ```python

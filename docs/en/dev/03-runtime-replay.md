@@ -247,8 +247,8 @@ build_output/<jit_dir>/
 ```
 
 `replay` detects this layout automatically (no top-level `kernel_config.py`
-but `orchestration/host_orch.py` present) and dispatches via simpler
-`Worker(level=3)` instead of the single-chip path. The same CLI /
+but `orchestration/host_orch.py` present) and dispatches via a Simpler
+L3 Worker. The same CLI /
 `debug/run.py` flow works unchanged:
 
 ```bash

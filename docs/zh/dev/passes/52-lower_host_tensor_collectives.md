@@ -74,6 +74,27 @@ comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生�
 若用户代码使用赋值形式，pass 会在生成的 builtin 调用之后追加
 `<result> = <original expr>`，保留 public API 的 rebind 语义。
 
+### HOST 内核分块选择 {#host-kernel-tile-selection}
+
+降低后，分布式代码生成器根据目标配置和每次调用传入的逻辑视图选择分块（tile）宽度。
+在 Ascend 910（A2/A3）上，下列 FP32 操作的静态数据量达到
+`max(64 KiB, core_num × 16 KiB)` 时，每个 tile 处理 4,096 个元素（16 KiB）。
+
+| HOST 内置算子 | 选择分块宽度时采用的数据量 |
+| ------------- | -------------------------- |
+| Mesh AllReduce（Sum）、Broadcast | 单个 rank 上的整个逻辑张量 |
+| ReduceScatter（Sum） | 一行输出的数据量，允许 rank 数动态变化 |
+
+该阈值保证每个执行块（block）至少分到一个完整的 tile。例如，同样是 64 KiB 的数据，
+启动 4 个 block 时满足条件，启动 8 个 block 时则沿用每个 tile 256 个元素的默认值。
+数据量动态或低于阈值时，以及使用其他受支持的数据类型、归约操作或目标平台时，均沿用默认值。
+Ring、AllToAllV 和 CHIP 沿用原有分块大小。
+
+代码生成器在去重前将非默认分块宽度加入内置算子的键。这样，同一窗口的不同视图
+可以使用不同的内核，而特化配置相同的视图即使长度不同也可复用同一内核。
+启动块数、信号布局和调用约定保持不变。Mesh AllReduce 在通知对端可以覆盖输入前，
+会先等待尚未完成的远端读取结束。
+
 ## 打印形式
 
 `builtin.tensor.*` 算子在注册表中标记为 `internal_only`（内部专用）：没有任何
@@ -107,9 +128,11 @@ dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine
 该 pass 要求已经 materialize 的 `DistributedTensorType` view。每个远端操作数使用
 自己的通信上下文（context），包括 signal 和 send counts。data/target 的域决定启动 rank；
 纯 barrier 使用 signal 的域。域兼容性由调用者保证。dispatch 为访问到的每个域追加
-ordering token，包括只在本地访问的输入/输出域。host allreduce builtin 支持 FP16、FP32 上的
-`ReduceOp.Sum`、`Max`、`Min` 和 `Prod`，并支持任意正元素数量。它按 256 个
-元素分块，并把 FP16 和 FP32 的 ragged load 范围都对齐到 32 字节，不改变逻辑 tensor shape。
+ordering token，包括只在本地访问的输入/输出域。
+
+HOST mesh AllReduce 内置算子支持 FP16、FP32 上的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`，
+元素数量可以是任意正整数。无论采用哪种分块宽度，内核都将尾块读取长度
+向上对齐到 32 字节的整数倍，写回时只存储有效元素。
 signal 必须是 INT32 tensor，形状可以是 rank-1 `[world_size]` 或 rank-2
 `[world_size, signal_stride]`；当参与设备数静态可知时，signal 的静态容量必须足够。
 由于 signal 由 `pld.window` 产生，它天然是 packed 的，builtin 按扁平 row-major
@@ -173,7 +196,7 @@ notify 与 count 发布竞争。`LowerHostTensorCollectives` 在生成 builtin d
 
 自清理的 HOST 内置内核在每次调用后扣除本次屏障信用，因此连续调用可以
 复用同一个 signal。`all_to_all` 和 `all_to_all_v` 均使用
-[两轮信用屏障](../distributed_ops.md#屏障-信号协议)。第一轮保护上一轮的
+[两轮信用屏障](../distributed_ops.md#barrier-signal-protocol)。第一轮保护上一轮的
 接收窗口，对 `all_to_all_v` 还确保发送计数已就绪。第二轮确认载荷已送达。
 
 `all_to_all_v` 在 `host_orch` 的 `for`/`while` 循环中调用仍会被本 pass 之前

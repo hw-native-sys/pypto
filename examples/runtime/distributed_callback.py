@@ -9,14 +9,13 @@
 
 """Runtime-bound SubWorker callbacks in an L3 distributed program.
 
-A HOST-level ``SubWorker`` is a pure-Python callback that runs in the forked
-orchestrator process. When its logic cannot be written at compile time — a
-sampling closure that needs live model state, a host-side metric collector, a
-result inspector — declare its body as ``...`` to mark it an **abstract,
-runtime-bound callback point**:
+A HOST-level ``SubWorker`` runs a Python callback in a separate process.
+Use ``...`` to supply its implementation at runtime. Simpler serializes the
+callback, so captured tensors are copied. Declare a writable argument for
+any result that the caller needs to observe.
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-    def inspect_result(f: pl.Tensor[[128, 128], pl.FP32]):
+    def inspect_result(f: pl.Tensor[[128, 128], pl.FP32], observed: pl.Out[pl.Tensor[[1], pl.FP32]]):
         ...   # implementation supplied at runtime, NOT here
 
 Supply the implementation via ``prepare(callbacks={...})`` or bind the
@@ -75,7 +74,7 @@ class InspectProgram:
         return self.tile_add(a, b, f)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-    def inspect_result(f: pl.Tensor[[128, 128], pl.FP32]):
+    def inspect_result(f: pl.Tensor[[128, 128], pl.FP32], observed: pl.Out[pl.Tensor[[1], pl.FP32]]):
         # Abstract body: this SubWorker is a runtime-bound callback. The real
         # implementation is supplied via prepare(callbacks={"inspect_result": ...}).
         ...
@@ -86,10 +85,11 @@ class InspectProgram:
         a: pl.Tensor[[128, 128], pl.FP32],
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
-    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        observed: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[1], pl.FP32]]:
         out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f, worker=0)
-        self.inspect_result(out_f)
-        return out_f
+        self.inspect_result(out_f, observed)
+        return out_f, observed
 
 
 def show_abstract_flag() -> None:
@@ -110,36 +110,36 @@ def run_with_callback(*, direct: bool = False) -> None:
         distributed_config=DistributedConfig(device_ids=[0], num_sub_workers=1),
     )
 
-    # Shared-memory IO, allocated BEFORE prepare() so the forked workers inherit
-    # the host mappings. ``observed`` is the callback's side channel back to us.
+    # Allocate shared inputs and outputs before startup. The generated HOST
+    # entry passes both f and observed to the callback through TaskArgs.
     host_a = torch.full((128, 128), 2.0, dtype=torch.float32).share_memory_()
     host_b = torch.full((128, 128), 3.0, dtype=torch.float32).share_memory_()
     host_f = torch.zeros((128, 128), dtype=torch.float32).share_memory_()
     observed = torch.zeros(1, dtype=torch.float32).share_memory_()
 
     def inspect_result(args) -> None:
-        # Real implementation: read the computed tensor and stash a summary.
         f = _tensor_from_continuous(args[0])
-        observed[0] = float(f.reshape(-1)[0].item())
+        output = _tensor_from_continuous(args[1])
+        output[0] = f.reshape(-1)[0]
 
     callbacks = {"inspect_result": inspect_result}
     if direct:
-        from simpler.worker import Worker  # noqa: PLC0415
+        from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
         assert isinstance(compiled, ir.DistributedCompiledProgram)
         exported = compiled.get_simpler_callable()
         sub_workers = exported.bind_sub_workers(callbacks)
-        tensors = dict(zip(exported.parameter_names, (host_a, host_b, host_f), strict=True))
+        tensors = dict(zip(exported.parameter_names, (host_a, host_b, host_f, observed), strict=True))
+        children = [WorkerSpec(2, device_id=0)]
+        children.extend(WorkerSpec(kind="sub") for _ in sub_workers)
         with Worker(
-            level=3,
+            WorkerSpec(3, children=children),
             platform=PLATFORM,
             runtime=exported.runtime_name,
-            device_ids=[0],
-            num_sub_workers=len(sub_workers),
-            l2_transport="mailbox",
+            transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
-            subs = {name: worker.register(fn) for name, fn in sub_workers.items()}
+            subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
             worker.init()
             from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 
@@ -148,7 +148,7 @@ def run_with_callback(*, direct: bool = False) -> None:
             worker.run(worker.register(entry, kind="orch"))
     else:
         with compiled.prepare(callbacks=callbacks) as rt:
-            rt(host_a, host_b, host_f)
+            rt(host_a, host_b, host_f, observed)
 
     expected = torch.full((128, 128), 5.0, dtype=torch.float32)
     assert torch.allclose(host_f, expected, rtol=1e-5, atol=1e-5)

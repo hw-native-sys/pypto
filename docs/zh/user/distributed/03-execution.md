@@ -41,7 +41,7 @@ worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
 创建 Simpler Worker 时传入 `runtime=exported.runtime_name`。
 `exported.enable_sdma` 记录 CHIP 预取和 HOST 通信域的远端访问需求。
-Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。
+Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。注册 SubWorker 时指定 `kind="sub"`。
 用 `callback = exported.bind(...)` 绑定张量和注册句柄。通过
 `entry = worker.register(callback, kind="orch")` 注册根编排，调用 `worker.run(entry)`，
 并保留注册直到所有相关运行完成。
@@ -50,7 +50,7 @@ Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始�
 `python examples/runtime/export_host_orchestration.py`。
 
 直接执行新生成的 HOST 入口时，同一 Worker 上的多次运行会复用内部通信域。
-如果程序包含这类域，创建本机 L3 Worker 时指定 `l2_transport="mailbox"`，以便按卡访问本地窗口。
+如果程序包含这类域，直接创建 Simpler 本机 L3 Worker 时指定 `transport="mailbox"`，以便按卡访问本地窗口。
 Simpler 每次校验域名、成员和布局。多个独立程序共用 Worker 时，为每个包含内部通信域的程序
 在 `exported.bind(...)` 中指定不同的非空 `domain_prefix`，例如 `"decode:"` 对应
 `decode:comm_d0`。没有内部通信域的程序请省略 `domain_prefix`。
@@ -64,7 +64,8 @@ Simpler 每次校验域名、成员和布局。多个独立程序共用 Worker �
 runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledProgram` 可直接调用
 `get_simpler_callable()`，省略入口名。
 
-调用方将导出结果的 `callable` 注册到 Simpler Worker，在初始化后绑定任务参数和通信域，
+调用方通过 `WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])` 声明单设备 L3 拓扑，
+将该拓扑作为首个参数传给 Simpler Worker。将导出结果的 `callable` 注册到 Worker，在初始化后绑定任务参数和通信域，
 完成派发与回收。导出操作不会执行编译生成的 HOST 入口。
 
 ## DistributedWorker
@@ -395,7 +396,7 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
 
 | 变量 | 默认值 | 效果 |
 | ---- | ------ | ---- |
-| `SIMPLER_DEVICE_STRACE_ENABLE` | 开（未设置或非 `"0"`） | 运行时切换设备域 `[STRACE]` 标记。设为 `0` 可在保留 host 标记的同时抑制设备标记。 |
+| `SIMPLER_DEVICE_STRACE_ENABLE` | 关 | 设为 `1` 开启设备域 `[STRACE]` 标记。`benchmark()` 在 worker 运行期间开启，结束后恢复原设置。时钟对齐也会请求设备计时。 |
 
 ### 基准测试环境变量
 
@@ -407,9 +408,10 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
 
 ## 配套示例
 
-`examples/runtime/distributed_callback.py` —— 函数体写成 `...` 的 HOST 级 `SubWorker`，于是它作为
-纯 Python 回调运行在 fork 出来的编排进程里。当逻辑无法在编译期写出来时就用这个形态：需要读取实时模型
-状态的采样闭包、host 侧指标收集器、结果检查器。
+`examples/runtime/distributed_callback.py` 为函数体写成 `...` 的 HOST 级 `SubWorker`
+绑定 Python 回调。Simpler 会将回调序列化后交给子进程。即使父进程调用过
+`share_memory_()`，闭包捕获的张量也会被复制。需要回写结果时，通过任务参数传递
+输出张量，或在回调中重新打开显式共享的映射。
 
 ## 相关链接
 

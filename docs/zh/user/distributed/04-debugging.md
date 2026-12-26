@@ -71,8 +71,8 @@ rank 上。
 运行时环境变量：
 
 ```bash
-# 切换设备域 [STRACE] 标记：
-SIMPLER_DEVICE_STRACE_ENABLE=0 python script.py
+# 在常规运行中开启设备域 [STRACE] 标记。
+SIMPLER_DEVICE_STRACE_ENABLE=1 python script.py
 ```
 
 ### 分布式 DFX 入口点

@@ -177,7 +177,7 @@ def replay(
     compiled = None
     if is_l3:
         # L3: reconstruct the distributed program from the build dir and dispatch
-        # via Simpler Worker(level=3). Replay sets ring capacities at worker
+        # via a Simpler L3 Worker. Replay sets ring capacities at worker
         # initialization and supplies diagnostics on the dispatch CallConfig.
         from pypto.ir.distributed_compiled_program import (  # noqa: PLC0415
             DistributedCompiledProgram,

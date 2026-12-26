@@ -9,13 +9,13 @@
 
 """Unit tests for ``pypto.runtime.ChipWorker`` reuse logic.
 
-Patches the ``_SimplerWorker`` alias in :mod:`pypto.runtime.worker` so tests
-run without a device. The reuse path is observed by counting ``init`` /
-``run`` / ``close`` calls on the mock.
+The optional Simpler binding is stubbed so tests can observe reuse by
+counting ``init``, ``run`` and ``close`` calls without opening a device.
 """
 
 import gc
 import time
+from enum import IntEnum
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,26 +28,19 @@ from pypto.runtime import ChipWorker, RunConfig
 
 
 @pytest.fixture
-def fake_simpler_worker():
-    """Patch ``simpler.worker.Worker`` so ChipWorker construction does not touch a device."""
-    with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        instance = MagicMock()
-        cls.return_value = instance
-        yield instance
-
-
-@pytest.fixture
-def fake_worker_cls():
-    """Patch and expose the simpler worker constructor for capability assertions."""
-    with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        yield cls
+def fake_worker_cls(fake_chip_interface):
+    """Expose the Simpler worker constructor for capability assertions."""
+    return fake_chip_interface.Worker
 
 
 @pytest.mark.parametrize("enable_sdma", [False, True])
-def test_constructor_omits_worker_sdma_option(fake_worker_cls, enable_sdma):
-    with ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=enable_sdma):
+def test_constructor_omits_worker_sdma_option(fake_worker_cls, fake_worker_spec, enable_sdma):
+    with ChipWorker(config=RunConfig(platform="a2a3", device_id=3), enable_sdma=enable_sdma):
         fake_worker_cls.assert_called_once_with(
-            level=2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer", disable_pgo=False
+            fake_worker_spec(2, device_id=3),
+            platform="a2a3",
+            runtime="tensormap_and_ringbuffer",
+            disable_pgo=False,
         )
 
 
@@ -369,17 +362,17 @@ class TestExecuteOnDeviceReuse:
             assert fake_simpler_worker.init.call_count == 0
             assert fake_simpler_worker.close.call_count == 0
 
-    def test_no_active_worker_uses_one_shot_path(self, fake_simpler_worker):
+    def test_no_active_worker_uses_one_shot_path(self, fake_worker_spec):
+        class Device(IntEnum):
+            INDEX = 5
+
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         chip_callable = MagicMock(name="chip_callable")
         orch_args = [MagicMock(name="host_tensor")]
         wire_args = MagicMock(name="TaskArgs")
 
-        # No `with` block — _execute_on_device must construct its own ChipWorker
-        # (one init + one run + one close on the underlying simpler.ChipWorker).
-        # The one-shot path imports simpler.ChipWorker directly into device_runner,
-        # so patch that name in addition to the wrapper's _SimplerWorker.
+        # One-shot dispatch constructs its own Worker through the device_runner import.
         one_shot = MagicMock()
         with (
             patch("pypto.runtime.device_runner.CallConfig", MagicMock),
@@ -391,11 +384,12 @@ class TestExecuteOnDeviceReuse:
                 orch_args,
                 platform="a2a3sim",
                 runtime_name="host_build_graph",
-                device_id=0,
+                device_id=Device.INDEX,
             )
+        # The one-shot entry also accepts an explicit index without a RunConfig.
+        assert type(worker_cls.call_args.args[0].device_id) is int
         worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
+            fake_worker_spec(2, device_id=5),
             platform="a2a3sim",
             runtime="host_build_graph",
         )
@@ -405,7 +399,7 @@ class TestExecuteOnDeviceReuse:
         assert one_shot.run.call_args.args[1] is wire_args
         assert one_shot.close.call_count == 1
 
-    def test_one_shot_prefetch_omits_worker_sdma_option(self, fake_simpler_worker):
+    def test_one_shot_prefetch_omits_worker_sdma_option(self, fake_worker_spec):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         with (
@@ -422,8 +416,7 @@ class TestExecuteOnDeviceReuse:
             )
 
         worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
+            fake_worker_spec(2, device_id=0),
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
         )

@@ -139,8 +139,8 @@ INITIALIZING、READY、FAILED、CLOSING、CLOSED。同配置初始化幂等，�
 子进程中竞争的 PROGRAM/KERNEL 声明共享同一把锁：一种模式获准，另一种在 native Worker
 初始化前抛出异常。继承的 KERNEL 声明不会被重置。
 
-生命周期 owner thread 在调用公开
-`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`、
+生命周期 owner thread 在调用 L2 Worker 的
+`Worker.init(runtime_env=..., borrowed_context_generation=...)`、
 `Worker.register(callable)` 和 `Worker.close()` 前绑定借用的 RTS context。
 Simpler 管理 runtime binaries、slot 和 native 清理。注册复用 `CompiledArtifact`
 的公共加载器，校验 KERNEL 能力及 platform/runtime，保存 opaque `CallableHandle`。

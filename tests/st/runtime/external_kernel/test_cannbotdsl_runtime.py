@@ -141,6 +141,7 @@ void cann_chain(const ChipTaskArgs& args) {{
     )
     assert all(images) and orchestration
     import torch  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -153,7 +154,6 @@ void cann_chain(const ChipTaskArgs& args) {{
     from simpler.task_interface import (  # noqa: PLC0415
         DataType as RuntimeDType,
     )
-    from simpler.worker import Worker  # noqa: PLC0415
 
     cores = [
         CoreCallable.build(signature=[ArgDirection.IN, ArgDirection.OUT], binary=image) for image in images
@@ -168,7 +168,7 @@ void cann_chain(const ChipTaskArgs& args) {{
         return
 
     worker = Worker(
-        level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
+        WorkerSpec(2, device_id=test_config.device_id), platform="a5", runtime="tensormap_and_ringbuffer"
     )
     buffers = []
     try:
@@ -362,6 +362,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
     }[kind]
     images, signatures, orchestration = _compile_compute(tmp_path, entries, specs, flat, kind)
     import torch  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -372,7 +373,6 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
         TensorArgType,
     )
     from simpler.task_interface import DataType as RuntimeDType  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
     cores = []
     for image, (slots, outputs) in zip(images, signatures):
@@ -391,7 +391,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
     if test_config.codegen_only:
         return
     worker = Worker(
-        level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
+        WorkerSpec(2, device_id=test_config.device_id), platform="a5", runtime="tensormap_and_ringbuffer"
     )
     buffers = []
     try:

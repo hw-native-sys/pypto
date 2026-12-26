@@ -136,11 +136,11 @@ _L3_DEP_INLINE_CASE = st.case(
 
 @pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
 class TestL3Dependency:
-    """L3 distributed runtime: compile and execute via Worker(level=3)."""
+    """Compile and execute distributed programs with an L3 Worker."""
 
     @st.cases(_L3_DEP_CASE)
     def test_execute(self, case_run):
-        """End-to-end: compile + execute via Worker(level=3), verify f = a + b."""
+        """Compile and run the program on an L3 Worker and verify f = a + b."""
         case_run.assert_passed()
 
     @pytest.mark.multi_card(2)
@@ -156,29 +156,36 @@ class TestL3SubWorkerOverride:
     """``prepare(sub_worker_overrides=...)`` swaps a generated sub-worker for a closure."""
 
     @st.cases(_L3_DEP_CASE)
-    def test_prepare_overrides_verify_sub_worker(self, case_run):
+    def test_prepare_overrides_verify_sub_worker(self, case_run, tmp_path, request):
         """The override closure runs in place of the generated ``verify`` placeholder.
 
         Reuses ``L3DependencyProgram`` (host_orch → chip add → ``verify`` sub-worker).
-        Proof the override took effect: the closure writes a sentinel into a
-        shared-memory marker that the generated ``verify`` never touches, so a
-        non-zero marker after dispatch means our closure ran — not the stub.
+        Only the override writes the shared marker, so it records both the
+        callback execution and the value read from the chip output.
         """
         compiled = case_run.compiled
         from pypto.runtime.distributed_runner import _tensor_from_continuous  # noqa: PLC0415
 
-        # Shared-memory IO + marker, allocated BEFORE prepare() so the forked
-        # chip / sub workers inherit the host mappings.
+        # Allocate the task arguments in shared memory before prepare().
         host_a = torch.full((128, 128), 2.0, dtype=torch.float32).share_memory_()
         host_b = torch.full((128, 128), 3.0, dtype=torch.float32).share_memory_()
         host_f = torch.zeros((128, 128), dtype=torch.float32).share_memory_()
-        # marker[0]: 1.0 once the override runs; marker[1]: the f[0] it observed.
-        marker = torch.zeros(2, dtype=torch.float32).share_memory_()
+
+        # Simpler serializes the closure. Reopen this test's mapping by path
+        # so the parent sees writes from the deserialized callback.
+        marker_path = tmp_path / "override.marker"
+
+        def open_marker() -> torch.Tensor:
+            return torch.from_file(str(marker_path), shared=True, size=2, dtype=torch.float32)
+
+        marker = open_marker().zero_()
+        request.addfinalizer(marker_path.unlink)
 
         def override_verify(args):
             f = _tensor_from_continuous(args[0])
-            marker[0] = 1.0
-            marker[1] = float(f.reshape(-1)[0].item())
+            shared = open_marker()
+            shared[0] = 1.0
+            shared[1] = float(f.reshape(-1)[0].item())
 
         with compiled.prepare(sub_worker_overrides={"verify": override_verify}) as rt:
             rt(host_a, host_b, host_f)

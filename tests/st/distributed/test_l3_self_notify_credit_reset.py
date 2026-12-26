@@ -165,7 +165,7 @@ class TestL3SelfNotifyCreditReset:
     @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
     def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
-        from simpler.worker import Worker  # noqa: PLC0415
+        from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
         compiled = case_run.compiled
         exported = compiled.get_simpler_callable()
@@ -174,12 +174,13 @@ class TestL3SelfNotifyCreditReset:
         if exported.alloc_intermediates is not None:
             exported.alloc_intermediates(tensors, world_size=2)
 
+        device_ids = compiled._distributed_config.device_ids
+        children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
         with Worker(
-            level=3,
+            WorkerSpec(3, children=children),
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            device_ids=compiled._distributed_config.device_ids,
-            l2_transport="mailbox",
+            transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()
