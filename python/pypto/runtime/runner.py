@@ -1274,19 +1274,33 @@ def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]"
 
     # A containing interval sorts before every strictly nested interval.
     spans.sort(key=lambda item: (item[0], -item[1]))
-    base, limit, _, owner = spans[0]
     views: dict[int, torch.Tensor] = {}
-    for start, end, i, arg in spans[1:]:
-        if end > limit:
-            base, limit, owner = start, end, arg
+    first = 0
+    while first < len(spans):
+        base, limit, _, owner = spans[first]
+        stop = first + 1
+        while stop < len(spans) and spans[stop][1] <= limit:
+            stop += 1
+        group = spans[first:stop]
+        first = stop
+        if all(start == base and end == limit for start, end, _, _ in group):
             continue
-        if (start, end) == (base, limit):
-            continue
-        offset, remainder = divmod(arg.data_ptr() - base, arg.element_size())
-        if not remainder:
-            views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
-                owner.untyped_storage(), offset, arg.shape, arg.stride()
-            )
+
+        # Byte offsets are measured in elements by Torch. A wider dtype
+        # can require dropping unused prefix bytes from the common storage.
+        widest = max(group, key=lambda entry: entry[3].element_size())[3]
+        shift = (widest.data_ptr() - base) % widest.element_size()
+        origin = owner.untyped_storage()
+        if shift:
+            if any(arg.data_ptr() < base + shift for _, _, _, arg in group):
+                continue
+            origin = cast(torch.UntypedStorage, origin[shift:])
+        for _, _, i, arg in group:
+            offset, remainder = divmod(arg.data_ptr() - base - shift, arg.element_size())
+            if not remainder:
+                views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
+                    origin, offset, arg.shape, arg.stride()
+                )
     return views
 
 
@@ -1312,11 +1326,12 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     from .worker import _retire_l2_host_imports  # noqa: PLC0415
 
     orch_args = TaskArgs()
+    attempted: list[torch.Tensor] = []
     try:
-        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices))
+        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices), attempted)
     except BaseException:
-        # A later argument can fail after earlier Host views were registered.
-        _retire_l2_host_imports(worker, orch_args)
+        # Simpler can publish a storage before descriptor construction fails.
+        _retire_l2_host_imports(worker, orch_args, attempted=attempted)
         raise
     return orch_args
 
@@ -1326,6 +1341,7 @@ def _pack_l2_args(
     worker: Any,
     coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
     host_slots: set[int],
+    attempted: list[torch.Tensor],
 ) -> None:
     from .task_interface import scalar_to_uint64  # noqa: PLC0415
     from .tensor_arg import make_tensor_arg  # noqa: PLC0415
@@ -1348,7 +1364,9 @@ def _pack_l2_args(
             # Simpler would publish the storage before rejecting the descriptor.
             if arg.data_ptr() == 0:
                 raise ValueError(f"Tensor at position {i} has a null host address")
-            tensor = make_tensor_arg(worker, views.get(i, arg))
+            view = views.get(i, arg)
+            attempted.append(view)
+            tensor = make_tensor_arg(worker, view)
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415
 

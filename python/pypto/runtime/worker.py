@@ -119,7 +119,7 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
-def _retire_l2_host_imports(worker: Any, args: Any) -> None:
+def _retire_l2_host_imports(worker: Any, args: Any, *, attempted: Sequence[torch.Tensor] = ()) -> None:
     """Retire only inactive direct Host registrations, including on failed dispatch."""
     # The pinned Worker has no public release for make_tensor_arg. Its
     # direct L2 mappings borrow an address only. Retaining either side of
@@ -129,6 +129,20 @@ def _retire_l2_host_imports(worker: Any, args: Any) -> None:
     handles = state.get("_fork_tensor_handles")
     if handles is None:
         return
+    # Packing may fail between publication and descriptor construction.
+    # In that case only the storage proves which handle the call borrowed.
+    if attempted:
+        for tensor in attempted:
+            storage = tensor.untyped_storage()
+            base = storage.data_ptr()
+            with worker._registry_lock:
+                handle = handles.get(base)
+                if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
+                    continue
+                if not any(handle.identity in used for used in worker._chip_run_touched_identities.values()):
+                    del handles[base]
+        return
+
     registry = state.get("_chip_import_registry")
     from simpler.buffer import BackendKind  # noqa: PLC0415
 

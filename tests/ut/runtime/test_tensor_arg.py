@@ -335,6 +335,41 @@ def test_l2_disjoint_frombuffer_views_share_the_containing_storage(reverse, dtyp
         assert [args.tensor(i).shapes for i in range(2)] == [tuple(x.shape) for x in inputs]
 
 
+def test_l2_mixed_width_views_can_share_an_aligned_suffix():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float16, offset=2)[31:63]
+    second = torch.frombuffer(raw, dtype=torch.float32, offset=256)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        args = _coerced_to_orch_args([second, first], worker)
+        assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity
+        for i, tensor in enumerate((second, first)):
+            view = args.tensor(i)
+            assert int.from_bytes(view.buffer.body, "little") + view.byte_offset == tensor.data_ptr()
+
+
+def test_l2_descriptor_failure_rolls_back_the_unpacked_tensor():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float32)[:64]
+    narrower = torch.frombuffer(raw, dtype=torch.float32, count=64)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        bind = worker.make_tensor_arg
+
+        def fail_after_registration(*args, **kwargs):
+            bind(*args, **kwargs)
+            raise ValueError("descriptor rejected")
+
+        with patch.object(worker, "make_tensor_arg", fail_after_registration):
+            with pytest.raises(ValueError, match="descriptor rejected"):
+                _coerced_to_orch_args([first], worker)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
 def test_l2_packing_failure_allows_a_narrower_retry():
     from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
     from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
