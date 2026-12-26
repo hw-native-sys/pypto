@@ -74,6 +74,13 @@ Stores are controlled explicitly on `pl.store`, not by scope declarations.
 Scope read policies follow GM destination handles returned by `pl.assemble`
 and `pl.store`; an explicit policy on a later load still takes precedence.
 
+On A5, `pl.tile.load(..., prefetch=True)` keeps an L2 priming transfer alive
+even when its returned tile has no uses. Set `target_memory=pl.Mem.Mat` and pass
+`NORMAL_FIRST_VICTIM`, `NORMAL_LAST_VICTIM`, or `NORMAL_PERSISTENT` as the
+explicit cache policy. The operation issues a regular
+GM-to-Mat load. The caller orders its completion through MTE2 before relying
+on the primed data. Other unused loads remain eligible for dead-code elimination.
+
 **Integration:** the IR carries semantic integer `cache` kwargs. A2/A3 retains
 PTOAS's `cache_policy` attribute and explicit runtime offset operand. A5 emits
 native, direction-specific optional attributes on the transfer itself:

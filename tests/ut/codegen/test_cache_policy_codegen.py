@@ -631,6 +631,21 @@ class ScopedLoopRebind:
     assert "l2_hint = #pto.store_l2_hint" not in mlir
 
 
+@pytest.mark.parametrize(
+    ("cache", "target_memory", "message"),
+    [
+        (None, pl.Mem.Mat, "explicit allocating Normal cache policy"),
+        (pl.CachePolicy.NOT_ALLOC_KEEP, pl.Mem.Mat, "explicit allocating Normal cache policy"),
+        (pl.CachePolicy.NORMAL_PERSISTENT, None, "requires target_memory=Mat"),
+        (pl.CachePolicy.NORMAL_PERSISTENT, pl.Mem.Vec, "requires target_memory=Mat"),
+    ],
+)
+def test_l2_prefetch_requires_explicit_allocating_policy_and_mat_destination(cache, target_memory, message):
+    source = pl.Tensor(expr=ir.Var("source", ir.TensorType([16, 16], pl.FP16), ir.Span.unknown()))
+    with pytest.raises(ValueError, match=message):
+        pl.tile.load(source, [0, 0], [16, 16], target_memory=target_memory, cache=cache, prefetch=True)
+
+
 @pytest.mark.parametrize("hint", [p for p in _LOAD_POLICIES if int(p) >= 2])
 def test_a2a3_rejects_all_explicit_load_hints(hint):
     @pl.program

@@ -133,6 +133,60 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
     ir.assert_structural_equal(_expand_raw(Before), Expected)
 
 
+def test_mixed_kernel_dce_keeps_explicit_l2_prefetch():
+    """Preserve the priming transfer when both unused loads have the same cache policy."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            pl.func_attr({"split_aiv": True})
+            _primed = pl.tile.load(
+                x,
+                [0, 0],
+                [16, 16],
+                target_memory=pl.Mem.Mat,
+                cache=pl.CachePolicy.NORMAL_PERSISTENT,
+                prefetch=True,
+            )
+            _dead = pl.tile.load(
+                x, [0, 0], [16, 16], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_PERSISTENT
+            )
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            vec = pl.move(acc, target_memory=pl.Mem.Vec)
+            for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                value = pl.tile.read(vec, [0, 0])
+                _published = pl.tensor.write(
+                    flag, 0, pl.cast(value, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS
+                )
+
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+        pl.func_attr({"split_aiv": True})
+        pipe = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+        pl.system.aic_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+        _primed = pl.tile.load(
+            x,
+            [0, 0],
+            [16, 16],
+            target_memory=pl.Mem.Mat,
+            cache=pl.CachePolicy.NORMAL_PERSISTENT,
+            prefetch=True,
+        )
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        pl.tile.tpush_to_aiv(acc, split=0)
+
+    after = _expand_raw(Before)["main_aic"]
+    assert after is not None
+    ir.assert_structural_equal(after, main_aic)
+
+
 @pytest.mark.parametrize("column", [32, 16])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("distributed", [False, True])

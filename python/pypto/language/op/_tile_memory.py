@@ -157,6 +157,8 @@ def load(
     target_memory: MemorySpace | None = None,
     clamp: bool = False,
     cache: CachePolicy | None = None,
+    *,
+    prefetch: bool = False,
 ) -> Tile:
     """Copy data from tensor to unified buffer (tile).
 
@@ -204,6 +206,10 @@ def load(
             by backend code generation. DEFAULT resets an inherited
             scope policy to an ordinary load on either architecture.
 
+        prefetch: Keep the memory read when no use of the returned tile remains.
+            Supply an allocating cache policy and an explicit Mat destination.
+            The caller controls completion through the MTE2 pipe.
+
     Returns:
         Tile wrapping the load operation
 
@@ -223,6 +229,7 @@ def load(
         target_memory,
         clamp=clamp,
         cache=_tile_read_cache_policy(cache, "load"),
+        prefetch=prefetch,
     )
     return Tile(expr=call_expr)
 

@@ -1548,11 +1548,20 @@ REGISTER_OP("tile.load")
     // Declared GM cache-access policy, carried as an int (``ir::CachePolicy``)
     // so serialization / structural comparison need no new enum arm.
     .set_attr<int>("cache")
+    .set_attr<bool>("prefetch")
     // No fallback: when target_memory is absent, memory_space stays unresolved and
     // InferTileMemorySpace picks the space from consumer demand.
     .set_output_memory_from_kwarg("target_memory")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      if (GetKwargOr<bool>(kwargs, "prefetch", false)) {
+        const auto policy = static_cast<CachePolicy>(GetIntKwarg(kwargs, "cache", 0));
+        CHECK(policy == CachePolicy::kNormalFirstVictim || policy == CachePolicy::kNormalLastVictim ||
+              policy == CachePolicy::kNormalPersistent)
+            << "tile.load prefetch requires an explicit allocating Normal cache policy";
+        CHECK(GetKwargOr<MemorySpace>(kwargs, "target_memory", MemorySpace::Vec) == MemorySpace::Mat)
+            << "tile.load prefetch requires target_memory=Mat";
+      }
       return DeduceTileLoadType(args, kwargs, "tile.load");
     });
 

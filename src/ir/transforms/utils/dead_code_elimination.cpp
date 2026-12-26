@@ -114,6 +114,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) value = eval->expr_;
   if (value && As<Submit>(value)) return true;
   const auto call = As<Call>(value);
+  // A prefetch intentionally changes cache residency without consuming the Mat tile.
+  if (IsOp(call, "tile.load") && call->GetKwarg<bool>("prefetch", false)) return true;
   // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
   if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
   // A peer can observe a flag store even when its result alias is unused.

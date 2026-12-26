@@ -202,6 +202,8 @@ def load(
     clamp: bool = False,
     span: Span | None = None,
     cache: int | None = None,
+    *,
+    prefetch: bool = False,
 ) -> Call:
     """Copy data from tensor to specified memory level.
 
@@ -242,6 +244,10 @@ def load(
             stamp one later. An explicit 0 is NOT the same as ``None``: it is
             recorded, and it is what makes ``cache=CachePolicy.DEFAULT`` opt a
             single read back into the cache inside a bypassing scope.
+
+        prefetch: Keep the memory read when no use of the returned tile remains.
+            Supply an allocating cache policy and an explicit Mat destination.
+            The caller controls completion through the MTE2 pipe.
 
     Returns:
         Call expression that returns a TileType with the copied data
@@ -290,6 +296,8 @@ def load(
     # survive into the IR. Only an unstated policy omits the kwarg.
     if cache is not None:
         kwargs["cache"] = cache
+    if prefetch:
+        kwargs["prefetch"] = True
 
     valid_shape_tuple = shapes_tuple
     if valid_shape is not None:
