@@ -55,6 +55,7 @@ import torch
 from pypto._cache_config import CacheConfig
 from pypto._target import (
     ExecutionMode,
+    _normalize_device_id,
     _parse_platform,
     _platform_string,
     _resolve_target,
@@ -532,6 +533,7 @@ class RunConfig:
             self.enable_chip_swimlane, "enable_chip_swimlane"
         )
 
+        self.device_id = _normalize_device_id(self.device_id)
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
 

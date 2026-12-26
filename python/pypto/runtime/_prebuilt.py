@@ -14,6 +14,7 @@ import importlib
 import json
 import shutil
 import stat
+from functools import cache
 from glob import escape
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -80,7 +81,14 @@ def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
     return {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
+def _needs_sdma_layout(runtime_config: dict[str, Any], kernels: list[dict[str, Any]]) -> bool:
+    # Generated kernels declare workspace use per chip. The compiler cannot
+    # inspect external kernels, which may embed the same offsets.
+    # Standalone legacy exports with no provenance must also prove compatibility.
+    return bool(runtime_config.get("enable_sdma")) or any(k.get("external", True) for k in kernels)
+
+
+def _dispatch_header_digest(platform: str, runtime_name: str, needs_sdma: bool = False) -> str | None:
     """Identify dispatch ABIs even for unstamped wheels and off-pin checkouts."""
     headers: tuple[str, ...] = ()
     if runtime_name == "host_build_graph":
@@ -95,12 +103,12 @@ def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
             "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
         )
 
-    # Simpler #3949 changed the A5 device SDMA workspace from a fixed
-    # 48-channel layout to per-AIV queues. Both runtimes embed the PTO-ISA
-    # offsets in device kernels, including standalone exports without a JIT key.
-    if platform == "a5" and runtime_name in ("tensormap_and_ringbuffer", "host_build_graph"):
-        headers += ("pto_isa.pin",)
-    if not headers:
+    # Simpler #3949 moved A5 SDMA queues to a per-AIV layout. Only kernels
+    # that can consume this workspace depend on the compiled PTO-ISA offsets.
+    check_pin = (
+        needs_sdma and platform == "a5" and runtime_name in ("tensormap_and_ringbuffer", "host_build_graph")
+    )
+    if not headers and not check_pin:
         return None
 
     # Locate the same packaged headers as KernelCompiler without importing
@@ -113,6 +121,11 @@ def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
     digest = hashlib.sha256()
     for header in headers:
         digest.update(hashlib.sha256((root / header).read_bytes()).digest())
+    if check_pin:
+        # Match the SDK's normalized revision even across LF/CRLF checkouts.
+        pin = importlib.import_module("simpler_setup.pto_isa").read_pto_isa_pin(root / "pto_isa.pin")
+        # Keep digests written from the SDK's canonical one-line pin compatible.
+        digest.update(hashlib.sha256((pin + "\n").encode("ascii")).digest())
     return digest.hexdigest()
 
 
@@ -142,6 +155,9 @@ def write_chip_binaries(
             "signature": _encode_signature(kernel.get("signature", [])),
             "binary": binary_record,
         }
+        if platform == "a5":
+            # Standalone binaries may lack the packaged kernel_config.json.
+            entry["external"] = bool(kernel.get("external"))
         policy = kernel.get("binary_policy", "ordinary")
         if policy != "ordinary":
             entry["binary_policy"] = policy
@@ -150,7 +166,9 @@ def write_chip_binaries(
         "schema": _BINARY_SCHEMA,
         "platform": platform,
         "runtime_name": runtime_name,
-        "dispatch_header_digest": _dispatch_header_digest(platform, runtime_name),
+        "dispatch_header_digest": _dispatch_header_digest(
+            platform, runtime_name, _needs_sdma_layout(runtime_config, kernel_records)
+        ),
         "runtime_config": runtime_config,
         "orchestration": {
             "function_name": orchestration["function_name"],
@@ -407,27 +425,29 @@ def _read_kernels(
 ) -> None:
     if not isinstance(kernels_list, list):
         raise ValueError(f"Invalid prebuilt kernel list: {root}")
-    policies: dict[int, str] = {}
+    registrations: dict[int, dict[str, Any]] = {}
     for kernel in cast("list[Any]", kernels_list):
         if not isinstance(kernel, dict):
             raise ValueError(f"Invalid prebuilt kernel record: {root}")
         kernel = cast("dict[str, Any]", kernel)
         if "binary_policy" in kernel and kernel["binary_policy"] != "a5-text-only":
             raise ValueError(f"Invalid prebuilt binary_policy: {root}")
-        if set(kernel) - {"binary_policy"} != {"func_id", "name", "signature", "binary"}:
+        if "external" in kernel and not isinstance(kernel["external"], bool):
+            raise ValueError(f"Invalid prebuilt external flag: {root}")
+        if set(kernel) - {"binary_policy", "external"} != {"func_id", "name", "signature", "binary"}:
             raise ValueError(f"Invalid prebuilt kernel record: {root}")
         fid = kernel["func_id"]
-        if type(fid) is not int or not 0 <= fid < 2**31 or fid in policies:
+        if type(fid) is not int or not 0 <= fid < 2**31 or fid in registrations:
             raise ValueError(f"Invalid or duplicate prebuilt function ID: {fid!r}")
-        policies[fid] = kernel.get("binary_policy", "ordinary")
+        registrations[fid] = kernel
         if not isinstance(kernel["name"], str) or not kernel["name"]:
             raise ValueError(f"Invalid prebuilt kernel name: {root}")
         _signature(kernel["signature"])
         kernel["binary"] = _binary(root, kernel["binary"], validated_files, binary_cache)
-    _check_binary_policies(root, policies)
+    _check_binary_policies(root, registrations)
 
 
-def _check_binary_policies(root: Path, policies: dict[int, str]) -> None:
+def _check_binary_policies(root: Path, registrations: dict[int, dict[str, Any]]) -> None:
     metadata = root / "kernel_config.json"
     if not metadata.exists() and not metadata.is_symlink():
         return
@@ -440,13 +460,15 @@ def _check_binary_policies(root: Path, policies: dict[int, str]) -> None:
             raise ValueError(f"Invalid kernel record in {metadata}")
         kernel = cast(dict[str, Any], entry)
         fid = kernel.get("func_id")
-        if (
-            type(fid) is not int
-            or fid not in policies
-            or policies.pop(fid) != kernel.get("binary_policy", "ordinary")
+        binary = registrations.pop(fid, None) if type(fid) is int else None
+        if binary is None or binary.get("binary_policy", "ordinary") != kernel.get(
+            "binary_policy", "ordinary"
         ):
             raise ValueError(f"Prebuilt binary_policy differs from kernel configuration: {root}")
-    if policies:
+        # Older schema-5 manifests only identify external kernels in the
+        # packaged configuration. Retain the guard when replaying those too.
+        binary["external"] = bool(binary.get("external") or kernel.get("external"))
+    if registrations:
         raise ValueError(f"Missing kernel configuration for prebuilt binary_policy: {root}")
 
 
@@ -501,10 +523,23 @@ def load_prebuilt(
     files. Without it, this helper hashes binaries (including private fallback).
     """
     records = read_prebuilt(directory, platform, kind, _validated_files=_validated_files)
-    # Standalone exports can bypass the JIT toolchain key. Check every chip
-    # before constructing even the first callable.
-    digest = _dispatch_header_digest(platform, next(iter(records.values()))["runtime_name"])
-    if any(record["dispatch_header_digest"] != digest for record in records.values()):
+    # Standalone exports can bypass the JIT key. All chips share a runtime,
+    # but only some may use SDMA. Validate all before building any callable.
+    runtime_name = next(iter(records.values()))["runtime_name"]
+
+    @cache
+    def digest(needs_sdma: bool) -> str | None:
+        return _dispatch_header_digest(platform, runtime_name, needs_sdma)
+
+    for record in records.values():
+        needs_sdma = platform == "a5" and _needs_sdma_layout(record["runtime_config"], record["kernels"])
+        actual = record["dispatch_header_digest"]
+        if actual == digest(needs_sdma):
+            continue
+        # Older A5 builds included the pin even for non-SDMA kernels. Only
+        # accept that stronger check when it matches the current SDK exactly.
+        if platform == "a5" and not needs_sdma and actual is not None and actual == digest(True):
+            continue
         raise ValueError("Prebuilt dispatch headers differ from installed Simpler. Rebuild from source.")
     # Installed READY loading needs native constructors, not Worker setup.
     native = _native_callable_interface()

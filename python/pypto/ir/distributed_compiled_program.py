@@ -29,6 +29,7 @@ import torch
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._target import (
     ExecutionMode,
+    _normalize_device_id,
     _parse_platform,
     _platform_string,
     _resolve_target,
@@ -216,10 +217,9 @@ class DistributedConfig:
         """
         if not self.device_ids:
             raise ValueError("DistributedConfig.device_ids must not be empty")
-        if any(d < 0 for d in self.device_ids):
-            raise ValueError(
-                f"DistributedConfig.device_ids must be non-negative device indices, got {self.device_ids}"
-            )
+        # Normalize before checking uniqueness and forming the JIT key. An
+        # IntEnum and its int compare equal, so either can populate the cache.
+        self.device_ids = [_normalize_device_id(d, "DistributedConfig.device_ids") for d in self.device_ids]
         if len(set(self.device_ids)) != len(self.device_ids):
             raise ValueError(f"DistributedConfig.device_ids must be distinct, got {self.device_ids}")
         if self.num_sub_workers < 0:

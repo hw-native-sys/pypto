@@ -780,6 +780,11 @@ def test_two_phase_jit_reuses_verified_export(
         # Device compilation and callable construction are the two hardware boundaries.
         # Keep the real A5 manifest digest even on hosts without Simpler.
         (tmp_path / "pto_isa.pin").write_text("a" * 40)
+        monkeypatch.setitem(
+            sys.modules,
+            "simpler_setup.pto_isa",
+            SimpleNamespace(read_pto_isa_pin=lambda p: p.read_text().strip()),
+        )
         monkeypatch.setattr("pypto.jit._toolchain._simpler_roots_from_package", lambda: (None, tmp_path))
         runner = SimpleNamespace(_compile_and_assemble=_compile_fixture_binaries)
         monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", runner)

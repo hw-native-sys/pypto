@@ -13,13 +13,17 @@ import dataclasses
 import sys
 import types
 import warnings
+from enum import IntEnum
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pypto.backend import BackendType
+from pypto.ir import DistributedConfig
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
 from pypto.runtime import _ring_config
+from pypto.runtime.jit_cache import run_config_compile_identity
+from pypto.runtime.kernel.session import KernelConfig
 from pypto.runtime.runner import (
     CompileOptions,
     DfxOptions,
@@ -50,6 +54,39 @@ _INVALID_DUMP_LEVELS = [
     ("2", ValueError),
     (1.5, TypeError),
 ]
+
+
+class _Device(IntEnum):
+    THIRD = 2
+
+
+class _Index:
+    def __index__(self) -> int:
+        return 2
+
+
+@pytest.mark.parametrize("index", [_Device.THIRD, _Index()])
+def test_device_ids_are_canonical_before_cache_lookup_and_worker_construction(index):
+    # IntEnum(2) shares a cache key with 2, but Simpler's WorkerSpec requires
+    # the exact built-in type even when the enum populates the cache first.
+    dc = DistributedConfig(device_ids=[index, 0])
+    cfg = RunConfig(device_id=index, distributed_config=dc)
+    kernel = KernelConfig("a2a3", "tensormap_and_ringbuffer", index)
+    assert dc.device_ids == [2, 0]
+    for value in (cfg.device_id, dc.device_ids[0], kernel.device_id):
+        assert type(value) is int and value == 2
+    expected = RunConfig(distributed_config=DistributedConfig(device_ids=[2, 0]))
+    assert run_config_compile_identity(cfg) == run_config_compile_identity(expected)
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, 2**31, 1.5, "2"])
+def test_device_ids_reject_non_indices_and_out_of_range_values(invalid):
+    with pytest.raises(ValueError, match="device_id"):
+        RunConfig(device_id=invalid)
+    with pytest.raises(ValueError, match="device_ids"):
+        DistributedConfig(device_ids=[invalid])
+    with pytest.raises(ValueError, match="device_id"):
+        KernelConfig("a2a3", "tensormap_and_ringbuffer", invalid)
 
 
 class TestRunConfigPlatformResolution:

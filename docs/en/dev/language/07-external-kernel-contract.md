@@ -840,10 +840,13 @@ requires the orchestration library to export `framework_check_orch_abi` and
 match the runtime's `OrchOps` table. Rebuild HBG artifacts from source if the
 digest is missing or differs, even for schema 5 manifests.
 
-A5 device manifests for TMR and HBG also include `pto_isa.pin` in the digest.
-Simpler #3949 switched SDMA from a fixed 48-channel layout to a queue per AIV.
-Rebuild A5 device artifacts when the pin changes so compiled offsets match the
-runtime workspace. A5 simulator manifests keep their existing checks.
+Simpler #3949 switched A5 SDMA from a fixed 48-channel layout to a queue per
+AIV. For TMR and HBG on A5 hardware, each chip that uses the SDMA workspace
+includes the revision parsed from `pto_isa.pin` in its digest. External kernels
+also require this check because PyPTO cannot infer their workspace use.
+Rebuild affected artifacts when the revision changes. Older standalone exports
+without kernel provenance also need a matching pin digest. Generated chips
+without SDMA keep their existing header checks, as do A5 simulator builds.
 
 Hardware kernels retain their linked ELF so Simpler can recover the alignment
 of `.text` from `sh_addralign` on every load. Two kernels with identical code

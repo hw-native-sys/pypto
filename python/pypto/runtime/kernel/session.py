@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from pypto._target import _normalize_device_id
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 from .arguments import SourcePool
@@ -106,8 +107,7 @@ class KernelConfig:
             object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser().resolve())
         if self.any_dfx_enabled() and self.output_dir is None:
             raise ValueError("Kernel DFX requires output_dir when any diagnostic family is enabled")
-        if type(self.device_id) is not int or self.device_id < 0:
-            raise ValueError(f"Expected a nonnegative kernel device id, got {self.device_id!r}")
+        object.__setattr__(self, "device_id", _normalize_device_id(self.device_id))
         if type(self.aicpu_thread_num) is not int or self.aicpu_thread_num not in (0, 2, 3, 4, 5):
             raise ValueError(f"Expected auto (0) or 2..5 AICPU threads, got {self.aicpu_thread_num!r}")
         # Legacy thread counts do not affect process Worker identity.

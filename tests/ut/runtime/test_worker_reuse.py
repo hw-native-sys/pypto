@@ -15,6 +15,7 @@ counting ``init``, ``run`` and ``close`` calls without opening a device.
 
 import gc
 import time
+from enum import IntEnum
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -362,6 +363,9 @@ class TestExecuteOnDeviceReuse:
             assert fake_simpler_worker.close.call_count == 0
 
     def test_no_active_worker_uses_one_shot_path(self, fake_worker_spec):
+        class Device(IntEnum):
+            INDEX = 5
+
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         chip_callable = MagicMock(name="chip_callable")
@@ -380,8 +384,10 @@ class TestExecuteOnDeviceReuse:
                 orch_args,
                 platform="a2a3sim",
                 runtime_name="host_build_graph",
-                device_id=5,
+                device_id=Device.INDEX,
             )
+        # The one-shot entry also accepts an explicit index without a RunConfig.
+        assert type(worker_cls.call_args.args[0].device_id) is int
         worker_cls.assert_called_once_with(
             fake_worker_spec(2, device_id=5),
             platform="a2a3sim",

@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from pypto._external_source import external_source_digest, kernel_binary_cache_path
+from pypto._target import _normalize_device_id
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
 from . import _callable_identity, _device_image, _ring_config, _vpto
@@ -945,6 +946,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
+    # Explicit one-shot indices can bypass RunConfig.
+    device_id = _normalize_device_id(device_id)
     active = _PyptoWorker.current(
         level=level,
         platform=platform,
