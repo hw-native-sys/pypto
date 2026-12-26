@@ -21,7 +21,14 @@ Configuration never disqualifies an otherwise eligible URMA session.
 
 `FlattenCallExpr` binds inline session expressions to variables before this pass. A standalone caller starting from nested DSL text must run `flatten_call_expr()` first.
 
-Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's event is consumed by `pld.system.defer_wait_event`, which is how the Ascend backend chooses between native PTOAS submission and the Simpler adapter. It is classified with the same walk `AsyncHandleProvenance` uses, so the pass and that property cannot disagree about which consumer owns an event.
+Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's event is consumed by `pld.system.defer_wait_event`, which is how the Ascend backend chooses between an ISA submission with an in-kernel wait and Simpler task completion. It is classified with the same walk `AsyncHandleProvenance` uses, so the pass and that property cannot disagree about which consumer owns an event.
+
+After merging, the pass resolves each Tile PUT or GET through aliases and policy views.
+It creates a `[1, 2048]` UINT8 Vec tile at the surviving URMA constructor and passes
+the same tile to every post on that physical queue. The explicit use keeps staged
+WQEs live through the last post, including a batch that spans a loop or a policy
+change. Unused sessions need no tile. Independent queues with overlapping lifetimes
+receive separate storage.
 
 ## Contract and limits
 

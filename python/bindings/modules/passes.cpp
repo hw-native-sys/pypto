@@ -741,7 +741,7 @@ void BindPass(nb::module_& m) {
              "Preserve explicit AIV regions and localize boundary valid extents. "
              "Reject mixed function-level AUTO splitting; keep authored shapes and offsets.");
   passes.def("inject_gm_pipe_buffer", &pass::InjectGMPipeBuffer,
-             "Inject per-call GM workspace for cross-core pipes and A5 URMA Scatter descriptors. "
+             "Inject per-call GM workspace for cross-core pipes. "
              "Orchestration callers allocate the scratch tensor and forward it to the kernel.");
   passes.def("split_vector_kernel", &pass::SplitVectorKernel,
              "Create a pass that splits vector kernels based on SplitMode "
@@ -780,7 +780,7 @@ void BindPass(nb::module_& m) {
              "group can share a visible make_session result on the same AIV. Without HOST\n"
              "bindings, reuse requires the same originating window. Configured URMA\n"
              "sessions share a queue with a warning and keep their own policies. RDMA sessions\n"
-             "stay separate.\n\n"
+             "stay separate. URMA tile posts share WQE scratch per physical session.\n\n"
              "Branches and loops may reuse outer sessions. Sessions created inside stay\n"
              "local. ScopeStmt and SimtScopeStmt boundaries block reuse in both directions.\n"
              "The pass never hoists a constructor. It stamps each submission's completion\n"

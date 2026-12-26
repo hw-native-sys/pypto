@@ -19,7 +19,7 @@ import pytest
 from pypto.backend import pto_backend
 from pypto.backend.pto_backend import (
     _URMA_ERROR_HELPER,
-    _URMA_GATHER_ADAPTER,
+    _URMA_EVENT_ADAPTER,
     _URMA_SESSION_ADAPTER,
     _URMA_TRANSFER_ADAPTER_TEMPLATE,
     _URMA_TRANSFER_INCLUDE,
@@ -59,10 +59,9 @@ def test_urma_scatter_adapter_uses_target_scratch_bytes(lowered_scatter_get_prog
     func = lowered_scatter_get_program.get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
-    slots_expr = f"{spec.scatter_scratch_bytes} / sizeof(PyptoScatterDescriptors)"
-    assert "__PYPTO_SCATTER_BYTES__" not in adapter
-    assert f"constexpr auto slots = {slots_expr};" in adapter
-    assert "pypto_urma_scatter_get_f32" in adapter
+    assert "__PYPTO_WQE_BYTES__" not in adapter
+    assert f"pto::Tile<pto::TileType::Vec, uint8_t, 1, {spec.wqe_scratch_bytes}," in adapter
+    assert "pypto_urma_deferred_get_f32" in adapter
 
 
 def test_urma_scatter_adapter_requires_urma_spec(lowered_scatter_get_program):
@@ -79,15 +78,16 @@ def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, mo
     assert spec is not None
 
     def compile_stub(pto_code, name, *_args, **_kwargs):
-        assert "func.call @pypto_urma_scatter_get_f32(" in pto_code
+        assert "func.call @pypto_urma_deferred_get_f32(" in pto_code
         return f"__global__ AICORE void {name}() {{}}"
 
     monkeypatch.setattr(pto_backend, "_compile_pto_module", compile_stub)
     files = pto_backend.generate(lowered_scatter_get_program, str(tmp_path), skip_ptoas=False)
     cpp = files["kernels/aiv/kernel.cpp"]
-    assert "__PYPTO_SCATTER_BYTES__" not in cpp
-    assert f"constexpr auto slots = {spec.scatter_scratch_bytes} / sizeof(PyptoScatterDescriptors);" in cpp
-    assert 'extern "C" { static __aicore__ void pypto_urma_scatter_get_f32(' in cpp
+    assert "__PYPTO_WQE_BYTES__" not in cpp
+    assert f"pto::Tile<pto::TileType::Vec, uint8_t, 1, {spec.wqe_scratch_bytes}," in cpp
+    assert "PyptoUrmaScratch /* keep UB live */" in cpp
+    assert 'extern "C" { static __aicore__ void pypto_urma_deferred_get_f32(' in cpp
 
 
 def test_urma_scatter_adapter_compiles_with_host_stubs(lowered_scatter_get_program, tmp_path):
@@ -120,6 +120,9 @@ namespace simpler::urma {
 template <typename T> T* peer_mr_ptr(uint8_t*, uint32_t, uint64_t);
 }
 namespace pto {
+enum class TileType { Vec };
+enum class BLayout { RowMajor };
+template <TileType, typename T, int, int, BLayout, int, int> struct Tile {};
 constexpr int DYNAMIC = -1;
 template <int... D> struct Shape { template <typename... A> Shape(A...) {} };
 template <int... D> struct Stride { template <typename... A> Stride(A...) {} };
@@ -141,12 +144,15 @@ struct AsyncSession {
 };
 template <DmaEngine, typename T>
 AsyncEvent TGET_ASYNC(T&, T&, AsyncSession&, uint32_t);
+template <DmaEngine, typename T>
+AsyncEvent TPUT_ASYNC(T&, T&, AsyncSession&, uint32_t);
 }
 namespace simpler::urma {
 bool wait_native_event(AsyncCtx&, const pto::comm::AsyncSession&, const pto::comm::AsyncEvent&);
 }
 struct Request {};
 template <typename D, typename S> Request UrmaTget(const D&, const S&, uint8_t*, uint32_t);
+template <typename D, typename S> Request UrmaTput(const D&, const S&, uint8_t*, uint32_t);
 void send_request_entry(AsyncCtx&, Request, pto::comm::AsyncSession&);
 """
     source = tmp_path / "urma_scatter_adapter.cpp"
@@ -200,8 +206,8 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
         + adapter
         + '\nextern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {\n'
         + "  pto::comm::AsyncSession session{};\n"
-        + "  pypto_urma_scatter_get_f32(args, args, session, nullptr, nullptr, nullptr, 0, 0);\n"
-        + "  pypto_urma_gather_put_f32(args, args, session, nullptr, nullptr, nullptr, 0, 0);\n"
+        + "  pypto_urma_deferred_get_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
+        + "  pypto_urma_deferred_put_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
         + "  pypto_urma_put_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
         + "  pypto_urma_get_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
         + "}\n"
@@ -256,12 +262,19 @@ template <typename T> T* peer_mr_ptr(uint8_t*, uint32_t peer, uint64_t off) {
 }
 }
 namespace pto {
+enum class TileType { Vec };
+enum class BLayout { RowMajor };
+template <TileType, typename T, int, int, BLayout, int, int> struct Tile {};
 constexpr int DYNAMIC = -1;
-template <int...> struct Shape { template <typename... A> Shape(A...) {} };
+template <int...> struct Shape {
+  int64_t elements;
+  Shape(int, int, int, int, int64_t n) : elements(n) {}
+};
 template <int...> struct Stride { template <typename... A> Stride(A...) {} };
 template <typename T, typename S, typename R> struct GlobalTensor {
   T* ptr;
-  GlobalTensor(T* p, S, R) : ptr(p) {}
+  int64_t bytes;
+  GlobalTensor(T* p, S shape, R) : ptr(p), bytes(shape.elements * sizeof(T)) {}
 };
 }
 namespace simpler::urma { bool valid_domain_workspace(const Workspace&) { return true; } }
@@ -282,25 +295,33 @@ struct AsyncSession {
   uint32_t qpIdxBase = 0;
   uint8_t* contextGm = nullptr;
 };
-struct GatherSegment { const uint8_t* addr; uint32_t length; };
+bool expect_put = true;
 bool fail_post = false;
 int native_posts = 0;
 const AsyncSession* posting_session = nullptr;
 inline urma::UrmaCqePolicy expected_policy = urma::UrmaCqePolicy::OneCqe;
 inline AsyncSubmitMode expected_mode = AsyncSubmitMode::IMMEDIATE;
 inline uint32_t expected_batch = UINT32_MAX;
-template <DmaEngine Engine>
-AsyncEvent TPUT_ASYNC(uint8_t* dst, const GatherSegment* src, uint32_t count,
-                      const AsyncSession& session, uint32_t peer) {
+template <DmaEngine Engine, typename T>
+AsyncEvent record_post(T& dst, T& src, const AsyncSession& session, uint32_t peer, bool put) {
   static_assert(Engine == DmaEngine::URMA);
   assert(session.cfg.urma.cqePolicy == expected_policy);
   assert(session.submitMode == expected_mode && session.batchSize == expected_batch);
-  assert(count == 1 && peer == 1 && src->length == 32);
+  assert(put == expect_put && peer == 1);
+  assert(dst.bytes == 32 && src.bytes == 32);
   ++native_posts;
   posting_session = &session;
-  submitted_dst = reinterpret_cast<uint64_t>(dst);
-  submitted_src = reinterpret_cast<uint64_t>(src->addr);
+  submitted_dst = reinterpret_cast<uint64_t>(dst.ptr);
+  submitted_src = reinterpret_cast<uint64_t>(src.ptr);
   return {fail_post};
+}
+template <DmaEngine Engine, typename T>
+AsyncEvent TPUT_ASYNC(T& dst, T& src, const AsyncSession& session, uint32_t peer) {
+  return record_post<Engine>(dst, src, session, peer, true);
+}
+template <DmaEngine Engine, typename T>
+AsyncEvent TGET_ASYNC(T& dst, T& src, const AsyncSession& session, uint32_t peer) {
+  return record_post<Engine>(dst, src, session, peer, false);
 }
 }
 namespace simpler::urma {
@@ -316,14 +337,11 @@ bool wait_native_event(
 }
 struct Request { uint64_t dst, src; };
 template <typename T> Request UrmaTput(T dst, T src, uint8_t*, uint32_t) {
+  assert(dst.bytes == 32 && src.bytes == 32);
   return {reinterpret_cast<uint64_t>(dst.ptr), reinterpret_cast<uint64_t>(src.ptr)};
 }
 template <typename T> Request UrmaTget(T dst, T src, uint8_t* w, uint32_t p) {
   return UrmaTput(dst, src, w, p);
-}
-Request UrmaTput(uint8_t* dst, const pto::comm::GatherSegment* src, uint32_t count, uint32_t peer) {
-  assert(count == 1 && peer == 1 && src->length == 32);
-  return {reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src->addr)};
 }
 bool send_request_entry(AsyncCtx&, Request request) {
   ++submissions;
@@ -363,14 +381,12 @@ int main() {
     assert(errors == 4 && submissions == 2);
 
     pto::comm::AsyncSession session;
-    PyptoGatherDescriptors slot{};
-    auto* scratch = reinterpret_cast<uint8_t*>(&slot);
-    pypto_urma_gather_put(&raw_args, ctx, session, scratch, remote, local, 32, 1);
+    pypto_urma_submit<true, false>(&raw_args, ctx, session, remote, local, 32, 1);
     assert(errors == 4 && submissions == 3 && submitted_dst == 0x20040 && submitted_src == address);
-    pypto_urma_gather_put(&raw_args, ctx, session, scratch, outside, local, 32, 1);
+    pypto_urma_submit<true, false>(&raw_args, ctx, session, outside, local, 32, 1);
     comm.winSize = 1ULL << 34;
-    pypto_urma_gather_put(
-        &raw_args, ctx, session, scratch, remote, local, (1LL << 32) + 32, 1);
+    pypto_urma_submit<true, false>(
+        &raw_args, ctx, session, remote, local, (1LL << 32) + 32, 1);
     comm.winSize = 256;
     assert(errors == 6 && submissions == 3);
 
@@ -381,8 +397,8 @@ int main() {
     pto::comm::native_posts = 0;
     pto::comm::fail_post = false;
     auto put = [&](float* dst) {
-      return pypto_urma_gather_put<true>(
-          &raw_args, ctx, session, scratch, dst, local, 32, 1);
+      return pypto_urma_submit<true, true>(
+          &raw_args, ctx, session, dst, local, 32, 1);
     };
     assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
     assert(submitted_dst == 0x20044 && submitted_src == address);
@@ -406,7 +422,13 @@ int main() {
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
     pto::comm::expected_batch = 2;
     pypto_urma_set_session_config(session, 2, 2, 2);
-    assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
+    // Close the PUT prefix with a GET using the same queue and a new policy.
+    assert(pto::comm::posting_session == &session);
+    pto::comm::expect_put = false;
+    auto done = pypto_urma_submit<false, true>(&raw_args, ctx, session, local, remote + 1, 32, 1);
+    assert(pypto_urma_wait_event(&raw_args, done, session));
+    assert(submitted_dst == address && submitted_src == 0x20044);
+    pto::comm::expect_put = true;
     assert(errors == 8 && pto::comm::native_posts == 4);
     assert(session.cfg.urma.cqePolicy == pto::comm::expected_policy);
     assert(session.submitMode == pto::comm::expected_mode && session.batchSize == 2);
@@ -448,6 +470,9 @@ int main() {
     assert(session.cfg.urma.cqePolicy == pto::comm::urma::UrmaCqePolicy::NoCqe);
     assert(session.submitMode == pto::comm::AsyncSubmitMode::DEFER && session.batchSize == 8);
     assert(pto::comm::native_posts == 10 && pto::comm::posting_session == &session);
+    pypto_urma_set_session_config(session, 0, 0, UINT32_MAX);
+    pypto_urma_submit<false, false>(&raw_args, ctx, session, local, remote, 32, 1);
+    assert(submissions == 4 && submitted_dst == address && submitted_src == 0x20040);
   }
 }
 """
@@ -457,7 +482,7 @@ int main() {
         + preamble
         + _URMA_ERROR_HELPER
         + _URMA_SESSION_ADAPTER
-        + _URMA_GATHER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", "64")
+        + _URMA_EVENT_ADAPTER.replace("__PYPTO_WQE_BYTES__", "2048")
         + _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "")
         + cases
     )

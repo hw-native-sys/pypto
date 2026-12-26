@@ -747,8 +747,7 @@ def inject_gm_pipe_buffer() -> Pass:
     On backends whose cross-core pipe rides through GM (currently Ascend910), adds a
     ``__gm_pipe_buffer`` Out-tensor parameter to functions that issue ``initialize_pipe``
     ops and propagates it through callers. Orchestration functions materialize the
-    buffer locally via ``tensor.create``. Ascend950 uses the same mechanism for its
-    per-dispatch URMA Scatter descriptor scratch.
+    buffer locally via ``tensor.create``.
     """
 
 def split_vector_kernel() -> Pass:
@@ -857,7 +856,7 @@ def materialize_async_sessions() -> Pass:
     group can share a visible ``pld.system.make_session`` result on the same AIV.
     Without HOST bindings, reuse requires the same originating window. Configured
     URMA sessions share a queue with a warning and keep their own policies. RDMA sessions
-    stay separate.
+    stay separate. URMA tile posts share WQE scratch per physical session.
 
     Branches and loops may reuse outer sessions. Sessions created inside stay
     local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both

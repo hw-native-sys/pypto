@@ -14,11 +14,12 @@
 #include <cstdint>
 
 #include "runtime/src/a5/platform/include/common/platform_config.h"
+#include "src/ir/op/distributed/async_transfer.h"
 
 namespace pypto::backend {
 
 const AscendUrmaSpec& GetAscend950UrmaSpec() {
-  static const AscendUrmaSpec spec{PLATFORM_MAX_AIV_PER_THREAD * int64_t{64}};
+  static const AscendUrmaSpec spec{PLATFORM_MAX_AIV_PER_THREAD * int64_t{64}, ir::kUrmaWqeScratchBytes};
   return spec;
 }
 

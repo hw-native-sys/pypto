@@ -29,7 +29,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
   Thus `[1, 32]` inside `[16, 64]` and `[1, 2, 64]` inside `[2, 4, 64]` are
   contiguous, but `[2, 32]` and `[2, 1, 64]`, respectively, are not.
 
-## Explicit-session Scatter GET and Gather PUT on A5 TMR
+## Contiguous GET and PUT with an explicit A5 URMA session
 
 Use the URMA domain of the GET source or PUT destination. Each submission returns
 a destination alias and one event. Both endpoints must be dense row-major ND views with matching
@@ -37,12 +37,22 @@ shapes and dtypes. Lowering uses their offsets directly. Explicit strides must b
 on non-singleton axes. A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`. A `[2, 32]` view
 rejects the latter because it leaves a gap between rows.
 
-`pld.tensor.get_async_event(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
+`pld.tensor.get_async_event(dst, peer, src, session)` reads the peer's `src`.
+`pld.tensor.put_async_event(dst, peer, src, session)` writes the peer's `dst`.
+The remote range must fit the memory region registered for that peer.
+The local endpoint can be ordinary GM or a window in another domain.
 
-The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
-The local `dst` may be ordinary device GM or a window in another domain.
+[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) allocates one
+2 KiB UINT8 Vec tile per physical session that issues transfers. The ISA can stage
+32 single-SGE work queue entries (WQEs) in UB and copy them to the send queue
+with MTE3. The tile holds queue entries only. Data moves directly between GM
+endpoints. Neither direction requires a GM descriptor argument.
 
-`pld.tensor.put_async_event(dst, peer, src, session)` submits one Gather PUT.
+PTOAS builds the session with the planned tile. Generated C++ helpers use the
+contiguous Tensor overloads of `TPUT_ASYNC` and `TGET_ASYNC` with that session's
+current policy. Deferred completion uses Simpler's corresponding Tensor requests.
+This keeps policy changes ordered across control flow while
+[PTOAS #1893](https://github.com/hw-native-sys/PTOAS/issues/1893) is open.
 
 ### Session policy
 
@@ -82,7 +92,7 @@ result before using the data. A failed post or an unpublished completion target 
 
 Choose one completion operation per waitable event. With `pld.system.wait_event(event)` or
 `pld.system.wait_event(event, session)`, the issuing AIV waits on the native
-`TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver
+transfer event. A successful wait permits PUT source reuse or a local GET read. A PUT receiver
 still needs cross-rank synchronization before reading the data. With
 `pld.system.defer_wait_event(event)`, Simpler registers completion with the task,
 so keep `src` unchanged until that task retires.
@@ -92,9 +102,14 @@ to work around [PTOAS #1817](https://github.com/hw-native-sys/PTOAS/issues/1817)
 This preserves the order of submissions and waits even when the kernel only reads the success flag
 inside a loop that may run zero or more times.
 
-Both PUT paths write the source descriptor into a task-owned GM cache line reserved for the issuing AIV's PTO-ISA queue group. Both use the AIV's native session by reference. The session uses the destination domain's URMA workspace. Each PUT takes its remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
+Before a PUT the compiler orders potentially aliasing writes to the local source.
+A pending MTE3 Tile store requires a GM fence. Unknown write effects require
+whole-cache maintenance and a fence.
 
-Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. Before submission, the adapter checks that the computed byte count is in the range 1 byte through 256 MiB and that the full destination range fits within the communication window. Invalid requests report a task error. The caller must ensure that the source range fits its local allocation and that the destination stays within its own tensor view inside the window.
+Each explicit-session request covers 1 byte through 256 MiB. The compiler rejects
+invalid fixed sizes. The adapter checks the byte count, peer and remote window
+range before posting and reports invalid requests to the task. Callers must keep
+both ranges inside their tensor views and the local allocation.
 
 ## Task-owned Tensor PUT and GET
 

@@ -345,7 +345,7 @@ class KernelCacheAccess : public OperandVisitor {
   KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
                     SimtCacheSummary& simt_summary)
       : program_(program), definitions_(definitions), simt_summary_(simt_summary) {}
-  bool has_gather_put = false;
+  bool has_async_put = false;
   bool has_acquire_wait = false;
   bool has_syncall = false;
   bool has_other_cached_access = false;
@@ -375,7 +375,7 @@ class KernelCacheAccess : public OperandVisitor {
     if (!entry) {
       has_other_cached_access |= !ResolveVFCall(call, program_);
     } else {
-      has_gather_put |= IsAsyncTransferPut(call);
+      has_async_put |= IsAsyncTransferPut(call);
       has_acquire_wait |= IsOp(call, "pld.system.wait") || EventNeedsLocalAcquire(call, definitions_);
       has_syncall |= IsOp(call, "system.syncall");
       if (IsOp(call, "tensor.read")) {
@@ -1435,7 +1435,7 @@ class InsertCommMarkers : public StmtOnlyMutator {
   ProgramPtr program_;
 };
 
-// Order writes to local GM before a Gather PUT reads its payload.
+// Order writes to local GM before an async PUT reads its payload.
 //
 // A PUT needs a release for any write that may land in its source. Scoping
 // that to the source buffer alone would need the two buffers to be provably
@@ -1452,7 +1452,7 @@ class InsertCommMarkers : public StmtOnlyMutator {
 // A GM fence drains every preceding MTE3 store and `DCACHE_BYPASS` scalar
 // store, so it discharges those for all roots at once; opaque or cached
 // Scalar writes stay pending until whole-cache maintenance and a fence.
-class InsertGatherPayloadFences : public IRMutator {
+class InsertPutPayloadFences : public IRMutator {
  public:
   StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
 
@@ -1528,7 +1528,7 @@ class InsertGatherPayloadFences : public IRMutator {
 
   static bool MayWriteGm(const CallPtr& call) {
     // tile.load has an implicit read effect. These operations do not write
-    // local user payloads; Gather writes a peer's window and descriptor scratch.
+    // local user payloads. PUT writes a peer's window and stages WQEs in UB.
     // An async GET lands its payload in GM through the NIC, not through the
     // issuing core's D-cache or MTE3, and `wait_event` only observes that
     // arrival. Neither leaves a local write that a later PUT must release
@@ -1657,8 +1657,8 @@ Pass InsertCommFence() {
       auto body = func->body_;
       if (cache.has_syncall) body = MaterializeSyncAllOperands(program, gm_pipe).VisitStmt(body);
       body = InsertCommMarkers(program).Run(body);
-      if (cache.has_gather_put) {
-        body = InsertGatherPayloadFences().Run(body);
+      if (cache.has_async_put) {
+        body = InsertPutPayloadFences().Run(body);
       }
       if (cache.has_syncall) {
         body = InsertSyncAllPublishes(program, gm_pipe).Run(body);

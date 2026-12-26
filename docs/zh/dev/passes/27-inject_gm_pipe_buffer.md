@@ -16,10 +16,9 @@ codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量�
 按 `(pipe id, direction)` 分配互不重叠的 GM 区域，从而让 PTO codegen 可以独立映射
 每条 frontend pipe。
 
-在 Ascend950 上，`pld.tile.get_async` 和 `pld.tile.put_async` 共用一个 `__urma_scatter_scratch` 参数。
-每个任务为每个物理 AIV 预留 64 字节。Gather PUT 在此写入源描述符。连续 GET 沿用相同的调用约定。
+A5 URMA 在 [session 专用的 UB 存储区](43-materialize_async_sessions.md) 中暂存 WQE，无需为每个任务传递描述符张量。
 
-两种工作区都作为最后一个 `Out` 参数插入，位于末尾的通信上下文之前。非 void 函数在原有返回值之后
+GM pipe 工作区作为最后一个 `Out` 参数插入，位于末尾的通信上下文之前。非 void 函数在原有返回值之后
 返回工作区参数本身。调用者只提取原先使用的结果。例如，`Submit` 的结果从 `(out, tid)` 变为
 `(out, scratch, tid)`，调用者读取第 0 和第 2 项。void 函数保持原状。
 
@@ -29,7 +28,7 @@ codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量�
 **前置要求**：
 
 - 输入 IR 已完成 AIC/AIV 拆分并带有跨核 pipe setup（先运行 `ExpandMixedKernel`）。
-- 后端请求 GM pipe 缓冲区或正数大小的 URMA Scatter 临时缓冲区。
+- 后端请求 GM pipe 缓冲区。
 
 **何时使用**：在 `ExpandMixedKernel` 之后，针对请求上述缓冲区的后端运行。默认 tile pipeline 已经把它放在正确的位置。
 
@@ -53,7 +52,7 @@ program = inject_pass(program)
 ## 算法
 
 ```text
-1. 查找初始化跨核 pipe 或提交 URMA 传输的函数。
+1. 查找初始化跨核 pipe 的函数。
 2. 沿调用图向上传播工作区需求，保持同一 Group 各成员的参数布局一致。
    遇到 Orchestration 或 Graph 时停止，记录需要分配工作区的调用者。
 3. 在改写函数体前确定所有参数位置和返回槽。更新 Call 和 Submit 的实参、

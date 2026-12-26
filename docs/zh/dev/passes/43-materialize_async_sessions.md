@@ -19,7 +19,12 @@ Pass 按需根据 URMA 通信域布局特化函数。在每个 InCore 函数体�
 
 `FlattenCallExpr` 在本 Pass 之前将内联的 session 表达式绑定到变量。若调用方从嵌套 DSL 文本独立运行，需要先调用 `flatten_call_expr()`。
 
-阶段 2 的完成模式（`"wait"` 或 `"defer"`）记录传输的 event 是否由 `pld.system.defer_wait_event` 消费，Ascend 后端据此在 PTOAS 原生提交与 Simpler adapter 之间选择。其判定复用 `AsyncHandleProvenance` 的同一次遍历，因此 Pass 与该属性不会对"哪个消费者拥有该 event"产生分歧。
+阶段 2 的完成模式（`"wait"` 或 `"defer"`）记录传输的 event 是否由 `pld.system.defer_wait_event` 消费，Ascend 后端据此选择 ISA 提交并在核内等待，或由 Simpler 处理任务完成。其判定复用 `AsyncHandleProvenance` 的同一次遍历，因此 Pass 与该属性不会对"哪个消费者拥有该 event"产生分歧。
+
+合并后，Pass 沿别名和策略视图追溯每个 Tile PUT 或 GET 的物理队列，在保留的 URMA 构造点
+创建一个 `[1, 2048]` UINT8 Vec tile，并将同一个 tile 传给该队列的每次提交。
+显式使用让暂存 WQE 的空间一直保留到最后一次提交，覆盖跨循环或策略切换的批次。
+未用于传输的 session 无需分配 tile。生命周期重叠的独立队列使用各自的存储空间。
 
 ## 契约与边界
 

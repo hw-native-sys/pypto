@@ -51,7 +51,7 @@ SSA 值而存在。
 
 | 操作 | 结果 |
 | ---- | ---- |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 使用默认引擎。 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 为每个用于传输的物理 session 自动绑定一个 `[1, 2048]` UINT8 Vec tile。 |
 | `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 等价于 `s.set_config(...)`，原地替换 URMA 策略，不发布暂存请求。 |
 | `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
 | `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
@@ -75,7 +75,7 @@ L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
 在 A5 TMR 上，每个可等待的 Tensor PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
 两种完成操作都可以将发起传输的 session 作为第二个参数传入。
 
-- `wait_event(event)` 在当前核内等待原生 Gather PUT 或 Scatter GET 事件，返回成功标志。
+- `wait_event(event)` 在当前核内等待原生 PUT 或 GET 事件，返回成功标志。
 - `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
 
 在 A5 上通过 `s.set_config(...)` 配置后续 PUT 和 GET。仅隐式默认提交允许 `defer_wait_event`。

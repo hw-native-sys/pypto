@@ -19,6 +19,9 @@
 namespace pypto::ir {
 
 inline constexpr int64_t kRdmaScratchBytes = 512;
+// A physical URMA session can stage 32 single-SGE WQEs of 64 bytes each.
+// This also meets PTOAS's 1184-byte minimum for build_urma_session.
+inline constexpr int64_t kUrmaWqeScratchBytes = 2048;
 
 template <typename Op>
 inline bool IsTensorEventTransfer(const Op& op) {

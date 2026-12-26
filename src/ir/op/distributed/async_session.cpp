@@ -61,27 +61,26 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
   comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp, /*allow_rdma=*/true);
   const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
-  CHECK(args.size() == 1 || (rdma && args.size() == 2))
-      << kMakeSessionOp
-      << (rdma ? " RDMA requires (comm_ctx[, scratch])"
-               : " requires exactly 1 public positional argument (comm_ctx) for URMA");
+  CHECK(args.size() == 1 || args.size() == 2) << kMakeSessionOp << " requires (comm_ctx[, scratch])";
   CHECK(args[0]) << kMakeSessionOp << " requires a communication context";
   if (args.size() == 2) {
+    const auto bytes = rdma ? kRdmaScratchBytes : kUrmaWqeScratchBytes;
+    const auto* engine = rdma ? "RDMA" : "URMA";
     const auto scratch = args[1] ? As<TileType>(args[1]->GetType()) : nullptr;
     CHECK(scratch && scratch->dtype_ == DataType::UINT8 && scratch->shape_.size() == 2 &&
           (!scratch->GetMemorySpace() || scratch->GetMemorySpace() == MemorySpace::Vec))
-        << kMakeSessionOp << " RDMA scratch must be a UINT8 Vec tile [1, 512]";
+        << kMakeSessionOp << " " << engine << " scratch must be a UINT8 Vec tile [1, " << bytes << "]";
     for (size_t i = 0; i < 2; ++i) {
       const auto dim = As<ConstInt>(scratch->shape_[i]);
-      CHECK(dim && dim->value_ == (i == 0 ? 1 : kRdmaScratchBytes))
-          << kMakeSessionOp << " RDMA scratch must have static shape [1, 512]";
+      CHECK(dim && dim->value_ == (i == 0 ? 1 : bytes))
+          << kMakeSessionOp << " " << engine << " scratch must have static shape [1, " << bytes << "]";
     }
-    // A parsed tile.create may still have unresolved memory space; InjectGMPipeBuffer
-    // rechecks its Vec placement after InferTileMemorySpace.
+    // An explicit RDMA tile.create may still have unresolved memory space.
+    // InjectGMPipeBuffer rechecks its Vec placement after InferTileMemorySpace.
     CHECK(!scratch->tile_view_ || (scratch->tile_view_->blayout == TileLayout::row_major &&
                                    scratch->tile_view_->slayout == TileLayout::none_box &&
                                    scratch->tile_view_->compact == CompactMode::null))
-        << kMakeSessionOp << " RDMA scratch requires flat row-major layout";
+        << kMakeSessionOp << " " << engine << " scratch requires flat row-major layout";
   }
   CheckHandle<CommCtxType>(kMakeSessionOp, "a CommCtx", args[0], "pld.system.get_comm_ctx");
   return GetAsyncSessionType();
@@ -99,9 +98,7 @@ void ValidatePutEndpoints(const std::vector<ExprPtr>& args, const std::string& n
       << name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
       << " vs src " << args[2]->GetType()->TypeName();
 
-  // No packing or staging is provided, so both physical views must be dense
-  // row-major - the Gather descriptor describes one contiguous byte range per
-  // segment.
+  // One contiguous transfer covers both dense physical views without packing.
   comm_op::ValidateAsyncEndpointView(dst_type, name, "dst");
   comm_op::ValidateAsyncEndpointView(src_type, name, "src");
   comm_op::ValidateTransferShapeContract(dst_type->shape_, src_type->shape_, name,
@@ -198,12 +195,12 @@ REGISTER_OP("pld.system.make_session")
     .set_description("Construct a mutable AIV-local URMA or RDMA session for a communication workspace.")
     .set_op_category("DistributedOp")
     .add_argument("comm_ctx", "Communication domain context from pld.system.get_comm_ctx")
-    .add_argument("scratch", "Optional UINT8 Vec tile [1, 512] for RDMA, omitted for URMA")
+    .add_argument("scratch", "UINT8 Vec tile for RDMA metadata or compiler-managed URMA WQEs")
     .set_attr<int>("engine")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .set_no_duplicate()
     .no_memory_spec()
-    // Reads the context; native RDMA metadata loads write only planned scratch.
+    // A session borrows its planned workspace through the last submission.
     .set_arg_effect(0, ArgEffect::Read)
     .set_arg_effect(1, ArgEffect::ReadWrite)
     .set_workspace_arg(1)
