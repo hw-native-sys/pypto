@@ -288,7 +288,8 @@ counterpart, through the same loader: it is written atomically, removed
 whenever the program compiled into that directory has no signature to record,
 and validated field by field on load — including the `distributed_config` block
 — so a hand-edited or truncated sidecar fails with one `ValueError` naming the
-file and the recompile that regenerates it.
+file and the recompile that regenerates it. Recompile saved HOST entries when
+upgrading to the Simpler `GroupTaskArgs` API.
 
 L3 replay forwards runtime DFX fields from `RunConfig` through each chip
 dispatch. Artifacts are written under
@@ -298,7 +299,7 @@ correctness re-checks and L3 runtime diagnostics.
 
 ### Rebinding arrays after reload
 
-For a HOST signature containing tensor arrays, schema 5 of `distributed_meta.json`
+For a HOST signature containing tensor arrays, schema 11 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
 direction. Dynamic dimensions are stored as `-1`. The entry digest covers
 the generated HOST source, including ordered worker lists,

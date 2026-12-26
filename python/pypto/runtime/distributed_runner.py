@@ -650,12 +650,12 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             f"orchestration module is malformed — regenerate via distributed codegen."
         )
     entry_fn = entry_candidates[0]
-    if getattr(entry_fn, "_requires_spmd", False) is True:
+    if getattr(entry_fn, "_requires_group_task_args", False) is True:
         from simpler import task_interface  # noqa: PLC0415
 
-        if not hasattr(task_interface, "SpmdTaskArgs"):
+        if not hasattr(task_interface, "GroupTaskArgs"):
             raise RuntimeError(
-                "This HOST entry requires Simpler SpmdTaskArgs support. "
+                "This HOST entry requires Simpler GroupTaskArgs support. "
                 "Install the matching Simpler runtime before preparing the Worker."
             )
     if getattr(entry_fn, "_requires_host_domain", False):

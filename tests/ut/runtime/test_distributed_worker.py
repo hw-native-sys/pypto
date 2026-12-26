@@ -472,7 +472,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
 def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
     compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    patched_setup["load_entry"].return_value[0]._requires_spmd = spmd
+    patched_setup["load_entry"].return_value[0]._requires_group_task_args = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
         with patch.object(rt, "_next_dispatch_frame") as reserve:
@@ -488,8 +488,10 @@ def test_stacked_tensor_requires_array_signature_before_submission(patched_setup
 def test_spmd_preflight_requires_template_support(tmp_path, patched_setup):
     entry = tmp_path / "orchestration" / "host_orch.py"
     entry.parent.mkdir()
-    entry.write_text("def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_spmd = True\n")
-    with pytest.raises(RuntimeError, match="SpmdTaskArgs"):
+    entry.write_text(
+        "def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_group_task_args = True\n"
+    )
+    with pytest.raises(RuntimeError, match="GroupTaskArgs"):
         _load_orch_entry(tmp_path)
     patched_setup["construct"].assert_not_called()
 
@@ -2317,7 +2319,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([param], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=spmd), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=spmd), None)
 
         with DistributedWorker(compiled, l2_transport=transport):
             assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (transport is None)
@@ -2328,7 +2330,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([_param("x", [2, 8])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=True), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=True), None)
 
         _execute_distributed(compiled, [torch.zeros(2, 8)])
 

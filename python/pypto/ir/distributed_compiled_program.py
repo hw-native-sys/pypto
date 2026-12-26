@@ -66,9 +66,10 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_artifact_metadata`` (both feed the build-kind marker table there) and is
 # re-exported here, where the rest of the L3 metadata contract lives. Bump
 # ``_META_SCHEMA`` on any incompatible format change.
-_META_SCHEMA = 3
-_EXTERNAL_META_SCHEMA = 4
-_TENSOR_ARRAY_META_SCHEMA = 5
+# Generated HOST code in each format can import Simpler's GroupTaskArgs API.
+_META_SCHEMA = 9
+_EXTERNAL_META_SCHEMA = 10
+_TENSOR_ARRAY_META_SCHEMA = 11
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable

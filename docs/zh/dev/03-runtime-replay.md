@@ -252,7 +252,8 @@ post-SSA 名字），chip callables 通过遍历 `next_levels/` 重建；
 `distributed_meta.json` 与单芯片 sidecar 共用同一套加载逻辑，因而契约一致：
 原子写入；当编译进该目录的程序没有可记录的签名时直接删除；加载时逐字段校验
 （含 `distributed_config` 块）。所以手改或被截断的 sidecar 会以一个
-`ValueError` 失败，并指明文件名与重新编译的修复方式。
+`ValueError` 失败，并指明文件名与重新编译的修复方式。升级至 Simpler 的
+`GroupTaskArgs` API 后，请重新编译已保存的 HOST 入口。
 
 L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派发，产物写入
 `dfx_outputs/rank{r}/d{k}/`；onboard 泳道使用
@@ -261,7 +262,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 
 ### 重载后重新绑定数组
 
-含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 5。`array_extent`
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 11。`array_extent`
 记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 

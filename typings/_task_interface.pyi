@@ -273,7 +273,7 @@ class TensorArgType(enum.Enum):
 class TaskHandle:
     pass
 
-class SpmdTaskArgs:
+class GroupTaskArgs:
     """Snapshot one template for an ordered local CHIP group."""
 
     def __init__(self) -> None: ...

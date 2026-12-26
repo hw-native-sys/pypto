@@ -60,7 +60,8 @@ subsequent private requests build again. This is not a private-object cache.
 Public program compilation emits `["program"]`; internal kernel-contract
 compilation emits `["kernel"]`. Single-chip `compiled_meta.json` schema 3 stores
 logical and lowered signatures plus ordered external return aliases. Distributed
-metadata remains schema 3 and program-only. `CompiledProgram` composes the shared
+metadata is program-only and uses schema 9 for ordinary HOST signatures, 10 for
+external windows and 11 for tensor arrays. `CompiledProgram` composes the shared
 `CompiledArtifact`; metadata restoration does not load binaries or start workers.
 Consumers require their declared capability. No public JIT calling mode changes.
 

@@ -294,6 +294,7 @@ class DistributedCodegen : public CodegenBase {
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
   [[nodiscard]] std::string LocalImportName(std::string name) const;
+  [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;

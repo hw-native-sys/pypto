@@ -115,7 +115,7 @@ its named windows to independently compiled HOST entries. Each entry declares a
 static, contiguous ND `pld.DistributedTensor` for each window. Each invocation
 selects the owner and slot through its actual `DomainTensor` arguments.
 
-The schema 4 and 5 sidecars mark external parameters with `is_distributed` in declaration order.
+The schema 10 and 11 sidecars mark external parameters with `is_distributed` in declaration order.
 Reload uses these parameters to reconstruct the scalar suffix. Each window
 occupies one scalar slot holding its buffer index. The paired hidden context at
 the end occupies three uint64 slots for the eight-byte little-endian owner ID,
@@ -183,7 +183,8 @@ buffers. Simpler checks allocation identity against the selected worker at
 group submission. Arrays and `pld.spmd` follow the usual L3 transport
 selection. Eligible standalone A3 workers use Direct MPI by default.
 Use `compiled.prepare(l2_transport="mailbox")` to select local mailbox
-explicitly. Both transports require `SpmdTaskArgs` for `pld.spmd`.
+explicitly. For either transport, each `pld.spmd` lowers to one
+`orch.submit_next_level_group` call with a `GroupTaskArgs` template.
 
 The worker binds CPU views, device shards and ordering tokens before entering
 the HOST callback. A `StackedDeviceTensor` requires a parameter declared as
@@ -197,10 +198,10 @@ The worker binds the array's shards as a tuple of Simpler tensors.
 All shards in an array must have the same shape and dtype, including
 the same size along each dynamic axis. For `weights[r]`, the generated code
 passes the entire tuple directly to
-`SpmdTaskArgs.add_tensor` in logical rank order.
+`GroupTaskArgs.add_tensor` in logical rank order.
 
 For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
-`SpmdTaskArgs.add_scalar` call with a constant tuple of logical ranks.
+`GroupTaskArgs.add_scalar` call with a constant tuple of logical ranks.
 For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
 worker 1. A shared scalar occupies one slot in each member's argument list.
 For a per-rank scalar the helper passes an ordered list or tuple to the same
@@ -210,7 +211,7 @@ Dynamic scalar calculations share a single loop over logical ranks. Tensor
 bindings and submission stay outside that loop.
 
 For a dense `pl.Tensor`, `x[r]` passes the original descriptor to
-`SpmdTaskArgs.add_tensor` with the local shape, strides and byte distance between rows, including
+`GroupTaskArgs.add_tensor` with the local shape, strides and byte distance between rows, including
 padding. A 6D HOST tensor stays a single descriptor. Its 5D row shape and
 strides are supplied to `add_tensor` when building the group. General affine
 slices use the descriptor's current geometry, with one byte per BOOL element.
