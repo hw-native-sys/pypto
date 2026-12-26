@@ -641,10 +641,10 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO passes the source predicate directly to `pto.vmi.vcvt` when PTOAS v0.85
-has a masked layout. For integer widening, non-saturating integer narrowing,
-INT8 to FP16, FP16 ↔ BF16, FP32 to BF16 or FP8, FP16 or FP32 to HF8, and
-packed FP4 encoding, PyPTO first clears inactive input bits with a predicated
+PTOAS v0.86 accepts the source predicate directly on `pto.vmi.vcvt` for
+FP32 to BF16, FP8E4M3FN and FP8E5M2. For integer widening, non-saturating
+integer narrowing, INT8 to FP16, FP16 ↔ BF16, FP16 or FP32 to HF8, and packed
+FP4 encoding, PyPTO first clears inactive input bits with a predicated
 `vor`. This preserves active floating-point bit patterns and applies the
 predicate before pairing BF16 lanes. Omitting `mask` converts all logical lanes.
 `convert` requires different source and destination dtypes.
@@ -805,8 +805,8 @@ supported and callers must keep them in range. Constant counts are validated.
 These four APIs have no `pmode` argument and access no UB memory themselves.
 
 On A5, dynamic grouped masks support 8-, 16-, and 32-bit consumers,
-including UINT8 histogram inputs. Above eight groups,
-PyPTO compares a repeating VMI lane index with the active count.
+including UINT8 histogram inputs. PyPTO emits `pto.vmi.create_group_mask`
+for all supported group counts, including 16 groups of 16 lanes.
 
 VF helpers derive typed pointers from one shared UB base and express offsets
 in each Tile's own elements.

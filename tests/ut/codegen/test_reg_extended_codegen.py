@@ -750,14 +750,13 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     assert helper.parameter_types[0] == "!pto.ptr<ui8, ub>"
     assert helper.parameter_indices[0] == (1 if reverse_captures else 0)
     assert "pto.castptr" in helper.source
-    assert helper.source.count("pto.vmi.create_group_mask") == (2 if dynamic else 1)
+    assert helper.source.count("pto.vmi.create_group_mask") == (3 if dynamic else 2)
     for name in ("vchist", "vdhist"):
         assert helper.source.count(f"pto.vmi.{name}") == 1
     assert "num_groups = 8, group_size = 16" in helper.source
-    assert "group = 16 : i64} : i8 -> !pto.vmi.vreg<256xi8>" in helper.source
-    assert re.search(r"%group_count = arith.index_cast %\w+ : index to i8", helper.source)
+    # Both histograms must consume the same native 16-group predicate.
     group = re.search(
-        r'(%\w+) = pto\.vmi\.vcmps %group_positions, %group_count, %group_all {cmp = "lt"}', helper.source
+        r"(%\w+) = pto\.vmi\.create_group_mask %\w+ \{num_groups = 16, group_size = 16\}", helper.source
     )
     assert group is not None
     for name in ("vchist", "vdhist"):

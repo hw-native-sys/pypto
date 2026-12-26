@@ -977,9 +977,6 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
             (DataType.BF16, DataType.FP16),
             (DataType.FP16, DataType.HF8),
             (DataType.FP32, DataType.HF8),
-            (DataType.FP32, DataType.BF16),
-            (DataType.FP32, DataType.FP8E4M3FN),
-            (DataType.FP32, DataType.FP8E5M2),
         }
         or (
             src_dtype.is_int()

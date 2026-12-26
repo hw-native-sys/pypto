@@ -40,6 +40,7 @@ CASES = (
     "indexed_base_f16",
     "histogram128",
     "histogram256",
+    "histogram256_g16",
     "reinterpret",
     "mx_quant",
     "unmasked_f32",
@@ -71,6 +72,7 @@ _CASE_SRC_DTYPES: dict[str, Any] = {
     "indexed_base_f16": pl.FP16,
     "histogram128": pl.UINT8,
     "histogram256": pl.UINT8,
+    "histogram256_g16": pl.UINT8,
     "reinterpret": pl.UINT32,
     "unmasked_bf16": pl.UINT16,
     "block_stride128": pl.UINT16,
@@ -99,7 +101,9 @@ def _mask_prefix_sum_body():
     return body
 
 
-def _histogram_body(bins: int):
+def _histogram_body(bins: int, groups: int):
+    group_size = 256 // groups
+    const_active = 7 if groups == 16 else 37
     dtype, output_dtype = pl.UINT8, pl.UINT16
 
     @pl.jit.incore
@@ -110,12 +114,12 @@ def _histogram_body(bins: int):
     ) -> pl.Tensor[[1, 1024], output_dtype]:
         a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
         c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
-        limit_count = pl.cast(n * 4, pl.INT32)
+        limit_count = pl.cast(n * groups, pl.INT32)
         active = pl.cast(n, pl.INDEX)
         with pl.reg_scope():
             x = pl.reg.load(a, lanes=256)
             acc = pl.reg.load(c, lanes=bins)
-            grouped = pl.reg.create_group_mask(37, num_groups=4, group_size=64)
+            grouped = pl.reg.create_group_mask(const_active, num_groups=groups, group_size=group_size)
             idx = pl.reg.index_gen(0, lanes=256, dtype=pl.INT32)
             limit = pl.reg.broadcast(limit_count, lanes=256, dtype=pl.INT32)
             seed = pl.reg.full_mask(lanes=256)
@@ -123,7 +127,7 @@ def _histogram_body(bins: int):
             mask = pl.reg.mask_and(grouped, prefix)
             # First update consumes the runtime per-group count directly; the
             # second retains coverage of the constant mask intersected with a prefix.
-            dynamic_mask = pl.reg.create_group_mask(active, num_groups=4, group_size=64)
+            dynamic_mask = pl.reg.create_group_mask(active, num_groups=groups, group_size=group_size)
             h = pl.reg.chist(acc, x, dynamic_mask)
             d = pl.reg.dhist(acc, x, dynamic_mask)
             h2 = pl.reg.chist(h, x, mask)
@@ -485,7 +489,7 @@ def _case_types_and_body(case: str) -> tuple[Any, Any, int, Any]:
     elif case == "float32":
         body = _float32_body()
     elif case.startswith("histogram"):
-        body = _histogram_body(bins)
+        body = _histogram_body(bins, groups=16 if case == "histogram256_g16" else 4)
     elif case == "reinterpret":
         body = _reinterpret_body()
     elif case == "mx_quant":
@@ -659,8 +663,9 @@ def _golden(case: str, data: np.ndarray, n: int) -> np.ndarray:
     if case.startswith("histogram"):
         bins = 128 if case == "histogram128" else 256
         lanes = np.arange(256)
-        counts = np.bincount(data[lanes % 64 < n], minlength=256)
-        second_mask = (lanes % 64 < 37) & (lanes < n * 4)
+        groups, group_size, const_active = (16, 16, 7) if case == "histogram256_g16" else (4, 64, 37)
+        counts = np.bincount(data[lanes % group_size < n], minlength=256)
+        second_mask = (lanes % group_size < const_active) & (lanes < n * groups)
         second_counts = np.bincount(data[second_mask], minlength=256)
         cumulative = np.cumsum(counts)[:bins]
         acc = expected[:bins].astype(np.uint64)
@@ -744,6 +749,8 @@ def _golden_arithmetic_or_indexed(case: str, data: np.ndarray, expected: np.ndar
 
 
 def _case_lengths(case: str) -> tuple[int, ...]:
+    if case == "histogram256_g16":
+        return (0, 1, 7, 8, 15, 16)
     if case.startswith("block_stride"):
         lanes = int(case.removeprefix("block_stride"))
         return tuple(n for n in (0, 1, 15, 16, 17, 37, 127, 128, 129, 255, 256) if n <= lanes)

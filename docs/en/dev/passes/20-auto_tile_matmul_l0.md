@@ -84,7 +84,7 @@ For each `tile.matmul`, `tile.matmul_acc`, or `tile.matmul_bias` in an InCore-ty
 
    **Placement (direct-store vs Mat-scratch).** Both grids hand each `[m, n]` Acc sub-tile to a `SubtilePlacer`. The **`DirectGmPlacer`** stores it to the DDR output (`tile.store`, above). The **`MatScratchPlacer`** instead keeps the whole `[M, N]` result on-chip in an L1/**Mat** scratch — created once with `tile.create(target_memory=Mat)` (whose implicit NZ TileView `col_major/row_major` is the matmul-operand layout), then each sub-tile is assembled in place via `tile.assemble(scratch, sub, [mi, ni])`. For the low-precision bf16/f16 scratch used by the chained path this Acc→Mat writeback lowers to FIXPIPE `pto.tinsert`; a supported same-dtype full-window assemble uses `pto.subview` + `pto.tmov`. The pass selects Mat-scratch when the matmul result's uses are **all** matmul-operand reads *and* the `[M, N]` scratch fits the backend's Mat capacity (`GetMemSize(MemorySpace::Mat)`) — a conservative necessary-condition gate that keeps oversized chained matmuls on the deferred `PH-AT-006` path instead of emitting an impossible on-chip allocation (a full packed-peak check that also accounts for coexisting Mat tensors is a follow-up). On selection it remaps the result `Var` to the scratch so the consumer reads it on-chip. `tile.assemble`'s `set_output_memory_inherit_input()` makes the chain share one Mat base, so the assemble is in place (no unsupported Mat→Mat preservation copy). Both the split-K (unrolled, constant offsets) and full-K (pipelined, loop-variable offsets) grids drive either placer.
 
-   > **Legacy-PyPTO limitation — operand-stationary chained producers + L0 packing.** A chained-matmul (Mat-scratch) producer shares L0 with its consumer (sequential; the intermediate stays in L1, never DDR — the `L0C→L1→L0A` trip). An A/B-stationary producer pins one monolithic full-L0 operand buffer while a pipelined consumer needs multiple smaller buffers. The legacy PYPTO planner's `AllocateMemoryAddr` bump-stacks reuse classes and never subdivides a freed region (for example, reusing a 64 KB producer buffer for one 32 KB consumer slot wastes 32 KB, and the other slot spills → L0 overflow), so the pass forces Mat-scratch producers to **output-stationary only under that planner**. `DSA_RP` and `PTOAS` retain the chooser's operand-stationary schedule. PTOAS additionally retains its previous dbC enumeration to avoid the A2/A3 Left-memory packing regression exposed by forcing this chain to single-C. Adding equivalent lifetime-aware subdivision to the legacy allocator is tracked by [issue #1908](https://github.com/hw-native-sys/pypto/issues/1908).
+   > **Legacy-PyPTO limitation — operand-stationary chained producers + L0 packing.** A chained-matmul (Mat-scratch) producer shares L0 with its consumer (sequential; the intermediate stays in L1, never DDR — the `L0C→L1→L0A` trip). An A/B-stationary producer pins one monolithic full-L0 operand buffer while a pipelined consumer needs multiple smaller buffers. The legacy PYPTO planner's `AllocateMemoryAddr` bump-stacks reuse classes and never subdivides a freed region (for example, reusing a 64 KB producer buffer for one 32 KB consumer slot wastes 32 KB, and the other slot spills → L0 overflow), so the pass forces Mat-scratch producers to **output-stationary only under that planner**. `DSA_RP` and `PTOAS` retain the chooser's operand-stationary schedule. PTOAS also retains its existing dbC candidates. Adding equivalent lifetime-aware subdivision to the legacy allocator is tracked by [issue #1908](https://github.com/hw-native-sys/pypto/issues/1908).
 
    **Shape-preserving fallback.** For a fresh `tile.matmul` or `tile.matmul_bias`, if neither M/N placement can accept the result's consumers, retry the chooser with `m == M`, `n == N`, output stationarity, and one accumulator. This K-only fallback preserves the result and its consumers while splitting oversized operands under every planner. The same retry applies when a selected N grid needs a Mat bias window that cannot be reconstructed: it reuses the original full bias snapshot and applies bias only on the first K block. Both the full output and the full Bias vector must fit their physical memories; otherwise the original rejection is preserved. The chooser still enforces physical L0A/L0B/L0C capacity; an output that itself exceeds L0C remains deferred. For example, the FP32 batch-transposed `(B, M, K, N) = (4, 64, 128, 512)` case keeps its batch assembly and reduces K in legal panels instead of allocating a 256 KiB Right tile in 64 KiB L0B. Successful M/N schedules retain their existing planner and buffering policy. Caller-owned `tile.matmul_acc` reductions retain their existing scheduling: this fallback does not replan their K loops, because call-local capacity checks do not account for enclosing pipeline replication.
 
@@ -253,20 +253,14 @@ loop would require twice its full-L0 budget.
 `allow_double_buffer_c=false` before invoking `ChooseL0Tile` for PYPTO and
 DSA_RP, regardless of the stored legacy flag. These planners search the genuine
 single-C design space, rather than selecting at half capacity and stripping
-the buffering afterward. PTOAS retains `allow_double_buffer_c=true`: forcing
-its existing chained-matmul workloads to single-C exposes a native Left-memory
-packing limitation. Preserving its previous enumeration avoids that compile
-regression; it does not repair the allocator or establish a dbC speedup.
-Automatic recognition of existing L0 pipelines remains disabled for all planners.
+the buffering afterward. PTOAS retains `allow_double_buffer_c=true` and
+continues to consider both single-C and double-C schedules. Automatic
+recognition of existing L0 pipelines remains disabled for all planners.
 
-The original BF16 `(256x256 @ 256x256) @ 256x64` chain still exposes a
-**pre-existing PTOAS A5 limitation** with this preserved policy: a 64 KiB Left
-producer buffer precedes two co-live 32 KiB consumer buffers, but native
-whole-buffer reuse requests 96 KiB instead of subdividing the dead producer's
-storage. The same emitted program fails on the pre-policy base. Native Tile/Buffer
-tests track that exact overflow as a strict expected failure; the system test
-excludes only PTOAS on A5/A5 simulation. A2/A3 PTOAS coverage is restored.
-This policy does not repair PTOAS allocation or change the numerical workload.
+For the BF16 `(256x256 @ 256x256) @ 256x64` chain on A5, the producer releases
+its 64 KiB Left buffer before the consumer needs two 32 KiB buffers at once.
+PTOAS v0.86 can split the released range between the consumer buffers. The
+chain fits in 64 KiB with both Tile IR and Buffer IR.
 
 The chooser API retains dbC design points for explicit cost queries.
 Explicit buffering IR still
