@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Execute L3 distributed programs via simpler Worker(level=3)."""
+"""Execute L3 distributed programs via a Simpler L3 Worker."""
 
 from __future__ import annotations
 
@@ -745,43 +745,36 @@ def _construct_worker(
     disable_pgo: bool = False,
     use_direct_mpi: bool | None = None,
 ) -> Any:
-    """Construct a simpler ``Worker(level=3)`` from the distributed config."""
+    """Construct a Simpler L3 Worker from the distributed config."""
     if startup_timeout_s is not None and (not math.isfinite(startup_timeout_s) or startup_timeout_s <= 0):
         raise ValueError(
             "DistributedWorker startup_timeout_s must be a positive finite number of seconds, "
             f"got {startup_timeout_s!r}"
         )
 
-    from simpler.worker import (  # noqa: PLC0415
-        Worker,
-    )
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker_config: dict[str, Any] = {
-        "level": 3,
-        "device_ids": dc.device_ids,
-        "num_sub_workers": num_sub,
-        "platform": platform,
-        "runtime": runtime_name,
-        "disable_pgo": disable_pgo,
-    }
-    # Simpler now derives A5 transfer scheduling from the submitted run. Keep
-    # enable_sdma here only for PyPTO's transport selection above; it is no
-    # longer a Worker construction option.
-    if startup_timeout_s is not None:
-        worker_config["startup_timeout_s"] = startup_timeout_s
+    # Simpler assigns logical ranks in declaration order, independently for
+    # chip and subworker children. Keep the configured device order intact.
+    children = [WorkerSpec(2, device_id=device) for device in dc.device_ids]
+    children.extend(WorkerSpec(kind="sub") for _ in range(num_sub))
     if use_direct_mpi is None:
         use_direct_mpi = _default_l3_direct_mpi(platform, runtime_name, num_sub, enable_sdma)
-    # Simpler exposes the transport selector even in mailbox-only builds.
-    # The native binding exports its progress engine only when compiled with MPI.
-    has_transport_selector = "device_ips" in inspect.signature(Worker).parameters
-    if has_transport_selector and use_direct_mpi:
+    if use_direct_mpi:
         use_direct_mpi = importlib.util.find_spec("mpi4py") is not None and hasattr(
             importlib.import_module("_task_interface"), "_MpiDirectProgress"
         )
-    if has_transport_selector and not use_direct_mpi:
-        worker_config["l2_transport"] = "mailbox"
-    worker = Worker(**worker_config)
-    if has_transport_selector and use_direct_mpi:
+
+    options = {} if startup_timeout_s is None else {"startup_timeout_s": startup_timeout_s}
+    worker = Worker(
+        WorkerSpec(3, children=children),
+        platform=platform,
+        runtime=runtime_name,
+        transport="mpi" if use_direct_mpi else "mailbox",
+        disable_pgo=disable_pgo,
+        **options,
+    )
+    if use_direct_mpi:
         setattr(worker, "_pypto_uses_direct_mpi", True)
     return worker
 
@@ -850,14 +843,14 @@ def _register_callables(
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Register SubWorker + Chip callables before ``w.init()``.
 
-    Both must happen before ``w.init()`` so the L3 fork inherits the registry
-    via COW (runtime PR #710); the emitted host_orch then dispatches via cids —
+    Simpler publishes the registered callables to the matching children
+    during startup. The generated host orchestration submits their handles via
     ``orch.submit_sub(sub_ids[name], …)`` / ``orch.submit_next_level(callables[name], …)``.
     """
     # ``w.register`` returns an opaque ``CallableHandle`` (runtime #891); typed
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
-    sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
+    sub_ids: dict[str, Any] = {name: w.register(fn, kind="sub") for name, fn in sub_worker_fns.items()}
     # A host control tensor can change the schedule within a single Calendar bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
@@ -1723,7 +1716,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     coerced_args: Sequence[torch.Tensor | DeviceTensor | StackedDeviceTensor],
     config: RunConfig | None = None,
 ) -> None:
-    """Execute a distributed compiled program once via simpler Worker(level=3).
+    """Execute a distributed compiled program once via a Simpler L3 Worker.
 
     One-shot path: runs the full setup, dispatches once, then tears the Worker
     down. Scalar parameters are read from zero-dimensional CPU tensors. Tensor
@@ -1977,7 +1970,7 @@ class ReadOnlyHostTensor:
 class DistributedWorker(Worker):
     """L3 distributed execution handle: prepare once, dispatch many.
 
-    Holds an initialized simpler ``Worker(level=3)`` plus all setup artifacts
+    Holds an initialized Simpler L3 Worker plus all setup artifacts
     (chip callables, host_orch entry, sub-worker fns, comm bootstrap) so the
     expensive setup — ``_compile_and_assemble``, generated-module loading, Worker
     construction + registration + ``init()`` (fork) — happens exactly once.
@@ -2044,6 +2037,9 @@ class DistributedWorker(Worker):
     binding raises ``ValueError`` at prepare time. A callback may also replace a
     concrete SubWorker's generated body. Each name must be a sub-worker the
     program declares; an unknown name raises ``ValueError``.
+    Simpler serializes callbacks for child processes. Pass mutable results
+    through task arguments or explicitly shared storage. A tensor captured
+    by the closure is copied even if the parent called ``share_memory_()``.
     (``sub_worker_overrides`` is a deprecated alias for ``callbacks``.)
 
     **Multi-program dispatch.** Pass a sequence of compatible
@@ -2220,9 +2216,8 @@ class DistributedWorker(Worker):
             self._enable_sdma = enable_sdma
             self._next_persistent_index = len(programs)
 
-            # Phase 2: one worker for all programs. Register every program's
-            # callables before ``init()`` so the L3 fork inherits the whole
-            # registry via COW; each program keeps its own cids in its state.
+            # One worker hosts all programs. Register their callables before
+            # startup and keep the resulting handles in each program's state.
             self._uses_direct_mpi = (
                 l2_transport is None
                 and _default_l3_direct_mpi(primary.platform, runtime_name, num_sub, enable_sdma)
@@ -2743,7 +2738,7 @@ class DistributedWorker(Worker):
     def committed_device_memory(self, worker_id: int = 0) -> int:
         """Total device HBM (bytes) committed by chip *worker_id*'s ``MemoryAllocator``
         (tensors + pooled arenas + runtime buffers). Routes through the underlying
-        simpler ``Worker(level=3)`` facade, which forwards a
+        Simpler L3 Worker facade, which forwards a
         ``CTRL_COMMITTED_DEVICE_MEMORY`` query to the forked chip child. Sum across
         ``worker_id``s for a multi-chip total."""
         self._require_open("committed_device_memory")
@@ -2754,7 +2749,7 @@ class DistributedWorker(Worker):
     def device_memory_info(self, worker_id: int = 0) -> tuple[int, int]:
         """Free and total device HBM (bytes) as the driver sees it, for the device
         chip *worker_id* runs on. Routes through the underlying simpler
-        ``Worker(level=3)`` facade, which forwards the query to the forked chip child.
+        L3 Worker facade, which forwards the query to the forked chip child.
 
         This is a device-wide snapshot and answers a different question from
         :meth:`committed_device_memory`, which reports only what this worker's own
@@ -3882,7 +3877,7 @@ class DistributedWorker(Worker):
         try:
             sub_ids: dict[str, Any] = {}
             for name, fn in sub_worker_fns.items():
-                handle = self._w.register(fn)
+                handle = self._w.register(fn, kind="sub")
                 sub_ids[name] = handle
                 registered_handles.append(handle)
             chip_cids = _ChipCallables()
@@ -4241,10 +4236,9 @@ class DistributedWorker(Worker):
         ``__call__`` delegates to :meth:`run`. The cid alias-safety rules
         described on :class:`RegistrationHandle` apply.
 
-        Unlike L2, the underlying simpler registration already happened
-        during :meth:`__init__` (it must, for COW propagation to forked
-        chip children). This method just packages the existing setup as a
-        callable handle, exposing ``cid=0`` as a placeholder.
+        Simpler already registered the program during worker setup or
+        :meth:`register_program`. This method wraps that registration in a
+        callable handle with ``cid=0`` as a placeholder.
 
         Raises:
             RuntimeError: This DistributedWorker has been closed.

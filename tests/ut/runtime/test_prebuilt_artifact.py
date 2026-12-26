@@ -634,6 +634,121 @@ def test_hbg_checks_all_children_before_export(tmp_path, fake_runtime, monkeypat
     assert compiled.get_simpler_callable("left").runtime_name == "host_build_graph"
 
 
+@pytest.fixture
+def a5_pin(tmp_path, monkeypatch):
+    """Model the SDK's revision parser on hosts without an installed Simpler."""
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    monkeypatch.setitem(
+        sys.modules,
+        "simpler_setup.pto_isa",
+        SimpleNamespace(read_pto_isa_pin=lambda p: p.read_text().strip().lower()),
+    )
+    _write(package / "_assets/src/common/host_build_graph/host/orch_ops.h", "// OrchOps")
+    pin = package / "_assets/pto_isa.pin"
+    _write(pin, "a" * 40)
+    return pin
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_a5_prebuilt_validates_sdma_layout_before_export(
+    tmp_path, fake_runtime, monkeypatch, runtime, legacy, a5_pin
+):
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    root = tmp_path / "program"
+    _generated(root, BuildKind.SINGLE_CHIP, "a5")
+    config = root / "kernel_config.py"
+    config.write_text(config.read_text().replace("test_runtime", runtime))
+
+    pin = a5_pin
+    _prebuilt.prepare_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    original = manifest.read_text()
+    if legacy:
+        # The previous device manifests carried only the orchestration
+        # digest for HBG and no digest for TMR, just like simulator builds.
+        old_digest = _prebuilt._dispatch_header_digest("a5sim", runtime)
+        manifest.write_text(json.dumps({**json.loads(original), "dispatch_header_digest": old_digest}))
+    else:
+        pin.write_text("b" * 40)
+
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        _prebuilt.load_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    manifest.write_text(original)
+    # The SDK resolves the same revision after a Windows checkout.
+    pin.write_bytes(b"A" * 40 + b"\r\n")
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    assert _prebuilt.load_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)["."][1] == runtime
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize("dependency", ["none", "sdma", "external"])
+def test_a5_checks_pin_per_child(tmp_path, fake_runtime, monkeypatch, a5_pin, runtime, dependency):
+    """A plain first chip must neither require a pin nor hide a stale second chip."""
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    root = tmp_path / "program"
+    _generated(root, BuildKind.DISTRIBUTED, "a5")
+    for config in (root / "next_levels").glob("*/kernel_config.py"):
+        source = config.read_text().replace("test_runtime", runtime)
+        if config.parent.name == "left" or dependency != "sdma":
+            # The backend omits enable_sdma for ordinary generated kernels.
+            source = source.replace("enable_sdma=True, ", "")
+        if config.parent.name == "right" and dependency == "external":
+            source += "\nKERNELS[0]['external'] = True\n"
+        config.write_text(source)
+    _prebuilt.prepare_prebuilt(root, "a5", BuildKind.DISTRIBUTED)
+    records = _prebuilt.read_prebuilt(root, "a5", BuildKind.DISTRIBUTED)
+    # Non-SDMA records retain the pre-upgrade TMR or HBG header digest.
+    assert records["left"]["dispatch_header_digest"] == _prebuilt._dispatch_header_digest("a5sim", runtime)
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    a5_pin.write_text("b" * 40)
+    if dependency != "none":
+        with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+            _prebuilt.load_prebuilt(root, "a5", BuildKind.DISTRIBUTED)
+        fake_runtime.interface.CoreCallable.build.assert_not_called()
+        fake_runtime.interface.ChipCallable.build.assert_not_called()
+        a5_pin.write_text("a" * 40)
+    loaded = _prebuilt.load_prebuilt(root, "a5", BuildKind.DISTRIBUTED)
+    assert {name: result[1] for name, result in loaded.items()} == {"left": runtime, "right": runtime}
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_a5_legacy_kernel_provenance(tmp_path, fake_runtime, monkeypatch, a5_pin, runtime):
+    """A legacy standalone manifest may omit both provenance and the SDMA flag."""
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    root = tmp_path / "program"
+    kind = BuildKind.SINGLE_CHIP
+    _generated(root, kind, "a5")
+    config = root / "kernel_config.py"
+    config.write_text(config.read_text().replace("test_runtime", runtime).replace("enable_sdma=True, ", ""))
+    _prebuilt.prepare_prebuilt(root, "a5", kind)
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    record = json.loads(manifest.read_text())
+    del record["kernels"][0]["external"]
+    manifest.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        _prebuilt.load_prebuilt(root, "a5", kind)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+
+    # A packaged config identifies generated kernels even for legacy binaries.
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    metadata = root / "kernel_config.json"
+    metadata.write_text(json.dumps({"kernels": [{"func_id": 7}]}))
+    assert _prebuilt.load_prebuilt(root, "a5", kind)["."][1] == runtime
+    metadata.write_text(json.dumps({"kernels": [{"func_id": 7, "external": True}]}))
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        _prebuilt.load_prebuilt(root, "a5", kind)
+
+
 def test_failed_child_never_publishes_ready_and_can_retry(tmp_path, fake_runtime):
     store, handle = _publish(tmp_path, BuildKind.DISTRIBUTED)
     runtime = ArtifactRuntime(store, handle, "a2a3sim", tmp_path / "runs")

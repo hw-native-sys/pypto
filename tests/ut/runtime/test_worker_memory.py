@@ -9,7 +9,7 @@
 
 """Unit tests for ``ChipWorker`` device-memory primitives and ``alloc_tensor``.
 
-Patches ``_SimplerWorker`` so tests run without a device.  Each test asserts
+Mocks the Simpler binding so tests run without a device. Each test asserts
 that PyPTO's stable pointer API is translated to simpler's owner ``Buffer`` API.
 """
 
@@ -51,15 +51,6 @@ def fake_tensor_arg_modules():
         return_value=(task_interface, device_tensor_module, torch_interop),
     ):
         yield
-
-
-@pytest.fixture
-def fake_simpler_worker():
-    """Patch ``simpler.worker.Worker`` so ChipWorker construction does not touch a device."""
-    with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        instance = MagicMock()
-        cls.return_value = instance
-        yield instance
 
 
 @pytest.fixture
@@ -265,11 +256,11 @@ class TestAllocTensor:
         worker.free_tensor(new_tensor)
         fake_simpler_worker.free.assert_called_once_with(new_buffer)
 
-    def test_close_reinit_rejects_old_raw_backend(self):
+    def test_close_reinit_rejects_old_raw_backend(self, fake_chip_interface):
         old_impl = MagicMock(name="old_impl")
         new_impl = MagicMock(name="new_impl")
         old_impl.malloc.return_value = FakeBuffer(0x9500)
-        with patch("pypto.runtime.worker._SimplerWorker", side_effect=[old_impl, new_impl]):
+        with patch.object(fake_chip_interface, "Worker", side_effect=[old_impl, new_impl]):
             worker = ChipWorker(config=RunConfig(platform="a2a3sim"))
             tensor = worker.alloc_tensor((4,), torch.float32)
             worker.close()

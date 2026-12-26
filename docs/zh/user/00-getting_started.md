@@ -219,9 +219,9 @@ kernel(x, out, BLOCK=128)
 ### 读取单次 launch 的计时
 
 `worker.run` / `handle(...)` 只返回张量输出，不再暴露单次 launch 的计时对象。
-runtime 以 `[STRACE]` 日志标记的形式输出每次运行的 host/device 计时（simpler
-PR #1177，在 `SIMPLER_DFX` 下默认开启）；用 simpler 的 `strace_timing` /
-`device_log_timing` 工具解析这些标记，而不是读取返回值。需要 per-task 的 device
+用 Simpler 的 `strace_timing` 或 `device_log_timing` 工具解析运行时输出的 `[STRACE]` 标记。
+常规运行需要设置 `SIMPLER_DEVICE_STRACE_ENABLE=1` 才会记录设备计时。
+`benchmark()` 自动开启设备计时，结束后恢复原设置。需要 per-task 的 device
 计时时，开启 L2 swimlane DFX（`RunConfig(enable_chip_swimlane=True)`）并读取
 `chip_swimlane_records.json`。
 
@@ -250,11 +250,11 @@ print(stats.device_wall_us_median, stats.device_wall_us_min, len(stats.samples))
 [对重放的单芯片构建做 benchmark](../dev/03-runtime-replay.md#对重放的单芯片构建做-benchmark)
 里的 `.pto` 重建与二进制缓存失效两步，否则改动可能没被编译进去。
 
-`benchmark` 从 `[STRACE]` 标记读取计时（simpler PR #1177）：它在 worker 生命周期内
-将 runtime 日志级别设为 `timing`，并在测量循环期间以 fd 级别捕获 `stderr`，因此循环
-期间产生的 stderr 会被转存到临时文件，而非实时打印。`device_wall_us` 在 L2 单芯片
-运行时是真实的 NPU 墙钟（分布式见下方 L3 说明）；在未开启 `SIMPLER_HOST_STRACE` 的
-runtime 上或 `*sim` 平台上为 `0`（用 `stats.all_zero_device` 判断）。
+`benchmark` 从 `[STRACE]` 标记读取计时。在 worker 生命周期内，它将运行时日志级别
+设为 `timing`，开启设备计时，并将 `stderr` 文件描述符重定向到临时文件。
+`device_wall_us` 记录 L2 单芯片的设备执行时间，分布式程序见下方 L3 说明。
+可用 `stats.all_zero_device` 检查设备样本是否全为零。如果运行时完全没有输出计时标记，
+例如构建时未启用 `SIMPLER_HOST_STRACE`，`benchmark` 会抛出 `RuntimeError`。
 
 除聚合值外，每次测量 launch 的完整 `[STRACE]` span 树保存在 `stats.invocations`
 （`TraceInvocation` 列表，已排除 warmup）。可用分支连接符渲染——单次 launch，或跨所有

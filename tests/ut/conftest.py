@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import KW_ONLY, dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -127,19 +128,47 @@ finally:
 
 
 @pytest.fixture
-def device_runner(monkeypatch):
+def fake_worker_spec():
+    """Model Simpler's immutable declarations without resolving any hosts or loading native code."""
+
+    @dataclass(frozen=True)
+    class WorkerSpec:
+        level: int | None = None
+        _: KW_ONLY
+        kind: str = "worker"
+        name: str | None = None
+        worker_id: int | None = None
+        host: str | None = None
+        device_id: int | None = None
+        children: tuple["WorkerSpec", ...] = ()
+
+        def __post_init__(self):
+            object.__setattr__(self, "children", tuple(self.children))
+
+    return WorkerSpec
+
+
+@pytest.fixture
+def fake_chip_interface(monkeypatch, fake_worker_spec):
+    """Keep the chip wrapper and one-shot dispatch on the same optional runtime boundary."""
+    interface = SimpleNamespace(
+        CallConfig=SimpleNamespace,
+        ChipCallable=object,
+        CoreCallable=object,
+        Worker=MagicMock(),
+        WorkerSpec=fake_worker_spec,
+    )
+    monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", interface)
+    return interface
+
+
+@pytest.fixture
+def device_runner(monkeypatch, fake_chip_interface):
     """Import ``device_runner`` without requiring the optional Simpler package."""
     import pypto.runtime as runtime_package  # noqa: PLC0415
 
     fake_kernel_compiler = SimpleNamespace(KernelCompiler=object)
-    fake_task_interface = SimpleNamespace(
-        CallConfig=object,
-        ChipCallable=object,
-        CoreCallable=object,
-        Worker=object,
-    )
     monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", fake_kernel_compiler)
-    monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", fake_task_interface)
 
     module_name = "pypto.runtime.device_runner"
     previous = sys.modules.pop(module_name, None)
@@ -397,7 +426,7 @@ def kernel_env(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def eager_env(monkeypatch):
+def eager_env(monkeypatch, fake_worker_spec):
     """Real initialization/session/admission with public runtime and Torch queue fakes."""
     import threading  # noqa: PLC0415
 
@@ -611,7 +640,8 @@ def eager_env(monkeypatch):
     class Worker:
         device_location = property(lambda self: self.location)
 
-        def __init__(self, **options):
+        def __init__(self, spec, **options):
+            self.spec = spec
             self.location = object()
             self.imports = {}
             self.options = options
@@ -704,6 +734,7 @@ def eager_env(monkeypatch):
 
     api = SimpleNamespace(
         Worker=Worker,
+        WorkerSpec=fake_worker_spec,
         CallConfig=CallConfig,
         RuntimeEnv=RuntimeEnv,
         RunHandle=RunHandle,

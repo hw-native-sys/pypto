@@ -14,3 +14,6 @@ untyped. These stubs shadow the editable source install for pyright via
 environments). Delete this directory when the runtime ships its own
 annotations/stubs.
 """
+
+from .worker import Worker as Worker
+from .worker import WorkerSpec as WorkerSpec

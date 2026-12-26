@@ -165,6 +165,9 @@ Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises a p
 
 ### Device timing slots
 
+Set `SIMPLER_DEVICE_STRACE_ENABLE=1` before worker startup to collect device spans.
+`benchmark()` enables collection automatically.
+
 `timing_slot=N` (`N` is an integer literal from `0` through `15`) tags one task
 for device timing. The runtime emits one span for each slot: from the earliest
 dispatch to the latest completion among all tasks tagged with that slot. Tag two

@@ -9,33 +9,27 @@
 
 """Unit tests for the explicit dispatch surface on :class:`ChipWorker`.
 
-Exercises ``ChipWorker.run / register`` and the :class:`RegistrationHandle`
-returned by ``register`` without touching the device: ``_SimplerWorker`` is
-patched so construction does no real work, and ``CompiledProgram`` extraction
-helpers (``chip_callable / _build_orch_args / _build_call_config``) are stubbed
-to return mocks the tests can inspect.
+Exercise ``ChipWorker.run``, ``ChipWorker.register`` and the returned
+:class:`RegistrationHandle` with a mocked Simpler constructor and stubbed
+``CompiledProgram`` helpers so no test opens a device.
 """
 
 import gc
-import sys
 import weakref
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call
 
 import pytest
 from pypto.runtime import ChipWorker, RegistrationHandle, RunConfig
 
 
 @pytest.fixture
-def fake_simpler_worker():
-    """Patch ``simpler.worker.Worker`` so ChipWorker construction does no I/O."""
-    with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        instance = MagicMock()
-        instance.register.side_effect = lambda cc: 100 + id(cc) % 100  # deterministic cid
-        instance.aicpu_dlopen_count = 0
-        instance.host_dlopen_count = 0
-        cls.return_value = instance
-        yield instance
+def fake_simpler_worker(fake_chip_interface):
+    instance = fake_chip_interface.Worker.return_value
+    instance.register.side_effect = lambda cc: 100 + id(cc) % 100  # deterministic cid
+    instance.aicpu_dlopen_count = 0
+    instance.host_dlopen_count = 0
+    return instance
 
 
 def _fake_compiled(
@@ -334,13 +328,9 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     w.close()
 
 
-def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_worker, monkeypatch):
+def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_worker):
     """Changing scalar arguments needs no HOST access or registration change."""
     from pypto.runtime.runner import _build_call_config  # noqa: PLC0415
-
-    # Exercise the real config builder without requiring Simpler in CPU-only CI.
-    fake_task_interface = SimpleNamespace(CallConfig=SimpleNamespace)
-    monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", fake_task_interface)
 
     compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
     compiled._build_call_config.side_effect = lambda config, **kw: _build_call_config(

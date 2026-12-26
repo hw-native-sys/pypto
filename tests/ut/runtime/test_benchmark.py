@@ -1103,12 +1103,14 @@ def test_benchmark_registers_once_and_loops_warmup_plus_rounds():
     assert stats.rounds == 3
 
 
-def test_benchmark_captures_markers_drained_during_worker_teardown():
+def test_benchmark_captures_markers_drained_during_worker_teardown(monkeypatch):
     """Queued timing records must drain before the capture restores fd 2."""
     pending = bytearray()
+    monkeypatch.delenv("SIMPLER_DEVICE_STRACE_ENABLE", raising=False)
 
     class DeferredLogWorker(_FakeWorker):
         def __exit__(self, *_exc: object) -> bool:
+            assert os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] == "1"
             os.write(2, pending)
             return False
 
@@ -1122,14 +1124,18 @@ def test_benchmark_captures_markers_drained_during_worker_teardown():
         patch("pypto.runtime.bench._parse_stats_from_strace", return_value=sentinel) as parse,
     ):
         benchmark(_compiled_mock(), [MagicMock()], rounds=5, warmup=2)
+    assert "SIMPLER_DEVICE_STRACE_ENABLE" not in os.environ
     assert parse.call_args.args[0] == "delayed timing record\n" * 7
 
 
-def test_benchmark_replays_captured_worker_setup_failure(capfd):
+def test_benchmark_replays_captured_worker_setup_failure(capfd, monkeypatch):
     """Extending capture to setup must not hide the failure's diagnostics."""
+
+    monkeypatch.setenv("SIMPLER_DEVICE_STRACE_ENABLE", "0")
 
     class FailingWorker(_FakeWorker):
         def __enter__(self):
+            assert os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] == "1"
             os.write(2, b"worker setup failed\n")
             raise RuntimeError("worker setup failed")
 
@@ -1140,6 +1146,7 @@ def test_benchmark_replays_captured_worker_setup_failure(capfd):
         pytest.raises(RuntimeError, match="worker setup failed"),
     ):
         benchmark(_compiled_mock(), [MagicMock()], rounds=1, warmup=0)
+    assert os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] == "0"
     assert "worker setup failed" in capfd.readouterr().err
 
 
@@ -1301,7 +1308,7 @@ def test_benchmark_l2_rejects_persistent():
         benchmark(_compiled_mock(), [MagicMock()], rounds=1, warmup=0, persistent=True)
 
 
-def test_benchmark_l3_capture_wraps_prepare(span_root):
+def test_benchmark_l3_capture_wraps_prepare(span_root, monkeypatch):
     """Markers emitted during ``prepare()`` are captured — the stderr redirect
     must wrap ``prepare()`` (where chip workers fork), not just the loop.
 
@@ -1312,9 +1319,12 @@ def test_benchmark_l3_capture_wraps_prepare(span_root):
     prepare-time markers were captured and aggregated.
     """
 
+    monkeypatch.delenv("SIMPLER_DEVICE_STRACE_ENABLE", raising=False)
+
     class _CompiledEmittingAtPrepare(_FakeDistributedCompiled):
         def prepare(self, config: Any = None, **kwargs: Any) -> _FakeDistributedWorker:
             del config, kwargs
+            assert os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] == "1"
             # Two ranks each emit one dispatch's markers at fork/prepare time,
             # before the measured loop runs.
             for pid, dev_us in ((100, 10.0), (101, 20.0)):
@@ -1331,6 +1341,7 @@ def test_benchmark_l3_capture_wraps_prepare(span_root):
         # handle() is a mock (emits nothing), so all markers come from prepare().
         stats = benchmark(_CompiledEmittingAtPrepare(rt), [MagicMock(name="arg")], rounds=1, warmup=0)
 
+    assert "SIMPLER_DEVICE_STRACE_ENABLE" not in os.environ
     # Prepare-time markers were captured and aggregated (per-round max across ranks).
     assert stats.device_wall_us == [20.0]
     assert set(stats.per_rank("device")) == {100, 101}

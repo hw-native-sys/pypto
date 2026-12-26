@@ -258,6 +258,10 @@
       "category": "tool_resolution",
       "reason": "Python console-script import selection; inventory the effective wheel and interpreter inputs."
     },
+    "SIMPLER_DEVICE_STRACE_ENABLE": {
+      "category": "nonsemantic",
+      "reason": "Controls collection of device timing spans during execution. Benchmarks restore the previous value after worker teardown."
+    },
     "SOURCE_DATE_EPOCH": {
       "category": "semantic",
       "reason": "Compiler date/time macro and reproducibility input; include the effective value."
