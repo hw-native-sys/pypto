@@ -22,8 +22,8 @@ HOST 的外部形参通过入口 ABI 取得 buffer 槽位和域。仅在本地�
 
 HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 因此 `[2, 0]` 的 Group 可以使用成员顺序为 `[0, 2]` 的域。资源按 Worker ID 查询。
-代码生成为每个域追加一个保序 Token 槽位，为每个 CHIP 分布式形参追加一个上下文槽位，
-允许上下文重复。CCU 注册指向底层 CHIP Callable，按 Worker 索引。
+代码生成为每个 CHIP 分布式形参追加一个上下文槽位，允许上下文重复。
+共享通信域不会增加张量参数或派发之间的依赖。CCU 注册指向底层 CHIP Callable，按 Worker 索引。
 执行 CCU 集合通信时，Group 必须包含所有参与者。
 
 ## 异步工作区引擎

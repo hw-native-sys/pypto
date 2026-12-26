@@ -72,8 +72,8 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
   （`_requires_sdma`）、`callbacks` 名称与签名、标准化后的 `window_sources`
   快照，以及 Direct MPI 限制。若任一 callable 注册失败，已注册的句柄会自动回滚。
 - **Fork 前 `FORK_SHM` 复用（`reuse_base_tensors_from`）**：子进程无法访问
-  `init()` 之后新创建的 host 共享内存。`_alloc_intermediates` 为空的程序可直接
-  注册；否则必须传入一个仍在注册表中的 `reuse_base_tensors_from` 基准程序，且其
+  `init()` 之后新创建的 host 共享内存。没有 HOST 临时张量的程序可直接注册。
+  否则必须传入一个仍在注册表中的 `reuse_base_tensors_from` 基准程序，且其
   探测出的中间张量在键名、形状与 dtype 上完全一致。新程序会复用基准程序的两份
   worker 全局 `_DispatchFrame` 槽位，即使之后注销基准程序，这些槽位依然有效。
 - **单调 `domain_prefix` 隔离与回收**：每个使用内部通信域的动态注册程序都会获
@@ -99,22 +99,26 @@ Simpler 缓存域句柄并在关闭时回收。旧版 HOST 产物需重新编译
 HOST 入口。每个入口以静态、连续 ND 的 `pld.DistributedTensor` 声明窗口。
 每次调用传入的 `DomainTensor` 决定域和槽位。
 
-schema 10 和 11 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
+schema 13 和 14 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
 冷加载时按这个顺序恢复 scalar 后缀。每个窗口占一个 scalar 槽，存放
 buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次为按小端编码的
 8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。
-每次运行通过当前 orchestrator 查询各个不同的 ref，按成员取命名 buffer 和设备 ctx，
-每个 CHIP 派发为各个不同的域追加一个排序 buffer。HOST 编排从命名 buffer 的起点传递分布式窗口。
+每次运行通过当前 orchestrator 查询各个不同的 ref，按成员取命名 buffer 和设备 ctx。
+HOST 编排从命名 buffer 的起点传递分布式窗口。
 两个派发帧可以引用同一窗口。PyPTO 在提交时校验外部通信域引用。对每个持久程序，
 首次创建内部通信域的派发成功后，其他派发才能复用这些域。就绪后，程序沿用原来的
 通信域前缀。每次派发重新构建 HOST 图并直接提交给 Simpler。
 
-CHIP 派发中的排序 buffer 不构成跨轮屏障。在 A5 上，一张卡开始下一轮时，其他卡可能
+共享通信域不会在 CHIP 派发之间增加依赖，也不会形成跨轮屏障。同一次 HOST 编排中，
+Simpler 根据提交的张量及其读写方式推导依赖。通信协议要求的其他本地执行顺序
+由调用方用 `pl.submit(..., deps=[...])` 声明。
+
+在 A5 上，一张卡开始下一轮时，其他卡可能
 仍在读上一轮的窗口。调用方应确保通信协议支持重叠，否则须先等待上一轮结果，再准备
 下一轮请求。每个句柄只报告本轮结果。即使某次派发失败导致域失效，也必须等待所有已接受的
 使用者结束后才能释放其资源。
 
-释放域时会拒绝新使用，按提交顺序排空已接受的使用者，再回收排序 buffer。关闭 worker
+释放域时会拒绝新使用，按提交顺序排空已接受的使用者，再释放底层通信域。关闭 worker
 会等待所有已接受的派发。冷加载时由调用方重新建立资源，并传入对应窗口。
 
 等待被中断时，worker 会继续持有该任务的参数和通信域。如果底层取消操作无法确认任务已经结束，worker 会保留这些资源，直到原生 worker 成功关闭。
@@ -153,7 +157,7 @@ Group 时按目标 Worker 校验分配身份。数组和 `pld.spmd` 沿用 L3 �
 显式选择本机 mailbox。两种传输方式下，每个 `pld.spmd` 都会生成一次
 `orch.submit_next_level_group` 调用，使用一个 `GroupTaskArgs` 模板。
 
-Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。普通 HOST 循环和
+Worker 在进入 HOST 回调前绑定 CPU 视图和设备分片。普通 HOST 循环和
 `pld.spmd` 都要求将接收 `StackedDeviceTensor` 的形参声明为 `pl.Array[N, pl.Tensor[...]]`。
 若传给普通 `pl.Tensor` 形参，`run` 和 `submit` 在分配派发帧前抛出 `TypeError`。
 迁移常驻权重时，将 `pl.Tensor[[N, R, C], dtype]` 改为

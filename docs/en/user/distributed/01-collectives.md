@@ -5,6 +5,12 @@ All collectives are **synchronous** across ranks — every rank must call the sa
 collective with identically shaped signal tensors, or the program hangs or
 silently corrupts data.
 
+In a HOST orchestrator, each blocking `pld.tensor.*` collective is submitted
+as one Group across the participating workers. All ranks see the same dispatch
+order even when one rank's input is late. Independent collectives may run in
+either order. Sharing a communication domain alone creates no dependency.
+See [asynchronous dispatch](03-execution.md) for ordering across runs.
+
 > **Note:** the code blocks below are illustrative sketches — each shows
 > only the primitive calls relevant to that collective and omits setup
 > (`my_rank`/`nranks` derivation, buffer allocation, input staging). They

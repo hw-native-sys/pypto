@@ -355,6 +355,12 @@ std::vector<std::pair<std::string, std::any>> ConvertAttrsFromPython(const nb::o
   return attrs;
 }
 
+// Builtin core_num is integer kernel metadata. Ordinary dispatches use an
+// expression. Construction and printer round-trip attribute updates must agree.
+static auto ConvertCallAttrs(const OpPtr& op, const nb::object& attrs) {
+  return ConvertAttrsFromPython(attrs, !op || op->name_.rfind("builtin.", 0) != 0);
+}
+
 /// Conditionally apply the registered format callback.
 /// When `format` is true, post-processes `code` through the callback (e.g., ruff).
 /// When false, returns `code` unchanged — useful for tests that match exact substrings.
@@ -1139,7 +1145,7 @@ void BindIR(nb::module_& m) {
         // as `attrs={...}`; op DSL wrappers / IR builders take no attrs param,
         // so the parser builds the call first, then layers attrs on here.
         if (!call) throw pypto::ValueError("set_call_attrs: call must not be None");
-        auto attrs = ConvertAttrsFromPython(attrs_dict);
+        auto attrs = ConvertCallAttrs(call->op_, attrs_dict);
         return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, attrs, call->GetType(),
                                       call->span_);
       },
@@ -1507,9 +1513,7 @@ void BindIR(nb::module_& m) {
       [](Call* self, const OpPtr& op, const std::vector<ExprPtr>& args, const nb::dict& kwargs_dict,
          const nb::object& attrs_or_none, const TypePtr& type, const Span& span) {
         auto kwargs = ConvertKwargsDict(kwargs_dict);
-        // Builtin kernel metadata stores core_num as an integer, whereas
-        // outlined user dispatches store the SPMD launch expression.
-        auto attrs = ConvertAttrsFromPython(attrs_or_none, !op || op->name_.rfind("builtin.", 0) != 0);
+        auto attrs = ConvertCallAttrs(op, attrs_or_none);
         new (self) Call(op, args, std::move(kwargs), std::move(attrs), type, span);
       },
       nb::arg("op"), nb::arg("args"), nb::arg("kwargs"), nb::arg("attrs").none(), nb::arg("type"),

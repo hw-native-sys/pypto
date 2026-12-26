@@ -175,13 +175,11 @@ def test_match_base_tensors_validation() -> None:
     t2 = torch.zeros((1,), dtype=torch.int32)
     t_bad_shape = torch.zeros((2,), dtype=torch.int32)
     t_bad_dtype = torch.zeros((1,), dtype=torch.float32)
-    assert DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2]})
     assert DistributedWorker._match_base_tensors({"s": t1}, {"s": t2})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_shape]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_dtype]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"other": [t2]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2, t2]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": t2})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_shape})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_dtype})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"other": t2})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t2, "other": t2})
 
 
 def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,11 +187,10 @@ def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPa
     p1 = _make_compiled("p1")
     p2_bad = _make_compiled("p2_bad")
 
-    def alloc_common(tensors: dict[str, Any], world_size: int = 1) -> None:
-        tensors["comm_ord"] = [torch.zeros((1,), dtype=torch.int32) for _ in range(world_size)]
+    def alloc_common(tensors: dict[str, Any]) -> None:
+        tensors["scratch"] = torch.zeros((1,), dtype=torch.int32)
 
-    def alloc_mismatch(tensors: dict[str, Any], world_size: int = 1) -> None:
-        del world_size
+    def alloc_mismatch(tensors: dict[str, Any]) -> None:
         tensors["new_shm"] = torch.zeros((4,), dtype=torch.int32)
 
     dummy_w = _DummySimplerWorker()

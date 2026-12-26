@@ -871,7 +871,7 @@ def materialize_async_sessions() -> Pass:
     """
 
 def lower_host_tensor_collectives() -> Pass:
-    """Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths."""
+    """Lower each HOST collective to one HOST SPMD group with a template-backed CHIP entry."""
 
 def legalize_spmd_launches() -> Pass:
     """Guard potentially empty SPMD launches, requiring preallocated outputs."""
@@ -880,9 +880,8 @@ def legalize_spmd_launches() -> Pass:
 def lower_l2_tensor_collectives() -> Pass:
     """Lower managed collectives written in a CHIP/L2 orchestration body.
 
-    The CHIP counterpart of :func:`lower_host_tensor_collectives`: instead of
-    fanning the collective out into one chip dispatch per device (a nested L2
-    orchestration task), the call is rewritten into a call to a synthesized AIV
+    The CHIP counterpart of :func:`lower_host_tensor_collectives` rewrites the
+    collective inside the CHIP orchestration into a call to a synthesized AIV
     kernel backed by the same hand-written builtin template source. The kernel
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.

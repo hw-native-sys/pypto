@@ -208,6 +208,7 @@ Uses AnalyzeUses(const ProgramPtr& program) {
   for (const auto& [gv, func] : program->functions_) {
     if (!IsHostSpmd(func)) continue;
     auto plan = InspectHostSpmd(func, program);
+    if (plan.collective) continue;  // Template-backed HOST builtins have no CHIP CCU registrations.
     auto uses = result.find(plan.chip->name_);
     if (uses == result.end()) continue;
     auto& forwarded = result[func->name_];

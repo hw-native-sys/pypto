@@ -10,19 +10,20 @@ An ordinary kernel call becomes a task, but you never get a handle to it. To dec
 the inference cannot reach, you need a **TaskId** — a handle naming one dispatch — and a way
 to pass it to a later task as a dependency.
 
-There are three spellings, and which ones you can use is decided by how the function is
-written, not by preference:
+Choose a spelling that matches how you declare the task.
 
 | Spelling | Available in | Names the task |
 | -------- | ------------ | -------------- |
 | `with pl.at(level=..., deps=[...]) as tid:` | `@pl.jit` and `@pl.function` | An inline region |
 | `with pl.spmd(n, deps=[...]) as tid:` | `@pl.jit` and `@pl.function` | An inline multi-block region |
-| `result, tid = pl.submit(self.kernel, ...)` | `@pl.program` classes only | A pre-declared kernel |
+| `result, tid = pl.submit(self.kernel, ...)` | `@pl.program` classes | A method on the program |
+| `result, tid = pl.submit(stage, ...)` | `@pl.jit` or `@pl.jit.host` | A named JIT callable |
 
-The two scope forms bind the TaskId with `as`; `pl.submit` returns it. `pl.submit` requires
-its callee to be written as `self.<kernel>` — a method of the enclosing `@pl.program` class
-— so it is not reachable from a `@pl.jit` function, where kernels are plain module-level
-functions. All three feed the same `deps=` machinery.
+The two scope forms bind the TaskId with `as`. The two `pl.submit` forms
+return it. All forms accept `deps=`. In a `@pl.jit` function, you can submit
+a `@pl.jit.graph` callable with `pl.submit(stage, x, y, deps=[first_done])`.
+In `@pl.jit.host`, submit a CHIP orchestration with
+`pl.submit(publish, data, worker=rank, deps=[read_done])`.
 
 **Explicit edges are not tied to manual scope.** `deps=` composes with automatic tracking —
 the final wait set is the union of both — so an explicit edge is perfectly at home in an
@@ -130,9 +131,8 @@ result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], resource_deps=[..
                         allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
 
-The positional slots after the callee are the kernel's own arguments; everything else is an
-optional keyword. The callee **must** be written `self.<kernel>` — any other expression is a
-parse error.
+In a program class, refer to the method as `self.<kernel>`. Pass the kernel arguments
+after the method and use keywords for dispatch options.
 
 Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
 `pl.create_tensor(...)`. Omitting a trailing `Out` parameter raises a parser arity error.
@@ -191,16 +191,24 @@ Inside a distributed program's HOST-level orchestrator (`@pl.function(level=pl.L
 role=pl.Role.Orchestrator)`), `pl.submit` names a chip dispatch the same way — but the
 TaskId is backed by the L3 runtime's opaque `TaskHandle`, and each `deps=[producer]` entry
 lowers to `TaskArgs.add_dep_wait(producer)`: an ordering-only edge that does not extend the
-producer's resource lifetime. Explicit edges add to the automatically maintained per-rank
-communication ordering; declare one when a rank's dispatches interact through a comm window
-in an order you want pinned explicitly — e.g. a WAIT living in a different dispatch from the
-same rank's SEND:
+producer's resource lifetime. Simpler infers dependencies from the tensors you
+pass and their access modes. Sharing a communication domain adds no edge.
+Use `deps=` when a protocol requires an order that the tensor arguments do
+not express. For example, both ranks send on one window and wait on another.
+If the send still needs a compute result, a ready wait can enter the queue
+first and block the send on both ranks. Make each rank wait for its own send.
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
-                         deps=[send_task])
+_sent, send_task = pl.submit(
+    self.send_orch, x, send_dst, send_signal, echo, peer, worker=rank
+)
+_received, recv_task = pl.submit(
+    self.recv_orch, recv_dst, recv_signal, out, worker=rank, deps=[send_task]
+)
 ```
+
+The edge orders the two local dispatches. The peer still has to send the
+notification that satisfies the wait.
 
 HOST-to-CHIP submissions require an explicit logical worker, even on a
 single chip (`worker=0`). Pass every argument, including writable tensors.
@@ -235,7 +243,7 @@ like any other. See [Control Flow](../language/02-control-flow.md).
 
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
-| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | `pl.submit` used in a `@pl.jit` function | Use `with pl.at(..., deps=[...]) as tid:` — or `with pl.spmd(n, deps=[...]) as tid:` for a multi-block dispatch |
+| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | A program class used a bare method name | Pass `self.kernel` inside the class |
 | **`pl.submit is a DSL parser construct and cannot be called directly`** | Used outside a decorated function body | Move it inside the decorated body |
 | **`unpacks 1 result value(s) but kernel returns 0`** | The kernel writes an `Out` parameter and declares no return type | Unpack only what the kernel returns, or give it a return type |
 | **`deps= entries must be a TaskId variable`** | A TaskId reached by indexing a flat submit result | Bind the TaskId to its own name and pass that |

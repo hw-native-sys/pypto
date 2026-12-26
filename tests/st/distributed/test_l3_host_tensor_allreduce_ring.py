@@ -185,21 +185,18 @@ def _build_host_ring_allreduce_signal_reuse_program(n_ranks: int):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[0, r], device=r)
+            # Finish reading the local result before reusing its data window.
+            _out, read_done = pl.submit(consume_orch, data, outputs[0, r], worker=r)
+            next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            _data, _published = pl.submit(publish_orch, inputs[1, r], next_data, worker=r, deps=[read_done])
 
-        # Round 2 — reuse the same signal.
-        for r in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[1, r], data, device=r)
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[1, r], device=r)
+            _out, read_done = pl.submit(consume_orch, data, outputs[1, r], worker=r)
+            next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            _data, _published = pl.submit(publish_orch, inputs[2, r], next_data, worker=r, deps=[read_done])
 
-        # Round 3 — reuse the same signal again.
-        for r in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[2, r], data, device=r)
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
         for r in pl.range(pld.world_size()):

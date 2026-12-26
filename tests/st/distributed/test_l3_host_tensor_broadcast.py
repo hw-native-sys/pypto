@@ -150,14 +150,21 @@ def _build_host_broadcast_signal_reuse_program():
         signal_buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
         signal = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
 
+        for r in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            publish_orch(inputs[0, r], data, r, worker=r)
+
         for rd in pl.range(ROUNDS):
-            for r in pl.range(pld.world_size()):
-                data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-                publish_orch(inputs[rd, r], data, r, device=r)
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             data = pld.tensor.broadcast(data, signal, root=ROOT_RANK)
             for r in pl.range(pld.world_size()):
-                consume_orch(data, outputs[rd, r], device=r)
+                _out, read_done = pl.submit(consume_orch, data, outputs[rd, r], worker=r)
+                # Finish reading this rank's result before overwriting its window.
+                if rd + 1 < ROUNDS:
+                    next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+                    _data, _published = pl.submit(
+                        publish_orch, inputs[rd + 1, r], next_data, r, worker=r, deps=[read_done]
+                    )
         return outputs
 
     return host_orch

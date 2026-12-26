@@ -1304,16 +1304,10 @@ class OpParser:
         namespace: no other internal operator becomes reachable, and the
         user-facing ``create_op_call`` guard is untouched.
 
-        Because this is a *reader for the printer*, it accepts only what the
-        printer can write. Every ``builtin.*`` dispatch is built by one
-        function (``MakeBuiltinCallWithAttrs`` in
-        ``lower_host_tensor_collectives_pass.cpp``), which unconditionally
-        stamps a ``device`` attr and an ``arg_directions`` attr covering every
-        positional arg; orchestration codegen then reads both back behind
-        internal checks. Hand-written source that omits them would be accepted
-        here and blow up much later as an "internal error" — a compiler-bug
-        diagnostic for what is really bad user input — so the invariants are
-        required up front and a violation is reported as a user error.
+        The launch domain determines all members of a HOST collective. The
+        printer records one argument direction per operand and leaves worker
+        placement to the domain. A per-worker dispatch could block waiting for
+        peers that have entered a different collective.
         """
         span = self.services.span_tracker.get_span(call)
         if len(segments) != 2:
@@ -1357,32 +1351,17 @@ class OpParser:
     ) -> None:
         """Reject a ``pl.builtin.*`` call the printer could not have written.
 
-        Keeps the accepted grammar equal to the printer's output, so this
-        machine-only surface cannot be used to hand-build a dispatch that
-        orchestration codegen would reject with an ``INTERNAL_CHECK`` (see
-        ``EmitBuiltinWindowCollectiveDispatch``: it requires a ``worker`` attr
-        to resolve the rank expression, and one ``arg_directions`` entry per
-        positional arg).
+        The enclosing HOST SPMD call carries the communication domain's
+        workers. The builtin supplies only its member argument directions.
         """
         hint = (
             f"pl.builtin.* is emitted by the python printer, not written by hand — "
             f"{full_name} is reached by writing the public pld.{full_name.split('.', 1)[1]} "
             f"collective and letting LowerHostTensorCollectives lower it"
         )
-        if "worker" in attrs and "device" in attrs:
+        if {"worker", "device", "workers"}.intersection(attrs):
             raise InvalidOperationError(
-                f"'pl.{full_name}' must use only one worker or device placement attr",
-                span=span,
-                hint=hint,
-            )
-        if "device" in attrs:
-            # Read older printer dumps; constructors perform the same wire/direct
-            # IR normalization while preserving the referenced expression object.
-            attrs["worker"] = attrs.pop("device")
-        if "worker" not in attrs:
-            raise InvalidOperationError(
-                f"'pl.{full_name}' requires a worker attr naming the dispatching child "
-                f'(attrs={{"worker": <rank>}})',
+                f"'pl.{full_name}' takes its workers from the communication domain",
                 span=span,
                 hint=hint,
             )

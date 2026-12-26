@@ -45,7 +45,8 @@ Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始�
 用 `callback = exported.bind(...)` 绑定张量和注册句柄。通过
 `entry = worker.register(callback, kind="orch")` 注册根编排，调用 `worker.run(entry)`，
 并保留注册直到所有相关运行完成。
-使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
+使用由 fork 继承的共享 HOST 张量时，如果提供了中间张量分配函数，请在初始化前调用
+`exported.alloc_intermediates(tensors)`。它会将临时张量写入传入的字典。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
@@ -156,6 +157,11 @@ with compiled.prepare() as rt:
     first.result()
     second.result()
 ```
+
+同一次 HOST 编排中，Simpler 根据张量及其读写方式推导依赖。仅共享通信域不会产生依赖。
+如果通信协议还要求本地派发遵循特定顺序，请用
+[`pl.submit(..., deps=[...])`](../tasks/02-submit.md) 显式声明。
+跨 rank 同步仍由调用方保证。
 
 复用外部 `DomainTensor` 窗口或持久内部通信域时，PyPTO 不会自动等待上一轮所有 rank
 成功完成。A5 上某张卡开始下一轮时，另一张卡可能仍在读取上一轮的窗口。只有通信协议
@@ -364,8 +370,8 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
   window sources 的程序。
 - **`reuse_base_tensors_from` 限制**：`DistributedWorker` 在 `prepare()` /
   `__init__()` 阶段完成子进程 fork，因此初始化之后无法新建 fork 前
-  `FORK_SHM` host 中间张量（包括按 rank 分配的通信排序 token）。不含 host
-  中间张量的程序可直接注册；含 host 中间张量的程序必须通过
+  `FORK_SHM` host 中间张量。不含 host 中间张量的程序可直接注册。
+  含 host 中间张量的程序必须通过
   `reuse_base_tensors_from=donor`（或使用 `replace_program`）指定一个当前仍在
   注册表中且中间张量键名、形状、dtype 完全匹配的基准程序，否则会抛出
   `RuntimeError`。

@@ -64,7 +64,7 @@ def main() -> None:
     sub_workers = exported.bind_sub_workers()
     tensors = dict(zip(exported.parameter_names, (x, y, out), strict=True))
     if exported.alloc_intermediates is not None:
-        exported.alloc_intermediates(tensors, world_size=world_size)
+        exported.alloc_intermediates(tensors)
 
     children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
     children.extend(WorkerSpec(kind="sub") for _ in sub_workers)

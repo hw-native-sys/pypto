@@ -154,7 +154,7 @@ def test_compile_persists_distributed_meta(compiled, tmp_path):
     meta_path = tmp_path / _DISTRIBUTED_META_FILENAME
     assert meta_path.exists()
     meta = json.loads(meta_path.read_text())
-    assert meta["schema"] == 9
+    assert meta["schema"] == 12
 
     # Param metadata mirrors the HOST orchestrator (post-SSA names that match
     # the generated host_orch.py): a, b are In; f is Out; all 128x128 fp32.
@@ -228,7 +228,7 @@ def test_from_dir_missing_meta_raises(tmp_path):
         DistributedCompiledProgram.from_dir(tmp_path)
 
 
-@pytest.mark.parametrize("schema", [3, 4, 5, 6, 7, 8, 999])
+@pytest.mark.parametrize("schema", [3, 4, 5, 6, 7, 8, 9, 10, 11, 999])
 def test_from_dir_incompatible_schema_raises(compiled, tmp_path, schema):
     """A distributed_meta.json written under a different schema version is rejected."""
     meta_path = tmp_path / _DISTRIBUTED_META_FILENAME
