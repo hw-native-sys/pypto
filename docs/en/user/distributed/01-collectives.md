@@ -63,10 +63,14 @@ Try `mode="ring"` when the payload exceeds ~16 KiB and mesh bandwidth plateaus.
 ### Multi-core (`core_num`)
 
 `core_num` sets the number of AIV blocks **per rank** for both mesh and ring
-in HOST or CHIP orchestration (up to 16 ranks). The blocks start together and process
-256-element tiles in a block-cyclic pattern. In CHIP orchestration (`@pl.jit`),
-the collective runs as one task between the producer and consumer. Both
-windows must be contiguous and fully valid.
+in HOST or CHIP orchestration (up to 16 ranks). Blocks start together and
+receive consecutive tiles in round-robin order. The default tile holds 256 elements.
+On Ascend 910 (A2/A3), HOST mesh FP32 `Sum` uses 4,096 elements per tile
+when the logical tensor size is known at compile time, is at least 64 KiB
+and provides at least 16 KiB per block. Ring and CHIP keep 256-element tiles.
+
+In CHIP orchestration (`@pl.jit`), the collective runs as one task between
+the producer and consumer. Both windows must be contiguous and fully valid.
 
 ```python
 # HOST or CHIP orchestration with separate data and INT32 signal windows.
@@ -136,6 +140,8 @@ data = pld.tensor.broadcast(data, signal, root=ROOT_RANK)
 
 Root must stage data before the call; non-root slots are ignored on input.
 After the call, every rank holds root's data.
+HOST FP32 Broadcast follows the same tile selection rule as HOST mesh FP32
+`Sum`, using the entire logical tensor on one rank.
 
 ## AllGather
 
@@ -167,7 +173,7 @@ result.
 Reduce-scatter: every rank stages all NR chunks, receives its own reduced chunk.
 
 ```python
-# Signal for the barrier (1-D for host builtins).
+# One HOST block can use [NR]. For multiple blocks use [NR, core_num] or wider.
 sig_buf = pld.alloc_window_buffer(NR * pl.INT32.get_byte())
 sig = pld.window(sig_buf, [NR], dtype=pl.INT32)
 
@@ -177,6 +183,11 @@ for j in pl.range(nranks):
 data = pld.tensor.reduce_scatter(data, sig, op=pld.ReduceOp.Sum)
 # data[my_rank, 0:SIZE] holds this rank's reduced chunk.
 ```
+
+HOST FP32 ReduceScatter `Sum` applies the same threshold to **one output row**.
+For example, with four blocks on Ascend 910, a `[2, 8192]` FP32 view has
+64 KiB in total but only 32 KiB per row. Broadcast uses 4,096-element tiles
+for this view and ReduceScatter uses 256-element tiles.
 
 ## AllToAll
 

@@ -182,8 +182,8 @@ unclaimed or in PROGRAM mode. Competing PROGRAM/KERNEL claims in that child
 share one lock: one mode wins and the other raises before native Worker
 initialization. An inherited KERNEL claim is never reset.
 
-The lifecycle owner thread binds the borrowed RTS context before public
-`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`,
+The lifecycle owner thread binds the borrowed RTS context before calling
+`Worker.init(runtime_env=..., borrowed_context_generation=...)` on the L2 Worker,
 `Worker.register(callable)` and `Worker.close()`. Simpler owns runtime binaries,
 slots and native cleanup. Registration loads `CompiledArtifact` through its
 existing shared loader, requires KERNEL capability and matching platform/runtime,
@@ -237,15 +237,10 @@ same runtime. The resolved platform and runtime also identify cached artifacts.
 and require no kernel initialization. Program and kernel execution remain
 mutually exclusive within one process.
 
-On A5 HBG, `op(x, out, outer_calendar_hash=7)` selects the outer Calendar
-bucket for this submission. The JIT reserves this keyword for dispatch and
-consumes it before argument binding and cache lookup. A same-named kernel
-parameter must be supplied positionally or have a default. For example,
-`op(x, 7, outer_calendar_hash=12)` passes `7` as the second argument and
-selects bucket `12`. The launch adapter writes the supplied unsigned
-64-bit value directly to `CallConfig.outer_calendar_hash` and defaults to
-`0`. Changing the bucket alone reuses the artifact and registration. Choose
-distinct buckets for incompatible schedules, even when training is disabled.
+On A5 HBG, call `pl.system.set_outer_calendar_hash(key)` in the CHIP
+orchestration. Reuse ordinary scalar inputs to select a compatible schedule
+on each bind. The eager adapter passes only the Calendar training mode in
+`CallConfig`. See [outer Calendar buckets](../../user/execution/01-run.md).
 
 The first eager call specializes, validates the logical signature, runs shared
 passes/codegen, loads/assembles the artifact and registers its callable. Repeated
@@ -274,8 +269,8 @@ arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
 ctypes scalars use public `TaskArgs.add_scalar`; no implicit H2D occurs.
 
 Internal Torch adapters with a fixed A5 `host_build_graph` call can opt into
-`pypto.torch.launch.bind_eager(artifact, frame, config, outer_calendar_hash=7)`. The binding retains the
-Calendar bucket, validated frame, input leases, typed scalars and TaskArgs. At bind time,
+`pypto.torch.launch.bind_eager(artifact, frame, config)`. The binding retains the
+validated frame, input leases, typed scalars and TaskArgs. At bind time,
 each generated communication scalar must point to the reserved context slot of
 the SHMEM window named by the artifact's `comm_context_bindings`. Update only
 tensor contents between calls. Each `submit()` checks the original device, stream,

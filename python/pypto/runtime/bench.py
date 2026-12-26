@@ -25,9 +25,9 @@ emits one ``[STRACE]`` marker line per stage to **stderr** on every launch
 ``SIMPLER_HOST_STRACE`` macro and emitted at the ``LOG_TIMING`` tier). This
 module therefore:
 
-1. sets the simpler runtime log level to ``timing`` so the markers print (the
-   C++ host logger is seeded from the Python logger snapshot at
-   ``ChipWorker.init``), then restores the prior level afterward;
+1. enables device spans with ``SIMPLER_DEVICE_STRACE_ENABLE=1`` and sets the
+   Simpler log level to ``timing`` before worker startup. It restores both
+   settings after teardown.
 2. redirects ``stderr`` at the file-descriptor level (``os.dup2`` — Python's
    ``contextlib.redirect_stderr`` cannot capture the C++ writes) into a temp
    file around the worker lifetime, including teardown so the asynchronous
@@ -46,6 +46,7 @@ import os
 import statistics
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -364,6 +365,7 @@ def _span_names() -> dict[str, str]:
 
 # Runtime log level that makes the ``LOG_TIMING`` ``[STRACE]`` markers visible.
 _STRACE_LOG_LEVEL = "timing"
+_DEVICE_STRACE_ENV = "SIMPLER_DEVICE_STRACE_ENABLE"
 
 # Metric name → the per-dispatch :class:`TraceInvocation` attribute it reads
 # (used by ``BenchmarkStats.per_dispatch`` / ``per_rank`` / ``per_round``).
@@ -1297,6 +1299,38 @@ def _dispatch_loop(
         handle(*args, config=dispatch_config)
 
 
+# Log level, environment and fd 2 are process-wide. Nested measurements must
+# restore them in reverse order, including on worker setup failures.
+_benchmark_lock = threading.RLock()
+
+
+def _reset_benchmark_lock() -> None:
+    global _benchmark_lock  # noqa: PLW0603
+    _benchmark_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_benchmark_lock)
+
+
+@contextmanager
+def _benchmark_timing() -> Iterator[None]:
+    """Enable host and device spans before worker startup and restore both after teardown."""
+    prior_level = current_level()
+    # Device spans require a separate opt-in before prepare() forks L3 workers.
+    prior_device_flag = os.environ.get(_DEVICE_STRACE_ENV)
+    configure_log(_STRACE_LOG_LEVEL)
+    try:
+        os.environ[_DEVICE_STRACE_ENV] = "1"
+        yield
+    finally:
+        if prior_device_flag is None:
+            os.environ.pop(_DEVICE_STRACE_ENV, None)
+        else:
+            os.environ[_DEVICE_STRACE_ENV] = prior_device_flag
+        configure_log(prior_level)
+
+
 def benchmark(
     compiled: Any,
     args: Sequence[Any],
@@ -1326,8 +1360,8 @@ def benchmark(
     arg building.
 
     Timing is read from the runtime's ``[STRACE]`` stderr markers (simpler PR
-    #1177): this sets the runtime log level to ``timing`` for the worker's
-    lifetime (restored afterward) and captures ``stderr`` at the file-descriptor
+    #1177). It enables device timing and the ``timing`` log level for the worker's
+    lifetime, restores both settings afterward, and captures ``stderr`` at the file-descriptor
     level, so the emitted stderr is diverted into a temp file rather than shown
     live. For L2 the capture includes worker teardown to drain queued markers;
     for L3 it also wraps ``compiled.prepare()``, because chip workers fork there and
@@ -1438,12 +1472,7 @@ def benchmark(
     elif config is not None and (platform is not None or device_id is not None):
         raise ValueError("benchmark(): pass either config=... or platform=/device_id=, not both")
 
-    # The C++ host logger that prints the ``[STRACE]`` markers is seeded from the
-    # simpler Python logger snapshot at worker ``init`` (and inherited by the L3
-    # fork), so set the level to ``timing`` before constructing the worker. Restore afterward.
-    prior_level = current_level()
-    configure_log(_STRACE_LOG_LEVEL)
-    try:
+    with _benchmark_lock, _benchmark_timing():
         with tempfile.TemporaryDirectory(prefix="pypto-bench-") as tmp:
             log_path = Path(tmp) / "strace.log"
             try:
@@ -1485,8 +1514,6 @@ def benchmark(
                 _replay_captured_stderr(log_path)
                 raise
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
-    finally:
-        configure_log(prior_level)
 
     stats = _parse_stats_from_strace(log_text, rounds=rounds, warmup=warmup, distributed=distributed)
     # We dispatched warmup + rounds launches, so a marker-emitting runtime always

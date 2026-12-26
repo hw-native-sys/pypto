@@ -188,12 +188,13 @@ HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必
 worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
 `orch.submit_sub`，无需指定芯片编号。
 
-在 A5 和 A5 仿真的 `host_build_graph` 模式下，每次 CHIP 提交默认继承
-`CallConfig.outer_calendar_hash`（默认值为 `0`）。普通调用或 `pl.submit` 上显式指定的
-`outer_calendar_hash` 仅覆盖本次提交的桶号。在 `pld.spmd` 中，HOST 对 CHIP 调用的桶号表达式
-只求值一次，整组共用结果，因此该表达式不能依赖逻辑 rank。即使提交失败，生成的 HOST 辅助函数也会恢复原值。
-如果旧版 HOST 模块会根据张量布局和标量实参计算桶号，需要重新生成该模块才能使用新行为。
-PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会禁用其 PGO。
+在 A5 和 A5 仿真的 `host_build_graph` 模式下，顶层 CHIP 编排在每次绑定时调用
+`rt_set_outer_calendar_hash(uint64_t)` 选择顶层桶号。生成的 HOST 模块直接提交组任务。
+由于 Simpler 的 `CallConfig` 和 `OrchOps` 布局都有变更，需要一起重新生成 HOST 模块并编译 CHIP 动态库。
+PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会关闭缓存。
+
+预备好的 Worker 复用同一个根编排注册，直到 Worker 关闭。每次 `submit` 同步完成构图后
+释放本次派发的回调，派发帧保留缓冲区直到运行结束。
 
 分布式（L3）程序——即 `@pl.jit.host` orchestrator 编译出的
 `DistributedCompiledProgram`——支持同样的「改 `.pto` 再重跑」循环，
@@ -213,7 +214,7 @@ build_output/<jit_dir>/
 ```
 
 `replay` 会自动识别这种布局（无顶层 `kernel_config.py` 但存在
-`orchestration/host_orch.py`），并改用 simpler `Worker(level=3)` 派发，
+`orchestration/host_orch.py`），并改用 Simpler L3 Worker 派发，
 而不是单芯片路径。同样的 CLI / `debug/run.py` 流程无需改动：
 
 ```bash
@@ -251,7 +252,8 @@ post-SSA 名字），chip callables 通过遍历 `next_levels/` 重建；
 `distributed_meta.json` 与单芯片 sidecar 共用同一套加载逻辑，因而契约一致：
 原子写入；当编译进该目录的程序没有可记录的签名时直接删除；加载时逐字段校验
 （含 `distributed_config` 块）。所以手改或被截断的 sidecar 会以一个
-`ValueError` 失败，并指明文件名与重新编译的修复方式。
+`ValueError` 失败，并指明文件名与重新编译的修复方式。升级至 Simpler 的
+`GroupTaskArgs` API 后，请重新编译已保存的 HOST 入口。
 
 L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派发，产物写入
 `dfx_outputs/rank{r}/d{k}/`；onboard 泳道使用
@@ -260,7 +262,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 
 ### 重载后重新绑定数组
 
-含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 5。`array_extent`
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 11。`array_extent`
 记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 

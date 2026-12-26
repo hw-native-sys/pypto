@@ -34,7 +34,6 @@ Two placements are covered:
 """
 
 import sys
-from inspect import signature
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -303,12 +302,11 @@ class TestL3StackedDeviceTensor:
         compiled = case_run.compiled
         import _task_interface  # noqa: PLC0415 - optional Simpler native binding
         from pypto.runtime.task_interface import device_tensor_to_chip_tensor  # noqa: PLC0415
-        from simpler.worker import Worker  # noqa: PLC0415 - required only on the selected platforms
 
-        # Check the runtime's API before starting a worker. A regression in
-        # PyPTO's transport selection must still fail the assertions below.
-        if sys.platform != "linux" or "device_ips" not in signature(Worker).parameters:
-            pytest.skip("requires Linux and a Simpler runtime with default L3 Direct MPI")
+        # Check only platform and MPI availability. The assertions below must
+        # catch a regression in PyPTO's default transport selection.
+        if sys.platform != "linux":
+            pytest.skip("L3 Direct MPI requires Linux")
         pytest.importorskip("mpi4py")
         if not hasattr(_task_interface, "_MpiDirectProgress"):
             pytest.skip("requires a Simpler binding built with MPI development libraries")

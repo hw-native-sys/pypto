@@ -191,11 +191,16 @@ to the outer Call or Submit and marks the Spmd function with
 
 The wrapper captures complete tensor arrays and input views. Window declarations
 whose operands come from HOST move next to their allocations. The logical rank,
-element selections and slices remain inside. Distributed codegen follows SSA
-bindings to the unique CHIP call and emits one `SpmdTaskArgs` and one
-`submit_next_level_group`. A captured TaskId denotes completion of every member.
+element selections, scalar arithmetic and reads of read-only HOST inputs stay
+inside. Codegen emits a Python helper that binds the captures and prepares one
+`GroupTaskArgs`. The HOST caller attaches explicit dependencies and CCU bindings
+and calls `submit_next_level_group` once. A captured TaskId denotes completion
+of every member.
 
-For a slice origin `b + a*r`, the compiler proves affinity after simplification.
+Codegen propagates shared values, affine coefficients `(b, a)` and other
+rank-dependent scalars in SSA order. Only tensor slice origins require the
+form `b + a*r`. For example, `r % 2` can supply a CHIP scalar but cannot
+select the starting row of a dense tensor.
 At binding time the two extreme ranks bound each axis. Each nested slice adds
 its relative offset using the current element strides before dropping unit axes.
 The original byte offset stays on the source descriptor. Rank reversal can

@@ -165,7 +165,7 @@ class TestL3SelfNotifyCreditReset:
     @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
     def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
-        from simpler.worker import Worker  # noqa: PLC0415
+        from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
         compiled = case_run.compiled
         exported = compiled.get_simpler_callable()
@@ -174,12 +174,13 @@ class TestL3SelfNotifyCreditReset:
         if exported.alloc_intermediates is not None:
             exported.alloc_intermediates(tensors, world_size=2)
 
+        device_ids = compiled._distributed_config.device_ids
+        children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
         with Worker(
-            level=3,
+            WorkerSpec(3, children=children),
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            device_ids=compiled._distributed_config.device_ids,
-            l2_transport="mailbox",
+            transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()
@@ -189,16 +190,19 @@ class TestL3SelfNotifyCreditReset:
 
             def dispatch(**options):
                 outputs.fill_(-1)
-                worker.run(
-                    exported.bind(
-                        tensors=bound,
-                        callables=chips,
-                        sub_ids={},
-                        keepalive=[],
-                        world_size=2,
-                        **options,
-                    )
+                callback = exported.bind(
+                    tensors=bound,
+                    callables=chips,
+                    sub_ids={},
+                    keepalive=[],
+                    world_size=2,
+                    **options,
                 )
+                entry = worker.register(callback, kind="orch")
+                try:
+                    worker.run(entry)
+                finally:
+                    worker.unregister(entry)
                 self._assert_zeroed(outputs)
                 return worker.live_domains.get(options.get("domain_prefix", "") + "comm_d0")
 

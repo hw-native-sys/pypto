@@ -168,9 +168,8 @@ class TestL2MultiOrch:
         Skipped on hosts without a device (``--device`` unset) and under
         ``--codegen-only``, since both bypass real dispatch.
 
-        Process isolation note: a ``Worker(level=2)`` device session
-        currently leaks runtime state that hangs / segfaults the next
-        ``Worker(level=3)`` init in the same Python process. CI keeps
+        An L2 Worker currently leaks runtime state that can hang or
+        crash the next L3 Worker initialization in the same process. CI keeps
         this file in its own ``pytest`` invocation
         (see ``.github/workflows/ci.yml`` "Test multi-orch L2") so the
         leak never crosses into ``test_l3_distributed``. Do not add an

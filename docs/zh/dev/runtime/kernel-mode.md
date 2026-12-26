@@ -139,8 +139,8 @@ INITIALIZING、READY、FAILED、CLOSING、CLOSED。同配置初始化幂等，�
 子进程中竞争的 PROGRAM/KERNEL 声明共享同一把锁：一种模式获准，另一种在 native Worker
 初始化前抛出异常。继承的 KERNEL 声明不会被重置。
 
-生命周期 owner thread 在调用公开
-`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`、
+生命周期 owner thread 在调用 L2 Worker 的
+`Worker.init(runtime_env=..., borrowed_context_generation=...)`、
 `Worker.register(callable)` 和 `Worker.close()` 前绑定借用的 RTS context。
 Simpler 管理 runtime binaries、slot 和 native 清理。注册复用 `CompiledArtifact`
 的公共加载器，校验 KERNEL 能力及 platform/runtime，保存 opaque `CallableHandle`。
@@ -184,12 +184,9 @@ A2/A3 后端，与 A5 Worker 冲突。直接调用拒绝非默认且不匹配的
 和 `op.warmup(...)` 保留 program 语义，不要求 kernel 初始化；同一进程内 program
 与 kernel 执行仍互斥。
 
-在 A5 HBG 上，`op(x, out, outer_calendar_hash=7)` 为本次提交选择顶层 Calendar 桶号。
-JIT 在参数绑定和缓存查找之前取出这个派发专用关键字。同名内核形参必须按位置传入或使用默认值。
-例如，`op(x, 7, outer_calendar_hash=12)` 将 `7` 传给第二个形参，并选择 `12` 号桶。
-启动适配器将用户指定的无符号 64 位整数直接
-写入 `CallConfig.outer_calendar_hash`，默认值为 `0`。仅改变桶号时，编译产物和注册记录都能复用。
-即使已关闭训练，调度不兼容时也需要使用不同桶号。
+在 A5 HBG 上，在 CHIP 编排内调用 `pl.system.set_outer_calendar_hash(key)`。
+每次绑定时可以复用普通标量输入，选择兼容的调度计划。即时调用适配器通过 `CallConfig`
+传递 Calendar 训练模式。详见[顶层 Calendar 桶号](../../user/execution/01-run.md)。
 
 首次 eager 调用完成 specialization、逻辑签名校验、公共 passes/codegen、产物加载及
 assembly、callable 注册。后续调用复用兼容产物和 handle，runtime Scalar 改变不重编译。
@@ -215,7 +212,7 @@ INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
 `TaskArgs.add_scalar`，不隐式执行 H2D。
 
 对于固定的 A5 `host_build_graph` 调用，Torch 内部适配器可用
-`pypto.torch.launch.bind_eager(artifact, frame, config, outer_calendar_hash=7)` 绑定固定的桶号、校验过的调用帧、
+`pypto.torch.launch.bind_eager(artifact, frame, config)` 绑定校验过的调用帧、
 输入租约、类型化标量和 TaskArgs。绑定时按产物的 `comm_context_bindings` 逐项核对
 生成的通信标量，确认其指向对应张量所在 SHMEM 窗口的预留上下文槽。两次调用之间
 只允许更新张量内容。每次 `submit()` 都会检查原设备、流、视图、实际 Torch 数据类型

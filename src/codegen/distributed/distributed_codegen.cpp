@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scope_outline_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
@@ -128,7 +129,7 @@ void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr
 
 std::string DistributedCodegen::Generate(
     const ir::ProgramPtr& program, const std::map<std::string, OrchestrationResult>& chip_results,
-    const std::map<std::string, std::vector<size_t>>& host_tensor_indices, bool use_calendar) {
+    const std::map<std::string, std::vector<size_t>>& host_tensor_indices) {
   CHECK(program != nullptr) << "Cannot generate code for null program";
   VerifyDistributedCodegenPreconditions(program);
   // Share recursive HOST return maps across all CHIP entries in this immutable
@@ -136,7 +137,6 @@ std::string DistributedCodegen::Generate(
   ir::return_lineage::ScopedTraceCache return_cache(/*require_terminal_returns=*/true);
 
   program_ = program;
-  calendar_submit_var_ = use_calendar ? "_submit_chip" : "";
   host_tensor_indices_ = host_tensor_indices;
   world_size_var_ = "world_size";
   emitter_.Clear();
@@ -213,7 +213,6 @@ std::string DistributedCodegen::Generate(
     EmitEntryMarker("entry");
   }
 
-  if (!calendar_submit_var_.empty()) EmitCalendarSubmit();
   return emitter_.GetCode();
 }
 
@@ -333,30 +332,8 @@ void DistributedCodegen::EmitImports() {
 
 std::string DistributedCodegen::ChipSubmitExpr(const std::string& name, const std::string& args,
                                                const std::string& rank, const std::string& options) const {
-  const auto submit =
-      calendar_submit_var_.empty() ? "orch.submit_next_level(" : calendar_submit_var_ + "(orch, ";
-  return submit + "callables[" + QuotePythonString(name) + "], " + args + ", config, worker=" + rank +
-         options + ")";
-}
-
-// A standalone exported HOST must work with Simpler alone. Simpler snapshots
-// the config on submit, so a per-call override can be restored immediately.
-void DistributedCodegen::EmitCalendarSubmit() {
-  emitter_.EmitLine("");
-  emitter_.EmitLine("def " + calendar_submit_var_ +
-                    "(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):");
-  emitter_.AppendRaw(
-      R"(    submit = orch.submit_next_level_group if "workers" in kwargs else orch.submit_next_level
-    default_bucket = config.outer_calendar_hash
-    if outer_calendar_hash is None and default_bucket is not None:
-        return submit(chip, args, config, **kwargs)
-    # Raw Simpler callers may supply an unset CallConfig. A5 requires a bucket.
-    config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
-    try:
-        return submit(chip, args, config, **kwargs)
-    finally:
-        config.outer_calendar_hash = default_bucket
-)");
+  return "orch.submit_next_level(callables[" + QuotePythonString(name) + "], " + args +
+         ", config, worker=" + rank + options + ")";
 }
 
 std::string DistributedCodegen::LocalImportName(std::string name) const {
@@ -364,7 +341,17 @@ std::string DistributedCodegen::LocalImportName(std::string name) const {
   return name;
 }
 
+std::string DistributedCodegen::ImportAs(const std::string& name) const {
+  const auto local = LocalImportName(name);
+  return name == local ? name : name + " as " + local;
+}
+
 std::string DistributedCodegen::HostTensorView(const std::string& name, const DataType& dtype, bool write) {
+  return MappedHostView("tensors[" + QuotePythonString(name) + "]", dtype, write);
+}
+
+std::string DistributedCodegen::MappedHostView(const std::string& descriptor, const DataType& dtype,
+                                               bool write) {
   if (host_view_var_.empty()) {
     host_view_var_ = "__host_view";
     while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports")) {
@@ -373,27 +360,38 @@ std::string DistributedCodegen::HostTensorView(const std::string& name, const Da
     local_names_.insert(host_view_var_);
     local_names_.insert(host_view_var_ + "_imports");
   }
-  return host_view_var_ + "(tensors[" + QuotePythonString(name) + "], " + LocalImportName("torch") + "." +
+  return host_view_var_ + "(" + descriptor + ", " + LocalImportName("torch") + "." +
          DataTypeToPythonDType(dtype) + (write ? ", write=True)" : ")");
 }
 
+std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor) {
+  const auto& params = current_func_->params_;
+  const auto it = std::find(params.begin(), params.end(), tensor);
+  const auto type = ir::As<ir::TensorType>(tensor->GetType());
+  CHECK_SPAN(type && it != params.end() &&
+                 current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
+             tensor->span_)
+      << "HOST tensor.read requires a read-only entry tensor";
+  if (descriptor.empty()) return HostTensorView((*it)->name_hint_, type->dtype_);
+  return MappedHostView(descriptor, type->dtype_, false);
+}
+
 void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
-  if (!func->body_) return;
   host_view_var_.clear();
+  if (!func->body_) return;
   has_capacity_guard_ = false;
+  spmd_helpers_.Clear();
+  spmd_helpers_.SetIndentLevel(emitter_.GetIndentLevel());
   CodeEmitter prefix;
   std::swap(prefix, emitter_);
   emitter_.SetIndentLevel(prefix.GetIndentLevel());
   VisitStmt(func->body_);
   std::swap(prefix, emitter_);
+  emitter_.AppendRaw(spmd_helpers_.GetCode());
   // Dynamic dimensions retain their source names after SSA and can shadow
   // builtins used by window guards (min) and CPU views (sum, zip).
-  auto import_as = [this](const std::string& name) {
-    const auto local = LocalImportName(name);
-    return name == local ? name : name + " as " + local;
-  };
   if (has_capacity_guard_ || !host_view_var_.empty()) {
-    emitter_.EmitLine("import " + import_as("builtins"));
+    emitter_.EmitLine("import " + ImportAs("builtins"));
   }
   if (host_view_var_.empty()) {
     emitter_.AppendRaw(prefix.GetCode());
@@ -404,12 +402,12 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   // offset and strides on every access, including aliases in nested loops.
   const auto registry = host_view_var_ + "_imports";
   const auto builtins = LocalImportName("builtins");
-  emitter_.EmitLine("from contextlib import " + import_as("closing"));
-  emitter_.EmitLine("import " + import_as("torch"));
-  emitter_.EmitLine("from simpler.buffer import " + import_as("AddressSpace") + ", " +
-                    import_as("BufferCapability") + ", " + import_as("ImportContext") + ", " +
-                    import_as("ImportRegistry") + ", " + import_as("MappedArg"));
-  emitter_.EmitLine("from simpler.comm_endpoints import " + import_as("HOST_CPU"));
+  emitter_.EmitLine("from contextlib import " + ImportAs("closing"));
+  emitter_.EmitLine("import " + ImportAs("torch"));
+  emitter_.EmitLine("from simpler.buffer import " + ImportAs("AddressSpace") + ", " +
+                    ImportAs("BufferCapability") + ", " + ImportAs("ImportContext") + ", " +
+                    ImportAs("ImportRegistry") + ", " + ImportAs("MappedArg"));
+  emitter_.EmitLine("from simpler.comm_endpoints import " + ImportAs("HOST_CPU"));
   emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
                     LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
                     "))) as " + registry + ":");
@@ -603,9 +601,9 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (is_host) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
-      emitter_.EmitLine("from simpler.task_interface import SpmdTaskArgs");
+      emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
       emitter_.EmitLine(
-          "from simpler.spmd import array_element, view_fields, "
+          "from simpler.group import array_element, view_fields, "
           "window_members, add_order_tokens, require_host");
     }
 
@@ -628,7 +626,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (external) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
-  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
+  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_group_task_args = True");
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -851,8 +849,8 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
   std::unordered_map<const ir::Var*, DimSource> dyn_var_best;
 
   for (const auto& param : func->params_) {
-    const auto array = ir::As<ir::TensorArrayType>(param->GetType());
-    auto tensor_type = array ? array->element_type_ : ir::AsTensorTypeLike(param->GetType());
+    const bool array = ir::IsA<ir::TensorArrayType>(param->GetType());
+    const auto tensor_type = ir::outline_utils::CaptureTensorShapeType(param->GetType());
     if (!tensor_type) continue;
     const std::string param_name = SanitizeName(param->name_hint_);
     for (size_t dim_idx = 0; dim_idx < tensor_type->shape_.size(); ++dim_idx) {
@@ -862,8 +860,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         auto it = dyn_var_best.find(key);
         if (it == dyn_var_best.end()) {
           dyn_var_order.push_back(key);
-          dyn_var_best.emplace(
-              key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr});
+          dyn_var_best.emplace(key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array});
           continue;
         }
         // Upgrade source if the previously-seen dim is non-invertible and this
@@ -872,7 +869,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         const bool prev_invertible = !InvertShapeDimForVar(it->second.expr, it->second.var, "S").empty();
         const bool cur_invertible = !InvertShapeDimForVar(dim, dyn_var, "S").empty();
         if (!prev_invertible && cur_invertible) {
-          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr};
+          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array};
         }
       }
     }
@@ -1108,17 +1105,12 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   }
   for (const auto& param : func->params_) {
     local_names_.insert(SanitizeName(param->name_hint_));
-    if (auto type = ir::AsTensorTypeLike(param->GetType())) {
+    if (auto type = ir::outline_utils::CaptureTensorShapeType(param->GetType())) {
       for (const auto& dim : type->shape_) {
         for (const auto& var : CollectVarsFromShapeExpr(dim)) {
           local_names_.insert(SanitizeName(var->name_hint_));
         }
       }
-    }
-  }
-  if (!calendar_submit_var_.empty()) {
-    while (calendar_submit_var_ == func->name_ || !local_names_.insert(calendar_submit_var_).second) {
-      calendar_submit_var_ += "_";
     }
   }
 }
@@ -1451,7 +1443,7 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   if (ir::IsOp(op, "tensor_array.get_element")) {
     auto name = QuotePythonString(GetExprAsCode(op->args_[0]));
     auto index = GetExprAsCode(op->args_[1]);
-    emitter_.EmitLine("from simpler.spmd import array_element");
+    emitter_.EmitLine("from simpler.group import array_element");
     emitter_.EmitLine("tensors[" + QuotePythonString(current_target_var_) + "] = array_element(tensors[" +
                       name + "], " + index + ", " + name + ")");
     current_expr_value_.clear();
@@ -1467,18 +1459,10 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   // HOST control flow may inspect caller-owned CPU input metadata before dispatch.
   // Reading a worker result here would require an explicit completion fence.
   if (ir::IsOp(op, "tensor.read")) {
-    const auto& params = current_func_->params_;
-    const auto it = std::find(params.begin(), params.end(), op->args_.at(0));
-    CHECK_SPAN(it != params.end() &&
-                   current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
-               op->span_)
-        << "HOST tensor.read requires a read-only entry tensor";
     const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
     INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
-    const auto type = ir::As<ir::TensorType>((*it)->GetType());
-    INTERNAL_CHECK_SPAN(type, op->span_) << "tensor.read expects a plain Tensor";
-    current_expr_value_ = HostTensorView((*it)->name_hint_, type->dtype_) + "[" +
-                          FormatShapeTuple(indices->elements_) + "].item()";
+    current_expr_value_ =
+        ReadOnlyHostView(op->args_.at(0)) + "[" + FormatShapeTuple(indices->elements_) + "].item()";
     return;
   }
 
@@ -1557,7 +1541,7 @@ void DistributedCodegen::VisitExpr_(const ir::IterArgPtr& op) {
 
 void DistributedCodegen::VisitExpr_(const ir::ConstIntPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null ConstInt";
-  // Keep the high bit of uint64 literals such as outer Calendar buckets.
+  // Keep the high bit of uint64 literals.
   current_expr_value_ = op->dtype() == DataType::UINT64 ? std::to_string(static_cast<uint64_t>(op->value_))
                                                         : std::to_string(op->value_);
 }
@@ -1581,12 +1565,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   bool is_sub = IsSubWorker(callee);
   std::string ta_var = "_ta_" + std::to_string(task_args_counter_++);
 
-  const auto bucket = call->GetAttr<ir::ExprPtr>(ir::kAttrOuterCalendarHash, nullptr);
-  CHECK_SPAN(!call->HasAttr(ir::kAttrOuterCalendarHash) ||
-                 (callee->level_ == ir::Level::CHIP && callee->func_type_ != ir::FunctionType::Graph &&
-                  !is_sub && ir::IsValidCalendarHashExpr(bucket)),
-             call->span_)
-      << "outer_calendar_hash requires an integer scalar expression on a HOST-to-CHIP dispatch";
   CHECK_SPAN(!submit || !is_sub, call->span_)
       << "pl.submit(...) in distributed HOST orchestration only supports next-level CHIP dispatches; "
          "submit same-level SubWorker calls directly instead";
@@ -1856,9 +1834,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       options = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + rank_expr + "]";
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
       options = ", ccu_bindings=" + FormatCcuBindings(regs);
-    }
-    if (bucket && !calendar_submit_var_.empty()) {
-      options += ", outer_calendar_hash=" + GetExprAsCode(bucket);
     }
     const auto submit_expr = ChipSubmitExpr(callee->name_, ta_var, rank_expr, options);
     if (submit) {

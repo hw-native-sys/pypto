@@ -136,7 +136,6 @@ def main(argv: list[str]) -> int:
         backend_type=backend_type,
         execution_mode=execution_mode,
         calendar_pgo_mode=spec.get("calendar_pgo_mode", 0),
-        outer_calendar_hash=spec.get("outer_calendar_hash", 0),
         **spec.get("ring_overrides", {}),
     )
 

@@ -219,6 +219,7 @@ Push and pop must be **paired**, and each pop must be matched by a `tfree`. The 
 
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
+| `set_outer_calendar_hash` | `pl.system.` | Select this CHIP invocation’s [outer Calendar bucket](../execution/01-run.md) |
 | [`submit`][pypto.language.submit] [`spmd_submit`][pypto.language.spmd_submit] | `pl.` | Dispatch a kernel and capture its producer TaskId |
 | `deps=` | `pl.at`, captured inline `pl.spmd` | Add strict TaskId dependencies; deferred waiters use this same dependency path |
 | [`no_dep`][pypto.language.tensor.no_dep] | `pl.` | Exclude one argument of one task from dependency tracking |

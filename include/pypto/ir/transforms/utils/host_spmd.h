@@ -21,16 +21,17 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 
 namespace pypto::ir {
 
 /// One HOST wrapper is a straight-line parameter template, never a scheduled
-/// callable. Source indices refer to the wrapper signature before substitution
-/// at a specific call site. They remain valid when context suffixes are added.
+/// callable. Preparations stay in SSA order. Source indices refer to the wrapper
+/// signature and remain valid when context suffixes are added.
 struct HostSpmdPlan {
   CallPtr dispatch;
   FunctionPtr chip;
-  std::unordered_map<const Var*, ExprPtr> definitions;
+  std::vector<AssignStmtPtr> preparation;
   std::unordered_map<const Var*, size_t> sources;
 
   [[nodiscard]] size_t Source(const ExprPtr& arg) const;

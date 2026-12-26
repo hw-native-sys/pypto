@@ -27,7 +27,7 @@ from .diagnostics import (
     ParserTypeError,
     UndefinedVariableError,
 )
-from .dispatch_semantics import DispatchSemantics, is_host_to_chip_dispatch, validate_placement_callee
+from .dispatch_semantics import DispatchSemantics, validate_placement_callee
 from .parser_state import FunctionContext, InlineState, ParseCallbacks, ParserServices, ProgramBindings
 from .syntax_helpers import is_pl_call
 from .type_resolver import (
@@ -252,8 +252,7 @@ class CallParser:
         ``deps=`` / ``resource_deps=`` / ``dumps=`` / ``timing_slot=`` are accepted only on
         ``pl.submit(...)``;
         ``core_num=`` / ``sync_start=`` only on ``pl.spmd_submit(...)``;
-        ``worker=`` (or deprecated ``device=``) only for an Orchestrator callee;
-        ``outer_calendar_hash=`` only for HOST-to-CHIP dispatches. Raises
+        ``worker=`` (or deprecated ``device=``) only for an Orchestrator callee. Raises
         ``ParserTypeError`` with a targeted hint for the common
         deps/dumps-on-a-plain-call mistakes.
         """
@@ -271,16 +270,6 @@ class CallParser:
             allowed_kwargs.add("calendar_hash")
         if func_obj is None or func_obj.role == ir.Role.Orchestrator:
             allowed_kwargs.update({"worker", "device"})
-            caller = self.dispatch.regions.effective_level
-            if not as_spmd and (
-                (func_obj is None and caller is not None and caller.value == ir.Level.HOST.value)
-                or (
-                    func_obj is not None
-                    and not is_graph_callee
-                    and is_host_to_chip_dispatch(caller, func_obj.level, func_obj.role)
-                )
-            ):
-                allowed_kwargs.add("outer_calendar_hash")
         for kw in keywords:
             if kw.arg in allowed_kwargs:
                 continue
@@ -304,7 +293,7 @@ class CallParser:
                     "`pl.dump_tag(x)` statement before the call instead."
                 )
             elif kw.arg == "outer_calendar_hash":
-                hint = "Use outer_calendar_hash= when dispatching a CHIP orchestrator from HOST."
+                hint = "Call pl.system.set_outer_calendar_hash(bucket) inside the CHIP orchestration."
             elif kw.arg == "calendar_hash":
                 hint = (
                     "calendar_hash= is only valid on pl.graph(...) or non-SPMD "
@@ -1081,11 +1070,7 @@ class CallParser:
             self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
         elif ext_func.role == ir.Role.Orchestrator:
             # Standalone orchestrators have the same placement contract as self.method calls.
-            allowed = {"worker", "device"}
-            if is_host_to_chip_dispatch(self.dispatch.regions.effective_level, ext_func.level, ext_func.role):
-                allowed.add("outer_calendar_hash")
-            self.reject_keyword_args(func_name, call, span, allowed=allowed)
-            self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
+            self.reject_keyword_args(func_name, call, span, allowed={"worker", "device"})
             worker_expr = self.dispatch.parse_dispatch_worker_kwarg(
                 call.keywords, extra_attrs, ext_func, span
             )

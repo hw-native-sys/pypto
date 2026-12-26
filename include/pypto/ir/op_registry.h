@@ -1010,20 +1010,20 @@ class OpRegistryEntry {
   /// result is a `TupleType` with exactly N elements, and every element is an
   /// output. A tuple result that updates an existing destination tensor must
   /// declare the corresponding operand with `set_tuple_result_alias()`. Default 1.
-  /// SIMT operations may declare zero results: they access borrowed storage,
-  /// while updated functional values are defined by SimtLaunchStmt.
+  /// Statement-only buffer, SIMT and task operations explicitly declare zero
+  /// results and deduce VoidType.
   inline OpRegistryEntry& set_output_arity(size_t arity) {
-    CHECK(arity >= 1 || ir_stage_ == OpIRStage::Buffer || op_category_ == "SimtOp")
+    CHECK(arity >= 1 || AllowsZeroResults(ir_stage_))
         << "Operator '" << name_ << "' declared output arity " << arity
-        << "; functional operators produce at least one value. Select Buffer stage or SimtOp category before "
-           "declaring zero";
+        << "; ordinary functional operators produce at least one value. Select Buffer stage or the SimtOp "
+           "or TaskOp category before declaring zero";
     output_arity_ = arity;
     output_arity_declared_ = true;
     return *this;
   }
 
   inline OpRegistryEntry& set_ir_stage(OpIRStage stage) {
-    CHECK(stage == OpIRStage::Buffer || output_arity_ > 0 || op_category_ == "SimtOp")
+    CHECK(output_arity_ > 0 || AllowsZeroResults(stage))
         << "Operator '" << name_ << "' cannot give a zero-result operator Functional stage";
     ir_stage_ = stage;
     return *this;
@@ -1163,8 +1163,8 @@ class OpRegistryEntry {
     return arg_effects_.has_value() ? arg_effects_->write_channel : std::nullopt;
   }
 
-  /// How many values this operator produces: 1 for an ordinary operator, N > 1
-  /// for a multi-output one whose deduced result is a `TupleType` of N elements.
+  /// Number of SSA results. Zero means VoidType, one is the default, and
+  /// N > 1 requires a TupleType of N elements.
   /// Codegen reads the arity from here rather than restating it, so an emitter
   /// and its registration cannot drift apart.
   [[nodiscard]] size_t GetOutputArity() const { return output_arity_; }
@@ -1199,6 +1199,10 @@ class OpRegistryEntry {
 
  private:
   std::optional<RegOpSpec> reg_spec_;
+
+  [[nodiscard]] bool AllowsZeroResults(OpIRStage stage) const {
+    return stage == OpIRStage::Buffer || op_category_ == "SimtOp" || op_category_ == "TaskOp";
+  }
 
   void EnsureMemorySpec() {
     if (!memory_spec_.has_value()) {

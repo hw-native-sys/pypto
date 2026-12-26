@@ -129,6 +129,7 @@ void submit_all_to_all_v_kernel(const ChipTaskArgs &orch_args) {
     );
   }
 
+  rt_set_outer_calendar_hash(static_cast<uint64_t>(admitted_blocks));
   {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }

@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from pypto._target import _normalize_device_id
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 from .arguments import SourcePool
@@ -106,8 +107,7 @@ class KernelConfig:
             object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser().resolve())
         if self.any_dfx_enabled() and self.output_dir is None:
             raise ValueError("Kernel DFX requires output_dir when any diagnostic family is enabled")
-        if type(self.device_id) is not int or self.device_id < 0:
-            raise ValueError(f"Expected a nonnegative kernel device id, got {self.device_id!r}")
+        object.__setattr__(self, "device_id", _normalize_device_id(self.device_id))
         if type(self.aicpu_thread_num) is not int or self.aicpu_thread_num not in (0, 2, 3, 4, 5):
             raise ValueError(f"Expected auto (0) or 2..5 AICPU threads, got {self.aicpu_thread_num!r}")
         # Legacy thread counts do not affect process Worker identity.
@@ -149,6 +149,7 @@ def require_runtime() -> Any:
     interface = importlib.import_module("simpler.task_interface")
     workers = importlib.import_module("simpler.worker")
     worker = getattr(simpler, "Worker", None)
+    _require_method(simpler, "WorkerSpec", "simpler")
     for name in (
         "init",
         "register",
@@ -185,7 +186,12 @@ def require_runtime() -> Any:
             _require_method(owner, method, label)
     if not callable(getattr(interface, "Tensor", None)):
         raise NotImplementedError("Torch kernel runtime requires Tensor views")
-    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig, RuntimeEnv=interface.RuntimeEnv)
+    return SimpleNamespace(
+        Worker=worker,
+        WorkerSpec=simpler.WorkerSpec,
+        CallConfig=interface.CallConfig,
+        RuntimeEnv=interface.RuntimeEnv,
+    )
 
 
 def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
@@ -204,13 +210,10 @@ def make_call_config(
     factory: Any,
     *,
     output_prefix: str | Path | None = None,
-    outer_calendar_hash: int = 0,
 ) -> Any:
     """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
-    # Simpler requires an explicit bucket even when Calendar training is disabled.
-    cfg.outer_calendar_hash = outer_calendar_hash
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu
@@ -347,10 +350,9 @@ class _BorrowedWorkerSession:
         if config.workspace_budget_bytes is not None:
             options["workspace_budget_bytes"] = config.workspace_budget_bytes
         self.worker = self._api.Worker(
-            level=2,
+            self._api.WorkerSpec(2, device_id=config.device_id),
             platform=config.platform,
             runtime=config.runtime,
-            device_id=config.device_id,
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )

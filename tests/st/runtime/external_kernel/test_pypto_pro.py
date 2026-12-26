@@ -104,6 +104,7 @@ def test_native_and_pro(tmp_path, test_config):
 
     @pl.jit
     def chain(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         tmp = pl.create_tensor([1, 64], dtype=pl.FP32)
         tmp = _produce(x, tmp)
         state = pl.create_tensor([1, 64], dtype=pl.FP32)
@@ -127,6 +128,7 @@ def test_native_pro_and_cannbotdsl(tmp_path, test_config):
 
     @pl.jit
     def chain(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         tmp = pl.create_tensor([1, 64], dtype=pl.FP32)
         tmp = _produce(x, tmp)
         state = pl.create_tensor([1, 64], dtype=pl.FP32)

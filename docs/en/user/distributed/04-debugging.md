@@ -82,8 +82,8 @@ documentation for the current mechanism.
 Runtime environment variables:
 
 ```bash
-# Toggle device-domain [STRACE] markers at runtime:
-SIMPLER_DEVICE_STRACE_ENABLE=0 python script.py
+# Enable device-domain [STRACE] markers for ordinary runs.
+SIMPLER_DEVICE_STRACE_ENABLE=1 python script.py
 ```
 
 ### Distributed DFX Entry Points

@@ -25,6 +25,7 @@ void submit_barrier_kernel(const ChipTaskArgs &orch_args) {
   params.add_inout(signal);
   params.add_scalar(orch_args.scalar(0));  // nranks
   params.add_scalar(orch_args.scalar(1));  // CommContext device pointer
+  rt_set_outer_calendar_hash(0);
   {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }

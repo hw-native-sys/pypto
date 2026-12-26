@@ -141,6 +141,7 @@ void cann_chain(const ChipTaskArgs& args) {{
     )
     assert all(images) and orchestration
     import torch  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -153,7 +154,6 @@ void cann_chain(const ChipTaskArgs& args) {{
     from simpler.task_interface import (  # noqa: PLC0415
         DataType as RuntimeDType,
     )
-    from simpler.worker import Worker  # noqa: PLC0415
 
     cores = [
         CoreCallable.build(signature=[ArgDirection.IN, ArgDirection.OUT], binary=image) for image in images
@@ -168,7 +168,7 @@ void cann_chain(const ChipTaskArgs& args) {{
         return
 
     worker = Worker(
-        level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
+        WorkerSpec(2, device_id=test_config.device_id), platform="a5", runtime="tensormap_and_ringbuffer"
     )
     buffers = []
     try:
@@ -362,6 +362,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
     }[kind]
     images, signatures, orchestration = _compile_compute(tmp_path, entries, specs, flat, kind)
     import torch  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -372,7 +373,6 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
         TensorArgType,
     )
     from simpler.task_interface import DataType as RuntimeDType  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
     cores = []
     for image, (slots, outputs) in zip(images, signatures):
@@ -391,7 +391,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
     if test_config.codegen_only:
         return
     worker = Worker(
-        level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
+        WorkerSpec(2, device_id=test_config.device_id), platform="a5", runtime="tensormap_and_ringbuffer"
     )
     buffers = []
     try:
@@ -464,6 +464,7 @@ def _jit_compute_chain(cb, kind):
 
     @pl.jit
     def cube_chain(a: pl.Tensor, b: pl.Tensor, x: pl.Tensor, y: pl.Tensor, out: pl.InOut[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         a1 = pl.create_tensor([16, 32], dtype=pl.FP16)
         b1 = pl.create_tensor([32, 16], dtype=pl.FP16)
         a1 = _jit_prepare(a, a1)
@@ -475,6 +476,7 @@ def _jit_compute_chain(cb, kind):
 
     @pl.jit
     def vector_chain(a: pl.Tensor, b: pl.Tensor, x: pl.Tensor, y: pl.Tensor, out: pl.InOut[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         x1 = pl.create_tensor([16, 16], dtype=pl.FP32)
         y1 = pl.create_tensor([16, 16], dtype=pl.FP32)
         x1 = _jit_prepare(x, x1)
@@ -487,6 +489,7 @@ def _jit_compute_chain(cb, kind):
 
     @pl.jit
     def mixed_chain(a: pl.Tensor, b: pl.Tensor, x: pl.Tensor, y: pl.Tensor, out: pl.InOut[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         a1 = pl.create_tensor([16, 32], dtype=pl.FP16)
         b1 = pl.create_tensor([32, 16], dtype=pl.FP16)
         x1 = pl.create_tensor([16, 16], dtype=pl.FP32)
@@ -559,6 +562,7 @@ def test_cannbotdsl_graph_rebinds_native_operands(tmp_path, test_config):
 
     @pl.jit
     def entry(x: pl.Tensor, y: pl.Tensor, first: pl.InOut[pl.Tensor], second: pl.InOut[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
         first = stage(x, y, first)
         second = stage(y, x, second)
         return first, second
@@ -607,6 +611,7 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
         out0: pl.InOut[pl.Tensor],
         out1: pl.InOut[pl.Tensor],
     ):
+        pl.system.set_outer_calendar_hash(0)
         out0 = stage(a0, b0, out0)
         out1 = stage(a1, b1, out1)
         return out0, out1
@@ -663,6 +668,7 @@ def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config, capfd)
 
     @pl.jit
     def entry(x: pl.Tensor, out: pl.InOut[pl.Tensor], step: pl.Scalar[pl.INDEX]):
+        pl.system.set_outer_calendar_hash(0)
         for i in pl.range(2):
             offset = i * step
             out = stage(x, out, offset)
@@ -705,6 +711,7 @@ def _bf16_view_graph(cb: ModuleType):
     def entry(x: pl.Tensor, out: pl.InOut[pl.Tensor], offset: pl.Scalar[pl.INDEX]):
         # Keeping the parent tensor outside stage makes every invocation share
         # the same boundary layout, exercising true Graph cache-hit replay.
+        pl.system.set_outer_calendar_hash(0)
         view = pl.tensor.slice(x, [64], [offset])
         return stage(view, out)
 

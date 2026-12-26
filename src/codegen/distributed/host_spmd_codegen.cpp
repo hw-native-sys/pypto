@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/codegen/code_emitter.h"
 #include "pypto/codegen/distributed/distributed_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -29,10 +30,8 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/host_spmd.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
-#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::codegen {
@@ -58,118 +57,198 @@ std::string RankTuple(size_t count) {
   return result + (count == 1 ? ",)" : ")");
 }
 
-// Resolve *wrapper-local* SSA identities before rendering expressions in
-// the caller. All rank reads in this wrapper denote the same integer.
-class ScalarBindings : public ir::IRMutator {
+// In a group a scalar is either shared, base + step * logical rank, or a
+// general per-rank value. Only tensor views need a proof of affinity.
+struct ScalarInfo {
+  ir::ExprPtr base;  // Null for general per-rank values.
+  ir::ExprPtr step;  // Null for shared values and general per-rank values.
+
+  [[nodiscard]] bool Shared() const { return base && !step; }
+  [[nodiscard]] bool IsRank() const {
+    auto b = ir::As<ir::ConstInt>(base);
+    auto s = ir::As<ir::ConstInt>(step);
+    return b && b->value_ == 0 && s && s->value_ == 1;
+  }
+};
+
+ir::ExprPtr Index(int64_t value, const ir::ExprPtr& at) {
+  return std::make_shared<ir::ConstInt>(value, DataType::INDEX, at->span_);
+}
+
+// Process wrapper definitions once in statement order. Shared computations
+// retain their Python variable names. Coefficients refer to those names, so
+// a dynamic stride is still an affine coefficient, even across SSA aliases.
+class SpmdScalars {
  public:
-  ScalarBindings(const ir::HostSpmdPlan& plan, const ir::FunctionPtr& wrapper, const ir::CallPtr& call)
-      : plan_(plan),
-        rank_(std::make_shared<ir::Var>("rank", std::make_shared<ir::ScalarType>(DataType::INDEX),
-                                        call->span_)) {
-    for (size_t i = 0; i < wrapper->params_.size(); ++i) {
-      values_[wrapper->params_[i].get()] = call->args_[i];
+  SpmdScalars(DistributedCodegen& cg, CodeEmitter& body, std::string prefix, size_t count)
+      : cg_(cg), body_(body), prefix_(std::move(prefix)), count_(count) {}
+
+  ScalarInfo Analyze(const ir::ExprPtr& expr) {
+    // A cancelled rank term is shared only after the whole operand has
+    // been resolved. Its original syntax can still mention rank locals.
+    auto info = AnalyzeOperand(expr);
+    if (auto step = ir::As<ir::ConstInt>(info.step); step && step->value_ == 0) {
+      info.step.reset();
     }
+    return info;
   }
 
-  ir::ExprPtr Simplify(const ir::ExprPtr& value) {
-    auto result = VisitExpr(value);
-    const auto type = ir::As<ir::ScalarType>(result->GetType());
-    return type && type->dtype_.IsInt() ? analyzer_.Simplify(result) : result;
-  }
-
-  ir::ExprPtr CalendarBucket() {
-    const auto& dispatch = plan_.dispatch;
-    if (!dispatch->HasAttr(ir::kAttrOuterCalendarHash)) return nullptr;
-    auto bucket = dispatch->GetAttr<ir::ExprPtr>(ir::kAttrOuterCalendarHash, nullptr);
-    CHECK_SPAN(ir::IsValidCalendarHashExpr(bucket), dispatch->span_)
-        << "outer_calendar_hash requires an integer scalar expression on a HOST-to-CHIP dispatch";
-    // One CallConfig covers every member. Resolve wrapper-local aliases before
-    // checking for rank reads, including those hidden in non-affine expressions.
-    bucket = Simplify(bucket);
-    ir::var_collectors::VarDefUseCollector refs;
-    refs.VisitExpr(bucket);
-    CHECK_SPAN(!refs.var_uses.count(rank_.get()), dispatch->span_)
-        << "pld.spmd requires a rank-independent outer_calendar_hash";
-    return bucket;
-  }
-
-  bool IsRank(const ir::ExprPtr& value) const {
-    if (value == rank_) return true;
-    if (auto cast = ir::As<ir::Cast>(value); cast && cast->operand_ == rank_) {
-      // The parser coerces INDEX to a declared CHIP integer parameter.
-      auto type = ir::As<ir::ScalarType>(cast->GetType());
-      return type && type->dtype_.IsInt() && type->dtype_.GetBit() >= 32;
-    }
-    return false;
-  }
-
-  // Prove affinity syntactically after simplification. Division, modulo,
-  // narrowing casts and products of two varying terms need a general loop.
-  bool Varies(const ir::ExprPtr& expr) const {
-    if (expr == rank_) return true;
-    if (auto bin = ir::As<ir::BinaryExpr>(expr)) {
-      bool lhs = Varies(bin->left_);
-      bool rhs = Varies(bin->right_);
-      if (!lhs && !rhs) return false;
-      if (ir::As<ir::Add>(expr) || ir::As<ir::Sub>(expr) || (ir::As<ir::Mul>(expr) && lhs != rhs)) {
-        return true;
+  void Define(const ir::AssignStmtPtr& stmt, const std::string& read_view) {
+    const auto& value = stmt->value_;
+    auto info = Analyze(value);
+    const auto name = cg_.GetVarName(stmt->var_);
+    const auto call = ir::As<ir::Call>(value);
+    std::string rhs;
+    if (ir::IsOp(call, "dist.rank_idx")) {
+      rhs = Rank();
+    } else if (ir::IsOp(call, "tensor.read")) {
+      const auto& indices = ir::As<ir::MakeTuple>(call->args_[1])->elements_;
+      auto type = ir::As<ir::TensorType>(call->args_[0]->GetType());
+      if (type && type->shape_.size() == 1 && indices.size() == 1 && Analyze(indices.front()).IsRank()) {
+        // Take one snapshot for this read, including when several scalar slots use it.
+        const auto seq = prefix_ + "_read" + std::to_string(sequences_.size());
+        body_.EmitLine(seq + " = " + read_view + "[:" + std::to_string(count_) + "].tolist()");
+        sequences_.emplace(stmt->var_.get(), seq);
+        rhs = seq + "[" + Rank() + "]";
+      } else {
+        auto coordinates = indices;
+        for (auto& index : coordinates) {
+          if (auto offset = Analyze(index); offset.Shared()) {
+            index = offset.base;
+          }
+        }
+        rhs = read_view + "[" + cg_.FormatShapeTuple(coordinates) + "].item()";
       }
-    } else if (auto unary = ir::As<ir::UnaryExpr>(expr)) {
-      if (!Varies(unary->operand_)) return false;
-      if (ir::As<ir::Neg>(expr)) return true;
     } else {
-      return false;
+      rhs = cg_.GetExprAsCode(info.Shared() ? info.base : value);
     }
-    CHECK_SPAN(false, expr->span_)
-        << "pld.spmd requires affine rank offsets. Reorder array bindings or use a HOST loop";
-    return false;
-  }
-
-  std::pair<ir::ExprPtr, ir::ExprPtr> Offset(const ir::ExprPtr& value) {
-    auto expr = Simplify(value);
-    auto zero = std::make_shared<ir::ConstInt>(0, DataType::INDEX, value->span_);
-    if (!Varies(expr)) return {expr, zero};
-    // Only after the degree proof may we extract coefficients by substitution.
-    auto at = [&](int r) {
-      std::unordered_map<const ir::Var*, ir::ExprPtr> bindings = {
-          {rank_.get(), std::make_shared<ir::ConstInt>(r, DataType::INDEX, value->span_)}};
-      return analyzer_.Simplify(ir::transform_utils::Substitute(expr, bindings));
-    };
-    auto base = at(0);
-    auto step = analyzer_.Simplify(std::make_shared<ir::Sub>(at(1), base, DataType::INDEX, value->span_));
-    return {base, step};
-  }
-
- protected:
-  ir::ExprPtr VisitExpr_(const ir::VarPtr& var) override {
-    if (auto it = values_.find(var.get()); it != values_.end()) {
-      return it->second;
+    if (info.Shared()) {
+      body_.EmitLine(name + " = " + rhs);
+      if (!ir::IsA<ir::ConstInt>(info.base)) info.base = stmt->var_;
+    } else {
+      rank_lines_.push_back(name + " = " + rhs);
     }
-    auto it = plan_.definitions.find(var.get());
-    if (it == plan_.definitions.end()) return var;  // dynamic dimension
-    auto value = VisitExpr(it->second);
-    values_.emplace(var.get(), value);
-    return value;
+    info_.emplace(stmt->var_.get(), std::move(info));
   }
 
-  ir::ExprPtr VisitExpr_(const ir::CallPtr& call) override {
-    if (ir::IsOp(call, "dist.rank_idx")) return rank_;
-    CHECK_SPAN(ir::IsOp(call, "pld.system.num_workers") || ir::IsOp(call, "pld.system.world_size"),
-               call->span_)
-        << "Unsupported scalar in pld.spmd: " << call->op_->name_;
-    return call;
+  std::string Argument(const ir::ExprPtr& arg) {
+    auto info = Analyze(arg);
+    if (info.Shared()) return cg_.GetExprAsCode(info.base);
+    if (info.IsRank()) return RankTuple(count_);
+    if (ir::IsA<ir::ConstInt>(info.base) && ir::IsA<ir::ConstInt>(info.step)) {
+      // Constant tuples are folded by Python once, including negative steps.
+      const auto base = cg_.GetExprAsCode(info.base);
+      const auto step = cg_.GetExprAsCode(info.step);
+      std::string tuple = "(";
+      for (size_t rank = 0; rank < count_; ++rank) {
+        tuple += base + " + " + step + " * " + std::to_string(rank) + ",";
+      }
+      return tuple + ")";
+    }
+    if (auto var = ir::AsVarLike(arg)) {
+      auto it = sequences_.find(var.get());
+      if (it != sequences_.end()) return it->second;
+    }
+    auto seq = prefix_ + "_values" + std::to_string(outputs_.size());
+    outputs_.emplace_back(seq, cg_.GetExprAsCode(arg));
+    if (auto var = ir::AsVarLike(arg)) sequences_.emplace(var.get(), seq);
+    return seq;
+  }
+
+  // The only loop in the helper evaluates dynamic scalars. Descriptor binding
+  // and submission each occur once, regardless of how many ranks participate.
+  void EmitRankValues() const {
+    if (outputs_.empty()) return;
+    for (const auto& output : outputs_) body_.EmitLine(output.first + " = []");
+    body_.EmitLine("for " + Rank() + " in " + RankTuple(count_) + ":");
+    body_.IncreaseIndent();
+    for (const auto& line : rank_lines_) body_.EmitLine(line);
+    for (const auto& [seq, value] : outputs_) body_.EmitLine(seq + ".append(" + value + ")");
+    body_.DecreaseIndent();
   }
 
  private:
-  const ir::HostSpmdPlan& plan_;
-  ir::VarPtr rank_;
-  std::unordered_map<const ir::Var*, ir::ExprPtr> values_;
+  ScalarInfo AnalyzeOperand(const ir::ExprPtr& expr) {
+    if (const auto var = ir::AsVarLike(expr)) {
+      auto it = info_.find(var.get());
+      return it == info_.end() ? ScalarInfo{var, nullptr} : it->second;
+    }
+    if (auto call = ir::As<ir::Call>(expr)) {
+      if (ir::IsOp(call, "dist.rank_idx")) return {Index(0, expr), Index(1, expr)};
+      if (ir::IsOp(call, "tensor.read")) {
+        auto indices = ir::As<ir::MakeTuple>(call->args_.at(1));
+        INTERNAL_CHECK_SPAN(indices, expr->span_) << "Expected tensor.read indices";
+        for (const auto& index : indices->elements_) {
+          if (!Analyze(index).Shared()) return {};
+        }
+      } else {
+        CHECK_SPAN(ir::IsOp(call, "pld.system.num_workers") || ir::IsOp(call, "pld.system.world_size"),
+                   call->span_)
+            << "Unsupported scalar in pld.spmd: " << call->op_->name_;
+      }
+      return {expr, nullptr};
+    }
+    if (auto binary = ir::As<ir::BinaryExpr>(expr)) {
+      auto lhs = AnalyzeOperand(binary->left_);
+      auto rhs = AnalyzeOperand(binary->right_);
+      if (lhs.Shared() && rhs.Shared()) return {expr, nullptr};
+      if (!lhs.base || !rhs.base || !ir::As<ir::ScalarType>(expr->GetType())->dtype_.IsInt()) return {};
+      if (ir::IsA<ir::Mul>(expr)) {
+        if (lhs.step && rhs.step) return {};
+        if (!lhs.step) std::swap(lhs, rhs);
+        return Affine<ir::Mul>(lhs, rhs, expr);
+      }
+      if (ir::IsA<ir::Add>(expr)) return Affine<ir::Add>(lhs, rhs, expr);
+      if (ir::IsA<ir::Sub>(expr)) return Affine<ir::Sub>(lhs, rhs, expr);
+      return {};
+    }
+    if (auto unary = ir::As<ir::UnaryExpr>(expr)) {
+      auto arg = AnalyzeOperand(unary->operand_);
+      if (arg.Shared()) return {expr, nullptr};
+      if (arg.base && ir::IsA<ir::Neg>(expr)) {
+        return Affine<ir::Sub>({Index(0, expr), nullptr}, arg, expr);
+      }
+      if (ir::IsA<ir::Cast>(expr) && arg.IsRank()) {
+        // The parser may widen a logical rank to the CHIP scalar type.
+        auto type = ir::As<ir::ScalarType>(unary->GetType());
+        if (type && type->dtype_.IsInt() && type->dtype_.GetBit() >= 32) return arg;
+      }
+      return {};
+    }
+    CHECK_SPAN(ir::IsA<ir::ConstInt>(expr) || ir::IsA<ir::ConstFloat>(expr) || ir::IsA<ir::ConstBool>(expr),
+               expr->span_)
+        << "Unsupported pld.spmd scalar expression: " << expr->TypeName();
+    return {expr, nullptr};
+  }
+
+  std::string Rank() const { return prefix_ + "_rank"; }
+
+  template <typename Op>
+  ScalarInfo Affine(const ScalarInfo& lhs, const ScalarInfo& rhs, const ir::ExprPtr& expr) {
+    auto combine = [&](const ir::ExprPtr& a, const ir::ExprPtr& b) {
+      return analyzer_.Simplify(std::make_shared<Op>(a, b, DataType::INDEX, expr->span_));
+    };
+    const auto zero = Index(0, expr);
+    const auto base = combine(lhs.base, rhs.base);
+    const auto step =
+        combine(lhs.step ? lhs.step : zero, ir::IsA<ir::Mul>(expr) ? rhs.base : (rhs.step ? rhs.step : zero));
+    return {base, step};
+  }
+
+  DistributedCodegen& cg_;
+  CodeEmitter& body_;
+  std::string prefix_;
+  size_t count_;
   ir::arith::Analyzer analyzer_;
+  std::unordered_map<const ir::Var*, ScalarInfo> info_;
+  std::unordered_map<const ir::Var*, std::string> sequences_;
+  std::vector<std::string> rank_lines_;
+  std::vector<std::pair<std::string, std::string>> outputs_;
 };
 
 // One entry per source dimension retains the pre-drop coordinate system.
 // Bounds and byte offsets use the invocation's strides, including any parent view.
-std::string SlicePlan(DistributedCodegen& cg, ScalarBindings& scalars, const ir::CallPtr& slice) {
+std::string SlicePlan(DistributedCodegen& cg, SpmdScalars& scalars, const ir::CallPtr& slice) {
   auto tuple = [&](size_t i) {
     auto values = ir::As<ir::MakeTuple>(slice->args_.at(i));
     INTERNAL_CHECK_SPAN(values, slice->span_) << "Expected tensor.slice tuple operand";
@@ -180,14 +259,16 @@ std::string SlicePlan(DistributedCodegen& cg, ScalarBindings& scalars, const ir:
       << "pld.spmd requires a full slice without clamping or padding";
   std::vector<ir::ExprPtr> shape, bases, steps, drops;
   for (const auto& dim : tuple(1)->elements_) {
-    auto size = scalars.Simplify(dim);
-    CHECK_SPAN(!scalars.Varies(size), dim->span_) << "pld.spmd requires rank-independent slice shapes";
-    shape.push_back(size);
+    auto size = scalars.Analyze(dim);
+    CHECK_SPAN(size.Shared(), dim->span_) << "pld.spmd requires rank-independent slice shapes";
+    shape.push_back(size.base);
   }
   for (const auto& offset : tuple(2)->elements_) {
-    auto [base, step] = scalars.Offset(offset);
-    bases.push_back(base);
-    steps.push_back(step);
+    auto info = scalars.Analyze(offset);
+    CHECK_SPAN(info.base, offset->span_)
+        << "pld.spmd requires affine rank offsets. Reorder array bindings or use a HOST loop";
+    bases.push_back(info.base);
+    steps.push_back(info.step ? info.step : Index(0, offset));
   }
   if (slice->args_.size() > 4) drops = tuple(4)->elements_;
   return "(" + cg.FormatShapeTuple(shape) + ", " + cg.FormatShapeTuple(bases) + ", " +
@@ -196,7 +277,7 @@ std::string SlicePlan(DistributedCodegen& cg, ScalarBindings& scalars, const ir:
 
 // A full leading rank selection uses the dense tensor's physical row pitch.
 // The general affine plan also covers partial rows and reversed ranks.
-bool IsRankRow(const ir::CallPtr& slice, ScalarBindings& scalars) {
+bool IsRankRow(const ir::CallPtr& slice, SpmdScalars& scalars) {
   if (slice->args_.size() != 5) return false;
   auto drops = ir::As<ir::MakeTuple>(slice->args_[4]);
   if (!drops || drops->elements_.size() != 1) return false;
@@ -210,7 +291,7 @@ bool IsRankRow(const ir::CallPtr& slice, ScalarBindings& scalars) {
     return false;
   }
   auto size = ir::As<ir::ConstInt>(shape->elements_[0]);
-  if (!size || size->value_ != 1 || !scalars.IsRank(scalars.Simplify(offsets->elements_[0]))) return false;
+  if (!size || size->value_ != 1 || !scalars.Analyze(offsets->elements_[0]).IsRank()) return false;
   for (size_t i = 1; i < type->shape_.size(); ++i) {
     auto offset = ir::As<ir::ConstInt>(offsets->elements_[i]);
     if (!offset || offset->value_ != 0 || !ir::AreExprsEqual(shape->elements_[i], type->shape_[i])) {
@@ -221,47 +302,64 @@ bool IsRankRow(const ir::CallPtr& slice, ScalarBindings& scalars) {
 }
 
 struct TensorBinding {
+  std::string name;
   std::string expression;
   std::vector<std::string> views;
   bool sequence = false;
   bool rank_row = false;
 };
 
-TensorBinding ResolveTensor(DistributedCodegen& cg, const ir::HostSpmdPlan& plan, ScalarBindings& scalars,
-                            ir::ExprPtr arg, const std::string& name, size_t count) {
-  TensorBinding binding{"tensors[" + name + "]", {}, false};
-  while (auto var = ir::AsVarLike(arg)) {
-    auto it = plan.definitions.find(var.get());
-    if (it == plan.definitions.end()) break;
-    arg = it->second;
-    auto call = ir::As<ir::Call>(arg);
-    if (!call) continue;
+// Tensor aliases share their source descriptor. Each slice appends a view
+// in source-to-consumer order, including when an array element is sliced.
+class SpmdTensors {
+ public:
+  SpmdTensors(DistributedCodegen& cg, SpmdScalars& scalars, size_t count)
+      : cg_(cg), scalars_(scalars), count_(count) {}
+
+  void Capture(const ir::VarPtr& param, const std::string& local, const std::string& name) {
+    bindings_.emplace(param.get(), TensorBinding{name, local, {}, false, false});
+  }
+
+  const TensorBinding& Get(const ir::ExprPtr& arg) const {
+    auto it = bindings_.find(ir::AsVarLike(arg).get());
+    CHECK_SPAN(it != bindings_.end(), arg->span_) << "Expected a captured pld.spmd tensor";
+    return it->second;
+  }
+
+  void Define(const ir::AssignStmtPtr& stmt) {
+    const auto call = ir::As<ir::Call>(stmt->value_);
+    auto input = call ? call->args_.at(0) : stmt->value_;
+    auto binding = Get(input);
+    const auto& name = binding.name;
     if (ir::IsOp(call, "tensor.slice")) {
-      // Slice the complete HOST descriptor. Only the selected view crosses the CHIP boundary.
-      binding.views.push_back(SlicePlan(cg, scalars, call));
-      binding.rank_row = binding.views.size() == 1 && IsRankRow(call, scalars);
-    } else {
+      binding.views.push_back(SlicePlan(cg_, scalars_, call));
+      binding.rank_row = binding.views.size() == 1 && IsRankRow(call, scalars_);
+    } else if (call) {
       CHECK_SPAN(ir::IsOp(call, "tensor_array.get_element"), call->span_)
           << "Unsupported tensor operation inside pld.spmd";
-      auto array = ir::As<ir::TensorArrayType>(call->args_[0]->GetType());
+      auto array = ir::As<ir::TensorArrayType>(input->GetType());
       INTERNAL_CHECK_SPAN(array, call->span_) << "Expected tensor array source";
-      auto index = scalars.Simplify(call->args_[1]);
-      if (scalars.IsRank(index)) {
-        CHECK_SPAN(array->extent_ == static_cast<int64_t>(count), call->span_)
-            << "pld.spmd array " << name << " has extent " << array->extent_ << ", expected " << count;
+      auto index = scalars_.Analyze(call->args_[1]);
+      if (index.IsRank()) {
+        CHECK_SPAN(array->extent_ == static_cast<int64_t>(count_), call->span_)
+            << "pld.spmd array " << name << " has extent " << array->extent_ << ", expected " << count_;
         binding.sequence = true;
       } else {
-        CHECK_SPAN(!scalars.Varies(index), call->span_)
+        CHECK_SPAN(index.Shared(), call->span_)
             << "pld.spmd tensor arrays require the logical rank directly or a shared index";
         binding.expression =
-            "array_element(" + binding.expression + ", " + cg.GetExprAsCode(index) + ", " + name + ")";
+            "array_element(" + binding.expression + ", " + cg_.GetExprAsCode(index.base) + ", " + name + ")";
       }
     }
-    arg = call->args_[0];
+    bindings_.emplace(stmt->var_.get(), std::move(binding));
   }
-  std::reverse(binding.views.begin(), binding.views.end());
-  return binding;
-}
+
+ private:
+  DistributedCodegen& cg_;
+  SpmdScalars& scalars_;
+  size_t count_;
+  std::unordered_map<const ir::Var*, TensorBinding> bindings_;
+};
 }  // namespace
 
 void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper,
@@ -278,12 +376,59 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   const auto ids = call->GetAttr<std::vector<int32_t>>(ir::kAttrWorkers);
   ir::CheckHostWorkers(ids, call->span_);
   const auto plan = ir::InspectHostSpmd(wrapper, program_);
-  ScalarBindings scalars(plan, wrapper, call);
   const auto args = NextTaskArgsVar();
   const auto workers = args + "_workers";
   const auto chip_name = QuotePythonString(plan.chip->name_);
   emitter_.EmitLine(workers + " = " + WorkerList(ids));
-  emitter_.EmitLine(args + " = SpmdTaskArgs()");
+  const auto helper = args + "_spmd";
+  auto& body = spmd_helpers_;
+  std::string parameters = workers;
+  std::string actuals = workers;
+  SpmdScalars scalars(*this, body, args, ids.size());
+  SpmdTensors tensors(*this, scalars, ids.size());
+  auto parameter = [&](const std::string& formal, const std::string& actual) {
+    parameters += ", " + formal;
+    actuals += ", " + actual;
+  };
+  // HOST descriptors live in the caller's tensor dictionary. The wrapper
+  // receives the actual objects, including loop carries and branch results.
+  for (size_t i = 0; i < wrapper->params_.size(); ++i) {
+    const auto& formal = wrapper->params_[i];
+    const auto& actual = call->args_[i];
+    const auto type = formal->GetType();
+    if (ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type)) {
+      const auto local = args + "_p" + std::to_string(i);
+      const auto name = QuotePythonString(GetExprAsCode(actual));
+      parameter(local, "tensors[" + name + "]");
+      tensors.Capture(formal, local, name);
+    } else if (ir::IsA<ir::ScalarType>(type)) {
+      parameter(GetVarName(formal), GetExprAsCode(actual));
+    }
+  }
+  std::unordered_map<size_t, std::string> read_views;
+  body.EmitLine("def " + helper + "(" + parameters + "):");
+  body.IncreaseIndent();
+  body.EmitLine(args + " = " + LocalImportName("GroupTaskArgs") + "()");
+  for (const auto& stmt : plan.preparation) {
+    auto type = stmt->var_->GetType();
+    if (ir::IsA<ir::ScalarType>(type)) {
+      std::string view;
+      if (auto read = ir::As<ir::Call>(stmt->value_); ir::IsOp(read, "tensor.read")) {
+        // A local alias retains its source. A slice would need its own mapping
+        // and must never silently read the full entry descriptor.
+        const auto source = plan.Source(read->args_[0]);
+        const auto& binding = tensors.Get(read->args_[0]);
+        CHECK_SPAN(binding.views.empty() && !binding.sequence, read->span_)
+            << "pld.spmd tensor.read requires a read-only entry tensor";
+        auto [it, inserted] = read_views.try_emplace(source, args + "_view" + std::to_string(source));
+        view = it->second;
+        if (inserted) body.EmitLine(view + " = " + ReadOnlyHostView(call->args_[source], binding.expression));
+      }
+      scalars.Define(stmt, view);
+    } else if (ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type)) {
+      tensors.Define(stmt);
+    }
+  }
   const auto outer_dirs = call->GetArgDirections();
   const auto inner_dirs = plan.dispatch->GetArgDirections();
   std::vector<std::string> scalar_lines, contexts;
@@ -301,13 +446,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       continue;
     }
     if (ir::IsA<ir::ScalarType>(arg->GetType())) {
-      auto value = scalars.Simplify(arg);
-      if (scalars.IsRank(value)) {
-        scalar_lines.push_back(args + ".add_scalar(" + RankTuple(ids.size()) + ")");
-      } else {
-        CHECK_SPAN(!scalars.Varies(value), arg->span_) << "Pass pld.rank_idx() directly as the rank scalar";
-        scalar_lines.push_back(args + ".add_scalar(" + GetExprAsCode(value) + ")");
-      }
+      scalar_lines.push_back(args + ".add_scalar(" + scalars.Argument(arg) + ")");
       continue;
     }
     const auto source = plan.Source(arg);
@@ -339,20 +478,20 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       }
       contexts.push_back(domain);
       if (seen.insert(domain).second) tokens += "(" + domain + ", " + order + "),";
-      emitter_.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
-                        FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
-                        "), " + tag + ", name=" + name + ")");
+      body.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
+                    FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
+                    "), " + tag + ", name=" + name + ")");
       continue;
     }
-    auto binding = ResolveTensor(*this, plan, scalars, arg, name, ids.size());
+    const auto& binding = tensors.Get(arg);
     const auto tensor = args + "_t" + std::to_string(index);
     const auto slots = host_tensor_indices_.find(plan.chip->name_);
     const bool host = slots != host_tensor_indices_.end() &&
                       std::find(slots->second.begin(), slots->second.end(), index) != slots->second.end();
     const std::string transfer = host ? ", transfer=TensorTransfer.NONE" : "";
-    emitter_.EmitLine(tensor + " = " + binding.expression);
+    body.EmitLine(tensor + " = " + binding.expression);
     if (host) {
-      emitter_.EmitLine("require_host(" + tensor + ", " + chip_name + ", " + std::to_string(index) + ")");
+      body.EmitLine("require_host(" + tensor + ", " + chip_name + ", " + std::to_string(index) + ")");
     }
     std::string fields;
     if (!binding.views.empty()) {
@@ -360,9 +499,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       INTERNAL_CHECK_SPAN(type, arg->span_) << "Expected a tensor argument";
       if (binding.rank_row && !binding.sequence) {
         const auto rows = std::to_string(ids.size());
-        emitter_.EmitLine("if len(" + tensor + ".shapes) < 2 or " + tensor + ".shapes[0] < " + rows + ":");
-        emitter_.EmitLine("    raise ValueError(" +
-                          QuotePythonString("SPMD slice of " + name + " requires " + rows + " rows") + ")");
+        body.EmitLine("if len(" + tensor + ".shapes) < 2 or " + tensor + ".shapes[0] < " + rows + ":");
+        body.EmitLine("    raise ValueError(" +
+                      QuotePythonString("SPMD slice of " + name + " requires " + rows + " rows") + ")");
         fields = ", shape=" + tensor + ".shapes[1:], strides=" + tensor +
                  ".strides[1:], rank_stride_bytes=" + tensor + ".strides[0] * " +
                  std::to_string(type->dtype_.GetByte());
@@ -376,11 +515,14 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
                  ", (" + views + "), " + (binding.sequence ? "True" : "False") + ")";
       }
     }
-    emitter_.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields +
-                      ")");
+    body.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields + ")");
   }
-  if (!tokens.empty()) emitter_.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
-  for (const auto& line : scalar_lines) emitter_.EmitLine(line);
+  if (!tokens.empty()) body.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
+  scalars.EmitRankValues();
+  for (const auto& line : scalar_lines) body.EmitLine(line);
+  body.EmitLine("return " + args);
+  body.DecreaseIndent();
+  emitter_.EmitLine(args + " = " + helper + "(" + actuals + ")");
   if (submit) {
     for (const auto& dep : submit->deps_) {
       auto type = ir::As<ir::ScalarType>(dep->GetType());
@@ -396,14 +538,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
     options = ", ccu_bindings=" + FormatCcuBindings(regs);
   }
-  if (auto bucket = scalars.CalendarBucket(); bucket && !calendar_submit_var_.empty()) {
-    options += ", outer_calendar_hash=" + GetExprAsCode(bucket);
-  }
   emitter_.EmitLine("_keep.append(" + args + ")");
   const auto handle = args + "_handle";
-  const auto submit_group =
-      calendar_submit_var_.empty() ? "orch.submit_next_level_group(" : calendar_submit_var_ + "(orch, ";
-  emitter_.EmitLine(handle + " = " + submit_group + "callables[" + chip_name + "], " + args +
+  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + chip_name + "], " + args +
                     ", config, workers=" + workers + options + ")");
   if (submit) tuple_element_task_handles_[{current_target_var_, 0}] = handle;
 }

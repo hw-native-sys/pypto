@@ -175,7 +175,6 @@ in-core code preserves their declared element types.
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar profile-guided optimization (PGO) on a cache miss |
-| `outer_calendar_hash` | Caller-selected unsigned 64-bit bucket for the outer A5 HBG schedule, default `0` |
 
 For one-shot execution, pass ring sizes in `config`. For reuse, set them on
 `ChipWorker(config=...)` or `compiled.prepare(config=...)`. Later calls can
@@ -186,23 +185,43 @@ The platform selects the AICPU thread count automatically. Omit
 compatibility and ignores its value. Values other than `None` or `0` trigger
 a `DeprecationWarning`.
 
-On A5 HBG, pass `config=RunConfig(outer_calendar_hash=7)` when dispatching a
-compiled program, or call an eager kernel with `op(x, out, outer_calendar_hash=7)`.
-PyPTO forwards the bucket unchanged. Simpler checks its type and range when PyPTO
-assigns it to `CallConfig.outer_calendar_hash` at dispatch. Tensor shapes, strides,
-aliasing and scalar arguments do not change it automatically. Omitting it selects bucket `0`.
+### Select the outer Calendar bucket
 
-Eager calls reserve `outer_calendar_hash=` for dispatch. Pass a same-named kernel
-parameter positionally. For example, `op(x, 7, outer_calendar_hash=12)` passes
-`7` as the second argument and selects bucket `12`. Omitting the positional
-argument uses its default or raises `TypeError` if it is required.
+On A5 HBG (including A5 simulation), call `pl.system.set_outer_calendar_hash(key)`
+once per execution of a top-level CHIP orchestration with caching enabled.
+Simpler accepts the entire unsigned 64-bit range. A fixed schedule can explicitly
+select `0`. PyPTO supplies no default. Simpler rejects a missing key, a second
+declaration or a declaration inside a Graph when it binds the program.
 
-For each registered callable, reuse a bucket only when the outer task schedule
-is compatible. Choose another bucket if the task count, launch widths, Graph
-positions or dependencies change. A HOST can [override the bucket per CHIP
-dispatch](../distributed/03-execution.md). Each Graph has its own independent
-[`calendar_hash`](../language/01-functions.md). For chip programs that read tensor
-data for host control flow, PyPTO still disables both caches at registration.
+For example, when `count` alone determines the number of tasks, use it directly.
+
+```python
+import pypto.language as pl
+
+
+@pl.jit.incore
+def increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]):
+    tile = pl.load(x, [0, 0], [16, 32])
+    return pl.store(pl.add(tile, 1.0), [0, 0], x)
+
+
+@pl.jit
+def repeat_increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+    pl.system.set_outer_calendar_hash(count)
+    for _ in pl.range(count):
+        x = increment(x)
+    return x
+```
+
+Within one registration, choose distinct keys when the order, task count,
+kernel, launch width, dependencies or Graph positions are incompatible.
+A Graph has its own independent [`calendar_hash`](../language/01-functions.md).
+PyPTO retains the cache opt-out for registrations that read HOST control tensors.
+
+Move any previous `outer_calendar_hash=` dispatch setting from `RunConfig`,
+eager calls, HOST calls or `pl.submit` into the CHIP body. Rebuild saved
+orchestrations with the updated Simpler headers. The setter has no effect on
+A2/A3 or TMR.
 
 All three `calendar_pgo_mode` settings reuse cached plans. On a cache miss,
 `"default"` (`0`) trains both outer and Graph plans, `"graph_only"` (`1`) trains
@@ -214,7 +233,7 @@ For eager kernels, set the mode once in `pypto.torch.init()` or use the default.
 
 For temporary diagnostics on A5 or A5 simulation with `runtime="host_build_graph"`,
 use `ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` to
-disable online Calendar PGO for the entire worker. To compare the same program
+disable Calendar caching and training for the entire worker. To compare the same program
 with and without PGO on a default worker, call `worker.register(compiled)` and
 `worker.register(compiled, disable_pgo=True)`. The two handles keep separate
 registrations. `worker.run(compiled, ...)` and direct calls to `compiled(...)`

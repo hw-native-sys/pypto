@@ -12,7 +12,7 @@
 import ast
 
 # These keywords always select dispatch settings. Same-named CHIP parameters are positional.
-ORCHESTRATOR_DISPATCH_KEYWORDS = frozenset({"worker", "device", "outer_calendar_hash"})
+ORCHESTRATOR_DISPATCH_KEYWORDS = frozenset({"worker", "device"})
 GRAPH_DISPATCH_KEYWORDS = frozenset({"calendar_hash"})
 
 # Submit dispatch metadata belongs to the launch, never to the callee signature.

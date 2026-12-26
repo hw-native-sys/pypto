@@ -18,15 +18,10 @@ The test exercises the public boundary that PyPTO's own
 ``DistributedCompiledProgram`` relies on:
 
   * :func:`_compile_and_assemble` to obtain a ``ChipCallable`` from an L2 build
-  * ``simpler.worker.Worker(level=3, ...)`` with manual ``register``/``init``/``run``
+  * An L3 ``simpler.Worker`` with manual ``register``/``init``/``run``
   * ``TaskArgs`` + ``make_tensor_arg`` + ``TensorArgType`` for argument marshalling
-  * A Python SubWorker that **closes over host-side state** (``done_flag``) — a
-    capability the DSL form (``@pl.function(level=HOST, role=SubWorker)``)
-    cannot express because its body is captured as ``InlineStmt`` and only
-    sees module globals.
-
-Computation: ``f = a + b``; a closure-captured SubWorker validates the result
-and flips a host-side flag the test asserts on.
+  * A Python SubWorker that captures a reference tensor and the path to a
+    shared flag. It checks ``f = a + b`` and signals completion to the parent.
 """
 
 import sys
@@ -68,6 +63,7 @@ class L2OnlyAddProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
+        pl.system.set_outer_calendar_hash(0)
         # NOTE: must bind the call to a local; `return self.tile_add(...)` is
         # silently dropped by OrchestrationCodegen::VisitStmt_(ReturnStmtPtr)
         # (no-op), producing an empty chip orch that traps in AICPU sync
@@ -79,7 +75,7 @@ class L2OnlyAddProgram:
 class TestL3Manual:
     """Drive an L2 PyPTO build from a hand-written L3 using simpler directly."""
 
-    def test_manual_l3(self, test_config, device_ids, tmp_path):
+    def test_manual_l3(self, test_config, device_ids, tmp_path, request):
         # Conftest's session fixture inserts ``simpler`` into ``sys.path``.
         # Runtime imports stay below the compile-only exit because Simpler is
         # neither configured nor required under --codegen-only.
@@ -98,12 +94,12 @@ class TestL3Manual:
         if test_config.codegen_only:
             pytest.skip("--codegen-only disables distributed runtime execution")
 
+        from simpler import Worker, WorkerSpec  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from simpler.task_interface import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
             CallConfig,
             TaskArgs,
             TensorArgType,
         )
-        from simpler.worker import Worker  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from simpler_setup.torch_interop import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
             make_tensor_arg,
         )
@@ -113,17 +109,20 @@ class TestL3Manual:
         # the L2 root because no HOST-level outlining happened.
         chip_callable, runtime_name, _ = _compile_and_assemble(out_dir, platform=test_config.platform)
 
-        # 3) Host-side tensors. ``share_memory_()`` must happen before
-        # ``Worker.init()`` so the chip/sub-worker child processes inherit the
-        # same backing storage via copy-on-write.
+        # 3) Allocate shared host buffers before startup for the TaskArgs below.
         a = torch.full((128, 128), 2.0, dtype=torch.float32).share_memory_()
         b = torch.full((128, 128), 3.0, dtype=torch.float32).share_memory_()
         f = torch.zeros((128, 128), dtype=torch.float32).share_memory_()
-        # done_flag demonstrates the closure-capture capability: a DSL
-        # SubWorker body (InlineStmt) cannot reach a tensor allocated at
-        # runtime in this scope, but a hand-written Python SubWorker can.
-        done_flag = torch.zeros((1,), dtype=torch.int32).share_memory_()
 
+        # Simpler serializes callbacks even when registered before init().
+        # Captured tensors are copied, so reopen the same flag in both processes.
+        flag_path = tmp_path / "verify.flag"
+
+        def open_flag() -> torch.Tensor:
+            return torch.from_file(str(flag_path), shared=True, size=1, dtype=torch.int32)
+
+        done_flag = open_flag().zero_()
+        request.addfinalizer(flag_path.unlink)
         expected = torch.full((128, 128), 5.0, dtype=torch.float32)
 
         def verify(args) -> None:
@@ -132,27 +131,21 @@ class TestL3Manual:
                 raise AssertionError(
                     f"manual SubWorker verify failed: max diff = {(f_view - expected).abs().max().item()}"
                 )
-            done_flag.fill_(1)
+            open_flag().fill_(1)
 
-        # 4) Build the Worker. Both the chip callable and the Python SubWorker
-        # are registered before ``init()``; the level-3 fork copies the
-        # registry to its children.
+        # 4) Register both programs before init() publishes them to the children.
         w = Worker(
-            level=3,
-            l2_transport="mailbox",
-            device_ids=device_ids[:1],
-            num_sub_workers=1,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device_ids[0]), WorkerSpec(kind="sub")]),
+            transport="mailbox",
             platform=test_config.platform,
             runtime=runtime_name,
-            chip_bootstrap_configs=None,
         )
         chip_cid = w.register(chip_callable)
-        verify_cid = w.register(verify)
+        verify_cid = w.register(verify, kind="sub")
         w.init()
 
         # 5) Simpler selects the AICPU thread count for the chip dispatch.
         call_config = CallConfig()
-        call_config.outer_calendar_hash = 0  # One fixed chip schedule.
 
         # 6) Hand-written L3 orchestrator. ``submit_next_level`` queues chip
         # work; ``submit_sub`` queues the Python SubWorker. Both calls are
@@ -173,15 +166,13 @@ class TestL3Manual:
             orch.submit_sub(verify_cid, verify_ta)
 
         try:
-            w.run(orch_fn)
+            w.run(w.register(orch_fn, kind="orch"))
         finally:
             w.close()
 
-        # 6) Check device write and SubWorker side-effect.
+        # 7) Check device write and SubWorker side-effect.
         torch.testing.assert_close(f, expected, rtol=1e-5, atol=1e-5)
-        assert done_flag.item() == 1, (
-            "verify SubWorker did not run — closure-captured done_flag was not flipped"
-        )
+        assert done_flag.item() == 1, "verify SubWorker did not set the shared flag"
 
 
 if __name__ == "__main__":

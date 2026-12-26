@@ -197,6 +197,23 @@ def host(
 每个 [Tensor 数组](../language/00-types.md#容器类型) 都要按逻辑顺序为各成员提供一个可访问的元素。
 对于单个堆叠的 Tensor，`x[r]` 选择其首维上的视图。通信域内的 Rank 用 `pld.rank(ctx)` 读取。
 
+CHIP 的标量实参可以依赖逻辑 Rank。例如，HOST 入口接收类型为
+`pl.Tensor[[2], pl.INT32]` 的只读 CPU 输入 `counts`。CHIP 函数 `process`
+额外接收两个 `pl.Scalar[pl.INT32]` 参数，分别表示元素数和块数。
+
+```python
+with pld.spmd([1, 0]):
+    r = pld.rank_idx()
+    n = pl.read(counts, [r])
+    process(state[r], out[r], n, (n + 127) // 128)
+```
+
+当 `counts = [64, 257]` 时，Worker 1 收到 `(64, 1)`，Worker 0 收到 `(257, 3)`。
+HOST 在每次派发时读取当前值，不依赖 `r` 的标量会广播到所有成员。
+Tensor 切片的大小仍须相同，起始偏移必须是 `r` 的仿射表达式。
+在 A5 HBG 上，各 CHIP 编排根据决定其调度的输入，调用
+`pl.system.set_outer_calendar_hash(key)` 选择自己的 [Calendar 桶](03-execution.md)。
+
 所有成员都完成后，整组才完成。即使下游只读取 `out[0]`，也需等到整组完成。
 可用 `as done` 捕获整组任务 ID，将 `deps=[done]` 传给另一个组以显式建立依赖。
 成员的局部变量仅在域内有效。各成员应独立写入，跨 Rank 同步仍需使用通信原语。

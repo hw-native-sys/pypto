@@ -81,8 +81,8 @@ HostSpmdPlan InspectHostSpmd(const FunctionPtr& wrapper, const ProgramPtr& progr
           << "pld.spmd requires a whole communication window. Slice it inside the CHIP orchestrator";
       source = AsVarLike(call->args_.front());
     } else if (call) {
-      CHECK_SPAN(IsOp(call, "dist.rank_idx") || IsOp(call, "pld.system.num_workers") ||
-                     IsOp(call, "pld.system.world_size"),
+      CHECK_SPAN(IsOp(call, "tensor.read") || IsOp(call, "dist.rank_idx") ||
+                     IsOp(call, "pld.system.num_workers") || IsOp(call, "pld.system.world_size"),
                  stmt->span_)
           << "Unsupported operation in pld.spmd argument preparation: " << call->op_->name_;
     }
@@ -91,7 +91,7 @@ HostSpmdPlan InspectHostSpmd(const FunctionPtr& wrapper, const ProgramPtr& progr
         plan.sources.emplace(assign->var_.get(), it->second);
       }
     }
-    plan.definitions.emplace(assign->var_.get(), expr);
+    plan.preparation.push_back(assign);
   }
   CHECK_SPAN(plan.dispatch, wrapper->span_) << "pld.spmd requires exactly one CHIP call";
   return plan;

@@ -245,10 +245,10 @@ kernel(x, out, BLOCK=128)
 ### Reading per-launch timing
 
 `worker.run` / `handle(...)` return tensor outputs only and no longer surface
-a per-launch timing object. The runtime emits per-run host/device timing as
-`[STRACE]` log markers (simpler PR #1177, on by default under
-`SIMPLER_DFX`); parse them with simpler's `strace_timing` /
-`device_log_timing` tools rather than reading a return value. For per-task
+a per-launch timing object. Parse the runtime's `[STRACE]` markers with
+Simpler's `strace_timing` or `device_log_timing` tools. Set
+`SIMPLER_DEVICE_STRACE_ENABLE=1` to include device timing in ordinary runs.
+`benchmark()` enables it automatically and restores the prior setting. For per-task
 device timing, enable the L2 swimlane DFX (`RunConfig(enable_chip_swimlane=True)`)
 and read `chip_swimlane_records.json`.
 
@@ -280,13 +280,13 @@ shown in
 [Benchmarking a replayed single-chip build](../dev/03-runtime-replay.md#benchmarking-a-replayed-single-chip-build),
 or your edit may not be compiled.
 
-`benchmark` reads timing from the `[STRACE]` markers (simpler PR #1177): it
-sets the runtime log level to `timing` for the worker's lifetime and captures
-`stderr` at the fd level around the measured loop, so stderr emitted during the
-loop is diverted into a temp file rather than shown live. `device_wall_us` is a
-real on-NPU wall for L2 single-chip runs (see the L3 note below for distributed
-programs); it is `0` on runtimes built without `SIMPLER_HOST_STRACE` or on `*sim`
-platforms (check `stats.all_zero_device`).
+`benchmark` reads timing from `[STRACE]` markers. It sets the runtime log level
+to `timing`, enables device spans and captures the `stderr` file descriptor in a
+temporary file for the worker lifetime. `device_wall_us` measures elapsed device
+time for L2 runs. See the L3 note below for distributed programs. Check
+`stats.all_zero_device` for missing device samples. If the runtime emits no
+markers at all, such as a build without `SIMPLER_HOST_STRACE`, `benchmark` raises
+`RuntimeError`.
 
 Beyond the aggregates, each measured launch keeps its full `[STRACE]` span tree
 on `stats.invocations` (a list of `TraceInvocation`; warmup excluded). Render it

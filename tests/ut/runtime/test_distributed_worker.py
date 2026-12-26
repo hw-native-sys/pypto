@@ -57,6 +57,7 @@ from pypto.runtime.distributed_runner import (
     _load_orch_entry,
     _make_call_config,
     _register_callables,
+    _RootOrchestration,
     _submit_dispatch,
     validate_host_domain_runtime,
 )
@@ -209,12 +210,14 @@ def patched_setup():
     )
     setattr(simpler, "buffer", buffer_mod)
 
-    worker = MagicMock(name="Worker(level=3)")
+    worker = MagicMock(name="Worker(WorkerSpec(3))")
     worker.chip_contexts = []
     worker._live_domains = {}
     worker._building_run_resources = None
     worker.alloc_child_tensor.return_value = _FakeBuffer(0xDEAD0000, 1 << 20)
     worker.create_buffer.side_effect = lambda nbytes: _FakeBuffer(0, nbytes, host=True)
+    # This fake uses the registered root function itself as its opaque handle.
+    worker.register.side_effect = lambda fn, **kwargs: fn if kwargs.get("kind") == "orch" else MagicMock()
     worker.submit.side_effect = lambda fn: (fn(worker._orch, None, None), _ImmediateNativeHandle())[1]
 
     mod = "pypto.runtime.distributed_runner"
@@ -312,6 +315,31 @@ def test_prepared_host_entry_receives_bound_shards_in_logical_order(patched_setu
         stacked = rt.alloc_stacked_tensor(torch.zeros(2, 4, 4), worker_ids=[1, 0])
         rt.run(compiled, stacked)
     patched_setup["submit_dispatch"].assert_called_once()
+
+
+def test_root_registration_is_reused_and_releases_each_dispatch():
+    """An opaque registered handle survives rejection. A rejected callback must not."""
+    native = MagicMock()
+    handle = object()
+    native.register.return_value = handle
+    root = _RootOrchestration(native)
+    first = MagicMock(side_effect=ValueError("rejected"))
+    second = MagicMock()
+    args = MagicMock()
+
+    def submit(entry, frame=None):
+        assert entry is handle
+        native.register.call_args.args[0](native._orch, frame, None)
+        return _ImmediateNativeHandle()
+
+    native.submit.side_effect = submit
+    with pytest.raises(ValueError, match="rejected"):
+        root.submit(first)
+    assert root._callback is None
+    root.submit(second, args).result()
+    native.register.assert_called_once_with(root._invoke, kind="orch")
+    second.assert_called_once_with(native._orch, args, None)
+    assert root._callback is None
 
 
 class TestSetupOnce:
@@ -444,7 +472,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
 def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
     compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    patched_setup["load_entry"].return_value[0]._requires_spmd = spmd
+    patched_setup["load_entry"].return_value[0]._requires_group_task_args = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
         with patch.object(rt, "_next_dispatch_frame") as reserve:
@@ -460,8 +488,10 @@ def test_stacked_tensor_requires_array_signature_before_submission(patched_setup
 def test_spmd_preflight_requires_template_support(tmp_path, patched_setup):
     entry = tmp_path / "orchestration" / "host_orch.py"
     entry.parent.mkdir()
-    entry.write_text("def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_spmd = True\n")
-    with pytest.raises(RuntimeError, match="SpmdTaskArgs"):
+    entry.write_text(
+        "def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_group_task_args = True\n"
+    )
+    with pytest.raises(RuntimeError, match="GroupTaskArgs"):
         _load_orch_entry(tmp_path)
     patched_setup["construct"].assert_not_called()
 
@@ -731,7 +761,7 @@ class TestAsyncDispatchHandle:
 class TestWorkerRingSizing:
     """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
-    # ``_submit_dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
+    # ``_submit_dispatch(root, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
     def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
@@ -931,7 +961,8 @@ class TestPreparedSwimlaneTwoPass:
 
         assert events == ["deps", "timing", "collect"]
         assert m["submit_dispatch"].call_count == 2
-        assert all(call.args[0] is m["worker"] for call in m["submit_dispatch"].call_args_list)
+        assert rt._root._worker is m["worker"]
+        assert all(call.args[0] is rt._root for call in m["submit_dispatch"].call_args_list)
         assert m["construct"].call_count == 1
         assert m["worker"].init.call_count == 1
         assert handle.capture_directory is not None
@@ -2168,25 +2199,26 @@ class TestOneShotRegression:
 
 
 class TestWorkerConstruction:
+    @pytest.fixture
+    def worker_cls(self, monkeypatch, fake_worker_spec):
+        factory = MagicMock(name="simpler.Worker", return_value=SimpleNamespace())
+        module = SimpleNamespace(Worker=factory, WorkerSpec=fake_worker_spec)
+        monkeypatch.setitem(sys.modules, "simpler.worker", module)
+        return factory
+
     @pytest.mark.parametrize("native_mpi", [False, True])
     @pytest.mark.parametrize("has_mpi4py", [False, True])
     @pytest.mark.parametrize("host", ["linux", "darwin"])
-    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi, has_mpi4py, host):
-        class LocalWorker:
-            def __init__(self, *, device_ips=None, **options):
-                self.options = options
-
+    def test_selects_transport_for_installed_binding(
+        self, monkeypatch, worker_cls, native_mpi, has_mpi4py, host
+    ):
         monkeypatch.setattr(sys, "platform", host)
         binding = SimpleNamespace(_MpiDirectProgress=object()) if native_mpi else SimpleNamespace()
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=LocalWorker))
         monkeypatch.setitem(sys.modules, "_task_interface", binding)
-        monkeypatch.setattr(
-            "pypto.runtime.distributed_runner.importlib.util.find_spec",
-            lambda name: object() if has_mpi4py else None,
-        )
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if has_mpi4py else None)
         worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", "tensormap_and_ringbuffer", 0)
         use_mpi = host == "linux" and native_mpi and has_mpi4py
-        assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
+        assert worker_cls.call_args.kwargs["transport"] == ("mpi" if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
     @pytest.mark.parametrize("enable_sdma", [False, True])
@@ -2194,34 +2226,31 @@ class TestWorkerConstruction:
         ("platform", "runtime"), [("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")]
     )
     def test_sdma_requirement_stays_local_to_transport_selection(
-        self, monkeypatch, platform, runtime, enable_sdma
+        self, monkeypatch, worker_cls, fake_worker_spec, platform, runtime, enable_sdma
     ):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setitem(sys.modules, "_task_interface", SimpleNamespace(_MpiDirectProgress=object()))
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
         dc = DistributedConfig(device_ids=[0, 1])
 
         _construct_worker(dc, platform, runtime, 0, enable_sdma=enable_sdma)
 
+        devices = [fake_worker_spec(2, device_id=0), fake_worker_spec(2, device_id=1)]
         worker_cls.assert_called_once_with(
-            level=3,
-            device_ids=[0, 1],
-            num_sub_workers=0,
+            fake_worker_spec(3, children=devices),
+            transport="mpi" if platform == "a2a3" and not enable_sdma else "mailbox",
             platform=platform,
             runtime=runtime,
             disable_pgo=False,
         )
 
-    def test_forwards_disable_pgo_to_simpler_worker(self, monkeypatch):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+    def test_forwards_disable_pgo_to_simpler_worker(self, worker_cls):
         _construct_worker(DistributedConfig(device_ids=[0]), "a5", "host_build_graph", 0, disable_pgo=True)
         assert worker_cls.call_args.kwargs["disable_pgo"] is True
 
-    def test_forwards_startup_timeout_to_simpler_worker(self, monkeypatch):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
-        dc = DistributedConfig(device_ids=[0, 1])
-
+    def test_forwards_startup_timeout_to_simpler_worker(self, worker_cls, fake_worker_spec):
+        # Device order determines rank assignment. Additional CPU workers follow the devices.
+        dc = DistributedConfig(device_ids=[4, 1])
         _construct_worker(
             dc,
             "a2a3",
@@ -2230,15 +2259,22 @@ class TestWorkerConstruction:
             startup_timeout_s=1800.0,
         )
 
-        assert worker_cls.call_args.kwargs["startup_timeout_s"] == 1800.0
+        devices = [fake_worker_spec(2, device_id=4), fake_worker_spec(2, device_id=1)]
+        subs = [fake_worker_spec(kind="sub") for _ in range(3)]
+        worker_cls.assert_called_once_with(
+            fake_worker_spec(3, children=[*devices, *subs]),
+            transport="mailbox",
+            platform="a2a3",
+            runtime="tensormap_and_ringbuffer",
+            disable_pgo=False,
+            startup_timeout_s=1800.0,
+        )
 
     @pytest.mark.parametrize(
         "startup_timeout_s",
         [0.0, -1.0, float("inf"), float("-inf"), float("nan")],
     )
-    def test_rejects_invalid_startup_timeout_before_worker_construction(self, monkeypatch, startup_timeout_s):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+    def test_rejects_invalid_startup_timeout_before_worker_construction(self, worker_cls, startup_timeout_s):
         dc = DistributedConfig(device_ids=[0, 1])
 
         with pytest.raises(ValueError, match="positive finite"):
@@ -2283,7 +2319,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([param], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=spmd), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=spmd), None)
 
         with DistributedWorker(compiled, l2_transport=transport):
             assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (transport is None)
@@ -2294,7 +2330,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([_param("x", [2, 8])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=True), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=True), None)
 
         _execute_distributed(compiled, [torch.zeros(2, 8)])
 
@@ -2348,7 +2384,7 @@ class TestWorkerConstruction:
         worker = MagicMock()
         callback, chip = object(), object()
         _register_callables(worker, {"f": callback}, {"f": chip}, disable_pgo_for=frozenset({"f"}))
-        assert worker.register.call_args_list == [call(callback), call(chip, disable_pgo=True)]
+        assert worker.register.call_args_list == [call(callback, kind="sub"), call(chip, disable_pgo=True)]
 
     @pytest.mark.parametrize(
         ("names", "error"), [("chip", TypeError), ([42], TypeError), (["unknown"], ValueError)]

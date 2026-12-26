@@ -21,7 +21,7 @@ from pypto.torch import shutdown
 
 
 @pytest.fixture
-def public_runtime(monkeypatch):
+def public_runtime(monkeypatch, fake_worker_spec):
     events = []
     handles = []
 
@@ -36,7 +36,8 @@ def public_runtime(monkeypatch):
     class Worker:
         device_location = object()
 
-        def __init__(self, **kwargs):
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
             self.options = kwargs
             self.runtime_env = None
             events.append(("construct", threading.get_ident(), kwargs))
@@ -102,6 +103,7 @@ def public_runtime(monkeypatch):
 
     api = SimpleNamespace(
         Worker=Worker,
+        WorkerSpec=fake_worker_spec,
         CallConfig=CallConfig,
         RuntimeEnv=RuntimeEnv,
         Buffer=Buffer,
@@ -150,11 +152,10 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     target = object()
     handle = adapter.prepare(target)
     assert handle is api.handles[0]
+    assert adapter.worker.spec == api.WorkerSpec(2, device_id=3)
     assert adapter.worker.options == dict(
-        level=2,
         platform=platform,
         runtime="host_build_graph",
-        device_id=3,
         collect_across_runs=True,
         workspace_budget_bytes=4096,
     )
@@ -166,7 +167,7 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     assert runtime_env.ring_dep_pool == [16] * 4
     assert not hasattr(runtime_env, "enable_chip_swimlane")
     call_config = session.make_call_config(cfg, api.CallConfig)
-    assert call_config.outer_calendar_hash == 0
+    assert not hasattr(call_config, "outer_calendar_hash")
     assert not hasattr(call_config, "runtime_env")
     assert not hasattr(call_config, "aicpu_thread_num")
     assert call_config.enable_chip_swimlane == 4
@@ -244,6 +245,7 @@ def test_context_mismatch_and_register_error_keep_original_semantics(public_runt
 @pytest.mark.parametrize(
     "missing",
     [
+        "spec",
         "init_keyword",
         "env_keyword",
         "env_validate",
@@ -259,7 +261,9 @@ def test_context_mismatch_and_register_error_keep_original_semantics(public_runt
 )
 def test_capability_guard_rejects_missing_public_contract(public_runtime, monkeypatch, missing):
     api, _ = public_runtime
-    if missing == "init_keyword":
+    if missing == "spec":
+        monkeypatch.delattr(api, "WorkerSpec")
+    elif missing == "init_keyword":
         monkeypatch.setattr(api.Worker, "init", lambda self: None)
     elif missing == "env_keyword":
         monkeypatch.setattr(api.Worker, "init", lambda self, *, borrowed_context_generation=None: None)

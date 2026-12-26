@@ -394,6 +394,7 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     assert "static_cast<int>(comm_ctx->rankNum)" in source
     entry = _sole_file(host / "orchestration", "*.cpp").read_text()
     assert "orch_args.scalar<int16_t>(3)" in entry
+    assert "rt_set_outer_calendar_hash(static_cast<uint64_t>(core_num));" in entry
     assert ".launch_spec.set_block_num(core_num)" in entry
     assert ".launch_spec.set_require_sync_start(true)" in entry
     assert ".expected_arg_count = 6" in entry
@@ -665,6 +666,8 @@ def test_host_rail_still_emits_its_builtin_chip_dispatch(tmp_path):
 
     next_levels = sorted(p.name for p in (host.output_dir / "next_levels").iterdir())
     assert _variant_of("fp32") in next_levels, next_levels
+    entry = _sole_file(host.output_dir / "next_levels" / _variant_of("fp32") / "orchestration", "*.cpp")
+    assert "rt_set_outer_calendar_hash(static_cast<uint64_t>(admitted_blocks));" in entry.read_text()
 
 
 def _build_indexed_rail_program(*, host: bool, dtype_name: str):
@@ -1620,13 +1623,9 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
         assert host_source.count(".add_scalar(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
-        # A5 HBG selects the key in the generated module before forwarding CCU bindings.
-        submit = (
-            "_submit_chip(orch, "
-            if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
-            else "orch.submit_next_level("
+        assert host_source.rindex(".get_or_register_ccu(") < host_source.index(
+            "orch.submit_next_level(callables["
         )
-        assert host_source.rindex(".get_or_register_ccu(") < host_source.index(submit + "callables[")
         for rank in range(ranks):
             assert f"ccu_id=0, worker={rank})" in host_source
         assert host_source.count("ccu_bindings=") == 1

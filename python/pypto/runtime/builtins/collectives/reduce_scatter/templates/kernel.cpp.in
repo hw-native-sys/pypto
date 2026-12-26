@@ -38,7 +38,7 @@ namespace {
 
 // UB tile width, in elements. Only the tile has to fit in UB, not the row, so
 // SIZE is unconstrained.
-static constexpr int64_t kTileCount = 256;
+static constexpr int64_t kTileCount = {{tile_elements}};
 static constexpr int kMaxSupportedRanks = 16;
 
 // UB addresses of the two tiles. 64KB apart, so they never overlap at any

@@ -73,7 +73,8 @@ def spmd(workers: int | list[int], *, deps: list[Scalar] | None = None) -> Abstr
     """Submit one CHIP call to each worker in order from a HOST orchestrator.
 
     A positive integer selects workers from zero up to the given count.
-    ``rank_idx()`` indexes the ordered list. An optional ``as tid`` captures
+    ``rank_idx()`` indexes the ordered list. CHIP scalars can use rank arithmetic
+    and ``pl.read`` on read-only CPU inputs. An optional ``as tid`` captures
     completion of the entire group for use in later ``deps=`` arguments.
     """
     raise RuntimeError("pld.spmd() is only valid in a HOST orchestration DSL body")

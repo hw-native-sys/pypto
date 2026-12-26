@@ -45,7 +45,8 @@ SHA-256 源码和特化摘要。其记录保留每个环境组件摘要和两个
 
 公开 program 编译声明 `["program"]`，内部 kernel 契约编译声明 `["kernel"]`。
 单芯片 `compiled_meta.json` schema 3 保存逻辑签名、lowered 签名及有序外部返回别名。
-分布式 metadata 保持 schema 3 和 PROGRAM 专用能力。`CompiledProgram` 组合公共
+分布式 metadata 仅支持 PROGRAM，普通 HOST 签名使用 schema 9，外部窗口使用 schema 10，
+Tensor 数组使用 schema 11。`CompiledProgram` 组合公共
 `CompiledArtifact`；metadata 恢复不加载二进制或初始化 Worker。消费者要求对应的
 能力，本次不切换公开 JIT 调用模式。
 

@@ -72,26 +72,6 @@ if TYPE_CHECKING:
 
     from .device_tensor import DeviceTensor
 
-# ``simpler`` is loaded lazily on first ``ChipWorker(...)`` instantiation,
-# matching the pattern used by ``device_runner.py`` (imported via lazy
-# ``from .device_runner import ...`` inside function bodies). Eager loading
-# would make ``simpler`` a hard import-time dependency of ``pypto.runtime`` and
-# break unit-test environments that do not install simpler.
-_SimplerWorker: type | None = None
-
-
-def _get_simpler_worker_cls() -> type:
-    global _SimplerWorker  # noqa: PLW0603 - module-level cache that tests patch directly
-    if _SimplerWorker is None:
-        from .task_interface import (  # noqa: PLC0415
-            Worker as _W,
-        )
-
-        _SimplerWorker = _W
-    assert _SimplerWorker is not None
-    return _SimplerWorker
-
-
 # Stack of active ChipWorkers (most-recent last). ContextVar gives correct
 # scoping under nested ``with`` blocks and ``asyncio`` tasks.
 _ACTIVE_WORKERS: contextvars.ContextVar[tuple[ChipWorker, ...]] = contextvars.ContextVar(
@@ -173,7 +153,7 @@ class ChipWorker(Worker):
             ``"tensormap_and_ringbuffer"``.
         enable_sdma: Accepted for compatibility. Simpler provisions the SDMA
             workspace for every owned program worker.
-        disable_pgo: Disable online Calendar PGO for every registration on
+        disable_pgo: Disable Calendar caching and training for every registration on
             this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
@@ -243,9 +223,11 @@ class ChipWorker(Worker):
 
     def _new_impl(self) -> Any:
         """Construct a fresh simpler Worker for this immutable binding."""
-        impl = _get_simpler_worker_cls()(
-            level=self._level,
-            device_id=self._config.device_id,
+        # The optional runtime and its topology types load only when a chip is requested.
+        from .task_interface import Worker, WorkerSpec  # noqa: PLC0415
+
+        impl = Worker(
+            WorkerSpec(self._level, device_id=self._config.device_id),
             platform=self._config.platform,
             runtime=self._runtime,
             disable_pgo=self._disable_pgo,
@@ -658,7 +640,7 @@ class ChipWorker(Worker):
         same *compiled* and *disable_pgo* return aliases of the same cid).
 
         On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
-        disables online Calendar PGO for this handle. Ordinary calls still use
+        disables Calendar caching and training for this handle. Ordinary calls still use
         the worker default. A worker-wide opt-out applies to all handles.
 
         Raises:
@@ -684,7 +666,7 @@ class ChipWorker(Worker):
     def _register_chip(
         self, chip_callable: Any, host_tensor_indices: Sequence[int], *, disable_pgo: bool = False
     ) -> Any:
-        # A host control tensor can change the schedule within a caller-selected bucket.
+        # A host control tensor can change the schedule within a single Calendar bucket.
         if host_tensor_indices and uses_calendar(self.platform, self.runtime):
             disable_pgo = True
         key = (chip_callable, disable_pgo)

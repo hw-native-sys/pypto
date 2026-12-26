@@ -36,6 +36,7 @@ _RUNTIME_KINDS = {
 @pl.jit
 def eager_add_bias(x: pl.Tensor, bias: pl.Scalar[pl.FP32], out: pl.Out[pl.Tensor]):
     """Use a runtime scalar so repeated calls exercise argument snapshots."""
+    pl.system.set_outer_calendar_hash(0)
     with pl.at(level=pl.Level.CORE_GROUP):
         value = pl.load(x, [0, 0], [32, 64])
         result = pl.add(value, bias)

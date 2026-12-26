@@ -106,6 +106,12 @@ Without a configured target, standalone output uses the A2/A3 signature.
 On A5 every `rt_submit_graph` takes `simpler::hbg::GraphSubmitOptions` with
 the requested `calendar_hash` or bucket zero for that Graph configuration.
 A2/A3 omits this argument. Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
+The independent outer bucket is set only at explicit
+`pl.system.set_outer_calendar_hash(key)` statements. Codegen emits
+`rt_set_outer_calendar_hash(static_cast<uint64_t>(key))` at the statement site.
+Simpler checks the executed path at bind time. PyPTO-owned collective templates
+declare their own fixed bucket or use the admitted launch width.
+
 Builtin entry templates access the HBG context through `current_orch_context()`
 and the TensorMap/RingBuffer context through `current_runtime()`.
 

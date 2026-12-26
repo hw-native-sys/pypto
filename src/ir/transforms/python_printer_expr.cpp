@@ -540,20 +540,12 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
 std::optional<std::string> IRPythonPrinter::PrintCalendarHashKwarg(
     const std::vector<std::pair<std::string, std::any>>& attrs, bool need_comma) {
   for (const auto& [key, value] : attrs) {
-    if (!IsCalendarHashAttr(key)) continue;
+    if (key != kAttrCalendarHash) continue;
     const auto* expr = std::any_cast<ExprPtr>(&value);
     // A raw integer in attrs must retain its type through PrintAttrValue.
     if (!expr || !*expr) continue;
     stream_ << (need_comma ? ", " : "") << key << "=";
-    // The HOST parser accepts the full uint64 range in this keyword. Restore
-    // the unsigned spelling of high-bit literals stored in ConstInt's int64_t.
-    auto literal = As<ConstInt>(*expr);
-    if (key == kAttrOuterCalendarHash && literal && literal->dtype() == DataType::UINT64 &&
-        literal->value_ < 0) {
-      stream_ << static_cast<uint64_t>(literal->value_);
-    } else {
-      VisitExpr(*expr);
-    }
+    VisitExpr(*expr);
     return key;
   }
   return std::nullopt;

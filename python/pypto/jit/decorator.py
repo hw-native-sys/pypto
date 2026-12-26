@@ -1384,19 +1384,17 @@ class JITFunction:
                 values.append((index, "<extern>", external))
         return _persistent_dynamic_digest(state.persistent_source_hash, tuple(values))
 
-    def __call__(self, *args: Any, outer_calendar_hash: int = 0, **kwargs: Any) -> Any:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Compile and enqueue on the current Torch NPU stream after pypto.torch.init.
 
         Every Out/InOut buffer must be supplied. Returns aliases of caller tensors
         without waiting for the queued callback or device work. Optional ``config``
-        is a CompileOptions. On A5 HBG, pass ``outer_calendar_hash=`` to select
-        the uint64 Calendar bucket for this launch (default zero). This keyword
-        is reserved for dispatch. Pass any same-named kernel parameter positionally.
+        is a CompileOptions.
         Use ``op.compile(...)(...)`` for explicit program execution.
         """
         from ._kernel import invoke_jit  # noqa: PLC0415
 
-        return invoke_jit(self, args, kwargs, outer_calendar_hash=outer_calendar_hash)
+        return invoke_jit(self, args, kwargs)
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Specialize + compile for the shape/dtype combination implied by *args*,

@@ -13,21 +13,23 @@ import dataclasses
 import sys
 import types
 import warnings
+from enum import IntEnum
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 from pypto.backend import BackendType
+from pypto.ir import DistributedConfig
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
 from pypto.runtime import _ring_config
+from pypto.runtime.jit_cache import run_config_compile_identity
+from pypto.runtime.kernel.session import KernelConfig
 from pypto.runtime.runner import (
     CompileOptions,
     DfxOptions,
     ExecutionMode,
     RunConfig,
     RunOptions,
-    _apply_dispatch_overrides,
     _collect_dfx_artifacts,
     _execute_compiled,
 )
@@ -52,6 +54,39 @@ _INVALID_DUMP_LEVELS = [
     ("2", ValueError),
     (1.5, TypeError),
 ]
+
+
+class _Device(IntEnum):
+    THIRD = 2
+
+
+class _Index:
+    def __index__(self) -> int:
+        return 2
+
+
+@pytest.mark.parametrize("index", [_Device.THIRD, _Index()])
+def test_device_ids_are_canonical_before_cache_lookup_and_worker_construction(index):
+    # IntEnum(2) shares a cache key with 2, but Simpler's WorkerSpec requires
+    # the exact built-in type even when the enum populates the cache first.
+    dc = DistributedConfig(device_ids=[index, 0])
+    cfg = RunConfig(device_id=index, distributed_config=dc)
+    kernel = KernelConfig("a2a3", "tensormap_and_ringbuffer", index)
+    assert dc.device_ids == [2, 0]
+    for value in (cfg.device_id, dc.device_ids[0], kernel.device_id):
+        assert type(value) is int and value == 2
+    expected = RunConfig(distributed_config=DistributedConfig(device_ids=[2, 0]))
+    assert run_config_compile_identity(cfg) == run_config_compile_identity(expected)
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, 2**31, 1.5, "2"])
+def test_device_ids_reject_non_indices_and_out_of_range_values(invalid):
+    with pytest.raises(ValueError, match="device_id"):
+        RunConfig(device_id=invalid)
+    with pytest.raises(ValueError, match="device_ids"):
+        DistributedConfig(device_ids=[invalid])
+    with pytest.raises(ValueError, match="device_id"):
+        KernelConfig("a2a3", "tensormap_and_ringbuffer", invalid)
 
 
 class TestRunConfigPlatformResolution:
@@ -572,8 +607,8 @@ def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
     l2 = _build_with_fake_callconfig(config, monkeypatch)
     l3 = _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch)
     assert l2.calendar_pgo_mode == l3.calendar_pgo_mode == expected
-    # Even disabled training reuses the Calendar cache and needs an explicit bucket.
-    assert l2.outer_calendar_hash == l3.outer_calendar_hash == 0
+    assert not hasattr(l2, "outer_calendar_hash")
+    assert not hasattr(l3, "outer_calendar_hash")
 
 
 @pytest.mark.parametrize(
@@ -592,33 +627,14 @@ def test_invalid_calendar_pgo_mode(mode, error):
         RunConfig(calendar_pgo_mode=mode)
 
 
-@pytest.mark.parametrize("bucket", [0, 17, (1 << 64) - 1, np.uint64((1 << 64) - 1)])
-def test_outer_calendar_hash_is_dispatch_only(bucket, monkeypatch):
+def test_outer_calendar_hash_is_not_a_dispatch_option(monkeypatch):
     from pypto.ir import DistributedConfig  # noqa: PLC0415
 
-    config = RunConfig(arch=BackendType.Ascend950, outer_calendar_hash=bucket)
-    assert config.compile_kwargs() == RunConfig(arch=BackendType.Ascend950).compile_kwargs()
-    assert _build_with_fake_callconfig(config, monkeypatch).outer_calendar_hash == bucket
-    assert (
-        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).outer_calendar_hash
-        == bucket
-    )
-
-
-def test_l3_default_calendar_bucket_is_explicit(monkeypatch):
-    from pypto.ir import DistributedConfig  # noqa: PLC0415
-
-    assert _make_dist_call_config_with_fake(DistributedConfig(), None, monkeypatch).outer_calendar_hash == 0
-
-
-@pytest.mark.parametrize(
-    "value,error", [(True, ValueError), (1.5, TypeError), (-1, ValueError), (1 << 64, ValueError)]
-)
-def test_simpler_validates_outer_calendar_hash_at_dispatch(value, error):
-    config = RunConfig(outer_calendar_hash=value)
-    interface = pytest.importorskip("simpler.task_interface")
-    with pytest.raises(error, match="outer_calendar_hash"):
-        _apply_dispatch_overrides(interface.CallConfig(), config)
+    legacy: dict[str, Any] = {"outer_calendar_hash": 7}
+    with pytest.raises(TypeError, match="outer_calendar_hash"):
+        RunConfig(**legacy)
+    config = _make_dist_call_config_with_fake(DistributedConfig(), None, monkeypatch)
+    assert not hasattr(config, "outer_calendar_hash")
 
 
 class TestMakeCallConfigRing:
@@ -833,7 +849,6 @@ class TestRunConfigCompileForwarding:
         config = RunConfig(
             platform="a2a3",
             calendar_pgo_mode="graph_only",
-            outer_calendar_hash=17,
             ring_task_window=[16, 32, 64, 128],
             ring_heap=512 * 1024 * 1024,
             ring_dep_pool=[64, 0, 0, 256],
@@ -841,7 +856,7 @@ class TestRunConfigCompileForwarding:
         if reuse:
             active = types.SimpleNamespace(_config=config)
             monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
-            config = RunConfig(platform="a2a3", calendar_pgo_mode="graph_only", outer_calendar_hash=17)
+            config = RunConfig(platform="a2a3", calendar_pgo_mode="graph_only")
         _execute_compiled(
             tmp_path,
             [],
@@ -854,7 +869,7 @@ class TestRunConfigCompileForwarding:
         assert stub_device_runner._execute_on_device.call_args.kwargs["config"] is config
         assert "aicpu_thread_num" not in captured["spec"]
         assert captured["spec"]["calendar_pgo_mode"] == 1
-        assert captured["spec"]["outer_calendar_hash"] == 17
+        assert "outer_calendar_hash" not in captured["spec"]
         assert captured["spec"]["ring_overrides"] == {
             "ring_task_window": [16, 32, 64, 128],
             "ring_heap": 512 * 1024 * 1024,
@@ -1228,7 +1243,7 @@ class TestExecuteOnDeviceDfxValidation:
             assert worker.run.called
             assert worker.close.called
             assert worker.run.call_args.args[2].calendar_pgo_mode == 0
-            assert worker.run.call_args.args[2].outer_calendar_hash == 0
+            assert not hasattr(worker.run.call_args.args[2], "outer_calendar_hash")
 
     def test_one_shot_rejects_mutated_empty_ring_sizes(self):
         config = RunConfig(ring_heap=[4096] * 4)

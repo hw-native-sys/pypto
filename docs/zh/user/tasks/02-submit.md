@@ -96,7 +96,7 @@ Graph 调用、录制的 Graph 内部任务、空任务屏障和 L3 HOST 派发�
 SPMD 的 block 数为零时，编译器生成的屏障句柄仍保留该任务的完成依赖。
 由于空任务不占用计算核，代码生成器会从资源前驱列表中排除该句柄。
 空列表、列表中的 `None` 和循环初始的无效句柄都不会产生资源边。没有有效资源前驱时，走普通提交路径。
-同一 [`outer_calendar_hash`](../execution/01-run.md) 下的资源边集合须保持一致。
+同一[顶层 Calendar 桶](../execution/01-run.md)下的资源边集合须保持一致。
 模型侧须保证跨卡收发匹配，并在复用信号前将其复位。
 
 在 `pl.submit` 和 `pl.spmd_submit` 中，`resource_deps` 是派发关键字。若内核有同名形参，请按位置传入。
@@ -137,6 +137,9 @@ a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 `core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`resource_deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
 
 ### Device timing slot
+
+在 worker 启动前设置 `SIMPLER_DEVICE_STRACE_ENABLE=1` 即可采集设备计时。
+`benchmark()` 会自动开启采集。
 
 `timing_slot=N`（`N` 必须是 `0` 到 `15` 的整数文本）把一个 task 标记为 device timing 的成员。runtime 对每个 slot 输出一个 span：同 slot 所有 task 的最早 dispatch 到最晚 completion。把两个相关的 task 标到同一个 slot，就可以测量二者合成的 device 区间；warmup 与对齐 barrier 不标记即可排除：
 

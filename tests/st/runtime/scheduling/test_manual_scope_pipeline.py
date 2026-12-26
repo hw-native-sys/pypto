@@ -996,6 +996,7 @@ def resource_dep_pipeline(
     x: pl.Tensor[[4, 32], pl.FP32],
     out: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     scratch = pl.create_tensor([4, 32], dtype=pl.FP32)
     with pl.manual_scope():
         previous = pl.system.task_invalid()

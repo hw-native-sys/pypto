@@ -341,7 +341,7 @@ def test_external_window_cold_load(tmp_path):
     compiled = read_window.compile(config=RunConfig(save_kernels_dir=str(tmp_path)))
     metadata = tmp_path / "distributed_meta.json"
     raw = json.loads(metadata.read_text())
-    assert raw["schema"] == 4
+    assert raw["schema"] == 10
     assert [p.get("is_distributed", False) for p in raw["params"]] == [True, False]
     assert "l3_entry" not in raw
     assert type(compiled).from_dir(tmp_path)._get_metadata()[0] == compiled._get_metadata()[0]
@@ -349,9 +349,9 @@ def test_external_window_cold_load(tmp_path):
     metadata.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="parameter metadata"):
         type(compiled).from_dir(tmp_path)
-    raw["schema"] = 7
+    raw["schema"] = 4
     metadata.write_text(json.dumps(raw))
-    with pytest.raises(ValueError, match="Incompatible .* schema 7"):
+    with pytest.raises(ValueError, match="Incompatible .* schema 4 .*recompile"):
         type(compiled).from_dir(tmp_path)
 
 

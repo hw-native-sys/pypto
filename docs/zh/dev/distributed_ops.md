@@ -184,7 +184,7 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS =
 
 DSL 在 `pld` 下提供这五种枚举。C++ 类型推导器会校验 IR 中保存的整数值。
 
-## 屏障-信号协议
+## 屏障-信号协议 {#barrier-signal-protocol}
 
 每个 `pld.tensor.*` 集合通信算子（`allreduce`、`barrier`、`broadcast`、
 `reduce_scatter`、`allgather`、`all_to_all`、`all_to_all_v`）都使用同一个**自清理信用屏障**
@@ -604,7 +604,7 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
   循环；每个 chunk 执行 `remote_load+accumulate`，再对本调用局部的
   generation 做屏障，最后才 store-back，从而避免写后读 (WAR) 竞态。自清理
   尾声随后把本次调用的总信用数减回每个 cell（参见
-  [屏障-信号协议](#屏障-信号协议)），因此调用完成后 signal 恢复为全零。
+  [屏障-信号协议](distributed_ops.md#barrier-signal-protocol)），因此调用完成后 signal 恢复为全零。
 - **`"ring"`** — NCCL 风格的分块 reduce-scatter + allgather 调度，
   O(1) 个 HCCL 窗口。信号 shape `[2 * (NR − 1), NR]`（每轮 ring 一行，
   每 rank 一个槽位）。packed ND 目标会被视为逻辑 `[1, SIZE]` 线性流；
@@ -623,7 +623,7 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
 只有 HOST mesh 可以省略 `signal`，包括在 `for` 和 `while` 循环中。
 [`SynthesizeAllReduceSignals`](passes/41-synthesize_allreduce_signals.md)
 在循环外为每个数据缓冲区合成一个 INT32 信号窗口，其宽度取该缓冲区上所有
-省略信号的调用中最大的 `core_num`。[自清理屏障协议](#屏障-信号协议)允许按序复用信号。
+省略信号的调用中最大的 `core_num`。[自清理屏障协议](distributed_ops.md#barrier-signal-protocol)允许按序复用信号。
 
 InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32，
 归约运算可选 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。InCore 按 UB 容量分块，
@@ -661,23 +661,17 @@ AIV 内核在传输前根据实际通信域检查信号布局，布局不匹配�
 `(peer, block)` 组合拥有一个独立计数器。rank-1 `[world_size]` signal（stride 为
 1）仅在 `core_num == 1` 时有效。显式信号可以包含额外的空闲槽位。
 
-**Mesh 内核切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
-tile `b, b + C, b + 2C, ...`（`C` 为启动的 block 数），因此任意两个 block 不会
-触碰同一个 chunk。每个 block 执行一次 ready barrier，然后每个 chunk 执行一次
-read-done barrier。该 per-chunk barrier 必须保持在 store **之前**：否则某个 rank
-可能在另一个 rank 上对应的 block 完成 remote load 之前就覆盖了自己的源 chunk。
-没有数据的 block 仍会执行 ready barrier，从而保持跨 rank 对称，也允许
-`core_num` 超过 chunk 数量。索引达到或超过 `signal_stride` 的 block 没有可用
-lane，会直接退出而不参与 barrier；由于各 rank 的 `signal_stride` 一致，所有 rank
-退出的是同一批 block，协议依然对称。
+**Mesh 内核切分。** 设 `C = core_num`，block `b` 负责第 `b, b + C, b + 2C, ...` 个 tile。
+CHIP 每个 tile 处理 256 个元素。HOST 默认也处理 256 个元素。在 Ascend 910 上执行 FP32 `Sum` 时，
+若静态视图至少为 64 KiB 且每个 block 至少能分到一个完整的 16 KiB tile，
+HOST [将每个 tile 的元素数调整为 4,096](passes/52-lower_host_tensor_collectives.md#host-kernel-tile-selection)。
+各 rank 上满足 `block_idx >= signal_stride` 的 block 在屏障前退出。
+其余 block 即使没有分到 tile，也要参与就绪屏障。写回每个 tile 前，block 必须完成所有远端读取，并等待对端也完成读取。
 
-**为什么用一个 SPMD grid 而不是 `pl.parallel`。** `pl.parallel(N)` 会产生 `N`
-个独立 task，每个都有自己的 TaskId 和调度生命周期，对这种原地集合通信并不安全：
-不同 rank 可能以不同顺序调度 chunk task，因此等待另一 rank 对应 chunk 的 task
-可能死锁；而且共享 InOut window 上保守的依赖分析往往会把它们串行化。单个 SPMD
-grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起准入，
-`block_idx` 在每个 rank 上给出确定且互相匹配的划分。它是单卡准入保证而非跨 rank
-的全局同时启动；跨 rank 的启动偏差由 ready barrier 吸收。
+**每个 rank 启动一个 SPMD 网格（grid）。** `require_sync_start` 保证单芯片上的所有 block 一起准入。
+就绪屏障处理跨 rank 的启动偏差，`block_idx` 让各 rank 上对应的 block 处理相同的 tile。
+若用 `pl.parallel(N)` 创建独立任务，各 rank 可能因调度顺序不同而互相等待，导致死锁。
+共享 InOut 窗口上的依赖关系也可能使这些任务串行执行。
 
 ### `pld.tensor.allgather`
 
@@ -709,13 +703,26 @@ pld.tensor.reduce_scatter(target, signal, *, op: ReduceOp = ReduceOp.Sum,
                           core_num: int = 1) -> DistributedTensorType(target)
 ```
 
-`target` 形状为 `[NR, SIZE]`，每个 rank 在调用前暂存全部 `NR` 个 chunk；调用后 rank `r` 的行 `[r, 0:SIZE]` 持有所有 rank 上 chunk `r` 的逐元素归约结果（按 `ReduceOp` 取 Sum/Max/Min/Prod）。在 HOST 路径上，signal 可以是 rank-1 `[NR]`（仅当 `core_num == 1`）或 rank-2 `[NR, signal_stride]`（第二维为常量且 `signal_stride >= core_num`）；InCore 路径要求 `[NR, 1]`。
+`target` 的形状为 `[NR, SIZE]`。每个 rank 在调用前暂存全部 `NR` 行。调用后，rank `r` 的第 `r` 行
+保存所有 rank 上第 `r` 行的逐元素归约结果。
 
-对于 HOST 调用，`core_num` 选择 reduce-scatter builtin 使用的 AIV block 数（HOST 多核 launch，与 allreduce 一致）。它必须是正的编译期 int，且不超过所配置 backend 的 AIV 核数；builtin 以 `require_sync_start` 提交，因此超额 launch 会在准入前被拒绝，而不是挂死。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd` launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。多核请使用 HOST `core_num` 路径或 managed CHIP/L2 rail。
+**HOST。** 内置算子支持 FP32 `Sum`。[分块宽度](passes/52-lower_host_tensor_collectives.md#host-kernel-tile-selection)
+取决于单行数据量（`SIZE` 个元素），因此在 Ascend 910 上，即使 `NR` 是动态的，也可以使用 4,096 个元素的 tile。
+各 block 处理互不重叠的 tile。无论分到多少个 tile，每个 block 在每次调用中都只参与一次就绪屏障和一次读完成屏障。
 
-该行按不超过 16 KiB 的 UB chunk 遍历。静态且按 32 字节对齐的 `SIZE` 能放进一个 chunk 时沿用单 tile 路径（ready 屏障、peer 循环、post-reduce 屏障、store、尾声）；更大的 `SIZE`、未按 32 字节对齐的 `SIZE` 或符号化 `SIZE` 走分块路径：一个 ready 屏障，随后每个 chunk 在 generation `2 + chunk_index` 上做一次自己的读完成屏障，末尾不整齐的 chunk 以 `valid_shape = min(chunk_cols, SIZE - offset)` 承载。两种路径都用自清理尾声恢复 signal（见[屏障-信号协议](#屏障-信号协议)），因此同一个 signal 可用于连续调用。
+内置算子使用 `require_sync_start`，因此 `core_num` 必须是编译期正整数，且不超过后端的 AIV 核数。
+信号形状为 `[NR, signal_stride]`，其中 `signal_stride` 是不小于 `core_num` 的常量。
+单个 block 也可使用 `[NR]` 信号。
 
-分块是让大 `SIZE`、未对齐 `SIZE` 或符号化 `SIZE` 得以表达的前提：单 tile 形式会把整行分配成一个 VEC tile，真实负载下会超出 VEC 预算，且行字节宽度不是 32 字节对齐时会被 PTOAS 拒绝。因此，小于一个 chunk 但未按 32 字节对齐的静态 `SIZE` 也走分块路径：它把物理 chunk 宽度向上取整到对齐范围，并用 `valid_shape` 保留逻辑宽度。符号化 `SIZE` 必须由 kernel 标量、循环变量或物理 tensor 形状参数在运行时绑定。
+**InCore。** `Sum`、`Max`、`Min` 和 `Prod` 均要求 `core_num == 1`，信号形状为 `[NR, 1]`。
+`LowerCompositeOps` 会拒绝在多 block 的 `pl.spmd` 内执行该集合通信。若行宽静态已知、按 32 字节对齐且不超过 16 KiB，
+整行可放入一个 UB tile。就绪屏障后，内核归约各对端的行数据，同步后写回。
+对于更大、未对齐或符号化的行，内核按不超过 16 KiB 分块，以满足 UB 容量和 PTOAS 的对齐要求。
+一次就绪屏障后，每个分块在第 `2 + chunk_index` 代执行读完成屏障。物理宽度向上对齐到 32 字节，
+`valid_shape = min(chunk_cols, SIZE - offset)` 保留尾块的有效长度。
+符号化的 `SIZE` 必须绑定到内核标量、循环变量或物理张量形状参数。
+
+两条路径都会[清理信号计数](distributed_ops.md#barrier-signal-protocol)，因此按序调用时可复用信号。
 
 ### `pld.system.notify`（TNOTIFY）
 

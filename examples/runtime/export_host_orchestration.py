@@ -18,7 +18,7 @@ import torch
 from pypto.backend import BackendType
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import ExecutionMode, RunConfig
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 SHAPE = (128, 128)
 
@@ -66,24 +66,25 @@ def main() -> None:
     if exported.alloc_intermediates is not None:
         exported.alloc_intermediates(tensors, world_size=world_size)
 
+    children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
+    children.extend(WorkerSpec(kind="sub") for _ in sub_workers)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=children),
         platform="a2a3sim",
         runtime=exported.runtime_name,
-        device_ids=device_ids,
-        num_sub_workers=len(sub_workers),
-        l2_transport="mailbox",
+        transport="mailbox",
     )
     try:
         chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
-        subs = {name: worker.register(fn) for name, fn in sub_workers.items()}
+        subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
         worker.init()
         from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 
         bound = bind_host_tensors(worker, tensors)
-        worker.run(
-            exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=world_size)
+        entry = exported.bind(
+            tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=world_size
         )
+        worker.run(worker.register(entry, kind="orch"))
     finally:
         worker.close()
 

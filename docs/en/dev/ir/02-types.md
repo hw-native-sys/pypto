@@ -148,8 +148,9 @@ path for native emission.
 Registrations default to `OpIRStage::Functional`. Internal buffer operators
 explicitly select `OpIRStage::Buffer` and `set_internal_only()`. Their output
 arity is declared: zero requires `VoidType`, one a native result, and multiple
-results a matching `TupleType`. Functional registrations still require at least
-one result under the existing contract.
+results a matching `TupleType`. Functional operators require at least one
+result except for statement-only `SimtOp` and `TaskOp` registrations, which
+explicitly declare `set_output_arity(0)` and deduce `VoidType`.
 
 Every buffer operand declares data and metadata access separately with
 `set_buffer_arg_effect(i, data, metadata)`; scalar operands use
