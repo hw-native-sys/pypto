@@ -10,7 +10,7 @@
 """Execute a generated HOST orchestration with a caller-owned Simpler Worker.
 
 Run with `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
-This example uses mailbox and shared CPU tensors for the generated HOST scratch.
+Use Direct MPI when available and bind shared CPU tensors for HOST scratch.
 """
 
 import pypto.language as pl
@@ -18,6 +18,7 @@ import torch
 from pypto.backend import BackendType
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import ExecutionMode, RunConfig
+from pypto.runtime.distributed_runner import local_l2_transport
 from simpler import Worker, WorkerSpec
 
 SHAPE = (128, 128)
@@ -72,7 +73,7 @@ def main() -> None:
         WorkerSpec(3, children=children),
         platform="a2a3sim",
         runtime=exported.runtime_name,
-        transport="mailbox",
+        transport=local_l2_transport() or "auto",
     )
     try:
         chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}

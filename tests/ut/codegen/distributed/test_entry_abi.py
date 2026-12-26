@@ -28,6 +28,9 @@ from pypto.runtime.distributed_args import (
     pack_window_args,
 )
 
+# This HOST dimension must not overwrite the first external window's generated rank map.
+rows = pl.dynamic("__domain_0_ranks")
+
 
 @pl.program
 class Program:
@@ -46,7 +49,7 @@ class Program:
         a: pld.DistributedTensor[[65], pl.UINT8],
         n: pl.Scalar[pl.INT32],
         b: pld.DistributedTensor[[65], pl.UINT8],
-        x: pl.Tensor[[4], pl.FP32],
+        x: pl.Tensor[[rows], pl.FP32],
     ):
         self.chip(a, n, b, device=2)
 
@@ -200,7 +203,8 @@ def test_codegen_rejects_context_before_materialized_suffix():
         codegen.DistributedCodegen().generate(ExtraContext)
 
 
-def test_actual_dispatch_values_follow_runtime_slots():
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_actual_dispatch_values_follow_runtime_slots(borrowed):
     CommDomainRef = pytest.importorskip("simpler.comm_domain").CommDomainRef
 
     program, params = plan()
@@ -216,12 +220,12 @@ def test_actual_dispatch_values_follow_runtime_slots():
         owner._state = DomainState.LIVE
         worker._external_domains[owner.ref] = owner
         native = MagicMock()
-        native.workers = (2, 0)
+        native.workers = () if borrowed else (2, 0)
+        native.contexts = {2: SimpleNamespace(domain_rank=3)} if borrowed else {}
         native.buffers = [SimpleNamespace(name=k, count=65, nbytes=128) for k in ("p", "q")]
-        native.device_context.side_effect = lambda rank, base=id_: base * 100 + rank
-        native[2].buffers = {k: MagicMock() for k in ("p", "q")}
+        native.member.return_value.buffers = {k: MagicMock() for k in ("p", "q")}
         for k in ("p", "q"):
-            native[2].buffers[k].tensor.return_value = f"{id_}/{k}"
+            native.member.return_value.buffers[k].tensor.return_value = f"{id_}/{k}"
         domains.append((owner, native))
     orch.get_domain.side_effect = dict((o.ref, n) for o, n in domains).__getitem__
     module["TaskArgs"] = MagicMock
@@ -229,9 +233,9 @@ def test_actual_dispatch_values_follow_runtime_slots():
     (d, _), (e, _) = domains
     # Each formal keeps its own window and context, even when both refer to the same buffer.
     for a, b, expected in [
-        (d.tensor("q"), d.tensor("p"), ["1/q", "1/p", -7, 102, 102]),
-        (e.tensor("p"), d.tensor("q"), ["2/p", "1/q", -7, 202, 102]),
-        (e.tensor("p"), e.tensor("p"), ["2/p", "2/p", -7, 202, 202]),
+        (d.tensor("q"), d.tensor("p"), ["1/q", "1/p", -7]),
+        (e.tensor("p"), d.tensor("q"), ["2/p", "1/q", -7]),
+        (e.tensor("p"), e.tensor("p"), ["2/p", "2/p", -7]),
     ]:
         entry_args, owners = pack_window_args(
             params, [a, -7, b, object()], worker, module["_PYPTO_WINDOW_REQUIREMENTS"]
@@ -246,7 +250,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             *encode_domain_ref(b.domain_ref),
         )
         assert entry_args.tensor_count() == 0
-        tensors = {"n": -7, "x": object()}
+        tensors = {"n": -7, "x": SimpleNamespace(shapes=(4,))}
         orch.get_domain.reset_mock()
         module["host"](
             orch,
@@ -260,7 +264,13 @@ def test_actual_dispatch_values_follow_runtime_slots():
         )
         assert orch.get_domain.call_count == len({a.domain_ref, b.domain_ref})
         calls = submit.call_args.args[1].mock_calls
-        assert [call.args[0] for call in calls] == expected
+        # Logical worker 2 is local rank 0 for the owner, global rank 3 on a grant.
+        rank = 3 if borrowed else 0
+        assert [call.args[0] for call in calls[:-2]] == expected
+        for call, tensor in zip(calls[-2:], (a, b), strict=True):
+            native = dict((o.ref, n) for o, n in domains)[tensor.domain_ref]
+            native.member.assert_called_with(rank)
+            assert call[0] == "add_domain_context" and call.args == (native, rank)
         submit.reset_mock()
         for pos in (0, 2):
             invalid_args = type(entry_args)()
@@ -400,10 +410,34 @@ def test_external_parameter_and_local_scratch_have_separate_bindings():
     program = passes.materialize_comm_domain_scopes()(Mixed)
     program = passes.materialize_dist_tensor_ctx()(program)
     generated = codegen.DistributedCodegen().generate(program)
+    assert generated.count(".add_tensor(") == 2
+    assert generated.count(".add_domain_context(") == 2
     assert generated.count("orch.get_or_allocate_domain(") == 1
     assert 'CommBufferSpec(name="storage"' in generated
-    assert "__domain_0[0].buffers[__slot_0].tensor(" in generated
-    assert '__comm_d0[0].buffers["storage"].tensor(' in generated
+    assert "__domain_0.member(__domain_0_ranks[0]).buffers[__slot_0].tensor(" in generated
+    assert '__comm_d0.member(__comm_d0_ranks[0]).buffers["storage"].tensor(' in generated
+
+    from pypto.runtime.distributed_runner import _make_dispatch_orchestration  # noqa: PLC0415
+
+    domain_ref = pytest.importorskip("simpler.comm_domain").CommDomainRef(b"external", 3, 1)
+    module = {}
+    exec(generated, module)
+    module["TaskArgs"] = MagicMock
+    orch = MagicMock()
+    external = orch.get_domain.return_value
+    external.workers = (0,)
+    external.buffers = [SimpleNamespace(name="table", count=64, nbytes=64)]
+    scratch = orch.get_or_allocate_domain.return_value
+    scratch.workers = (0,)
+    entry_args = MagicMock()
+    entry_args.scalar.side_effect = (0, *encode_domain_ref(domain_ref)).__getitem__
+    bound = _make_dispatch_orchestration(
+        module["host"], {}, {"chip": 1}, {}, None, 1, [], persistent=True, domain_prefix="p:"
+    )
+    bound(orch, entry_args, None)
+    orch.get_domain.assert_called_once_with(domain_ref)
+    assert orch.get_or_allocate_domain.call_args.kwargs["name"] == "p:comm_d0"
+    orch.submit_next_level.assert_called_once()
 
 
 if __name__ == "__main__":

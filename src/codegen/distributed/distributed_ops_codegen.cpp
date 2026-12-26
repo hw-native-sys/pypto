@@ -132,8 +132,8 @@ REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
 // resulting ``WindowBuffer`` metadata is emitted as part of the domain's
 // ``buffers=[CommBufferSpec(...), ...]``
 // spec list before the first dispatch. The host_orch.py module never needs
-// to reach for the IR-level alloc op again — chip dispatch reads the device
-// wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning
+// to reach for the IR-level alloc op again — chip dispatch reads the view
+// from ``domain.member(domain_rank).buffers["<name>"].tensor(...)``. Returning
 // empty signals the surrounding ``AssignStmt`` visitor to drop the line.
 // ============================================================================
 REGISTER_DISTRIBUTED_OP(pld_tensor_alloc_window_buffer, "pld.tensor.alloc_window_buffer") {

@@ -522,8 +522,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     // order. AllToAll reads the rank count directly from its target context.
     const auto& remote = plan.collective->context_args;
     if (!ir::IsOp(plan.dispatch, "builtin.tensor.all_to_all")) {
-      body.EmitLine(args + ".add_scalar(" + contexts.at(remote.front()) + "[" + workers +
-                    "[0]].domain_size)");
+      // The scalar counts the full domain, even if this parent has no mapped L2 contexts.
+      body.EmitLine(args + ".add_scalar(" + LocalImportName("builtins") + ".len(" +
+                    contexts.at(remote.front()) + ".members))");
     }
     for (auto index : remote) body.EmitLine(args + ".add_domain_context(" + contexts.at(index) + ")");
     // AllToAllV forwards its scalar limit through scalar_lines. The other
