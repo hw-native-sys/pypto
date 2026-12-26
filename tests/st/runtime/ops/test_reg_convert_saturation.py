@@ -367,6 +367,8 @@ def _masked_convert_case(
 @st.cases(
     _masked_convert_case(pl.FP16, torch.float16, "R"),
     _masked_convert_case(pl.BF16, torch.bfloat16, "R"),
+    _masked_convert_case(pl.FP8E4M3FN, torch.float8_e4m3fn, "R"),
+    _masked_convert_case(pl.FP8E5M2, torch.float8_e5m2, "R"),
     _masked_convert_case(pl.INT16, torch.int16, "Z"),
     _masked_convert_case(pl.INT32, torch.int32, "Z"),
     _masked_convert_case(pl.FP32, torch.float32, None, source=pl.FP16, torch_source=torch.float16, sat=None),

@@ -442,9 +442,10 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
-当 PTOAS v0.85 支持带掩码的转换布局时，PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。
-对于整数拓宽、非饱和整数收窄、INT8 转 FP16、FP16 与 BF16 互转、FP32 转 BF16
-或 FP8、FP16 或 FP32 转 HF8 以及 packed FP4 编码，PyPTO 先用带谓词的 `vor`
+在 PTOAS v0.86 中，FP32 转 BF16、FP8E4M3FN 和 FP8E5M2 时，
+PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。对于整数拓宽、非饱和整数收窄、
+INT8 转 FP16、FP16 与 BF16 互转、FP16 或 FP32 转 HF8 以及 packed FP4 编码，
+PyPTO 先用带谓词的 `vor`
 清零未激活的输入位。这样可以保留激活浮点数的位模式，并在 BF16 配对前应用掩码。
 省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
 原始 IR/Builder 调用必须在要求舍入属性
@@ -583,7 +584,7 @@ A5 回归覆盖两个直方图算子的 128/256-bin 原地更新，包括累加�
 这四个 API 均无 `pmode` 参数，自身不访问 UB 内存。
 
 在 A5 上，动态分组掩码支持 8、16 和 32 位元素，包括直方图的 UINT8 输入。
-当组数超过 8 时，PyPTO 将周期性重复的 VMI 组内索引与活动数量比较。
+对于所有支持的组数，PyPTO 均生成 `pto.vmi.create_group_mask`，包括每组 16 个 lane 的 16 组掩码。
 
 VF helper 支持混合 Tile dtype：
 从同一 UB 基址派生对应类型的指针，偏移按各 Tile 自身的元素位宽计算。
