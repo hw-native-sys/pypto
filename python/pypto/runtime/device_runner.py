@@ -961,7 +961,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
 
             _ring_config.check_compatible(active._config, config)
             wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
-            active._run_chip(chip_callable, wire_args, cfg, host_tensor_indices=host_tensor_indices)
+            active._run_chip(chip_callable, wire_args, cfg)
             return
         # The one-shot path opens its own device context, so it takes the same
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.

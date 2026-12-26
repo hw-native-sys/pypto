@@ -69,6 +69,12 @@ The caller initializes and closes the Worker, binds any communication domains,
 and submits `TaskArgs` through Simpler. Exporting a callable does not run the
 generated HOST entry.
 
+On A5 HBG, if the exported CHIP reads HOST tensors and has no compatible
+Calendar key, rebuild it with `pl.system.set_outer_calendar_hash(key)` or use
+`worker.register(exported.callable, disable_pgo=True)`. For a HOST bundle,
+use `worker.register(exported.chip_callables[name], disable_pgo=True)`
+for each affected CHIP.
+
 > **Legacy Python API examples:** `platform=` calls on this page are retained for
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
@@ -157,12 +163,14 @@ or a host pointer and pass the byte count explicitly.
   for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
   Later dispatches can omit the ring fields or repeat the same sizes. Prepare
   a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
-- **`disable_pgo=True`** disables online Calendar PGO across the worker for
-  diagnostics on A5 `host_build_graph`, including simulation. To select chip
-  functions, use `compiled.prepare(disable_pgo_for=["decode"])`. Names match
-  `next_levels/<name>/` across the primary program and `extra_compiled`.
-  Every match is affected. Unknown names raise `ValueError` before worker
-  startup. SubWorkers are unaffected. These choices are fixed at preparation.
+- **`disable_pgo=True`** disables Calendar caching and training across the worker
+  on A5 `host_build_graph`, including simulation. Reading HOST control tensors
+  leaves caching enabled by default. If only `decode` cannot guarantee compatible
+  schedules within each bucket, use `compiled.prepare(disable_pgo_for=["decode"])`.
+  Each name must match a `next_levels/<name>/` in the primary program or
+  `extra_compiled`. Unknown names raise `ValueError` before worker startup.
+  The selection also applies to matching functions in programs registered
+  later. These choices are fixed at preparation and leave SubWorkers unaffected.
 - **`persistent=True`** retains CommDomains and their contents across Runs.
   The program manages signal reuse and data validity. By default, Simpler
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.

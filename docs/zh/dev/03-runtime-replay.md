@@ -197,10 +197,12 @@ HOST 为 H2D，DEVICE 为 NONE。
 `orch.submit_next_level_group` 提交一份 `GroupTaskArgs`。同层 SubWorker 调用使用
 `orch.submit_sub`，无需指定芯片编号。
 
-在 A5 和 A5 仿真的 `host_build_graph` 模式下，顶层 CHIP 编排在每次绑定时调用
-`rt_set_outer_calendar_hash(uint64_t)` 选择顶层桶号。生成的 HOST 模块直接提交组任务。
+在 A5 和 A5 仿真的 `host_build_graph` 模式下，启用 Calendar 缓存的顶层 CHIP 编排
+在每次绑定时调用一次 `rt_set_outer_calendar_hash(uint64_t)`。生成的 HOST 模块直接提交组任务。
+HOST 张量索引用于决定参数的传输方式。注册、替换或导出 CHIP 函数时，
+读取 HOST 控制张量不会改变缓存策略。
+调用方必须[按调度兼容性分桶或显式关闭缓存](../user/execution/01-run.md)。
 由于 Simpler 的 `CallConfig` 和 `OrchOps` 布局都有变更，需要一起重新生成 HOST 模块并编译 CHIP 动态库。
-PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会关闭缓存。
 
 预备好的 Worker 复用同一个根编排注册，直到 Worker 关闭。每次 `submit` 同步完成构图后
 释放本次派发的回调，派发帧保留缓冲区直到运行结束。
