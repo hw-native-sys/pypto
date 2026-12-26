@@ -5554,6 +5554,146 @@ class Program:
         pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
 
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("consumer", ["row", "exp", "transpose_view"])
+def test_dn_row_slice_reads_parent_pitch(tmp_path, target, consumer):
+    """Read a strided row after a scalar write, including a narrowed valid extent."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    expr = {"row": "row", "exp": "pl.exp(row)", "transpose_view": "pl.tile.transpose_view(row)"}[consumer]
+    shape = [32, 1] if consumer == "transpose_view" else [1, 32]
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[{shape}, pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        row = pl.tile.slice(t, [1, 32], [0, 0], valid_shape=[1, 21])
+        pl.tile.write(row, [0, 3], pl.tile.read(row, [0, 1]))
+        value = {expr}
+        pl.store(value, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    # The scalar accesses address columns 1 and 3 in the 32-row DN parent.
+    read = _single_line(_get_mlir_lines(mlir), ", %c32_index : !pto.tile_buf")
+    assert "pto.tgetval " in read and "rows=32, cols=64" in read
+    assert mlir.index("pto.tsetval ins(%c96_index") < mlir.index("scf.for ")
+    assert "to %c21_index" in mlir and re.search(r"arith.muli %\w+, %c32_index", mlir)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    valid = "21x1" if consumer == "transpose_view" else "1x21"
+    assert f"partition_tensor_view<{valid}xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("transpose_first", [False, True])
+def test_strided_column_of_narrow_parent(tmp_path, target, transpose_first):
+    """A column of an ND parent has the same pitch as a row of its DN transpose."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    shape, valid = ([32, 64], [31, 63]) if transpose_first else ([64, 32], [63, 31])
+    view = ", pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)" if transpose_first else ""
+    parent = "pl.tile.transpose_view(t)" if transpose_first else "t"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[{shape}, pl.FP32{view}], out: pl.Out[pl.Tensor[[32, 1], pl.FP32]]):
+        t = pl.load(x, [0, 0], {shape}, valid_shape={valid})
+        rows = {parent}
+        col = pl.tile.slice(rows, [32, 1], [0, 0], valid_shape=[21, 1])
+        pl.store(pl.exp(col), [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "to %c21_index" in mlir and re.search(r"arith.muli %\w+, %c32_index", mlir)
+    assert mlir.index("pto.tgetval ") < mlir.index("pto.tsetval ") < mlir.index("pto.texp ")
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    assert "partition_tensor_view<21x1xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("offset", [[1, 8], [8, 1]])
+def test_dn_column_slice_checks_parent_alignment(tmp_path, target, offset):
+    """The inferred DN parent makes [1, 8] unaligned and [8, 1] aligned."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64])
+        col = pl.tile.slice(t, [16, 1], {offset})
+        pl.store(pl.exp(col), [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    if offset == [1, 8]:
+        extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
+        assert "%c8_index, %c1_index" in extract and "rows=1, cols=16" in extract
+    else:
+        assert "pto.textract " not in mlir
+        assert "[%c8_index, %c1_index] sizes [16, 1]" in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("store_dn", [False, True])
+def test_mixed_kernel_narrow_dn_slice_stays_on_aiv(tmp_path, target, store_dn):
+    """A narrowed extract keeps Vec affinity through both physical and view transposes."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    view = ", pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)" if store_dn else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        a: pl.Tensor[[16, 32], pl.FP16],
+        b: pl.Tensor[[32, 32], pl.FP16],
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        cube_out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32{view}]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64])
+        s = pl.tile.slice(t, [16, 32], [1, 8], valid_shape=[13, 21])
+        lhs = pl.load(a, [0, 0], [16, 32])
+        rhs = pl.load(b, [0, 0], [32, 32])
+        pl.store(pl.tile.matmul(lhs, rhs), [0, 0], cube_out)
+        pl.store(s, [0, 0], out)
+""")
+    lowered = _run_default_passes(program)
+    modules = {
+        func.name: _generate_mlir(ir.Program([func], func.name, lowered.span))
+        for func in lowered.functions.values()
+        if ir.is_incore_type(func.func_type)
+    }
+    aic, aiv = modules["kernel_aic"], modules["kernel_aiv"]
+    assert "pto.tmatmul " in aic and "pto.tmatmul " not in aiv
+    assert "pto.textract " in aiv and "pto.textract " not in aic
+    assert "pto.ttrans " not in aic
+    assert aiv.count("pto.ttrans ") == int(not store_dn)
+    assert "partition_tensor_view<16x32xf32>" in _single_line(_get_mlir_lines(aic), "pto.tstore ")
+    assert "partition_tensor_view<13x21xf32>" in _single_line(_get_mlir_lines(aiv), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        for name, mlir in modules.items():
+            pto_backend._compile_pto_module(mlir, name, str(tmp_path))
+
+
 @pytest.mark.parametrize("expr", ["pl.add(x, y)", "pl.reshape(x, [5, 64])"])
 def test_discarded_padded_dn_tensor_operation(tmp_path, expr):
     program = pl.parse_program(f"""

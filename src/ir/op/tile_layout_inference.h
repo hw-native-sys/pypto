@@ -94,6 +94,12 @@ inline TileLayoutSpec InferExtractLayout(const std::vector<ExprPtr>& shape, Memo
 }
 
 inline TileLayoutSpec InferSliceLayout(const TileType& source, const std::vector<ExprPtr>& shape) {
+  // Flat vector consumers use the dense order of the result shape.
+  // Scalar accesses still use the parent matrix's pitch.
+  if (IsFlatVecMatrix(source) && !source.dtype_.IsPackedFp4() && shape.size() == 2 &&
+      !IsMatrixTransferShape(shape)) {
+    return GetImplicitTileLayout(shape);
+  }
   // A subview preserves explicit layouts, the FP4 packing axis and L0 operand
   // order. Other implicit layouts follow the shape of the new window.
   if (source.tile_view_ || source.dtype_.IsPackedFp4() || source.memory_space_ == MemorySpace::Left ||

@@ -232,12 +232,13 @@ struct SliceInfo {
   ExprPtr off_row;  ///< Row offset to fold into the consumer index.
   ExprPtr off_col;  ///< Column offset to fold into the consumer index.
   std::optional<MemorySpace>
-      memory_space;         ///< Result tile's space (nullopt until InferTileMemorySpace runs).
-  bool is_mat;              ///< memory_space == Mem.Mat (drives the matmul/extract rewrite).
-  VarPtr source;            ///< The slice's own operand, before peeling (== base unless chained).
-  ExprPtr source_off_row;   ///< Row offset relative to `source`, before peeling.
-  ExprPtr source_off_col;   ///< Column offset relative to `source`, before peeling.
-  bool transposed = false;  ///< Vec coefficient coordinates swap the parent's axes.
+      memory_space;             ///< Result tile's space (nullopt until InferTileMemorySpace runs).
+  bool is_mat;                  ///< memory_space == Mem.Mat (drives the matmul/extract rewrite).
+  VarPtr source;                ///< The slice's own operand, before peeling (== base unless chained).
+  ExprPtr source_off_row;       ///< Row offset relative to `source`, before peeling.
+  ExprPtr source_off_col;       ///< Column offset relative to `source`, before peeling.
+  bool transposed = false;      ///< Vec coefficient coordinates swap the parent's axes.
+  bool strided_vector = false;  ///< A single row of a DN matrix or column of an ND matrix.
 };
 
 /// Resolve a scalar Var that is known to be a direct ConstInt SSA definition.
@@ -614,6 +615,12 @@ class SliceCollector : public IRVisitor {
       if (resolved_) {
         if (!resolved_->count(op->var_.get())) return;
         if (auto info = ParseSliceWindow(op, slices, known_consts_, /*require_canonical=*/false)) {
+          const auto parent = As<TileType>(info->base->GetType());
+          const auto& shape = As<TileType>(op->var_->GetType())->shape_;
+          // A vector running across the parent's contiguous axis needs
+          // packing even when its first address is aligned.
+          const size_t inner = IsFlatDnVecMatrix(*parent) ? 0 : 1;
+          info->strided_vector = IsConstValue(shape[inner], 1) && !IsConstValue(shape[1 - inner], 1);
           slices.emplace(op->var_.get(), *info);
           slice_order.push_back(op->var_);
         }
@@ -680,8 +687,9 @@ class SliceCollector : public IRVisitor {
       // resolved the order of loads without an explicit destination.
       const auto tile = As<TileType>(op->var_->GetType());
       const auto& root = windows.at(op->var_.get()).base;
-      if (tile && IsMatrixTransferShape(tile->shape_) && !tile->dtype_.IsPackedFp4() &&
-          (IsFlatDnVecMatrix(*tile) || deferred_parents_.count(root.get()))) {
+      const auto parent = As<TileType>(root->GetType());
+      if (tile && parent && !tile->dtype_.IsPackedFp4() && IsMatrixTransferShape(parent->shape_) &&
+          (IsFlatDnVecMatrix(*parent) || deferred_parents_.count(root.get()))) {
         return;
       }
       slices.emplace(op->var_.get(), *info);
@@ -1183,39 +1191,48 @@ class SliceStorageAnalysis : public IRVisitor {
   bool written_roots_resolved_ = false;
 };
 
-VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const ExprPtr& row_offset,
-                             const ExprPtr& col_offset, bool transposed, const ExprPtr& shape,
-                             std::vector<StmtPtr>& stmts, const Span& span, bool force_vec) {
+// Copy a logical vector from its parent coordinates. A5 Vec TEXTRACT needs
+// an ND destination, so it cannot gather a strided column into a dense vector.
+VarPtr CopyVector(const VarPtr& operand, const ExprPtr& base, const ExprPtr& row_offset,
+                  const ExprPtr& col_offset, bool read_row, const ExprPtr& shape, std::vector<StmtPtr>& stmts,
+                  const Span& span, bool force_vec) {
   auto& registry = OpRegistry::GetInstance();
-  const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+  const ExprPtr zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
   const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
-  const auto valid = GetValidShape(As<TileType>(operand->GetType()));
-  std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", DataType::FP32}};
+  const auto tile = As<TileType>(operand->GetType());
+  auto valid = GetValidShape(tile);
+  const auto& dims = As<MakeTuple>(shape)->elements_;
+  const bool write_row = IsConstValue(dims[0], 1);
+  // Row-wise coefficients may select the first column of a wider tile.
+  if (!write_row && !IsConstValue(tile->shape_[1], 1)) valid[1] = one;
+  std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", tile->dtype_}};
   if (force_vec) kwargs.emplace_back("target_memory", MemorySpace::Vec);
   auto allocate = registry.Create("tile.create", {shape}, kwargs, span);
-  auto dest = std::make_shared<Var>(operand->name_hint_ + "_row_coeff", allocate->GetType(), span);
+  auto dest = std::make_shared<Var>(operand->name_hint_ + "_dense", allocate->GetType(), span);
   stmts.push_back(std::make_shared<AssignStmt>(dest, allocate, span));
 
-  auto row = std::make_shared<Var>(operand->name_hint_ + "_coeff_row",
-                                   std::make_shared<ScalarType>(DataType::INDEX), span);
-  const ExprPtr row_index = row;
-  const ExprPtr column_index = zero;
-  auto input_row = MakeCanonicalIndexAdd(transposed ? column_index : row_index, row_offset, span);
-  auto input_col = MakeCanonicalIndexAdd(transposed ? row_index : column_index, col_offset, span);
+  auto index = std::make_shared<Var>(operand->name_hint_ + "_index",
+                                     std::make_shared<ScalarType>(DataType::INDEX), span);
+  const ExprPtr i = index;
+  auto input_row = MakeCanonicalIndexAdd(read_row ? zero : i, row_offset, span);
+  auto input_col = MakeCanonicalIndexAdd(read_row ? i : zero, col_offset, span);
   auto read_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{input_row, input_col}, span);
   auto read = registry.Create("tile.read", {base, read_index}, span);
-  auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
-  auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);
+  auto value = std::make_shared<Var>(operand->name_hint_ + "_value", read->GetType(), span);
+  auto write_index =
+      tile_conversion_utils::MakeShapeTuple({write_row ? zero : i, write_row ? i : zero}, span);
   auto write = registry.Create("tile.write", {dest, write_index, value}, span);
   auto body =
       std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{std::make_shared<AssignStmt>(value, read, span),
                                                              std::make_shared<EvalStmt>(write, span)},
                                         std::vector<ExprPtr>{}, span);
-  stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
+  const auto count =
+      tile_conversion_utils::MakeCanonicalIndexMul(valid[0], valid[1], span, "CanonicalizeTileSlice");
+  stmts.push_back(std::make_shared<ForStmt>(index, zero, count, one, std::vector<IterArgPtr>{}, body,
                                             std::vector<VarPtr>{}, span));
-  if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
-  auto set_valid = registry.Create("tile.set_validshape", {dest, valid[0], one}, span);
-  auto normalized = std::make_shared<Var>(operand->name_hint_ + "_coeff_valid", set_valid->GetType(), span);
+  if (tile_view_semantics::ShapeExprListsEquivalent(dims, valid)) return dest;
+  auto set_valid = registry.Create("tile.set_validshape", {dest, valid[0], valid[1]}, span);
+  auto normalized = std::make_shared<Var>(operand->name_hint_ + "_valid", set_valid->GetType(), span);
   stmts.push_back(std::make_shared<AssignStmt>(normalized, set_valid, span));
   return normalized;
 }
@@ -1386,8 +1403,7 @@ class RowWiseCoefficientMutator : public IRMutator {
       col_offset = VisitExpr(window->second.off_col);
       transposed = window->second.transposed;
     }
-    return CopyCoefficientColumn(operand, base, row_offset, col_offset, transposed, shape, stmts, span,
-                                 force_vec);
+    return CopyVector(operand, base, row_offset, col_offset, transposed, shape, stmts, span, force_vec);
   }
 
   const std::unordered_map<const Var*, VarPtr>* column_copies_;
@@ -1610,9 +1626,17 @@ class CanonicalizeMutator : public IRMutator {
     auto valid = GetValidShape(slice_tile);
     auto row = info.off_row;
     auto col = info.off_col;
+    const bool dn = target == MemorySpace::Vec && IsFlatDnVecMatrix(*As<TileType>(base->GetType()));
+    if (info.strided_vector) {
+      auto dense =
+          CopyVector(slice_var, base, row, col, dn, tile_conversion_utils::MakeShapeTuple(shape, span), stmts,
+                     span, /*force_vec=*/true);
+      if (!result) return dense;
+      stmts.push_back(std::make_shared<AssignStmt>(result, dense, span));
+      return result;
+    }
     // TEXTRACT reads rows. For a live DN window read the columns as
     // rows, then alias the fresh buffer back in its original orientation.
-    const bool dn = target == MemorySpace::Vec && IsFlatDnVecMatrix(*slice_tile);
     if (dn) {
       base = bind(reg.Create("tile.transpose_view", {base}, span), "_parent");
       std::swap(row, col);
@@ -1877,18 +1901,17 @@ class CanonicalizeMutator : public IRMutator {
     return !info.memory_space.has_value() || *info.memory_space == MemorySpace::Vec;
   }
 
-  /// True unless the Vec slice's inherited base address can be proved 32-byte
-  /// aligned.  Unknown shape/offset cases are materialized conservatively.
+  /// Vector operands need contiguous elements and a 32-byte aligned base.
+  /// Unknown shape/offset cases are materialized conservatively.
   bool NeedsAlignedVecMaterialization(const SliceInfo& info) const {
     if (!IsVecOrUnassigned(info)) return false;
+    if (info.strided_vector) return true;
     auto address_modulo = VecSliceAddressModulo(info);
     return !address_modulo.has_value() || *address_modulo != 0;
   }
 
-  /// Materialize every unaligned Vec slice operand of an ordinary call through
-  /// a fresh Vec `tile.extract`.  This is deliberately consumer-independent:
-  /// the alignment contract belongs to PTO vector operands, not to one
-  /// elementwise opcode. `tile.slice` is only another view and remains peeled;
+  /// Materialize unaligned or strided Vec slice operands of an ordinary
+  /// call. `tile.slice` is only another view and remains peeled;
   /// `tile.extract` has its own direct slice-folding rewrite above.
   std::optional<MaterializedCall> TryMaterializeUnalignedVecCall(const CallPtr& call) {
     if (!call || !call->op_ || IsOp(call, "tile.slice") || IsOp(call, "tile.extract")) {
@@ -2164,7 +2187,7 @@ ConversionResult MaterializeTensorCoefficientLoad(ConversionResult lowered) {
     stmts.push_back(std::make_shared<AssignStmt>(base, reshape, span));
   }
   const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
-  auto packed = CopyCoefficientColumn(base, base, zero, zero, false, shape, stmts, span, true);
+  auto packed = CopyVector(base, base, zero, zero, false, shape, stmts, span, true);
   return ConversionResult{std::move(stmts), packed};
 }
 

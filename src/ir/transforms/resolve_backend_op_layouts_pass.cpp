@@ -516,13 +516,23 @@ class BackendLayoutRepairMutator : public IRMutator {
   CallPtr RecordWindow(const VarPtr& result, const CallPtr& slice) {
     const auto tile = As<TileType>(result->GetType());
     const auto base = As<TileType>(slice->args_[0]->GetType());
-    if (!tile || !base || !IsFlatVecMatrix(*tile) || !IsFlatVecMatrix(*base) || tile->dtype_.IsPackedFp4()) {
+    if (!tile || !base || tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2 ||
+        tile->dtype_.IsPackedFp4()) {
       return slice;
+    }
+    if (slice->args_.size() == 5) {
+      const auto drop_dims = As<MakeTuple>(slice->args_[4]);
+      if (!drop_dims || !drop_dims->elements_.empty()) return slice;
     }
     const auto source = AsVarLike(slice->args_[0]).get();
     auto it = windows_.find(source);
     if (it == windows_.end()) {
-      if (!IsFlatDnVecMatrix(*base) && !transposed_parents_.count(source)) return slice;
+      // A single column of an ND matrix has the same stride as a row
+      // of its DN transpose, even when the first element is aligned.
+      if (!IsFlatVecMatrix(*base) ||
+          (!IsFlatDnVecMatrix(*base) && !transposed_parents_.count(source) && !IsColumnVector(tile))) {
+        return slice;
+      }
       if (!PhysicalShapesEqual(tile->shape_, base->shape_)) {
         windows_.emplace(result.get(), slice);
       } else if (transposed_parents_.count(source)) {
