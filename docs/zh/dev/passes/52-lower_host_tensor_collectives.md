@@ -5,8 +5,8 @@
 `LowerHostTensorCollectives` 将 host orchestrator 中的
 `pld.tensor.allreduce`、`pld.tensor.barrier`、`pld.tensor.broadcast`、
 `pld.tensor.reduce_scatter`、`pld.tensor.allgather`、
-`pld.tensor.all_to_all` 和 `pld.tensor.all_to_all_v` 调用改写为编译器内部的
-builtin chip dispatch。它在 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 之后运行，
+`pld.tensor.all_to_all` 和 `pld.tensor.all_to_all_v` 改写为对编译器生成的 HOST SPMD 包装函数的调用。
+它在 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 之后运行，
 因此 window 绑定的 data tensor 和用户显式传入或编译器合成的 signal tensor 已经带有
 `WindowBuffer` 反向引用，并属于推断出的通信域。
 
@@ -56,11 +56,17 @@ data = pld.tensor.all_to_all_v(input, target, signal, send_counts, recv_counts)
 两两互不相同（任意一对发生别名都是跨进程竞争，无论是 data 与 data、
 data 与 control，还是 control 与 control 之间）。
 
-无论通信域指定了设备子集，还是要到运行时才能确定设备数量，本 pass 都为每次
-集合通信生成**一个** `builtin.tensor.*` 调用。HOST 代码生成器从 data 或 target
-所在的通信域取得 worker 列表，barrier 则使用 signal 所在的域。它按 worker 顺序
-收集各窗口的成员，按远端操作数顺序传入通信上下文，组装一份 `GroupTaskArgs`，
-再调用一次 `orch.submit_next_level_group`。
+本 pass 直接构造[提取后的 HOST SPMD 形式](11-outline_cluster_scopes.md#host-spmd-下发)。
+外层调用携带窗口实参、读写方向和 data 或 target 所在通信域的有序 worker 列表。
+barrier 使用 signal 所在的域。静态子组保留实际 worker ID。编译器生成的集合通信调用
+用空的 `workers` 列表表示运行时的 `range(world_size)`。用户编写的 `pld.spmd`
+仍需指定非空静态 worker 列表。
+
+每个 `FunctionType.Spmd` 包装函数都带有 `dispatch_level="HOST"`，内部只有一次
+`builtin.tensor.*` 调用。包装函数将只读张量排在可写张量之前，再按内核的参数顺序传给
+builtin。原地写入后，调用方仍可使用原窗口句柄。通用 HOST SPMD 代码生成器组装一份
+`GroupTaskArgs`，调用一次 `orch.submit_next_level_group`。builtin 决定 CHIP 入口模板
+和标量布局。通信上下文按内核中远端操作数的顺序传递，共享同一个域的操作数各占一个槽位。
 
 Simpler 将整个 Group 作为一个依赖节点调度。例如 rank 0 还在等待集合通信 A
 的输入，而独立的集合通信 B 已经就绪。如果 B 先下发，所有参与的 rank 都先执行 B，
@@ -74,7 +80,7 @@ Simpler 将整个 Group 作为一个依赖节点调度。例如 rank 0 还在等
 `target.shape[0] / nranks`（运行时通信域大小），因此不再需要按 `MAX_RECV`
 进行代码生成的 variant 混入，块布局也始终与实际运行的设备数一致。
 
-若用户代码使用赋值形式，pass 会在生成的 builtin 调用之后追加
+若用户代码使用赋值形式，pass 会在 HOST SPMD 调用之后追加
 `<result> = <original expr>`，保留 public API 的 rebind 语义。
 
 ### HOST 内核分块选择 {#host-kernel-tile-selection}
@@ -114,8 +120,8 @@ pl.builtin.tensor.allreduce(
 ```
 
 `parse_builtin_op` 只接受已注册 builtin 的内部打印形式。每个操作数都必须在
-`arg_directions` 中有一个对应项。通信域决定 Group 成员，解析器会拒绝
-`device`、`worker` 和 `workers` 属性。用户代码请使用 `pld.tensor.*`。
+`arg_directions` 中有一个对应项。外层 SPMD 调用指定 Group 成员，解析器会拒绝
+内层 builtin 的 `device`、`worker` 和 `workers` 属性。用户代码请使用 `pld.tensor.*`。
 
 完整程序的 print/parse round-trip 通过
 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 中的私有 dump 语法

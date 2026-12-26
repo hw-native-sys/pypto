@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -26,14 +25,12 @@
 #include "pypto/codegen/distributed/distributed_codegen.h"
 #include "pypto/codegen/distributed/distributed_op_registry.h"
 #include "pypto/core/dtype.h"
-#include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/utils/collective_launch.h"
@@ -73,116 +70,6 @@ std::string Fp32TypeCpp(const DataType& dtype) {
       << "builtin tensor collective template instantiation currently supports only FP32, got "
       << dtype.ToString();
   return "float";
-}
-
-std::string ArgDirectionToTensorArgType(ir::ArgDirection dir) {
-  switch (dir) {
-    case ir::ArgDirection::Input:
-      return "TensorArgType.INPUT";
-    case ir::ArgDirection::InOut:
-      return "TensorArgType.INOUT";
-    case ir::ArgDirection::Output:
-      return "TensorArgType.OUTPUT";
-    case ir::ArgDirection::OutputExisting:
-      return "TensorArgType.OUTPUT_EXISTING";
-    default:
-      throw pypto::ValueError("unsupported ArgDirection for builtin tensor collective dispatch");
-  }
-}
-
-/// Submit all members of a blocking builtin as one SPMD group.
-///
-/// The scalar tail is, in order: the comm-domain rank count (unless
-/// ``emit_rank_count`` is false), one CommContext pointer per remote operand, and — only
-/// for the builtins that launch an SPMD grid — ``core_num``.
-///
-/// ``emit_rank_count=false`` drops the leading rank-count scalar for a builtin
-/// whose kernel reads ``CommContext::rankNum`` instead. The two are the same
-/// number by construction (``comm_derive_context`` builds a per-domain context
-/// whose ``rankNum`` is that domain's rank count, and ``domain_size`` is
-/// ``len(workers)``), so the scalar is pure redundancy for such a kernel — and
-/// carrying it would force that kernel's source to differ between this rail and
-/// the managed CHIP rail, whose argument layout has no scalar tail before the
-/// CommCtx params.
-void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const CallPtr& call,
-                                         const std::string& variant,
-                                         std::optional<int> core_num = std::nullopt,
-                                         bool emit_rank_count = true) {
-  INTERNAL_CHECK(call && call->op_)
-      << "Internal error: builtin tensor collective dispatch needs a valid Call";
-
-  const auto arg_directions = call->GetArgDirections();
-  INTERNAL_CHECK_SPAN(arg_directions.size() == call->args_.size(), call->span_)
-      << "Internal error: builtin tensor collective dispatch arg_directions length mismatch";
-
-  const auto roles = ir::GetCollectiveOperandRoles(call->op_);
-  INTERNAL_CHECK_SPAN(roles.has_value(), call->span_) << "Missing builtin collective operand roles";
-  std::vector<std::string> context_handles;
-  for (size_t index : roles->context_args) {
-    auto type = ir::As<ir::DistributedTensorType>(call->args_[index]->GetType());
-    INTERNAL_CHECK_SPAN(type, call->span_) << "Builtin collective remote operand must be distributed";
-    CHECK_SPAN(type->window_buffer_.has_value(), call->span_)
-        << "HOST builtin collectives do not support external windows";
-    context_handles.push_back(codegen.GetCommDomainHandleVar(*type->window_buffer_));
-  }
-  // The first remote operand selects the participants. Use their actual IDs,
-  // including non-contiguous subgroups, for every operand and context.
-  const auto& domain = context_handles.front();
-  const auto ta_var = codegen.NextTaskArgsVar();
-  const auto workers = ta_var + "_workers";
-  codegen.Emit(workers + " = " + domain + ".workers");
-  codegen.Emit(ta_var + " = " + codegen.LocalImportName("GroupTaskArgs") + "()");
-  // Entry templates read scalar slots positionally. Dynamic arguments follow
-  // the rank count and contexts, before any static core count attribute.
-  std::vector<std::string> deferred_scalar_args;
-  for (size_t i = 0; i < call->args_.size(); ++i) {
-    const std::string tag = ArgDirectionToTensorArgType(arg_directions[i]);
-    if (auto dist_type = ir::As<ir::DistributedTensorType>(call->args_[i]->GetType())) {
-      CHECK_SPAN(dist_type->window_buffer_.has_value(), call->span_)
-          << "HOST builtin collectives do not support external windows";
-      const auto& window_buffer = dist_type->window_buffer_.value();
-      const std::string arg_handle = codegen.GetCommDomainHandleVar(window_buffer);
-      const std::string name = codegen.SanitizeName(window_buffer->name_hint_);
-      const std::string shape = codegen.FormatShapeTuple(dist_type->shape_);
-      const std::string dtype_enum =
-          "DataType." + DistributedCodegen::DataTypeToSimplerEnum(dist_type->dtype_);
-      codegen.Emit(ta_var + ".add_tensor(" + codegen.LocalImportName("window_members") + "(" + arg_handle +
-                   ", " + workers + ", \"" + name + "\", " + shape + ", " + dtype_enum + "), " + tag + ")");
-      continue;
-    }
-    if (ir::As<ir::TileType>(call->args_[i]->GetType())) {
-      const std::string arg_name = codegen.GetExprAsCode(call->args_[i]);
-      INTERNAL_CHECK_SPAN(!arg_name.empty(), call->span_)
-          << "Internal error: builtin tensor collective tile arg must resolve to a Python name";
-      codegen.Emit(ta_var + ".add_tensor(tensors[\"" + arg_name + "\"], " + tag + ")");
-      continue;
-    }
-    if (ir::As<ir::ScalarType>(call->args_[i]->GetType())) {
-      deferred_scalar_args.push_back(codegen.GetExprAsCode(call->args_[i]));
-      continue;
-    }
-    INTERNAL_CHECK_SPAN(false, call->span_)
-        << "Internal error: unsupported builtin tensor collective arg type at index " << i;
-  }
-
-  if (emit_rank_count) {
-    codegen.Emit(ta_var + ".add_scalar(" + domain + "[" + workers + "[0]].domain_size)");
-  }
-  // Contexts follow remote-operand order, even when several share a domain.
-  // Entry templates and the managed CHIP kernel signatures use this same ABI.
-  for (const auto& context : context_handles) codegen.Emit(ta_var + ".add_domain_context(" + context + ")");
-  // A genuine dynamic scalar argument (e.g. all_to_all_v's core_num) — a
-  // reference to its actual runtime value, unlike the `core_num` out-of-band
-  // *attr* parameter just below, which is always baked as a literal.
-  for (const auto& arg_code : deferred_scalar_args) {
-    codegen.Emit(ta_var + ".add_scalar(" + arg_code + ")");
-  }
-  if (core_num.has_value()) {
-    codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
-  }
-  codegen.Emit("_keep.append(" + ta_var + ")");
-  codegen.Emit("orch.submit_next_level_group(callables[\"" + variant + "\"], " + ta_var +
-               ", config, workers=" + workers + ")");
 }
 
 /// Match the iteration space of each HOST template. Striped kernels divide
@@ -226,23 +113,6 @@ enum class HostTileLayout { kTensor, kScatterRow };
   return tile_bytes / kElementBytes;
 }
 
-/// Specialize before deduplication so a small and a large call in the same
-/// program can never share the wrong binary. Only the width enters the key.
-void EmitTiledHostCollective(DistributedCodegen& codegen, const CallPtr& call, std::string variant,
-                             HostTileLayout layout, std::map<std::string, std::string> vars, int core_num) {
-  const auto& target = backend::GetBackend()->RequireExtension<backend::AscendTargetSpec>();
-  const int64_t elements = SelectHostTileElements(call, layout, core_num, target.memory.host_collectives);
-  if (elements != ir::kDefaultCollectiveTileElements) {
-    variant += "__tile" + std::to_string(elements);
-  }
-  if (codegen.MarkBuiltinEmitted(variant)) {
-    vars.emplace("tile_elements", std::to_string(elements));
-    vars.emplace("launch_core_count_method", target.toolchain.launch_spec_core_count_method);
-    codegen.RecordBuiltinNextLevel(call, variant, std::move(vars));
-  }
-  EmitBuiltinWindowCollectiveDispatch(codegen, call, variant, core_num);
-}
-
 }  // namespace
 
 REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
@@ -284,179 +154,56 @@ REGISTER_DISTRIBUTED_OP(pld_tensor_window, "pld.tensor.window") {
   return "";
 }
 
-// ============================================================================
-// builtin.tensor.allreduce: compiler-generated host collective chip dispatch.
-// ============================================================================
-
-/// Emit the chip dispatch shared by the mesh and ring host AllReduce builtins.
-///
-/// Both algorithms take a static block count in the last HOST scalar slot.
-std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const CallPtr& op, bool mesh) {
-  const int reduce_op = op->GetAttr<int>("op");
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
-  const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype.ToString();
-
-  const int core_num = op->GetAttr<int>("core_num");
-  INTERNAL_CHECK_SPAN(core_num > 0, op->span_) << "Internal error: invalid HOST allreduce block count";
-
-  std::map<std::string, std::string> vars{{"op_cpp", reduce_variant.cpp},
-                                          {"dtype_cpp", dtype.ToCTypeString()}};
-  if (mesh) {
-    vars.emplace("reduce_inst", reduce_variant.instruction);
-    EmitTiledHostCollective(dist_codegen, op, variant, HostTileLayout::kTensor, std::move(vars), core_num);
+// The HOST SPMD emitter owns argument binding and submission for both ordinary
+// CHIP functions and template-backed collectives. Only template selection and
+// materialization depend on the builtin here.
+std::string DistributedCodegen::ResolveBuiltinCollective(const CallPtr& op) {
+  const auto dtype = ir::IsOp(op, "builtin.tensor.barrier") ? DataType::FP32 : op->GetAttr<DataType>("dtype");
+  std::string variant = op->op_->name_ + "__";
+  std::map<std::string, std::string> vars;
+  const bool mesh = ir::IsOp(op, "builtin.tensor.allreduce");
+  const bool scatter = ir::IsOp(op, "builtin.tensor.reduce_scatter");
+  const bool broadcast = ir::IsOp(op, "builtin.tensor.broadcast");
+  const bool exchange = ir::IsOp(op, "builtin.tensor.all_to_all_v");
+  if (mesh || ir::IsOp(op, "builtin.tensor.allreduce_ring")) {
+    const auto reduce = ir::GetAllReduceOpVariant(op->GetAttr<int>("op"));
+    variant += reduce.suffix;
+    variant += "__" + dtype.ToString();
+    vars.emplace("op_cpp", reduce.cpp);
+    vars.emplace("dtype_cpp", dtype.ToCTypeString());
+    if (mesh) vars.emplace("reduce_inst", reduce.instruction);
+  } else if (exchange) {
+    variant += dtype.ToString();
+    vars.emplace("dtype_cpp", dtype.ToCTypeString());
   } else {
-    // The ring partitions shards and has its own fixed staging geometry.
-    if (dist_codegen.MarkBuiltinEmitted(variant)) {
-      vars.emplace("launch_core_count_method", backend::GetBackend()
-                                                   ->RequireExtension<backend::AscendTargetSpec>()
-                                                   .toolchain.launch_spec_core_count_method);
-      dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(vars));
+    if (broadcast) {
+      const auto root = std::to_string(op->GetAttr<int>("root"));
+      variant += "root" + root + "__";
+      vars.emplace("root_cpp", root);
+    } else if (scatter) {
+      const int reduce = op->GetAttr<int>("op");
+      variant += ReduceScatterOpSuffix(reduce) + "__";
+      vars.emplace("op_cpp", ReduceScatterOpCpp(reduce));
     }
-    EmitBuiltinWindowCollectiveDispatch(dist_codegen, op, variant, core_num);
+    variant += Fp32VariantSuffix(dtype);
+    vars.emplace("dtype_cpp", Fp32TypeCpp(dtype));
   }
-  return "";
-}
 
-REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*mesh=*/true);
-}
-
-// ============================================================================
-// builtin.tensor.allreduce_ring: host ring allreduce chip dispatch.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce_ring, "builtin.tensor.allreduce_ring") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce_ring codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*mesh=*/false);
-}
-
-// ============================================================================
-// builtin.tensor.barrier: compiler-generated host collective chip dispatch.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_barrier, "builtin.tensor.barrier") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.barrier codegen requires DistributedCodegen";
-  const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(DataType::FP32);
-
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(DataType::FP32)}});
+  if (op->HasAttr(ir::kAttrCoreNum) || exchange) {
+    const auto& target = backend::GetBackend()->RequireExtension<backend::AscendTargetSpec>();
+    vars.emplace("launch_core_count_method", target.toolchain.launch_spec_core_count_method);
+    // Only these three kernels stripe tiles. Resolve width before deduplication
+    // so small and large calls in one program select the correct binary.
+    if (mesh || scatter || broadcast) {
+      const auto layout = scatter ? HostTileLayout::kScatterRow : HostTileLayout::kTensor;
+      const auto elements = SelectHostTileElements(op, layout, op->GetAttr<int>(ir::kAttrCoreNum),
+                                                   target.memory.host_collectives);
+      vars.emplace("tile_elements", std::to_string(elements));
+      if (elements != ir::kDefaultCollectiveTileElements) variant += "__tile" + std::to_string(elements);
+    }
   }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
-  return "";
-}
-
-// ============================================================================
-// builtin.tensor.broadcast: compiler-generated host collective chip dispatch.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_broadcast, "builtin.tensor.broadcast") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.broadcast codegen requires DistributedCodegen";
-  const int root = op->GetAttr<int>("root");
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const std::string variant =
-      op->op_->name_ + "__root" + std::to_string(root) + "__" + Fp32VariantSuffix(dtype);
-
-  // core_num itself is validated by LowerHostTensorCollectives (including the
-  // backend capacity bound), so codegen only forwards it — same multicore
-  // treatment as builtin.tensor.allreduce (RFC #2521 plan 85/B6b).
-  const int core_num = op->GetAttr<int>("core_num");
-  INTERNAL_CHECK_SPAN(core_num > 0, op->span_)
-      << "Internal error: builtin.tensor.broadcast core_num must be positive, got " << core_num
-      << "; LowerHostTensorCollectives should have rejected it";
-
-  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kTensor,
-                          {{"root_cpp", std::to_string(root)}, {"dtype_cpp", Fp32TypeCpp(dtype)}}, core_num);
-  return "";
-}
-
-// ============================================================================
-// builtin.tensor.reduce_scatter: compiler-generated host collective chip dispatch.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_reduce_scatter, "builtin.tensor.reduce_scatter") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.reduce_scatter codegen requires DistributedCodegen";
-  const int reduce_op = op->GetAttr<int>("op");
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const std::string variant =
-      op->op_->name_ + "__" + ReduceScatterOpSuffix(reduce_op) + "__" + Fp32VariantSuffix(dtype);
-
-  // core_num itself is validated by LowerHostTensorCollectives (including the
-  // backend capacity bound), so codegen only forwards it — same multicore
-  // treatment as builtin.tensor.allreduce (RFC #2521 plan 85/B6b).
-  const int core_num = op->GetAttr<int>("core_num");
-  INTERNAL_CHECK_SPAN(core_num > 0, op->span_)
-      << "Internal error: builtin.tensor.reduce_scatter core_num must be positive, got " << core_num
-      << "; LowerHostTensorCollectives should have rejected it";
-
-  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kScatterRow,
-                          {{"op_cpp", ReduceScatterOpCpp(reduce_op)}, {"dtype_cpp", Fp32TypeCpp(dtype)}},
-                          core_num);
-  return "";
-}
-
-// ============================================================================
-// builtin.tensor.allgather: compiler-generated chip dispatch for pld.tensor.allgather.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_allgather, "builtin.tensor.allgather") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allgather codegen requires DistributedCodegen";
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
-
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
-  }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
-  return "";
-}
-
-// ============================================================================
-// builtin.tensor.all_to_all: compiler-generated chip dispatch for pld.tensor.all_to_all.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all, "builtin.tensor.all_to_all") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.all_to_all codegen requires DistributedCodegen";
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
-
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
-  }
-  // Both CHIP and HOST kernels read the domain size from the target context.
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, std::nullopt, /*emit_rank_count=*/false);
-  return "";
-}
-
-// ============================================================================
-// builtin.tensor.all_to_all_v: compiler-generated chip dispatch for pld.tensor.all_to_all_v.
-// ============================================================================
-REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all_v, "builtin.tensor.all_to_all_v") {
-  auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
-  INTERNAL_CHECK(dist_codegen) << "builtin.tensor.all_to_all_v codegen requires DistributedCodegen";
-  const auto dtype = op->GetAttr<DataType>("dtype");
-  const std::string variant = op->op_->name_ + "__" + dtype.ToString();
-
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(
-        op, variant,
-        {{"dtype_cpp", dtype.ToCTypeString()},
-         {"launch_core_count_method", backend::GetBackend()
-                                          ->RequireExtension<backend::AscendTargetSpec>()
-                                          .toolchain.launch_spec_core_count_method}});
-  }
-  // Rank-count scalar re-added (RFC #2521 K2): entry.cpp.in needs the
-  // participating rank count P to compute the admitted block count
-  // B = CalAllToAllVBlocks(P, L) before choosing the launch width. It reaches
-  // only entry.cpp.in's own dispatch args, never the synthesized kernel's own
-  // `CoreTaskArgs` — that kernel still derives nranks from CommContext::rankNum
-  // for its own purposes, so its argument layout remains identical to the
-  // managed CHIP rail's, which renders the same kernel template.
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, /*core_num=*/std::nullopt,
-                                      /*emit_rank_count=*/true);
-  return "";
+  if (MarkBuiltinEmitted(variant)) RecordBuiltinNextLevel(op, variant, std::move(vars));
+  return variant;
 }
 
 // ============================================================================

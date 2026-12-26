@@ -285,7 +285,7 @@ Pass MaterializeCommDomainScopes();
 Pass MaterializeAsyncSessions();
 
 /**
- * @brief Lower HOST collectives to per-rank dispatches. Mesh and ring AllReduce
+ * @brief Lower each HOST collective to one HOST SPMD group. Mesh and ring AllReduce
  * accept a static core_num. Ring uses one group of P signal columns per block.
  */
 Pass LowerHostTensorCollectives();
@@ -294,9 +294,8 @@ Pass LowerHostTensorCollectives();
  * @brief Lower managed collectives written in a CHIP/L2 orchestration body into
  *        one local builtin AIV task.
  *
- * The CHIP counterpart of ``LowerHostTensorCollectives``: instead of fanning the
- * collective out into one chip dispatch per device (a nested L2 orchestration
- * task), it rewrites the call into a call to a synthesized AIV kernel backed by
+ * The CHIP counterpart of ``LowerHostTensorCollectives`` rewrites the collective
+ * inside the CHIP orchestration into a call to a synthesized AIV kernel backed by
  * the same hand-written builtin template source. The kernel joins the caller's
  * own task DAG, so ``compute -> collective -> consume`` is ordered by ordinary
  * TensorMap dependencies and the host dispatches one pipeline per rank.

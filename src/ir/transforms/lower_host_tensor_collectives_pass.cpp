@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -211,8 +213,7 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
 // pld.tensor.all_to_all_v's public deducer accepts a plain Tensor for `input`
 // and `send_counts` (AsTensorTypeLike) — legitimate on the InCore composite
 // path, where LowerCompositeOps consumes them directly. The HOST builtin path
-// requires both to be window-bound (EmitBuiltinWindowCollectiveDispatch has no
-// dispatch arm for a plain Tensor), so a plain-Tensor value reaching here is
+// requires both to be window-bound, so a plain-Tensor value reaching here is
 // user-reachable HOST-specific input, not a compiler invariant violation.
 // A user-declared pld.DistributedTensor parameter is equally user-reachable
 // (window_buffer_ == nullopt until pld.tensor.window binds it) and must be
@@ -448,8 +449,92 @@ struct HostCollectiveRule {
   return call && call->op_ && LookupHostCollectiveRule(call->op_->name_) != nullptr;
 }
 
+CallPtr MakeMemberCall(const CallPtr& call, const HostCollectiveRule& rule, const std::string& name) {
+  auto member = MutableCopy(call);
+  std::unordered_map<const Expr*, VarPtr> dimensions;
+  for (size_t i = 0; i < member->args_.size(); ++i) {
+    auto& arg = member->args_[i];
+    // AllToAllV's trailing block limit can be a literal or a HOST scalar.
+    if (IsA<ConstInt>(arg)) continue;
+    auto type = arg->GetType();
+    if (auto window = As<DistributedTensorType>(type)) {
+      // A runtime extent can be a HOST-local SSA expression, e.g. the
+      // synthesized signal's world_size. Bind it from the caller's window
+      // descriptor instead of referencing a local across function scopes.
+      auto shape = window->shape_;
+      for (auto& dim : shape) {
+        if (IsA<ConstInt>(dim)) continue;
+        auto [it, inserted] = dimensions.try_emplace(dim.get());
+        if (inserted) {
+          it->second = std::make_shared<Var>(name + "_dim" + std::to_string(dimensions.size()),
+                                             std::make_shared<ScalarType>(DataType::INDEX), dim->span_);
+        }
+        dim = it->second;
+      }
+      type = std::make_shared<DistributedTensorType>(std::move(shape), window->dtype_);
+    }
+    arg = std::make_shared<Var>("arg" + std::to_string(i), type, arg->span_);
+  }
+  return rule.make_builtin(member);
+}
+
+// The HOST SPMD outliner has already run. A collective has no rank-dependent
+// preparation or escaping result, so build its parameter template directly.
+// Keep the window bindings in the caller, exactly as for an outlined pld.spmd.
+struct CollectiveWrappers {
+  std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> functions;
+  size_t next_id = 0;
+
+  CallPtr MakeGroup(const CallPtr& call, const HostCollectiveRule& rule,
+                    const CommDomainScopeStmtPtr& domain) {
+    GlobalVarPtr callee;
+    do {
+      callee = std::make_shared<GlobalVar>("host_collective_spmd_" + std::to_string(next_id++));
+    } while (functions.count(callee));
+
+    const auto builtin = MakeMemberCall(call, rule, callee->name_);
+    // Tensor formals are ordered In before InOut. The builtin keeps its
+    // original ABI (e.g. AllToAllV reads send_counts after target and signal).
+    const auto inner_dirs = builtin->GetArgDirections();
+    std::vector<VarPtr> params;
+    std::vector<ExprPtr> actuals;
+    std::vector<ParamDirection> param_dirs;
+    std::vector<ArgDirection> dirs;
+    for (auto dir : {ArgDirection::Input, ArgDirection::InOut}) {
+      for (size_t i = 0; i < inner_dirs.size(); ++i) {
+        if (inner_dirs[i] != dir || IsA<ConstInt>(builtin->args_[i])) continue;
+        const auto param = As<Var>(builtin->args_[i]);
+        params.push_back(param);
+        actuals.push_back(call->args_[i]);
+        param_dirs.push_back(dir == ArgDirection::InOut ? ParamDirection::InOut : ParamDirection::In);
+        dirs.push_back(IsA<ScalarType>(param->GetType()) ? ArgDirection::Scalar : dir);
+      }
+    }
+    using Attrs = std::vector<std::pair<std::string, std::any>>;
+    auto body = std::make_shared<EvalStmt>(builtin, call->span_);
+    functions.emplace(callee, std::make_shared<Function>(
+                                  callee->name_, std::move(params), std::move(param_dirs),
+                                  std::vector<TypePtr>{}, body, call->span_, FunctionType::Spmd, std::nullopt,
+                                  std::nullopt, Attrs{{kAttrDispatchLevel, std::string("HOST")}}));
+
+    // An empty domain descriptor denotes all workers at runtime. Only these
+    // compiler-generated groups can carry the empty mapping.
+    std::vector<int32_t> workers;
+    for (auto id : domain->devices_) {
+      CHECK_SPAN(id >= 0 && id <= std::numeric_limits<int32_t>::max(), call->span_)
+          << "Collective worker ID is outside the HOST SPMD range: " << id;
+      workers.push_back(static_cast<int32_t>(id));
+    }
+    auto attrs = WithArgDirectionsAttr({{kAttrWorkers, std::move(workers)}}, std::move(dirs));
+    return std::make_shared<Call>(callee, std::move(actuals), Attrs{}, std::move(attrs), GetUnknownType(),
+                                  call->span_);
+  }
+};
+
 class LowerHostTensorCollectivesMutator : public IRMutator {
  public:
+  explicit LowerHostTensorCollectivesMutator(CollectiveWrappers& wrappers) : wrappers_(wrappers) {}
+
   StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override {
     for (const auto& slot : op->slots_) buffer_scopes_[slot.get()] = op;
     auto new_body = VisitStmt(op->body_);
@@ -526,29 +611,24 @@ class LowerHostTensorCollectivesMutator : public IRMutator {
 
     // Keep the call intact so all ranks share one readiness decision. Separate
     // worker dispatches could strand peers in different blocking collectives.
-    return std::make_shared<EvalStmt>(rule->make_builtin(call), span, leading_comments);
+    return std::make_shared<EvalStmt>(wrappers_.MakeGroup(call, *rule, scope->second), span,
+                                      leading_comments);
   }
 
+  CollectiveWrappers& wrappers_;
   // Index enclosing slots once, avoiding a scan of all scopes per collective.
   std::unordered_map<const WindowBuffer*, CommDomainScopeStmtPtr> buffer_scopes_;
 };
 
-FunctionPtr TransformFunction(const FunctionPtr& func) {
-  if (!IsHostOrch(func)) return func;
-  LowerHostTensorCollectivesMutator mutator;
-  return mutator.VisitFunction(func);
-}
-
 ProgramPtr TransformProgram(const ProgramPtr& program) {
-  bool modified = false;
-  std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
+  CollectiveWrappers wrappers{program->functions_};
   for (const auto& [gvar, func] : program->functions_) {
-    auto new_func = TransformFunction(func);
-    new_functions[gvar] = new_func;
-    if (new_func.get() != func.get()) modified = true;
+    if (!IsHostOrch(func)) continue;
+    LowerHostTensorCollectivesMutator mutator(wrappers);
+    wrappers.functions[gvar] = mutator.VisitFunction(func);
   }
-  if (!modified) return program;
-  return std::make_shared<Program>(std::move(new_functions), program->name_, program->span_);
+  if (wrappers.next_id == 0) return program;
+  return std::make_shared<Program>(std::move(wrappers.functions), program->name_, program->span_);
 }
 
 }  // namespace

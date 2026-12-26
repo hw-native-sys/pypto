@@ -787,7 +787,7 @@ void BindPass(nb::module_& m) {
              "mode and supplies the submitting session to event-only waits. Runs after\n"
              "MaterializeCommDomainScopes and before InitMemRef.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
-             "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");
+             "Lower each HOST collective to one HOST SPMD group with a template-backed CHIP entry.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,
              "Guard SPMD launches unless arith proves core_num positive.\n"
              "Potentially empty launches require caller-provided output tensors.");

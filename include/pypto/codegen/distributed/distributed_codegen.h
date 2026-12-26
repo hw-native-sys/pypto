@@ -230,13 +230,15 @@ class DistributedCodegen : public CodegenBase {
   // Call-site lowering
   void EmitCallToWorker(const ir::CallPtr& call, const ir::FunctionPtr& callee,
                         const ir::SubmitPtr& submit = nullptr);
+  // Resolve a template-backed CHIP target for a HOST SPMD dispatch.
+  std::string ResolveBuiltinCollective(const ir::CallPtr& op);
+  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   /**
    * @brief Emit a same-level worker / next-level orchestrator call if @p expr
    *        is one. Returns true if it emitted; false if @p expr is not a
    *        hierarchy call (caller should fall back to standard lowering).
    *        Triggers UNREACHABLE if the call targets an invalid level/role.
    */
-  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);

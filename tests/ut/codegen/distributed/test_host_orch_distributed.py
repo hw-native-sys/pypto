@@ -1545,7 +1545,8 @@ def test_independent_blocking_collectives_submit_one_group_each():
     assert "add_dep_wait(" not in code
 
 
-def test_builtin_group_expands_sparse_workers_and_real_operands(monkeypatch):
+@pytest.mark.parametrize("all_workers", [False, True])
+def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_workers):
     from unittest.mock import Mock  # noqa: PLC0415
 
     interface = pytest.importorskip("simpler.task_interface")
@@ -1572,20 +1573,35 @@ def test_builtin_group_expands_sparse_workers_and_real_operands(monkeypatch):
             self.init(rank_three, worker=3)
             pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)
 
-    source, _ = _lower_host_collectives(Prog)
+    @pl.program
+    class World:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def init(self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[rows, cols], pl.FP32]):
+            buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            data = pld.window(buf, [SIZE], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                rank_data = pld.window(buf, [SIZE], dtype=pl.FP32)
+                self.init(rank_data, worker=r)
+            pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)
+
+    source, _ = _lower_host_collectives(World if all_workers else Prog)
     namespace = {}
     exec(source, namespace)
     sink = Mock()
     orch = Orchestrator(sink)
     owner = mint_owner_instance_id()
-    workers = (1, 3)
+    workers = (0, 1, 2, 3) if all_workers else (1, 3)
     contexts = {}
     for rank, worker in enumerate(workers):
         buffers = {
             name: wrap_device_malloc(0x1000 * ident, 256, owner, ident, owner_worker_id=worker)
             for ident, name in enumerate(("buf", "__allreduce_signal_buf_0"), 2 * rank + 1)
         }
-        contexts[worker] = interface.ChipDomainContext("d", rank, 2, 100 + worker, 0, 512, buffers)
+        contexts[worker] = interface.ChipDomainContext("d", rank, len(workers), 100 + worker, 0, 512, buffers)
     domain = interface.CommDomainHandle(
         name="d",
         workers=workers,
@@ -1615,7 +1631,44 @@ def test_builtin_group_expands_sparse_workers_and_real_operands(monkeypatch):
         # The data and its synthesized signal share a domain but need both context slots.
         assert [member.tag(i) for i in range(member.tensor_count())] == [interface.TensorArgType.INOUT] * 2
         assert member.tensor(0) == contexts[worker].buffers["buf"].tensor((SIZE,), interface.DataType.FLOAT32)
-        assert [member.scalar(i) for i in range(member.scalar_count())] == [2, 100 + worker, 100 + worker, 1]
+        assert [member.scalar(i) for i in range(member.scalar_count())] == [
+            len(workers),
+            100 + worker,
+            100 + worker,
+            1,
+        ]
+
+
+def test_host_spmd_and_collective_keep_their_own_worker_order():
+    """A user group can visit a subgroup in reverse communication rank order."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, signal: pld.DistributedTensor[[2], pl.INT32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+            signal = pld.window(buf, [2], dtype=pl.INT32)
+            with pld.spmd([3, 1]):
+                self.chip(signal)
+            pld.tensor.barrier(signal)
+
+    program = passes.outline_cluster_scopes()(Program)
+    program = passes.derive_call_directions()(program)
+    program = passes.materialize_comm_domain_scopes()(program)
+    program = passes.lower_host_tensor_collectives()(program)
+    groups = [f for f in program.functions.values() if f.func_type == ir.FunctionType.Spmd]
+    assert len(groups) == 2 and all(f.attrs["dispatch_level"] == "HOST" for f in groups)
+    ir.assert_structural_equal(program, ir.deserialize(ir.serialize(program)))
+    program = passes.materialize_dist_tensor_ctx()(program)
+    source = codegen.DistributedCodegen().generate(program)
+    assert source.count("orch.submit_next_level_group(") == 2
+    assert "_ta_0_workers = [3, 1]" in source
+    assert "_ta_1_workers = [1, 3]" in source
+    assert 'callables["builtin.tensor.barrier__fp32"]' in source
 
 
 def test_host_allreduce_builtin_variant_is_recorded_once():

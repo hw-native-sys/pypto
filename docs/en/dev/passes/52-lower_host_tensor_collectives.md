@@ -5,8 +5,8 @@
 `LowerHostTensorCollectives` rewrites host-orchestrator calls to
 `pld.tensor.allreduce`, `pld.tensor.barrier`, `pld.tensor.broadcast`,
 `pld.tensor.reduce_scatter`, `pld.tensor.allgather`,
-`pld.tensor.all_to_all`, and `pld.tensor.all_to_all_v` into compiler-internal
-builtin chip dispatches. It runs
+`pld.tensor.all_to_all`, and `pld.tensor.all_to_all_v` into HOST SPMD calls
+to compiler-generated wrappers. It runs
 after [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md), so
 each window-bound data tensor and explicit or synthesized signal tensor already has a
 `WindowBuffer` back-reference and belongs to an inferred communication domain.
@@ -59,12 +59,21 @@ and must be pairwise-distinct window allocations
 (aliasing any pair is a cross-process race, whether data-vs-data,
 data-vs-control, or control-vs-control).
 
-The pass emits **one** `builtin.tensor.*` call per collective, both for an
-explicit device subset and for a domain whose size is known only at runtime.
-HOST codegen takes the worker list from the data or target domain (the signal
-domain for a barrier). It builds one `GroupTaskArgs` with the window members
-in worker order and the communication contexts in remote-operand order, then
-calls `orch.submit_next_level_group` once.
+The pass constructs the [outlined HOST SPMD form](11-outline_cluster_scopes.md#host-spmd-dispatch)
+directly. The outer call carries the window arguments, access directions and
+ordered workers of the data or target domain (the signal domain for a barrier).
+An explicit subgroup keeps its worker IDs. An empty `workers` list on a
+compiler-generated collective means `range(world_size)` at runtime. User
+`pld.spmd` scopes still require a nonempty static worker list.
+
+Each `FunctionType.Spmd` wrapper has `dispatch_level="HOST"` and one
+`builtin.tensor.*` call. The wrapper takes read-only tensors before writable
+ones and passes them to the builtin in kernel argument order. Window handles
+remain valid across the in-place writes. The standard HOST SPMD emitter
+builds one `GroupTaskArgs` and calls `orch.submit_next_level_group` once.
+The builtin selects a template-backed CHIP entry and its scalar layout.
+Communication contexts follow remote operands in kernel order, including
+repeated contexts when operands share a domain.
 
 Simpler schedules the Group as one dependency node. Suppose rank 0 is still
 waiting for an input of collective A and independent collective B is ready.
@@ -83,7 +92,7 @@ per-`MAX_RECV` codegen variant mangling is needed and the block layout stays
 consistent with the devices actually running.
 
 Assignments preserve the user-facing rebind idiom by appending
-`<result> = <original expr>` after the generated builtin call.
+`<result> = <original expr>` after the HOST SPMD call.
 
 ### HOST kernel tile selection
 
@@ -127,8 +136,8 @@ pl.builtin.tensor.allreduce(
 
 `parse_builtin_op` reads this machine-only spelling for registered builtins.
 It requires one `arg_directions` entry per operand and rejects the placement
-attributes `device`, `worker`, and `workers`. The communication domain selects
-the Group members. Use `pld.tensor.*` in user code.
+attributes `device`, `worker`, and `workers` on the inner builtin. The outer
+SPMD call carries placement. Use `pld.tensor.*` in user code.
 
 Whole-program print/parse round-trip preserves the enclosing communication
 scopes and window back-references through the private dump syntax documented in

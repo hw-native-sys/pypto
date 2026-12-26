@@ -38,13 +38,12 @@ def _as_var(expr: ir.Expr) -> ir.Var:
     return expr
 
 
-def _group_call(stmt: ir.Stmt, builtin_name: str) -> ir.Call:
-    """A collective is one node outside any rank loop, including for static subgroups."""
-    op_name = ir.get_op(builtin_name).name
+def _group_call(program: ir.Program, builtin_name: str) -> tuple[ir.Call, ir.Call, list[ir.Expr]]:
+    """Find one HOST SPMD group outside rank loops and recover its operands in kernel order."""
     found: list[ir.Call] = []
 
     def walk(s: ir.Stmt) -> None:
-        if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and s.expr.op.name == op_name:
+        if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and "workers" in s.expr.attrs:
             found.append(s.expr)
         if isinstance(s, ir.SeqStmts):
             for child in s.stmts:
@@ -52,10 +51,31 @@ def _group_call(stmt: ir.Stmt, builtin_name: str) -> ir.Call:
         if isinstance(s, ir.ScopeStmt):
             walk(s.body)
 
-    walk(stmt)
+    walk(_get_func(program, "host_orch").body)
     assert len(found) == 1, f"expected one {builtin_name} group dispatch, found {len(found)}"
-    assert "worker" not in found[0].attrs
-    return found[0]
+    group = found[0]
+    assert isinstance(group.op, ir.GlobalVar)
+    assert "worker" not in group.attrs
+    wrapper = _get_func(program, group.op.name)
+    assert wrapper.func_type == ir.FunctionType.Spmd
+    assert wrapper.attrs["dispatch_level"] == "HOST"
+    assert isinstance(wrapper.body, ir.EvalStmt)
+    builtin = wrapper.body.expr
+    assert isinstance(builtin, ir.Call) and builtin.op.name == ir.get_op(builtin_name).name
+    assert not {"worker", "workers"}.intersection(builtin.attrs)
+    # Read-only parameters precede writable ones even when the kernel ABI
+    # interleaves them (e.g. send_counts in AllToAllV).
+    resolved: list[ir.Expr] = []
+    for arg, direction in zip(builtin.args, builtin.arg_directions, strict=True):
+        if isinstance(arg, ir.ConstInt):
+            resolved.append(arg)
+            continue
+        slot = next(i for i, param in enumerate(wrapper.params) if param is arg)
+        if isinstance(arg.type, ir.DistributedTensorType):
+            assert arg.type.window_buffer is None
+            assert group.arg_directions[slot] == direction
+        resolved.append(group.args[slot])
+    return group, builtin, resolved
 
 
 def _collect_assign_stmts(stmt: ir.Stmt) -> list[ir.AssignStmt]:
@@ -137,15 +157,15 @@ def _assert_builtin_dispatch(
         "attrs": attrs,
         "trailing_scalar_const": trailing_scalar_const,
     }
-    call = _match_builtin_dispatch(_get_func(result, "host_orch").body, builtin_name, **expectations)
+    call = _match_builtin_dispatch(result, builtin_name, **expectations)
     reparsed = pl.parse_program(ir.python_print(result, format=False))
     assert isinstance(reparsed, ir.Program)
-    _match_builtin_dispatch(_get_func(reparsed, "host_orch").body, builtin_name, **expectations)
+    _match_builtin_dispatch(reparsed, builtin_name, **expectations)
     return call
 
 
 def _match_builtin_dispatch(
-    host_body: ir.Stmt,
+    program: ir.Program,
     builtin_name: str,
     *,
     arg_names: list[str],
@@ -166,21 +186,21 @@ def _match_builtin_dispatch(
     * every original window operand in order with its exact direction,
     * the complete kwarg dict and attr set.
     """
-    call = _group_call(host_body, builtin_name)
+    _, call, operands = _group_call(program, builtin_name)
 
     # every leading argument is the expected window-bound DistributedTensor, in
     # order; an optional trailing scalar (e.g. all_to_all_v's core_num) is
     # checked separately below, not as a window-bound Var.
     expected_len = len(arg_names) + (1 if trailing_scalar_const is not None else 0)
-    assert len(call.args) == expected_len, f"expected {expected_len} args, got {len(call.args)}"
-    tensor_args = call.args[:-1] if trailing_scalar_const is not None else call.args
+    assert len(operands) == expected_len, f"expected {expected_len} args, got {len(operands)}"
+    tensor_args = operands[:-1] if trailing_scalar_const is not None else operands
     for actual, expected in zip(tensor_args, arg_names):
         var = _as_var(actual)
         assert var.name_hint == expected, f"expected arg window var {expected!r}, got {var.name_hint!r}"
         assert isinstance(var.type, ir.DistributedTensorType)
         assert var.type.window_buffer is not None, f"arg {expected!r} must be window-bound"
     if trailing_scalar_const is not None:
-        scalar_arg = call.args[-1]
+        scalar_arg = operands[-1]
         assert isinstance(scalar_arg, ir.ConstInt), (
             f"expected a trailing scalar const arg, got {type(scalar_arg).__name__}"
         )
@@ -455,9 +475,8 @@ def test_host_allreduce_resolves_non_innermost_comm_domain_scope():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-
-    _group_call(host.body, "builtin.tensor.allreduce")
+    group, _, _ = _group_call(result, "builtin.tensor.allreduce")
+    assert group.attrs["workers"] == []  # All workers, despite the nested one-worker domain.
 
 
 def test_host_allreduce_rejects_static_signal_smaller_than_explicit_device_count():
@@ -787,8 +806,7 @@ def test_host_barrier_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    _group_call(host.body, "builtin.tensor.barrier")
+    _group_call(result, "builtin.tensor.barrier")
 
 
 def test_host_broadcast_lowers_to_builtin_group():
@@ -848,8 +866,7 @@ def test_host_broadcast_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    _group_call(host.body, "builtin.tensor.broadcast")
+    _group_call(result, "builtin.tensor.broadcast")
 
 
 def test_host_reduce_scatter_lowers_to_builtin_group():
@@ -911,8 +928,7 @@ def test_host_reduce_scatter_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    _group_call(host.body, "builtin.tensor.reduce_scatter")
+    _group_call(result, "builtin.tensor.reduce_scatter")
 
 
 def test_host_broadcast_rejects_aliased_target_signal_windows():

@@ -684,9 +684,7 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
  private:
   template <typename T>
   void CollectDispatch(const T& op) {
-    if (!has_spmd && (op->HasAttr(ir::kAttrWorkers) || ir::GetCollectiveOperandRoles(op->op_))) {
-      has_spmd = true;
-    }
+    if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
     if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
     }
@@ -1464,6 +1462,8 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
 
   CHECK_SPAN(!ir::IsOp(op, "tensor.create"), op->span_)
       << "pl.create_tensor in HOST orchestrator must be a top-level assignment";
+  CHECK_SPAN(!ir::GetCollectiveOperandRoles(op->op_), op->span_)
+      << "HOST collective dispatch requires a lowered HOST SPMD wrapper";
 
   // ``pld.system.world_size()`` lowers to the ``world_size`` kwarg bound in
   // every emitted orchestrator's signature (see EmitFunction / EmitEntryFunction).

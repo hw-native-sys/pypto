@@ -1351,8 +1351,8 @@ class OpParser:
     ) -> None:
         """Reject a ``pl.builtin.*`` call the printer could not have written.
 
-        The argument directions and the shared placement are the invariants
-        expected by EmitBuiltinWindowCollectiveDispatch.
+        The enclosing HOST SPMD call carries the communication domain's
+        workers. The builtin supplies only its member argument directions.
         """
         hint = (
             f"pl.builtin.* is emitted by the python printer, not written by hand — "
