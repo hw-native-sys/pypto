@@ -95,3 +95,9 @@ def remote_store(
     if isinstance(src, Expr) and isinstance(src.type, _ir.TileType):  # pyright: ignore[reportUnnecessaryIsInstance]
         return _tile.remote_store(src, target, peer, offsets, atomic=atomic)
     return _tensor.remote_store(src, target, peer, offsets, atomic=atomic)
+
+
+# Share the operation boundary with the single-device DSL.
+from pypto.language.op._validation import wrap_module_ops  # noqa: E402
+
+wrap_module_ops(__name__)
