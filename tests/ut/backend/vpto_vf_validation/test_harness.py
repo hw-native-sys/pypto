@@ -235,6 +235,31 @@ def test_onboard_caller_uses_selected_ptoas(monkeypatch, tmp_path, available):
         assert commands == []
 
 
+def test_mixed_reg_worker_init_failure_restores_hooks(monkeypatch, tmp_path):
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root / "tests/st"))
+    harness = runpy.run_path(str(root / "tests/st/runtime/vpto/test_mixed_reg_onboard.py"))
+    execute = harness["_execute_mixed_reg_variants"]
+    compiler = SimpleNamespace(hook=None)
+
+    def variants():
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(compiler, "hook", "mixed")
+            yield "cold", SimpleNamespace(runtime_name="test")
+
+    def fail_init(**kwargs):
+        assert compiler.hook == "mixed"
+        raise RuntimeError("worker initialization failed")
+
+    # Keep the generator alive as a captured failure traceback would.
+    pending = variants()
+    monkeypatch.setitem(execute.__globals__, "_build_variants", lambda *_: pending)
+    monkeypatch.setitem(execute.__globals__, "ChipWorker", fail_init)
+    with pytest.raises(RuntimeError, match="worker initialization failed"):
+        execute(tmp_path, 0, False, False)
+    assert compiler.hook is None
+
+
 @pytest.fixture(scope="module")
 def interleave_harness():
     root = Path(__file__).resolve().parents[4]

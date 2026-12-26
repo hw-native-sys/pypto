@@ -20,6 +20,7 @@ import runpy
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pypto.language as pl
@@ -321,8 +322,6 @@ def _execute_mixed_reg_variants(output: Path, device: int, dual: bool, fifo: boo
     config = RunConfig(
         backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
     )
-    variants = _build_variants(output, dual, fifo)
-    first = next(variants)
     index = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
     stages: list[str] = []
     checks = 0
@@ -351,10 +350,14 @@ def _execute_mixed_reg_variants(output: Path, device: int, dual: bool, fifo: boo
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             checks += 1
 
-    with ChipWorker(config=config, runtime=first[1].runtime_name) as worker:
-        check(worker, *first)
-        for stage, compiled in variants:
-            check(worker, stage, compiled)
+    # The generator holds process-wide compiler hooks across yields. A failed
+    # worker can leave it suspended in a traceback until the next test.
+    with closing(_build_variants(output, dual, fifo)) as variants:
+        first = next(variants)
+        with ChipWorker(config=config, runtime=first[1].runtime_name) as worker:
+            check(worker, *first)
+            for stage, compiled in variants:
+                check(worker, stage, compiled)
     assert stages == ["cold", "warm", "changed", "relocated"]
     assert checks == 32
 
