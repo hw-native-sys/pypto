@@ -780,7 +780,8 @@ def test_host_tensor_array_nz_element_matches_chip_after_reload(tmp_path):
 
 
 def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
-    rows = pl.dynamic("rows")
+    # This dimension comes only from array elements and shadows the imported constructor.
+    rows = pl.dynamic("GroupTaskArgs")
 
     @jit
     def chip(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
@@ -807,9 +808,13 @@ def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
     state, out = reloaded._get_metadata()[0]
     assert state.shape == out.shape == (-1, N)
     assert state.array_extent == out.array_extent == 2
-    # A worker permutation is part of the compiled HOST artifact's identity.
     source = tmp_path / "orchestration" / "host_orch.py"
-    source.write_text(source.read_text().replace("[1, 0]", "[0, 1]"))
+    code = source.read_text()
+    assert "from simpler.task_interface import GroupTaskArgs as GroupTaskArgs_" in code
+    assert " = GroupTaskArgs_()" in code
+
+    # A worker permutation is part of the compiled HOST artifact's identity.
+    source.write_text(code.replace("[1, 0]", "[0, 1]"))
     with pytest.raises(ValueError, match="Tensor array metadata"):
         DistributedCompiledProgram.from_dir(tmp_path)
 

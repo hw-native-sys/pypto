@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scope_outline_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
@@ -340,6 +341,11 @@ std::string DistributedCodegen::LocalImportName(std::string name) const {
   return name;
 }
 
+std::string DistributedCodegen::ImportAs(const std::string& name) const {
+  const auto local = LocalImportName(name);
+  return name == local ? name : name + " as " + local;
+}
+
 std::string DistributedCodegen::HostTensorView(const std::string& name, const DataType& dtype, bool write) {
   return MappedHostView("tensors[" + QuotePythonString(name) + "]", dtype, write);
 }
@@ -384,12 +390,8 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   emitter_.AppendRaw(spmd_helpers_.GetCode());
   // Dynamic dimensions retain their source names after SSA and can shadow
   // builtins used by window guards (min) and CPU views (sum, zip).
-  auto import_as = [this](const std::string& name) {
-    const auto local = LocalImportName(name);
-    return name == local ? name : name + " as " + local;
-  };
   if (has_capacity_guard_ || !host_view_var_.empty()) {
-    emitter_.EmitLine("import " + import_as("builtins"));
+    emitter_.EmitLine("import " + ImportAs("builtins"));
   }
   if (host_view_var_.empty()) {
     emitter_.AppendRaw(prefix.GetCode());
@@ -400,12 +402,12 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   // offset and strides on every access, including aliases in nested loops.
   const auto registry = host_view_var_ + "_imports";
   const auto builtins = LocalImportName("builtins");
-  emitter_.EmitLine("from contextlib import " + import_as("closing"));
-  emitter_.EmitLine("import " + import_as("torch"));
-  emitter_.EmitLine("from simpler.buffer import " + import_as("AddressSpace") + ", " +
-                    import_as("BufferCapability") + ", " + import_as("ImportContext") + ", " +
-                    import_as("ImportRegistry") + ", " + import_as("MappedArg"));
-  emitter_.EmitLine("from simpler.comm_endpoints import " + import_as("HOST_CPU"));
+  emitter_.EmitLine("from contextlib import " + ImportAs("closing"));
+  emitter_.EmitLine("import " + ImportAs("torch"));
+  emitter_.EmitLine("from simpler.buffer import " + ImportAs("AddressSpace") + ", " +
+                    ImportAs("BufferCapability") + ", " + ImportAs("ImportContext") + ", " +
+                    ImportAs("ImportRegistry") + ", " + ImportAs("MappedArg"));
+  emitter_.EmitLine("from simpler.comm_endpoints import " + ImportAs("HOST_CPU"));
   emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
                     LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
                     "))) as " + registry + ":");
@@ -599,9 +601,9 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (is_host) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
-      emitter_.EmitLine("from simpler.task_interface import SpmdTaskArgs");
+      emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
       emitter_.EmitLine(
-          "from simpler.spmd import array_element, view_fields, "
+          "from simpler.group import array_element, view_fields, "
           "window_members, add_order_tokens, require_host");
     }
 
@@ -624,7 +626,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (external) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
-  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
+  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_group_task_args = True");
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -847,8 +849,8 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
   std::unordered_map<const ir::Var*, DimSource> dyn_var_best;
 
   for (const auto& param : func->params_) {
-    const auto array = ir::As<ir::TensorArrayType>(param->GetType());
-    auto tensor_type = array ? array->element_type_ : ir::AsTensorTypeLike(param->GetType());
+    const bool array = ir::IsA<ir::TensorArrayType>(param->GetType());
+    const auto tensor_type = ir::outline_utils::CaptureTensorShapeType(param->GetType());
     if (!tensor_type) continue;
     const std::string param_name = SanitizeName(param->name_hint_);
     for (size_t dim_idx = 0; dim_idx < tensor_type->shape_.size(); ++dim_idx) {
@@ -858,8 +860,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         auto it = dyn_var_best.find(key);
         if (it == dyn_var_best.end()) {
           dyn_var_order.push_back(key);
-          dyn_var_best.emplace(
-              key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr});
+          dyn_var_best.emplace(key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array});
           continue;
         }
         // Upgrade source if the previously-seen dim is non-invertible and this
@@ -868,7 +869,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         const bool prev_invertible = !InvertShapeDimForVar(it->second.expr, it->second.var, "S").empty();
         const bool cur_invertible = !InvertShapeDimForVar(dim, dyn_var, "S").empty();
         if (!prev_invertible && cur_invertible) {
-          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr};
+          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array};
         }
       }
     }
@@ -1104,7 +1105,7 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   }
   for (const auto& param : func->params_) {
     local_names_.insert(SanitizeName(param->name_hint_));
-    if (auto type = ir::AsTensorTypeLike(param->GetType())) {
+    if (auto type = ir::outline_utils::CaptureTensorShapeType(param->GetType())) {
       for (const auto& dim : type->shape_) {
         for (const auto& var : CollectVarsFromShapeExpr(dim)) {
           local_names_.insert(SanitizeName(var->name_hint_));
@@ -1442,7 +1443,7 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   if (ir::IsOp(op, "tensor_array.get_element")) {
     auto name = QuotePythonString(GetExprAsCode(op->args_[0]));
     auto index = GetExprAsCode(op->args_[1]);
-    emitter_.EmitLine("from simpler.spmd import array_element");
+    emitter_.EmitLine("from simpler.group import array_element");
     emitter_.EmitLine("tensors[" + QuotePythonString(current_target_var_) + "] = array_element(tensors[" +
                       name + "], " + index + ", " + name + ")");
     current_expr_value_.clear();

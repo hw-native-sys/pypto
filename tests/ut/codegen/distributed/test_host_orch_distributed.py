@@ -3305,7 +3305,7 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
 
     source = _host_spmd_source(Program, host_read=True)
     assert source.count("orch.submit_next_level_group(") == 1
-    assert source.count(" = SpmdTaskArgs()") == 1
+    assert source.count(" = GroupTaskArgs()") == 1
     assert source.count(" = __host_view(") == 1
     assert source.count(".tolist()") == 1
     assert ".host_imports" not in source
@@ -3387,7 +3387,7 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
     namespace = {}
     exec(source, namespace)
     plan = Mock()
-    monkeypatch.setattr(interface, "SpmdTaskArgs", lambda: plan)
+    monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
     namespace["host"](
         Mock(),
         None,
@@ -3471,7 +3471,7 @@ def test_host_spmd_static_scalar_tuple_does_not_emit_a_rank_loop():
 
 
 def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
-    width = pl.dynamic("width")
+    width = pl.dynamic("GroupTaskArgs")
 
     @pl.program
     class Program:
@@ -3491,6 +3491,8 @@ def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
 
     source = _host_spmd_source(Program)
     assert ".shapes[1]" in source
+    assert "from simpler.task_interface import GroupTaskArgs as GroupTaskArgs_" in source
+    assert " = GroupTaskArgs_()" in source
     assert source.count(".add_tensor(") == 2
     assert source.count(".shapes[1:]") == 2
     assert source.count(".strides[1:]") == 2
@@ -3521,7 +3523,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     namespace = {}
     exec(_host_spmd_source(Program), namespace)
     plan = Mock()
-    monkeypatch.setattr(interface, "SpmdTaskArgs", lambda: plan)
+    monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
     dense = SimpleNamespace(shapes=(2, 8), strides=(16, 1))
     weights = container((object(), object()))
 
@@ -3608,7 +3610,7 @@ def test_host_spmd_mixed_dispatch_uses_signature_for_binding():
                 self.chip(w[pld.rank_idx()])
 
     source = _host_spmd_source(Program)
-    assert "host._requires_spmd = True" in source
+    assert "host._requires_group_task_args = True" in source
     assert "_spmd_tensor_params" not in source
     assert "orch.submit_next_level(" in source
     assert source.count("orch.submit_next_level_group(") == 2
@@ -3678,7 +3680,7 @@ def test_host_spmd_builds_one_template_in_logical_rank_order():
                 self.chip(x[3 - r], alias, y[r], r)
 
     source = _host_spmd_source(Program)
-    assert source.count(" = SpmdTaskArgs()") == 1
+    assert source.count(" = GroupTaskArgs()") == 1
     assert source.count("orch.submit_next_level_group(") == 1
     assert source.count(".add_tensor(") == 3
     assert source.count(".add_scalar((0, 1, 2, 3))") == 1
@@ -3828,8 +3830,9 @@ def test_host_spmd_dynamic_array_index_without_group():
                 self.chip(weights[(i + 1) % 2], worker=i)
 
     source = _host_spmd_source(Program)
+    assert "from simpler.group import array_element" in source
     assert "array_element(tensors[" in source and "% 2" in source
-    assert "SpmdTaskArgs" not in source
+    assert "GroupTaskArgs" not in source
     assert "orch.submit_next_level(" in source
 
 

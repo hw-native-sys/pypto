@@ -30,7 +30,7 @@ from _task_interface import (
     get_element_size,
     scalar_to_uint64,
 )
-from _task_interface import SpmdTaskArgs as _SpmdTaskArgs
+from _task_interface import GroupTaskArgs as _GroupTaskArgs
 
 from .buffer import Buffer, Tensor, TensorTransfer
 
@@ -46,8 +46,8 @@ __all__ = [
     "ChipTensor",
     "CoreCallable",
     "DataType",
+    "GroupTaskArgs",
     "RuntimeEnv",
-    "SpmdTaskArgs",
     "TaskArgs",
     "Tensor",
     "TensorArgType",
@@ -60,7 +60,7 @@ MAX_TENSOR_DIMS: int
 
 class CommDomainHandle: ...
 
-class SpmdTaskArgs(_SpmdTaskArgs):
+class GroupTaskArgs(_GroupTaskArgs):
     def add_domain_context(self, domain: CommDomainHandle) -> None: ...
 
 @dataclass

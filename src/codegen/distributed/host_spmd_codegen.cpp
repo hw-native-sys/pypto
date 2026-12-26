@@ -408,7 +408,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   std::unordered_map<size_t, std::string> read_views;
   body.EmitLine("def " + helper + "(" + parameters + "):");
   body.IncreaseIndent();
-  body.EmitLine(args + " = SpmdTaskArgs()");
+  body.EmitLine(args + " = " + LocalImportName("GroupTaskArgs") + "()");
   for (const auto& stmt : plan.preparation) {
     auto type = stmt->var_->GetType();
     if (ir::IsA<ir::ScalarType>(type)) {
