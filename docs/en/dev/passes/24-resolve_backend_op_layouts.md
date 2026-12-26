@@ -159,7 +159,11 @@ An unused workspace may still have a layout requirement. PTOAS 0.85 requires an 
 
 The fixed input query `get_input_tile_layout(name, index)` returns an order only when every signature requires the same flat order (ND or DN) independently of the call. It returns `None` for scalars, boxed layouts and call-dependent orders. For example, the gather source depends on the physical shape, while the indices always require ND. Use `backend.get_layout_contract(call)` on a backend instance to inspect all alternatives, including result slots.
 
-A DN slice retains the parent pitch. For a zero-copy `transpose_view`, the pass swaps the parent axes, offsets and window extents together. A physical conversion extracts the window from that parent view before `TTRANS`. E5M2 quantization requests ND before reshaping consecutive groups of 32 columns. An input already placed in ND needs no copy.
+A DN slice retains its parent's physical row count as the column pitch. The pass swaps the parent axes, offsets and valid extents together for `transpose_view`. It then applies the [Vec slice alignment check](21-canonicalize_tile_slice.md) to the surviving windows. For an FP32 parent of shape `[32, 64]`, offset `[8, 1]` is 160 bytes from the base and stays zero-copy. Offset `[1, 8]` is 1028 bytes from the base and needs one `TEXTRACT` for a vector read. Scalar accesses use the original parent coordinates so intervening writes stay visible.
+
+An explicit transpose of a DN window uses one `TEXTRACT` to produce an independent result. A layout conversion that preserves the logical axes extracts the window before `TTRANS`. Vector writes require an aligned window because writes to a temporary would leave the parent unchanged.
+
+E5M2 quantization requests ND before reshaping consecutive groups of 32 columns. An input already placed in ND needs no copy.
 
 The following functions implement layout repair.
 

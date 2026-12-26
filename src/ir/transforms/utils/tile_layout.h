@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -25,9 +26,18 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
+
+namespace pypto::ir::pass {
+using LayoutWindows = std::unordered_map<const Var*, CallPtr>;
+
+// Materialize only live windows after the layout resolver has chosen
+// their physical parents. Other slices have already been canonicalized.
+StmtPtr CanonicalizeLayoutWindows(const StmtPtr& body, const LayoutWindows& windows);
+}  // namespace pypto::ir::pass
 
 namespace pypto::ir::tile_layout {
 

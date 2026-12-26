@@ -5298,12 +5298,86 @@ class Program:
 
 
 @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("copy", [False, True])
 @pytest.mark.parametrize(
-    ("expr", "copies"), [("pl.tile.transpose_view(s)", 0), ("pl.tile.transpose(s, 0, 1)", 1)]
+    ("offset", "source", "valid"),
+    [
+        ([8, 16], "vec", None),
+        ([8, 1], "vec", None),
+        ([1, 8], "vec", None),
+        ([8, 1], "inferred", None),
+        ([1, 8], "inferred", [13, 21]),
+        ([8, 1], "alias", None),
+        ([8, 1], "transpose_view", None),
+    ],
 )
-def test_transposed_dn_slice_preserves_parent_pitch(tmp_path, target, expr, copies):
+def test_transposed_dn_slice_preserves_parent_pitch(tmp_path, target, copy, offset, source, valid):
+    # The DN address is (col * 32 + row) * 4. Swapping [8, 1] and [1, 8]
+    # reverses the alignment verdict if the pass assumes ND before placement.
     backend.reset_for_testing()
     backend.set_backend_type(target)
+    expr = "pl.tile.transpose(s, 0, 1)" if copy else "pl.tile.transpose_view(s)"
+    valid_arg = f", valid_shape={valid}" if valid else ""
+    input_type = "pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]"
+    placement = ", target_memory=pl.Mem.Vec" if source == "vec" else ""
+    parent = f"t = pl.load(x, [0, 0], [32, 64]{placement})"
+    if source == "alias":
+        parent = "loaded = pl.load(x, [0, 0], [32, 64])\n        t = loaded"
+    elif source == "transpose_view":
+        input_type = "pl.Tensor[[64, 32], pl.FP32]"
+        parent = "loaded = pl.load(x, [0, 0], [64, 32])\n        t = pl.tile.transpose_view(loaded)"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: {input_type},
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        {parent}
+        s = pl.tile.slice(t, [16, 32], {offset}{valid_arg})
+        value = {expr}
+        pl.store(value, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    needs_extract = copy or offset[0] % 8 != 0
+    assert mlir.count("pto.textract ") == int(needs_extract)
+    origin = f"%c{offset[1]}_index, %c{offset[0]}_index"
+    if needs_extract:
+        extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
+        assert origin in extract
+        assert "rows=64, cols=32" in extract and "rows=32, cols=16" in extract
+    else:
+        assert f"[{origin}] sizes [32, 16]" in mlir
+    rows, cols = valid or [16, 32]
+    assert f"partition_tensor_view<{cols}x{rows}xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("path", ["slice_first", "transpose_first", "nested"])
+def test_dn_slice_write_precedes_unaligned_read(tmp_path, target, path):
+    """A view reads the parent at use time, even through an alias and a narrowed valid shape."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    if path == "transpose_first":
+        window = """
+        rows = pl.tile.transpose_view(t)
+        parent = rows
+        full = pl.tile.slice(parent, [64, 32], [0, 0])
+        view = pl.tile.slice(full, [32, 16], [8, 1], valid_shape=[21, 13])"""
+    elif path == "nested":
+        window = """
+        outer = pl.tile.slice(t, [24, 48], [1, 4])
+        part = pl.tile.slice(outer, [16, 32], [0, 4], valid_shape=[13, 21])
+        view = pl.tile.transpose_view(part)"""
+    else:
+        window = """
+        part = pl.tile.slice(t, [16, 32], [1, 8], valid_shape=[13, 21])
+        view = pl.tile.transpose_view(part)"""
     program = pl.parse_program(f"""
 import pypto.language as pl
 @pl.program
@@ -5314,19 +5388,18 @@ class Program:
         out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
     ):
         t = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
-        s = pl.tile.slice(t, [16, 32], [8, 16])
-        value = {expr}
-        pl.store(value, [0, 0], out)
+{window}
+        alias = view
+        pl.tile.write(view, [1, 1], pl.tile.read(t, [0, 0]))
+        pl.store(alias, [0, 0], out)
 """)
     mlir = _generate_default_mlir(program)
-    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
-    assert mlir.count("pto.textract ") == copies
-    if copies:
-        extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
-        assert "%c16_index, %c8_index" in extract
-        assert "rows=64, cols=32" in extract and "rows=32, cols=16" in extract
-    else:
-        assert "[%c16_index, %c8_index] sizes [32, 16]" in mlir
+    lines = _get_mlir_lines(mlir)
+    # The scalar write lands at (8 + 1) * 32 + (1 + 1) in the root.
+    assert "%c290_index" in _single_line(lines, "pto.tsetval ")
+    assert "%c8_index, %c1_index" in _single_line(lines, "pto.textract ")
+    assert mlir.index("pto.tsetval ") < mlir.index("pto.textract ")
+    assert "partition_tensor_view<21x13xf32>" in _single_line(lines, "pto.tstore ")
     if find_ptoas_binary() is not None:
         pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 

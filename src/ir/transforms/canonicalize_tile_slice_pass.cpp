@@ -69,7 +69,8 @@
 ///
 /// Finally, PTO vector instructions require their tile operands' base addresses
 /// to be 32-byte aligned.  A zero-copy Vec subview inherits
-/// ``base + (row * base_cols + col) * storage_bits``; a column slice such as
+/// the parent's pitch along the outer axis (row for ND, column for DN).
+/// For ND a column slice such as
 /// ``fp32_tile[:, 1:2]`` therefore starts four bytes past an aligned allocation.
 /// For every ordinary consumer of such a slice, this pass inserts a fresh Vec
 /// ``tile.extract``.  The extract result has its own aligned allocation, while
@@ -181,12 +182,14 @@
 #include "pypto/ir/transforms/op_conversion_registry.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/tile_layout.h"
 
 namespace pypto {
 namespace ir {
@@ -552,6 +555,11 @@ bool UsesRowWiseCoefficients(const CallPtr& call) {
 /// chained slice's source is always already recorded.
 class SliceCollector : public IRVisitor {
  public:
+  // During layout repair, only revisit the windows that the resolver
+  // composed against a physical parent, including explicit valid extents.
+  explicit SliceCollector(const LayoutWindows* resolved = nullptr) : resolved_(resolved) {}
+  bool IsLayoutRepair() const { return resolved_ != nullptr; }
+
   std::unordered_map<const Var*, SliceInfo> slices;
   // Full-rank packed ND slices and their SSA or valid-shape aliases.
   std::unordered_map<const Var*, SliceInfo> packed_windows;
@@ -594,6 +602,22 @@ class SliceCollector : public IRVisitor {
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (op && op->var_) {
+      if (As<ScalarType>(op->var_->GetType())) scalar_defs.emplace(op->var_.get(), op->value_);
+      if (As<ConstInt>(op->value_)) {
+        known_consts_.emplace(op->var_.get(), op->value_);
+      } else if (auto source = AsVarLike(op->value_)) {
+        auto it = known_consts_.find(source.get());
+        if (it != known_consts_.end()) known_consts_.emplace(op->var_.get(), it->second);
+        if (deferred_parents_.count(source.get())) deferred_parents_.insert(op->var_.get());
+      }
+      if (resolved_) {
+        if (!resolved_->count(op->var_.get())) return;
+        if (auto info = ParseSliceWindow(op, slices, known_consts_, /*require_canonical=*/false)) {
+          slices.emplace(op->var_.get(), *info);
+          slice_order.push_back(op->var_);
+        }
+        return;
+      }
       auto call = As<Call>(op->value_);
       if (UsesRowWiseCoefficients(call)) {
         for (size_t i = 1; i < call->args_.size(); ++i) {
@@ -603,6 +627,19 @@ class SliceCollector : public IRVisitor {
         }
       }
       auto tile = As<TileType>(op->var_->GetType());
+      if (tile && !tile->GetMemorySpace() && IsOp(call, "tile.load")) {
+        const auto source = AsTensorTypeLike(call->args_[0]->GetType());
+        if (source && tensor_view_semantics::GetTensorLayout(*source) == TensorLayout::DN) {
+          deferred_parents_.insert(op->var_.get());
+        }
+      } else if (tile && IsOp(call, "tile.transpose_view")) {
+        const auto source = As<TileType>(call->args_[0]->GetType());
+        if ((!tile->GetMemorySpace() && tile_view_semantics::GetEffectiveTileLayout(*tile).IsDN()) ||
+            (source && IsFlatDnVecMatrix(*source)) ||
+            deferred_parents_.count(AsVarLike(call->args_[0]).get())) {
+          deferred_parents_.insert(op->var_.get());
+        }
+      }
       if (tile && tile->dtype_ == DataType::FP32 && tile->shape_.size() == 2) {
         auto source = AsVarLike(op->value_);
         auto& registry = OpRegistry::GetInstance();
@@ -615,13 +652,6 @@ class SliceCollector : public IRVisitor {
           if (!source && call && !call->args_.empty()) source = AsVarLike(call->args_[0]);
           if (source) coefficient_view_sources_.emplace(op->var_.get(), source.get());
         }
-      }
-      if (As<ScalarType>(op->var_->GetType())) scalar_defs.emplace(op->var_.get(), op->value_);
-      if (As<ConstInt>(op->value_)) {
-        known_consts_.emplace(op->var_.get(), op->value_);
-      } else if (auto source = AsVarLike(op->value_)) {
-        auto it = known_consts_.find(source.get());
-        if (it != known_consts_.end()) known_consts_.emplace(op->var_.get(), it->second);
       }
     }
     if (auto window = ParseSliceWindow(op, windows, known_consts_, /*require_canonical=*/false)) {
@@ -644,6 +674,15 @@ class SliceCollector : public IRVisitor {
       RecordAliasedWindow(op);
     }
     if (auto info = ParseCanonicalSlice(op, slices, known_consts_)) {
+      // A DN matrix and its transposed view must use the same physical
+      // parent. Defer both spellings until memory inference has also
+      // resolved the order of loads without an explicit destination.
+      const auto tile = As<TileType>(op->var_->GetType());
+      const auto& root = windows.at(op->var_.get()).base;
+      if (tile && IsMatrixTransferShape(tile->shape_) && !tile->dtype_.IsPackedFp4() &&
+          (IsFlatDnVecMatrix(*tile) || deferred_parents_.count(root.get()))) {
+        return;
+      }
       slices.emplace(op->var_.get(), *info);
       slice_order.push_back(op->var_);
       removable_view_order.push_back(op->var_);
@@ -922,6 +961,8 @@ class SliceCollector : public IRVisitor {
   // such Vars for literal slice offsets; treating them as dynamic causes
   // unnecessary Vec-to-Vec extracts even when the address is provably aligned.
   std::unordered_map<const Var*, ExprPtr> known_consts_;
+  const LayoutWindows* resolved_;
+  std::unordered_set<const Var*> deferred_parents_;
   std::unordered_map<const Var*, const Var*> coefficient_view_sources_;
   std::unordered_set<const Var*> coefficient_roots_;
 
@@ -1365,7 +1406,8 @@ class CanonicalizeMutator : public IRMutator {
         reindexed_views_(collector.reindexed_views),
         windows_(collector.windows),
         packed_windows_(collector.packed_windows),
-        scalar_defs_(collector.scalar_defs) {}
+        scalar_defs_(collector.scalar_defs),
+        layout_repair_(collector.IsLayoutRepair()) {}
 
   /// FixPipe writes to caller-owned storage. Check the original slice and any
   /// aliases that can feed it before planning extracts or rewriting yields.
@@ -1421,8 +1463,8 @@ class CanonicalizeMutator : public IRMutator {
       const bool materializes = (uses->col_expand && MaterializationCorruptsSource(slice_var, info)) ||
                                 (uses->vec_operand && NeedsAlignedVecMaterialization(info));
       if (!materializes || storage.MayBeWritten(slice_var.get())) continue;
-      definition_site_extracts_.emplace(
-          slice_var.get(), BuildOperandExtract(slice_var, info, MemorySpace::Vec, slice_var->span_));
+      auto& plan = definition_site_extracts_[slice_var.get()];
+      plan.result = EmitOperandExtract(slice_var, info, MemorySpace::Vec, slice_var->span_, plan.stmts);
     }
   }
 
@@ -1433,6 +1475,7 @@ class CanonicalizeMutator : public IRMutator {
     if (!IsOp(call, "tile.extract") || (call->args_.size() != 4 && call->args_.size() != 5)) return result;
     const auto src = AsVarLike(call->args_[0]);
     const auto it = slices_.find(src.get());
+    if (layout_repair_ && it == slices_.end()) return result;
     const auto src_tile = As<TileType>(call->args_[0]->GetType());
     const auto dst_tile = As<TileType>(call->GetType());
     if (src && src_tile && dst_tile && dst_tile->memory_space_ == MemorySpace::Mat &&
@@ -1451,7 +1494,8 @@ class CanonicalizeMutator : public IRMutator {
     args[0] = info.base;
     args[1] = MakeCanonicalIndexAdd(args[1], info.off_row, call->span_);
     args[2] = MakeCanonicalIndexAdd(args[2], info.off_col, call->span_);
-    return OpRegistry::GetInstance().Create("tile.extract", args, call->kwargs_, call->span_);
+    auto extract = OpRegistry::GetInstance().Create("tile.extract", args, call->kwargs_, call->span_);
+    return transform_utils::PreserveCallAttrs(call, extract);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -1460,8 +1504,9 @@ class CanonicalizeMutator : public IRMutator {
       if (planned != definition_site_extracts_.end()) {
         // Every later reference to the slice now reads the extract. SSA puts
         // the definition before its uses, so the remap is in place in time.
-        var_remap_[op->var_.get()] = planned->second->var_;
-        return planned->second;
+        auto& plan = planned->second;
+        var_remap_[op->var_.get()] = plan.result;
+        return SeqStmts::Flatten(std::move(plan.stmts), op->span_);
       }
     }
     auto base = IRMutator::VisitStmt_(op);
@@ -1517,9 +1562,7 @@ class CanonicalizeMutator : public IRMutator {
       auto value = AsVarLike(yield->yield_values_[i]);
       auto it = value ? slices_.find(value.get()) : slices_.end();
       if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(value, it->second, MemorySpace::Vec, yield->span_);
-      extracts.push_back(extract);
-      new_values[i] = extract->var_;
+      new_values[i] = EmitOperandExtract(value, it->second, MemorySpace::Vec, yield->span_, extracts);
     }
     if (extracts.empty()) return yield;
 
@@ -1550,18 +1593,44 @@ class CanonicalizeMutator : public IRMutator {
   /// slice's result tile shape is forwarded as the extract shape — passing the
   /// existing shape expressions through (rather than extracting int64 values
   /// and rebuilding ConstInts) keeps the path safe under future symbolic dims.
-  AssignStmtPtr BuildOperandExtract(const VarPtr& slice_var, const SliceInfo& info, MemorySpace target,
-                                    const Span& span) {
+  VarPtr EmitOperandExtract(const VarPtr& slice_var, const SliceInfo& info, MemorySpace target,
+                            const Span& span, std::vector<StmtPtr>& stmts, VarPtr result = nullptr) {
     auto slice_tile = As<TileType>(slice_var->GetType());
     INTERNAL_CHECK(slice_tile && slice_tile->shape_.size() == 2)
         << "CanonicalizeTileSlice: materialized slice must have a 2-D TileType result";
-    auto shape_tuple = std::make_shared<MakeTuple>(slice_tile->shape_, span);
-    std::vector<ExprPtr> args = {info.base, info.off_row, info.off_col, shape_tuple};
-    std::vector<std::pair<std::string, std::any>> kwargs = {{"target_memory", target}};
     auto& reg = OpRegistry::GetInstance();
-    auto call = reg.Create("tile.extract", args, kwargs, span);
-    auto var = std::make_shared<Var>(slice_var->name_hint_ + "_textract", call->GetType(), span);
-    return std::make_shared<AssignStmt>(var, call, span);
+    auto bind = [&](const CallPtr& call, const std::string& suffix) {
+      auto var = std::make_shared<Var>(slice_var->name_hint_ + suffix, call->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
+      return var;
+    };
+    auto base = info.base;
+    auto shape = slice_tile->shape_;
+    auto valid = GetValidShape(slice_tile);
+    auto row = info.off_row;
+    auto col = info.off_col;
+    // TEXTRACT reads rows. For a live DN window read the columns as
+    // rows, then alias the fresh buffer back in its original orientation.
+    const bool dn = target == MemorySpace::Vec && IsFlatDnVecMatrix(*slice_tile);
+    if (dn) {
+      base = bind(reg.Create("tile.transpose_view", {base}, span), "_parent");
+      std::swap(row, col);
+      std::swap(shape[0], shape[1]);
+      std::swap(valid[0], valid[1]);
+    }
+    auto call = reg.Create("tile.extract", {base, row, col, std::make_shared<MakeTuple>(shape, span)},
+                           {{"target_memory", target}}, span);
+    // An explicit slice valid_shape may be narrower than the parent
+    // bounds inferred for TEXTRACT. Narrow the fresh buffer before
+    // creating any aliases, which cannot own the valid-shape update.
+    if (target == MemorySpace::Vec &&
+        !ValidExtentsEqual(valid, GetValidShape(As<TileType>(call->GetType())))) {
+      call = reg.Create("tile.set_validshape", {bind(call, "_window"), valid[0], valid[1]}, span);
+    }
+    if (dn) call = reg.Create("tile.transpose_view", {bind(call, "_rows")}, span);
+    if (!result) return bind(call, "_textract");
+    stmts.push_back(std::make_shared<AssignStmt>(result, call, span));
+    return result;
   }
 
   // A5 can extract signed byte carriers at any column. Use the full parent's
@@ -1619,9 +1688,7 @@ class CanonicalizeMutator : public IRMutator {
       if (!operand) return;
       auto it = slices_.find(operand.get());
       if (it == slices_.end() || !it->second.is_mat) return;
-      auto extract = BuildOperandExtract(operand, it->second, target, sp);
-      extracts.push_back(extract);
-      new_args[arg_idx] = extract->var_;
+      new_args[arg_idx] = EmitOperandExtract(operand, it->second, target, sp, extracts);
       rewrote = true;
     };
     rewrite_operand(indices->first, MemorySpace::Left);
@@ -1726,20 +1793,17 @@ class CanonicalizeMutator : public IRMutator {
       const auto& ms = it->second.memory_space;
       if (ms.has_value() && *ms != MemorySpace::Vec) continue;
       if (!MaterializationCorruptsSource(operand, it->second)) continue;  // identity textract, safe
-      auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
-      extracts.push_back(extract);
-      new_args[i] = extract->var_;
+      new_args[i] = EmitOperandExtract(operand, it->second, MemorySpace::Vec, sp, extracts);
       rewrote = true;
     }
     if (!rewrote) return std::nullopt;
 
-    auto& reg = OpRegistry::GetInstance();
-    auto new_call = reg.Create(call->op_->name_, new_args, call->kwargs_, sp);
+    auto new_call = MutableCopy(call);
+    new_call->args_ = std::move(new_args);
     auto new_assign = MutableCopy(assign);
     new_assign->value_ = new_call;
-    std::vector<StmtPtr> out = std::move(extracts);
-    out.push_back(new_assign);
-    return out;
+    extracts.push_back(new_assign);
+    return extracts;
   }
 
   static constexpr int64_t kVecOperandAlignmentBytes = 32;
@@ -1755,7 +1819,7 @@ class CanonicalizeMutator : public IRMutator {
   /// Return the slice base-address offset modulo the 32-byte Vec operand
   /// alignment, in bits, when it can be proved statically.  The root tile's
   /// allocation is aligned; the slice adds
-  /// `(row * base_cols + col) * storage_bits`.
+  /// `(outer * pitch + inner) * storage_bits` in physical axis order.
   ///
   /// Dynamic offsets remain safe when their scalar SSA expressions have a
   /// known multiple that makes the corresponding row/column bit offset a
@@ -1781,35 +1845,29 @@ class CanonicalizeMutator : public IRMutator {
       }
     }
 
-    auto col = As<ConstInt>(info.off_col);
-    int64_t col_bits = 0;
-    if (col) {
-      col_bits =
-          PositiveModulo(col->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
-    } else {
+    const bool dn = IsFlatDnVecMatrix(*base_tile);
+    const auto& inner = dn ? info.off_row : info.off_col;
+    const auto& outer = dn ? info.off_col : info.off_row;
+    // Constant displacements contribute their exact residue. For dynamic
+    // ones a known multiple can prove a zero contribution on either axis.
+    auto displacement = [&](const ExprPtr& index, int64_t step) -> std::optional<int64_t> {
+      if (auto value = As<ConstInt>(index)) {
+        return PositiveModulo(value->value_, kVecOperandAlignmentBits) * step % kVecOperandAlignmentBits;
+      }
       std::unordered_set<const Var*> visiting;
-      const int64_t col_multiple = KnownMultipleModuloAlignment(info.off_col, scalar_defs_, visiting);
-      if (col_multiple * storage_bits % kVecOperandAlignmentBits != 0) return std::nullopt;
-    }
-
-    auto row = As<ConstInt>(info.off_row);
-    if (row && row->value_ == 0) return (base_bits + col_bits) % kVecOperandAlignmentBits;
-
-    auto base_cols = As<ConstInt>(base_tile->shape_[1]);
-    if (!base_cols) return std::nullopt;
-    const int64_t row_stride_bits =
-        PositiveModulo(base_cols->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
-    if (!row) {
-      std::unordered_set<const Var*> visiting;
-      const int64_t row_multiple = KnownMultipleModuloAlignment(info.off_row, scalar_defs_, visiting);
-      return row_multiple * row_stride_bits % kVecOperandAlignmentBits == 0
-                 ? std::optional<int64_t>((base_bits + col_bits) % kVecOperandAlignmentBits)
-                 : std::nullopt;
-    }
-
-    const int64_t row_bits =
-        PositiveModulo(row->value_, kVecOperandAlignmentBits) * row_stride_bits % kVecOperandAlignmentBits;
-    return (base_bits + row_bits + col_bits) % kVecOperandAlignmentBits;
+      auto multiple = KnownMultipleModuloAlignment(index, scalar_defs_, visiting);
+      if (multiple * step % kVecOperandAlignmentBits == 0) return 0;
+      return std::nullopt;
+    };
+    const auto inner_bits = displacement(inner, storage_bits);
+    if (!inner_bits) return std::nullopt;
+    if (IsConstValue(outer, 0)) return (base_bits + *inner_bits) % kVecOperandAlignmentBits;
+    const auto pitch = As<ConstInt>(base_tile->shape_[dn ? 0 : 1]);
+    if (!pitch) return std::nullopt;
+    const auto step = PositiveModulo(pitch->value_, kVecOperandAlignmentBits) * storage_bits;
+    const auto outer_bits = displacement(outer, step);
+    if (!outer_bits) return std::nullopt;
+    return (base_bits + *inner_bits + *outer_bits) % kVecOperandAlignmentBits;
   }
 
   /// True when the slice is explicitly Vec-resident or still awaits the
@@ -1846,15 +1904,21 @@ class CanonicalizeMutator : public IRMutator {
       auto it = slices_.find(operand.get());
       if (it == slices_.end()) continue;
       if (!NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
-      extracts.push_back(extract);
-      new_args[i] = extract->var_;
+      if (layout_repair_) {
+        // Scalar writes were already rebased onto the parent. A copy for
+        // another writable operand would silently discard its updates.
+        const auto* entry = LookupOpEntry(call->op_);
+        CHECK_SPAN(entry && entry->GetArgEffect(i, call->kwargs_) == ArgEffect::Read, sp)
+            << call->op_->name_ << " requires a 32-byte aligned writable Vec slice. "
+            << "Use an aligned origin or write directly to the parent tile";
+      }
+      new_args[i] = EmitOperandExtract(operand, it->second, MemorySpace::Vec, sp, extracts);
       rewrote = true;
     }
     if (!rewrote) return std::nullopt;
 
-    auto& reg = OpRegistry::GetInstance();
-    auto new_call = reg.Create(call->op_->name_, new_args, call->kwargs_, sp);
+    auto new_call = MutableCopy(call);
+    new_call->args_ = std::move(new_args);
     return MaterializedCall{std::move(extracts), std::move(new_call)};
   }
 
@@ -1866,10 +1930,9 @@ class CanonicalizeMutator : public IRMutator {
     auto it = source ? slices_.find(source.get()) : slices_.end();
     if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) return std::nullopt;
 
-    auto extract = BuildOperandExtract(source, it->second, MemorySpace::Vec, assign->span_);
-    auto new_assign = MutableCopy(assign);
-    new_assign->value_ = extract->value_;
-    return new_assign;
+    std::vector<StmtPtr> stmts;
+    EmitOperandExtract(source, it->second, MemorySpace::Vec, assign->span_, stmts, assign->var_);
+    return SeqStmts::Flatten(std::move(stmts), assign->span_);
   }
 
   /// Materialize unaligned slice initializers before a loop and substitute the
@@ -1882,9 +1945,7 @@ class CanonicalizeMutator : public IRMutator {
       auto init = AsVarLike(VisitExpr(iter_arg->initValue_));
       auto it = init ? slices_.find(init.get()) : slices_.end();
       if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) continue;
-      auto extract = BuildOperandExtract(init, it->second, MemorySpace::Vec, op->span_);
-      extracts.push_back(extract);
-      var_remap_[init.get()] = extract->var_;
+      var_remap_[init.get()] = EmitOperandExtract(init, it->second, MemorySpace::Vec, op->span_, extracts);
       remapped_sources.push_back(init.get());
     }
 
@@ -1902,7 +1963,7 @@ class CanonicalizeMutator : public IRMutator {
   void RebaseOnPlannedSource(SliceInfo& info, const Span& span) {
     auto planned = definition_site_extracts_.find(info.source.get());
     if (planned != definition_site_extracts_.end()) {
-      info.base = planned->second->var_;
+      info.base = planned->second.result;
       info.off_row = info.source_off_row;
       info.off_col = info.source_off_col;
       return;
@@ -1938,8 +1999,13 @@ class CanonicalizeMutator : public IRMutator {
   const std::unordered_map<const Var*, SliceInfo>& windows_;
   const std::unordered_map<const Var*, SliceInfo>& packed_windows_;
   const std::unordered_map<const Var*, ExprPtr>& scalar_defs_;
-  /// Slice Var -> the `tile.extract` assignment that replaces its definition.
-  std::unordered_map<const Var*, AssignStmtPtr> definition_site_extracts_;
+  const bool layout_repair_;
+  /// The extract and any views needed to restore the slice descriptor.
+  struct PlannedExtract {
+    std::vector<StmtPtr> stmts;
+    VarPtr result;
+  };
+  std::unordered_map<const Var*, PlannedExtract> definition_site_extracts_;
 };
 
 /// Phase 3a — collect uses outside removable slices. A slice keeps its
@@ -2039,7 +2105,25 @@ StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
   return dead.empty() ? body : DropDeadSliceMutator(dead).VisitStmt(body);
 }
 
+// Both entry points share the same alignment proofs and extraction policy.
+StmtPtr RewriteCollectedSlices(const StmtPtr& body, const SliceCollector& collector) {
+  SliceStorageAnalysis storage;
+  storage.VisitStmt(body);
+  CanonicalizeMutator mutator(collector, storage);
+  if (!collector.IsLayoutRepair()) mutator.CheckPeerWritebackDestinations(storage, collector.windows);
+  mutator.PlanDefinitionSiteExtracts(collector.slice_order, storage);
+  // Folded copies read the parent directly. Unused windows must disappear
+  // before InitMemRef can give them unaligned stand-alone addresses.
+  return DropDeadViews(mutator.VisitStmt(body), collector);
+}
+
 }  // namespace
+
+StmtPtr CanonicalizeLayoutWindows(const StmtPtr& body, const LayoutWindows& windows) {
+  SliceCollector collector(&windows);
+  collector.VisitStmt(body);
+  return collector.slices.empty() ? body : RewriteCollectedSlices(body, collector);
+}
 
 ConversionResult MaterializeTensorCoefficientLoad(ConversionResult lowered) {
   auto load = As<Call>(lowered.result);
@@ -2122,13 +2206,7 @@ Pass CanonicalizeTileSlice() {
     // Phase 2 — materialize Vec slices at their definition where that is
     // provably equivalent, then fold or materialize the remaining consumers.
     if (!collector->windows.empty() || !collector->reindexed_views.empty()) {
-      SliceStorageAnalysis storage;
-      storage.VisitStmt(new_body);
-      CanonicalizeMutator mutator(*collector, storage);
-      mutator.CheckPeerWritebackDestinations(storage, collector->windows);
-      mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
-      new_body = mutator.VisitStmt(new_body);
-      new_body = DropDeadViews(new_body, *collector);
+      new_body = RewriteCollectedSlices(new_body, *collector);
     }
 
     if (new_body.get() == func->body_.get()) return func;

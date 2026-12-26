@@ -39,6 +39,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -772,6 +773,12 @@ inline ExprPtr ComputeViewByteOffset(const CallPtr& call, const TypePtr& parent_
       offsets.push_back(call->args_[offset_arg_idx]);
     }
 
+    // A DN matrix and its ND transpose view address the same bytes.
+    // Keep the logical indices on the IR call and swap only for addressing.
+    if (auto tile = As<TileType>(parent_type); tile && IsFlatDnVecMatrix(*tile) && offsets.size() == 2) {
+      return ComputeSliceByteOffset({offsets[1], offsets[0]}, {shaped->shape_[1], shaped->shape_[0]},
+                                    shaped->dtype_, call->span_);
+    }
     // Accumulator slices can use NZ-box geometry. The remaining slices retain
     // their existing shape-based addressing.
     auto acc_geometry = GetSliceAccumulatorGeometry(call, parent_type);

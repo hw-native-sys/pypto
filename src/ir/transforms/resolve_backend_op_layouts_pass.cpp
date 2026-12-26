@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/utils/tile_layout.h"
@@ -243,6 +245,11 @@ class BackendLayoutRepairMutator : public IRMutator {
   BackendLayoutRepairMutator(const backend::Backend* target, const LayoutUses& uses)
       : target_(target), uses_(uses) {}
 
+  StmtPtr Rewrite(const StmtPtr& body) {
+    auto rewritten = VisitStmt(body);
+    return windows_.empty() ? rewritten : pass::CanonicalizeLayoutWindows(rewritten, windows_);
+  }
+
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
                                 static_cast<int>(temp_var_id_++));
@@ -253,7 +260,13 @@ class BackendLayoutRepairMutator : public IRMutator {
     auto call = As<Call>(op->value_);
     if (!call) {
       if (auto source = AsVarLike(op->value_)) {
+        if (transposed_parents_.count(source.get())) transposed_parents_.insert(op->var_.get());
         if (auto it = windows_.find(source.get()); it != windows_.end()) {
+          // A plain alias must not become a snapshot before a parent write.
+          if (!GetTypeMemRef(op->var_->GetType())) {
+            var_remap_[op->var_.get()] = source;
+            return MakeSeqOrSingle({}, op->span_);
+          }
           windows_.emplace(op->var_.get(), it->second);
         }
       }
@@ -261,15 +274,35 @@ class BackendLayoutRepairMutator : public IRMutator {
     }
 
     std::vector<StmtPtr> rewritten;
-    if (IsOp(call, "tile.slice")) RecordWindow(op->var_, call);
+    if (IsOp(call, "tile.slice")) {
+      auto window = RecordWindow(op->var_, call);
+      if (window != call) return std::make_shared<AssignStmt>(op->var_, window, op->span_);
+    }
+    if (auto access = WindowAccess(call)) {
+      if (IsOp(call, "tile.write")) {
+        var_remap_[op->var_.get()] = call->args_[0];
+        return std::make_shared<EvalStmt>(access, op->span_);
+      }
+      return std::make_shared<AssignStmt>(op->var_, access, op->span_);
+    }
     // Earlier lowering can already have requested the swapped view, for
     // example when implementing an explicit transpose of a DN matrix.
-    if (IsOp(call, "tile.transpose_view") && windows_.count(AsVarLike(call->args_[0]).get())) {
-      auto view = TransposeView(call->args_[0], rewritten, call->span_, /*dense=*/false);
-      auto binding = BindFlatResult(op, view);
-      windows_.emplace(binding->var_.get(), view);
-      rewritten.push_back(std::move(binding));
-      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    if (IsOp(call, "tile.transpose_view") || IsOp(call, "tile.transpose")) {
+      const auto src = As<TileType>(call->args_[0]->GetType());
+      const bool dn = src && IsFlatDnVecMatrix(*src);
+      const bool copy = IsOp(call, "tile.transpose");
+      if ((!copy || dn) && windows_.count(AsVarLike(call->args_[0]).get())) {
+        auto view = TransposeView(call->args_[0], rewritten, call->span_, /*dense=*/false);
+        // A load placed in Vec only during memory inference missed the
+        // earlier DN transpose lowering. Its explicit copy is the extract.
+        auto value =
+            copy ? ExtractWindow(view, rewritten, call->span_, GetTypeMemRef(op->var_->GetType())) : view;
+        auto binding = BindFlatResult(op, value);
+        if (!copy) windows_.emplace(binding->var_.get(), view);
+        rewritten.push_back(std::move(binding));
+        return MakeSeqOrSingle(std::move(rewritten), op->span_);
+      }
+      if (!copy && dn) transposed_parents_.insert(op->var_.get());
     }
     if (auto store = RepairStore(call, rewritten)) {
       auto replacement = MutableCopy(op);
@@ -404,6 +437,7 @@ class BackendLayoutRepairMutator : public IRMutator {
     if (!call) {
       return op;
     }
+    if (auto access = WindowAccess(call)) return std::make_shared<EvalStmt>(access, op->span_);
 
     std::vector<StmtPtr> rewritten;
     if (auto store = RepairStore(call, rewritten)) {
@@ -450,36 +484,60 @@ class BackendLayoutRepairMutator : public IRMutator {
     return std::make_shared<AssignStmt>(var, value, op->span_);
   }
 
-  // Compose nested windows once, including a full slice of a subview.
-  // The root supplies the pitch, and the leaf supplies the valid extents.
-  void RecordWindow(const VarPtr& result, const CallPtr& slice) {
-    const auto tile = As<TileType>(result->GetType());
-    const auto base = As<TileType>(slice->args_[0]->GetType());
-    if (!tile || !base || !IsFlatDnVecMatrix(*tile) || !IsFlatDnVecMatrix(*base) ||
-        tile->dtype_.IsPackedFp4()) {
-      return;
-    }
-    auto it = windows_.find(AsVarLike(slice->args_[0]).get());
-    if (it == windows_.end()) {
-      if (!PhysicalShapesEqual(tile->shape_, base->shape_)) windows_.emplace(result.get(), slice);
-      return;
-    }
-    const auto& parent = it->second->args_;
-    const auto outer = As<MakeTuple>(parent[2]);
-    const auto inner = As<MakeTuple>(slice->args_[2]);
-    INTERNAL_CHECK_SPAN(outer && inner && outer->elements_.size() == 2 && inner->elements_.size() == 2,
-                        slice->span_)
+  static ExprPtr WindowIndices(const CallPtr& window, const ExprPtr& indices, const Span& span) {
+    const auto outer = As<MakeTuple>(window->args_[2]);
+    const auto inner = As<MakeTuple>(indices);
+    INTERNAL_CHECK_SPAN(outer && inner && outer->elements_.size() == 2 && inner->elements_.size() == 2, span)
         << "Expected two offsets for a 2-D Vec slice";
     auto offsets = inner->elements_;
     for (size_t i = 0; i < offsets.size(); ++i) {
       const auto& start = outer->elements_[i];
       auto sum = arith::TryConstFoldBinary(ObjectKind::Add, start, offsets[i]);
-      offsets[i] = sum ? sum : MakeAdd(start, offsets[i], slice->span_);
+      offsets[i] = sum ? sum : MakeAdd(start, offsets[i], span);
+    }
+    return tile_conversion_utils::MakeShapeTuple(offsets, span);
+  }
+
+  // Scalar access uses a linear index. Only the parent has the right
+  // pitch, and a write must update that storage even for an unaligned view.
+  CallPtr WindowAccess(const CallPtr& call) const {
+    if (!IsOp(call, "tile.read") && !IsOp(call, "tile.write")) return nullptr;
+    auto it = windows_.find(AsVarLike(call->args_[0]).get());
+    if (it == windows_.end()) return nullptr;
+    auto args = call->args_;
+    args[0] = it->second->args_[0];
+    args[1] = WindowIndices(it->second, args[1], call->span_);
+    auto access = OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+    return transform_utils::PreserveCallAttrs(call, access);
+  }
+
+  // Compose nested windows once, including a full slice of a subview.
+  // The root supplies the pitch, and the leaf supplies the valid extents.
+  CallPtr RecordWindow(const VarPtr& result, const CallPtr& slice) {
+    const auto tile = As<TileType>(result->GetType());
+    const auto base = As<TileType>(slice->args_[0]->GetType());
+    if (!tile || !base || !IsFlatVecMatrix(*tile) || !IsFlatVecMatrix(*base) || tile->dtype_.IsPackedFp4()) {
+      return slice;
+    }
+    const auto source = AsVarLike(slice->args_[0]).get();
+    auto it = windows_.find(source);
+    if (it == windows_.end()) {
+      if (!IsFlatDnVecMatrix(*base) && !transposed_parents_.count(source)) return slice;
+      if (!PhysicalShapesEqual(tile->shape_, base->shape_)) {
+        windows_.emplace(result.get(), slice);
+      } else if (transposed_parents_.count(source)) {
+        // A full-size slice retains the pitch for any subsequent subview.
+        transposed_parents_.insert(result.get());
+      }
+      return slice;
     }
     auto window = MutableCopy(slice);
-    window->args_[0] = parent[0];
-    window->args_[2] = tile_conversion_utils::MakeShapeTuple(offsets, slice->span_);
-    windows_.emplace(result.get(), std::move(window));
+    window->args_[0] = it->second->args_[0];
+    window->args_[2] = WindowIndices(it->second, slice->args_[2], slice->span_);
+    window->args_.resize(4);
+    window->args_[3] = tile_conversion_utils::MakeShapeTuple(GetValidShape(tile), slice->span_);
+    windows_.emplace(result.get(), window);
+    return window;
   }
 
   // Swap the parent's axes and the window coordinates together. A view
@@ -639,7 +697,8 @@ class BackendLayoutRepairMutator : public IRMutator {
   const LayoutUses& uses_;
   std::unordered_map<const Var*, VarPtr> nd_results_;
   // Non-identity DN slices and the corresponding swapped ND views.
-  std::unordered_map<const Var*, CallPtr> windows_;
+  pass::LayoutWindows windows_;
+  std::unordered_set<const Var*> transposed_parents_;
   size_t temp_var_id_ = 0;
 };
 
@@ -653,7 +712,7 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   LayoutUses uses(target);
   uses.VisitStmt(func->body_);
   BackendLayoutRepairMutator mutator(target, uses);
-  auto new_body = mutator.VisitStmt(func->body_);
+  auto new_body = mutator.Rewrite(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;
   }

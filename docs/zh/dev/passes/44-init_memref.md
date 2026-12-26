@@ -214,6 +214,7 @@ def main(
 | 父张量布局 | 逻辑坐标 `(r, c)` 的偏移 | 视图跨度 |
 | ---------- | ------------------------ | -------- |
 | `none_box` 行主序稠密（Vec / DDR，以及所有 `tensor.slice`） | `(r * cols + c) * elem_bytes` | 按父张量步长，从首元素到末元素的包络 |
+| 平坦 DN Vec 矩阵 | `(c * rows + r) * elem_bytes` | 按父矩阵的列跨度计算首元素到末元素占用的字节范围 |
 | 累加器（L0C）：`blayout=col_major`、`slayout=row_major`、`fractal=1024`，**且仅限保留完整行范围的窗口** | `c * rows * elem_bytes` | 恰好等于其块列占用的 `cols * rows * elem_bytes`，且连续 |
 
 L0C 并非行主序稠密：它是由 16x16 分形块（box）构成的网格，**按块列优先**存放，因此
