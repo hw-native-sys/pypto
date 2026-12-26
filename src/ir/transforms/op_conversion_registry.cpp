@@ -2990,6 +2990,9 @@ void OpConversionRegistry::RegisterDistributedOps() {
       [](const std::vector<ExprPtr>& args, const auto& kwargs, const Span& span) -> ConversionResult {
         auto& registry = OpRegistry::GetInstance();
         const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
+        // URMA constructors can merge later. Sharing a user-supplied tile between
+        // independent queues could overwrite WQEs in a pending batch.
+        CHECK_SPAN(rdma || args.size() == 1, span) << "URMA scratch is compiler-managed. Omit scratch.";
         if (!rdma || args.size() != 1) {
           return ConversionResult(registry.Create("pld.system.make_session", args, kwargs, span));
         }

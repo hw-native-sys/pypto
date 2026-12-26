@@ -55,7 +55,7 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 
 | Operation | Result |
 | --------- | ------ |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA uses the default engine. |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA automatically binds a `[1, 2048]` UINT8 Vec tile per physical session used for transfers. |
 | `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
 | `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
 | `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
@@ -82,7 +82,7 @@ On A5 TMR, complete each waitable Tensor PUT or GET event exactly once in the sa
 branch and loop iteration. Both completion operations accept an optional second
 argument naming the submitting session.
 
-- `wait_event(event)` waits on the native Gather PUT or Scatter GET event in the
+- `wait_event(event)` waits on the native PUT or GET event in the
   current kernel and returns a success flag.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.

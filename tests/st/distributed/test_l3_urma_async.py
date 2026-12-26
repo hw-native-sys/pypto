@@ -672,13 +672,9 @@ def _build_self_peer(n_ranks: int):
 
 
 def _build_event_self_peer(n_ranks: int, *, use_get: bool):
-    """An explicit Tensor PUT (`pypto_urma_gather_put`) or GET (`pypto_urma_scatter_get`)
-    whose peer is the issuing rank.
+    """Both explicit Tensor transfers must reject the issuing rank as peer.
 
-    `pypto_urma_gather_put`'s guard checked `peer < 0 || peer >= rankNum` but
-    never `peer == rankId`, unlike `pypto_urma_transfer_impl` (the V1
-    adapter, see `_build_self_peer` above). `pypto_urma_scatter_get` (merged
-    #3572) had the identical pre-existing gap.
+    A range check alone would accept the local rank and allow a self-transfer.
     """
 
     @pl.jit.incore
@@ -704,7 +700,7 @@ def _build_event_self_peer(n_ranks: int, *, use_get: bool):
 
 
 def _build_event_session_reuse(n_ranks: int):
-    """Gather-PUT one row to two peers with one reusable session and two deferrals."""
+    """PUT one row to two peers with one reusable session and two deferrals."""
 
     @pl.jit.incore
     def publish(
@@ -798,7 +794,7 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         _fetched, fetch_event = pld.tensor.get_async_event(get_dst, peer, get_src, native)
         _fetch_ok = pld.system.wait_event(fetch_event)
 
-        # The payload under test: a deferred Gather PUT with the untouched default policy.
+        # The payload under test: a deferred PUT with the untouched default policy.
         src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         _after, event = pld.tensor.put_async_event(dst, peer, src, session)
@@ -1430,7 +1426,7 @@ class TestL3UrmaAsync:
         ),
     )
     def test_event_session_reuse_across_two_peers(self, case_run):
-        """One materialized session services two Gather PUT peers and both deferrals."""
+        """One materialized session services two PUT peers and both deferrals."""
         case_run.assert_passed()
 
     @pytest.mark.multi_card(2)
@@ -1475,7 +1471,7 @@ class TestL3UrmaAsync:
     @pytest.mark.stages("compile")
     @st.cases(*_PUT_STRESS_CASES)
     def test_put_barrier_stress(self, case_run, test_config):
-        """Store a fresh payload and submit Gather PUT in the same kernel.
+        """Store a fresh payload and submit PUT in the same kernel.
 
         Both tile sizes must observe the new payload in every round. Override
         PYPTO_PUT_STRESS_ROUNDS to run more rounds.
@@ -2744,7 +2740,7 @@ def test_plain_local_async_endpoint(case_run, test_config):
     ]
 )
 def test_controlled_gather_put(case_run, test_config):
-    """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
+    """Controlled contiguous PUT with NoCqe/Final commit and deferred batch publication.
 
     ``status`` is a separate GM buffer, not the transfer destination window, so
     the WAIT boolean is asserted independently of payload equality (issue #3808).

@@ -24,19 +24,25 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
   所以 `[16, 64]` 中的 `[1, 32]` 和 `[2, 4, 64]` 中的 `[1, 2, 64]` 连续，
   而对应的 `[2, 32]` 和 `[2, 1, 64]` 不连续。
 
-## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
+## A5 URMA 显式会话的连续 GET 与 PUT
 
 使用远端窗口（GET 的源或 PUT 的目标）所在 URMA 域的 session。每次提交返回目标别名和一个事件。
 两个端点必须是形状和数据类型相同的连续行优先 ND 视图。降低时直接使用视图偏移。
 显式步长在非单例维度上必须是静态的，且与紧密排列一致。对于形状为 `[1, 32]` 的视图，
 `[32, 1]` 和 `[64, 1]` 均合法。形状改为 `[2, 32]` 时，后者会产生行间空隙，因此被拒绝。
 
-`pld.tensor.get_async_event(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
+`pld.tensor.get_async_event(dst, peer, src, session)` 读取对端的 `src`。
+`pld.tensor.put_async_event(dst, peer, src, session)` 写入对端的 `dst`。
+远端区间须完整落在该 peer 的注册内存区中。本地端点可以是普通 GM 或其他通信域的窗口。
 
-`src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
-本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
+[MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) 为每个实际发起传输的物理 session
+分配一个 2 KiB 的 UINT8 Vec tile。ISA 可以在 UB 中暂存 32 个单 SGE 工作队列条目（WQE），
+再通过 MTE3 将其搬到发送队列。这个 tile 仅保存队列条目，数据直接在 GM 端点间传输。
+两个方向都无需传入 GM 描述符参数。
 
-`pld.tensor.put_async_event(dst, peer, src, session)` 提交一次 Gather PUT。
+PTOAS 使用规划好的 tile 构造 session。生成的 C++ 辅助函数沿用当前 session 的策略，
+调用 `TPUT_ASYNC` 和 `TGET_ASYNC` 的连续 Tensor 重载。任务接管完成时使用 Simpler 对应的 Tensor 请求。
+在 [PTOAS #1893](https://github.com/hw-native-sys/PTOAS/issues/1893) 支持前，这样可以在不同控制流路径上保持策略更新的顺序。
 
 ### Session 策略
 
@@ -71,7 +77,7 @@ PUT 和 GET 以引用传递 session，不在每次提交时重复写入策略。
 
 每个可等待事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
 `pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
-`TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
+传输事件。等待成功后，当前核即可复用 PUT 的源或读取 GET 的本地结果。PUT 接收方在读取数据前仍需跨 rank 同步。
 调用 `pld.system.defer_wait_event(event)` 时，Simpler 将完成条件登记到所属任务，
 调用方须在该任务退役前保持 `src` 不变。
 
@@ -79,9 +85,12 @@ PUT 和 GET 以引用传递 session，不在每次提交时重复写入策略。
 以规避 0.80 版本的 [PTOAS #1817](https://github.com/hw-native-sys/PTOAS/issues/1817)。
 即使核内只在循环中读取成功标志，生成的代码也会保留原有的提交和等待顺序，循环次数为零时也不会漏发。
 
-两种 PUT 路径都根据 PTO-ISA 分配给当前 AIV 的队列组，将源描述符写入 task 的 GM 临时缓冲中对应的缓存行。两个适配器均通过引用使用该 AIV 的原生 session。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
+提交 PUT 前，编译器会对可能与本地源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。
+无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。
 
-每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。提交前，适配器检查计算所得的字节数是否在 1 字节至 256 MiB 的范围内，以及整个目标区间是否落在通信窗口内。无效请求会向所属任务报告错误。调用方须确保源区间位于本地分配范围内，目标区间位于该窗口内对应的张量视图范围内。
+每个显式 session 请求传输 1 字节至 256 MiB。编译器拒绝超出范围的静态大小。
+适配器在提交前检查字节数、peer 和远端窗口范围，并向任务报告无效请求。
+调用方须确保两端区间位于各自的 Tensor 视图内，且本地区间不超出分配范围。
 
 ## 由任务负责完成的 Tensor PUT 和 GET
 

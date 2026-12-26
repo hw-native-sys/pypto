@@ -515,104 +515,57 @@ static __aicore__ void pypto_urma_check_status(__gm__ int64_t* raw_args, bool ok
 #endif
 """
 
-_URMA_SCATTER_ADAPTER = """\
+_URMA_EVENT_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
-// Preserve the scratch slot geometry used by the shared async session.
-struct alignas(64) PyptoScatterDescriptors {};
-static_assert(sizeof(PyptoScatterDescriptors) == 64);
+using PyptoUrmaScratch = pto::Tile<pto::TileType::Vec, uint8_t, 1, __PYPTO_WQE_BYTES__,
+                                  pto::BLayout::RowMajor, -1, -1>;
 
-template <bool Native, typename T>
-static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
+// PTOAS #1893. The ISA reads the current policy and stages WQEs in the
+// physical session's UB tile. Rebuilding it here would discard pending work.
+template <bool Put, bool Native, typename T>
+static __aicore__ pto::comm::AsyncEvent pypto_urma_submit(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
+    __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
+  constexpr auto engine = pto::comm::DmaEngine::URMA;
+  // The session builder has already reported any initialization failure.
+  if (!session.valid) return pto::comm::AsyncEvent::Failed(engine);
   AsyncCtx async = get_async_ctx(raw_args);
-  // The builder already published the error for an invalid session.
-  if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
-  const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
-  const auto width = session.cfg.urma.qpCount;
-  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
-  if (width == 0 || session.qpIdxBase / width >= slots ||
+  // Only the remote view belongs to this window. The local endpoint may be
+  // ordinary GM or a window in a different communication domain.
+  const auto offset = reinterpret_cast<uint64_t>(Put ? dst : src) - comm->windowsIn[comm->rankId];
+  if (session.cfg.urma.qpCount == 0 ||
       peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
     pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
+    return pto::comm::AsyncEvent::Failed(engine);
   }
-  (void)scratch;
-  using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
-  using FlatStride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
-  using Flat = pto::GlobalTensor<uint8_t, FlatShape, FlatStride>;
-  const auto shape = FlatShape(1, 1, 1, 1, nbytes);
-  const auto stride = FlatStride(nbytes, nbytes, nbytes, nbytes, 1);
-  Flat destination(reinterpret_cast<__gm__ uint8_t*>(dst), shape, stride);
-  Flat source(simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset), shape, stride);
-  // The one-segment DSL operation maps to this ISA revision's contiguous GET.
-  // Only the deferred path registers completion with the enclosing Simpler task.
+
+  const auto rank = static_cast<uint32_t>(peer);
+  auto* remote = simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, rank, offset);
+  using Shape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
+  using Stride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
+  using Flat = pto::GlobalTensor<uint8_t, Shape, Stride>;
+  const auto shape = Shape(1, 1, 1, 1, nbytes);
+  const auto stride = Stride(nbytes, nbytes, nbytes, nbytes, 1);
+  Flat destination(Put ? remote : reinterpret_cast<__gm__ uint8_t*>(dst), shape, stride);
+  Flat source(Put ? reinterpret_cast<__gm__ uint8_t*>(src) : remote, shape, stride);
+
   if constexpr (Native) {
-    auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
-        destination, source, session, static_cast<uint32_t>(peer));
+    // InsertCommFence already orders local payload writes before a PUT.
+    auto event = Put ? pto::comm::TPUT_ASYNC<engine>(destination, source, session, rank)
+                     : pto::comm::TGET_ASYNC<engine>(destination, source, session, rank);
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     return event;
+  } else {
+    // Simpler reserves and registers completion with the issuing task.
+    auto request = Put ? UrmaTput(destination, source, session.contextGm, rank)
+                       : UrmaTget(destination, source, session.contextGm, rank);
+    send_request_entry(async, request, session);
+    return {};
   }
-  send_request_entry(async, UrmaTget(destination, source, session.contextGm,
-                                    static_cast<uint32_t>(peer)), session);
-  return {};
-}
-#endif
-"""
-
-_URMA_GATHER_ADAPTER = """\
-#if defined(PTO_URMA_SUPPORTED)
-// One cache line per physical sender in the task's GM scratch tensor. The
-// immediate submission consumes the source descriptor before this slot is reused.
-struct alignas(64) PyptoGatherDescriptors {
-  pto::comm::GatherSegment source;
-};
-static_assert(sizeof(PyptoGatherDescriptors) == 64);
-
-template <bool Native = false, typename T>
-static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
-    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
-  AsyncCtx async = get_async_ctx(raw_args);
-  // The builder already published the error for an invalid session.
-  if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
-  auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
-  // PUT's window-bound endpoint is dst, where GET's is src. The offset is taken
-  // from this rank's window and re-based onto the peer's, exactly as V1 does for
-  // whichever endpoint is remote.
-  const auto offset = reinterpret_cast<uint64_t>(dst) - comm->windowsIn[comm->rankId];
-  const auto width = session.cfg.urma.qpCount;
-  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoGatherDescriptors);
-  if (width == 0 || session.qpIdxBase / width >= slots ||
-      peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
-      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
-      nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
-      static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
-    pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
-  }
-  auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[session.qpIdxBase / width];
-  auto* destination = simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
-  desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
-  desc.source.length = static_cast<uint32_t>(nbytes);
-#if !defined(__CPU_SIM)
-  // The caller orders payload writes before submission. Publish the descriptors
-  // here after this sender has prepared them.
-  pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
-  dsb(DSB_DDR);
-#endif
-  // The issuing AIV owns native completion. Register only deferred requests with the task.
-  if constexpr (Native) {
-    auto event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
-        destination, &desc.source, 1, session, static_cast<uint32_t>(peer));
-    if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    return event;
-  }
-  send_request_entry(async, UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer)), session);
-  return {};
 }
 #endif
 """
@@ -1029,10 +982,10 @@ _TILE_CAST_OP = _ir_core.get_op("tile.cast").name
 _BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
 _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
-_URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
-_URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
+_URMA_EVENT_GET_OP = _ir_core.get_op("pld.tile.get_async").name
+_URMA_EVENT_PUT_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
-_URMA_EVENT_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
+_URMA_EVENT_OPS = frozenset({_URMA_EVENT_GET_OP, _URMA_EVENT_PUT_OP})
 
 
 def _function_uses_ops(
@@ -1162,8 +1115,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     if any(_function_uses_ops(func, frozenset({_URMA_SESSION_OP})) for func in functions):
         parts.append(_URMA_SESSION_ADAPTER)
     wrappers: list[str] = []
-    scatter_wrappers: list[str] = []
-    gather_wrappers: list[str] = []
+    event_wrappers: list[str] = []
     for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
         suffix = _codegen_core.data_type_to_mlir(dtype)
         if name in _URMA_EVENT_OPS:
@@ -1173,20 +1125,16 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         cpp_type = dtype.to_c_type_string()
         if name in _URMA_EVENT_OPS:
             result = "pto::comm::AsyncEvent" if native else "void"
-            args = "args, comm, session, scratch, dst, src, bytes, peer"
-            if name == _URMA_GATHER_OP:
-                typed_wrappers = gather_wrappers
-                symbol = "pypto_urma_native_put" if native else "pypto_urma_gather_put"
-                helper = "return pypto_urma_gather_put<true>" if native else "pypto_urma_gather_put"
-            else:
-                typed_wrappers = scatter_wrappers
-                symbol = "pypto_urma_native_get" if native else "pypto_urma_scatter_get"
-                helper = "return pypto_urma_scatter_get<true>" if native else "pypto_urma_scatter_get<false>"
-            typed_wrappers.append(
-                f'extern "C" {{ static __aicore__ {result} {symbol}_{suffix}(\n'
+            put = name == _URMA_EVENT_PUT_OP
+            direction = "put" if put else "get"
+            symbol = f"pypto_urma_{'native' if native else 'deferred'}_{direction}_{suffix}"
+            helper = f"pypto_urma_submit<{str(put).lower()}, {str(native).lower()}>"
+            event_wrappers.append(
+                f'extern "C" {{ static __aicore__ {result} {symbol}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
-                f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
-                f"    int64_t bytes, int64_t peer) {{\n  {helper}({args});\n}} }}"
+                f"    PyptoUrmaScratch /* keep UB live */, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
+                "    int64_t bytes, int64_t peer) {\n"
+                f"  {'return ' if native else ''}{helper}(args, comm, session, dst, src, bytes, peer);\n}} }}"
             )
             continue
         is_put = name == _URMA_PUT_ASYNC_OP
@@ -1209,13 +1157,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         parts.append(
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
-    for template, typed_wrappers in (
-        (_URMA_SCATTER_ADAPTER, scatter_wrappers),
-        (_URMA_GATHER_ADAPTER, gather_wrappers),
-    ):
-        if typed_wrappers:
-            adapter = template.replace("__PYPTO_SCATTER_BYTES__", str(_get_urma_descriptor_scratch_bytes()))
-            parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *typed_wrappers, "#endif"])
+    if event_wrappers:
+        spec = _backend_core.get_ascend_urma_spec()
+        if spec is None:
+            raise ValueError("URMA event transfer adapter requires an Ascend URMA specification")
+        adapter = _URMA_EVENT_ADAPTER.replace("__PYPTO_WQE_BYTES__", str(spec.wqe_scratch_bytes))
+        parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *event_wrappers, "#endif"])
     return "\n".join([_URMA_ERROR_HELPER, *parts]) if parts else ""
 
 
@@ -2061,13 +2008,6 @@ def _get_extra_ptoas_flags() -> list[str]:
     if spec is None:
         raise ValueError("PTO assembly requires an Ascend target specification")
     return spec.extra_ptoas_flags
-
-
-def _get_urma_descriptor_scratch_bytes() -> int:
-    spec = _backend_core.get_ascend_urma_spec()
-    if spec is None:
-        raise ValueError("URMA event transfer adapter requires an Ascend URMA specification")
-    return spec.scatter_scratch_bytes
 
 
 def _get_ptoas_flags(

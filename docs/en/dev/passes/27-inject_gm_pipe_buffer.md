@@ -16,11 +16,10 @@ are codegen responsibilities: codegen sizes bidirectional `dir_mask=3` pipes as 
 workspace, and otherwise allocates disjoint GM regions per `(pipe id, direction)` so PTO codegen can map
 each explicit frontend pipe independently.
 
-On Ascend950, `pld.tile.get_async` and `pld.tile.put_async` share one `__urma_scatter_scratch` parameter.
-Each task reserves 64 bytes per physical AIV. Gather PUT writes its source descriptor there.
-Contiguous GET uses the same calling convention.
+A5 URMA uses [session-local UB storage](43-materialize_async_sessions.md) for WQEs and
+requires no per-dispatch descriptor tensor.
 
-Both workspaces become the last `Out` parameter, before trailing communication contexts.
+The GM pipe workspace becomes the last `Out` parameter, before trailing communication contexts.
 Non-void functions append the workspace parameter itself to their returns. Callers project
 only the results they used before. For example, a `Submit` returning `(out, tid)` now returns
 `(out, scratch, tid)`, and the caller reads slots 0 and 2. Void functions stay void.
@@ -31,9 +30,9 @@ its UB tile resolves to Vec. `ConvertTensorToTileOps` already bound that tile.
 **Requirements**:
 
 - Input IR must have AIC/AIV split with cross-core pipe setup already in place (run `ExpandMixedKernel` first).
-- The backend requests GM pipe storage or a positive URMA Scatter scratch size.
+- The backend requests GM pipe storage.
 
-**When to use**: Run after `ExpandMixedKernel` when targeting a backend that requests either workspace. The default tile pipeline already places it in the correct slot.
+**When to use**: Run after `ExpandMixedKernel` when targeting a backend that requests GM pipes. The default tile pipeline already places it in the correct slot.
 
 > **Note**: This pass was extracted from `ExpandMixedKernel` to keep that pass focused on the AIC/AIV split logic and to scope the GM-workspace concern to a single, backend-gated transform.
 
@@ -55,7 +54,7 @@ program = inject_pass(program)
 ## Algorithm
 
 ```text
-1. Find functions initializing a pipe or submitting a URMA transfer.
+1. Find functions initializing a pipe.
 2. Propagate the requirement to callers and all members of a shared Group.
    Stop at Orchestration or Graph and record those callers for allocation.
 3. Plan argument positions and return slots before rewriting bodies. Update

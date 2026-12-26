@@ -217,12 +217,13 @@ def test_ascend_extension_values(is_910):
     l0 = backend.get_ascend_l0_spec(target_backend)
     urma = backend.get_ascend_urma_spec(target_backend)
     assert target is not None and cross_core is not None and l0 is not None
-    # The scatter adapter is supported on 950, which registers the URMA extension.
+    # Only 950 registers the URMA extension.
     if is_910:
         assert urma is None
     else:
         assert isinstance(urma, backend.AscendUrmaSpec)
         assert urma.scatter_scratch_bytes > 0
+        assert urma.wqe_scratch_bytes == 2048
     assert target.pto_target_arch == target_backend.get_target_name() == ("a2a3" if is_910 else "a5")
     assert (
         target.default_sim_platform

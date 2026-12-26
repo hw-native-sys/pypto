@@ -1536,8 +1536,15 @@ static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::Codegen
           ") : " + signature);
   const auto session = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
   const auto ok = cg.NewTemp();
+  // Only physical queues that issue transfers need WQE storage. The ISA binds
+  // it once and keeps staged entries live across policy changes and posts.
+  std::string scratch;
+  if (op->args_.size() == 2) {
+    const auto type = cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[1]->GetType()));
+    scratch = " scratch(" + cg.GetExprAsCode(op->args_[1]) + " : " + type + ")";
+  }
   cg.Emit(session + ", " + ok + " = pto.comm.build_urma_session workspace(" + workspace +
-          " : !pto.ptr<i8, gm>) -> !pto.async_session<urma>, i1");
+          " : !pto.ptr<i8, gm>)" + scratch + " -> !pto.async_session<urma>, i1");
   EmitUrmaStatusCheck(cg, ok);
   cg.SetCurrentExprValue(session);
   return "";
@@ -1624,7 +1631,7 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   const bool is_put = ir::IsAsyncTransferPut(op);
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
-  const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
+  const auto* kind = is_put ? "PUT" : "GET";
   const auto& op_name = op->op_->name_;
   const auto* urma = cg.GetBackend().GetExtension<AscendUrmaSpec>();
   CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
@@ -1667,21 +1674,20 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   INTERNAL_CHECK_SPAN(mode == ir::kCompletionModeWait || mode == ir::kCompletionModeDefer, op->span_)
       << "missing async transfer completion mode";
   const bool native = mode == ir::kCompletionModeWait;
-  const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
-  const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
-  const auto name = (is_put ? put_adapter : get_adapter) + suffix;
-  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64)";
-
-  const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
-  INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
-  const auto buffer = ir::AsTensorTypeLike(scratch->GetType());
-  const auto extent =
-      buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
+  const auto name = std::string(native ? "pypto_urma_native_" : "pypto_urma_deferred_") +
+                    (is_put ? "put_" : "get_") + suffix;
+  const auto& owner = view ? builder->args_[0] : op->args_[3];
+  const auto physical = view ? cg.ResolveAsyncSession(owner) : builder;
   INTERNAL_CHECK_SPAN(
-      extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
-      << "URMA descriptor scratch must cover every physical sender";
-  const auto session = cg.GetExprAsCode(view ? builder->args_[0] : op->args_[3]);
+      op->args_.size() == 5 && physical && physical->args_.size() == 2 && physical->args_[1] == op->args_[4],
+      op->span_)
+      << "URMA post must use its physical session's WQE scratch";
+  // This operand also keeps the tile live when PTOAS plans UB addresses.
+  const auto scratch_type =
+      cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[4]->GetType()));
+  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", " + scratch_type +
+                         ", " + ptr + ", " + ptr + ", i64, i64)";
+  const auto session = cg.GetExprAsCode(owner);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
   if (view) {
     const auto policy = EmitPolicyRef(cg, cg.GetExprAsCode(op->args_[3]));
@@ -1695,7 +1701,7 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
   const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
-                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+                    cg.GetExprAsCode(op->args_[4]) + ", " + cg.GetTensorBasePtr(dst) + ", " +
                     cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);
