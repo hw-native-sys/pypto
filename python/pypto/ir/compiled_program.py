@@ -590,12 +590,7 @@ class _RuntimeFacade:
 
     def get_simpler_callable(self) -> SimplerCallable:
         """Export the CHIP artifact without creating or initializing a Worker."""
-        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
-
-        chip = chip_for_export(
-            self.chip_callable, self.platform, self.runtime_name, bool(self._host_tensor_indices())
-        )
-        return SimplerCallable(chip, self.runtime_name)
+        return SimplerCallable(self.chip_callable, self.runtime_name)
 
     def _host_tensor_indices(self) -> tuple[int, ...] | list[int]:
         """Read argument transfers without compiling binaries or opening a worker."""

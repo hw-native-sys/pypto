@@ -49,7 +49,6 @@ from .device_tensor import DeviceTensor, alloc_device_tensor, default_init_prep
 
 if TYPE_CHECKING:
     from simpler.buffer_export import BufferExport
-    from simpler.task_interface import ChipCallable
 
     from .worker import RegistrationHandle
 
@@ -59,13 +58,6 @@ _log = logging.getLogger(__name__)
 
 def uses_calendar(platform: str, runtime: str) -> bool:
     return platform in ("a5", "a5sim") and runtime == "host_build_graph"
-
-
-def chip_for_export(chip: ChipCallable, platform: str, runtime: str, reads_host_tensor: bool) -> ChipCallable:
-    """Preserve the host-tensor PGO opt-out when an external worker registers the exported chip."""
-    if reads_host_tensor and uses_calendar(platform, runtime):
-        return chip._with_calendar_pgo_disabled()
-    return chip
 
 
 def validate_disable_pgo(
