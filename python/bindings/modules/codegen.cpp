@@ -169,6 +169,8 @@ void BindCodegen(nb::module_& m) {
            "    host_tensor_indices: HOST tensor slots for each CHIP callable\n\n"
            "Returns:\n"
            "    Complete Python source code as a string")
+      .def("get_ordering_token_counts", &DistributedCodegen::GetOrderingTokenCounts,
+           "Maximum number of trailing INOUT ordering tensors per CHIP callable.")
       .def("get_builtin_next_level_specs", &DistributedCodegen::GetBuiltinNextLevelSpecs,
            "Return builtin chip-callable variants requested during the last generate() call.");
 

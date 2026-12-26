@@ -14,9 +14,9 @@ HOST 注册 handle 只出现在 dispatch 的 `ccu_bindings` 配置中。
 
 ## 概览
 
-DistributedTensor 的通信上下文需要沿完整调用链传递：host orchestration
-提供每个 rank 的 `device_ctx`，L2 orchestration 通过 task args 转发，L1 PTO
-codegen 再用它降低 `pld.system.rank`、`pld.system.nranks`、`notify`、`wait`、
+DistributedTensor 的通信上下文需要沿完整调用链传递。HOST 通过
+`add_domain_context` 记录通信域上下文参数，Simpler 在目标 L2 绑定该参数。
+L2 编排通过 task args 转发设备上下文，L1 PTO codegen 再用它降低 `pld.system.rank`、`pld.system.nranks`、`notify`、`wait`、
 `put` 和 remote memory ops。
 
 旧路径在多个 codegen 站点分别合成 ctx，容易漏站点或顺序漂移。本 pass 把这条

@@ -123,6 +123,27 @@ def test_native_specs_and_rank_order_initialization():
     assert worker._external_domains == {native.ref: domain}
 
 
+def test_interrupted_creation_drains_accepted_run_before_release():
+    pytest.importorskip("simpler.comm_domain")
+    worker = MagicMock()
+    worker.dc.device_ids = [0]
+    worker._next_external_domain = 0
+    worker._root.submit.side_effect = KeyboardInterrupt
+    accepted = worker._recover_accepted_native_handle.return_value
+    events = []
+    worker._recover_interrupted_run.side_effect = lambda run: events.append(("settle", run))
+    accepted.result.side_effect = lambda: events.append(("drain", accepted))
+    worker._w.release_buffer.side_effect = lambda token: events.append(("release", token))
+
+    specs = [DomainBufferSpec("x", (1,), DataType.INT32)]
+    with pytest.raises(KeyboardInterrupt):
+        allocate_external_domain(worker, [0], specs, "device", (), None)
+
+    token = worker._w.create_buffer.return_value
+    assert events == [("settle", accepted), ("drain", accepted), ("release", token)]
+    worker._w.release_buffer.assert_called_once()
+
+
 def test_cleanup_debt_keeps_tokens_until_native_free_is_confirmed():
     from pypto.runtime.comm_domain import CommDomain  # noqa: PLC0415
 

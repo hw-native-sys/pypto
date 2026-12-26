@@ -316,6 +316,8 @@ def test_both_rails_render_a_byte_identical_builtin_kernel(tmp_path, dtype_name)
     assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["3", "1", "2"]
     config = (host_dir / "kernel_config.py").read_text()
     assert '"signature": [_D.IN, _D.IN, _D.INOUT, _D.INOUT, _D.INOUT]' in config
+    # One shared domain adds one ordering tensor to the CHIP signature only.
+    assert 'ORCHESTRATION["signature"].extend([_D.INOUT] * 1)' in config
 
 
 def _chip_orchestration_sources(output_dir) -> str:
@@ -1040,7 +1042,7 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     domains = _buffer_domains(host_orch)
     for name in ("plain_buf", "input_buf", "data_buf"):
         handle = domains[name][0]
-        assert f'{handle}[0].buffers["{name}' in mixed, host_orch
+        assert f'{handle}.member({handle}_ranks[0]).buffers["{name}' in mixed, host_orch
         assert f"{handle}_ord" in mixed, host_orch
 
     assert host_orch.count('workspace_engines=("urma",)') == 1, host_orch
@@ -1276,7 +1278,7 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
     assert host_orch.count('workspace_engines=("urma",)') == 1
     if memory_source == "host":
         assert "memory_source=AddressSpace.HOST" in host_orch
-        assert "__comm_d0.device_context(0)" in host_orch
+        assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in host_orch
     # No synchronous fallback may be introduced by the lowering.
     assert "DmaEngine" not in host_orch, host_orch
     if skip_ptoas:
@@ -1396,9 +1398,9 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     assert not any(urma for _, urma in domains.values())
     dispatch = source.split(f'orch.submit_next_level(callables["builtin.tensor.{kind}', 1)[0]
     dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
-    assert f".add_scalar({signal}.device_context(" in dispatch
+    assert f".add_domain_context({signal}, {signal}_ranks[" in dispatch
     if kind != "barrier":
-        assert f".add_scalar({data}[" in dispatch and "].device_ctx)" in dispatch
+        assert f".add_domain_context({data}, {data}_ranks[" in dispatch
         assert f"{data}_ord" in dispatch and f"{signal}_ord" in dispatch
     kernel = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*/kernels/aiv/*.cpp"))
     kernel_source = kernel.read_text()
@@ -1621,7 +1623,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
-        assert host_source.count(".add_scalar(") == 3, host_source
+        assert host_source.count(".add_domain_context(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index(
             "orch.submit_next_level(callables["

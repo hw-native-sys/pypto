@@ -90,6 +90,15 @@ class DistributedCodegen : public CodegenBase {
     return builtin_next_level_specs_;
   }
 
+  /// Resolve generated imports without shadowing user-provided dimension names.
+  [[nodiscard]] std::string LocalImportName(std::string name) const;
+
+  /// A CHIP can be invoked with different domain aliases at different sites.
+  void RecordOrderingTokens(const std::string& name, size_t count);
+  [[nodiscard]] const std::map<std::string, size_t>& GetOrderingTokenCounts() const {
+    return ordering_token_counts_;
+  }
+
   /// Mark a builtin variant as seen in this codegen run. Returns true only for
   /// the first sighting, letting registered op handlers de-duplicate
   /// ``next_levels/<variant>/`` materialization.
@@ -118,8 +127,7 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::pair<std::string, int> ResolveCcuRegistration(const ir::CallPtr& call,
                                                                    const std::string& chip_callee) const;
 
-  /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
-  /// the runtime device_ctx expression for the current dispatch rank.
+  /// Emit a scalar slot, binding domain contexts on the target L2.
   /// External HOST contexts contribute their domain to the ordering-token list.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
                                               const ir::Span& span, std::vector<size_t>& external_args) const;
@@ -293,7 +301,6 @@ class DistributedCodegen : public CodegenBase {
 
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string LocalImportName(std::string name) const;
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
@@ -390,6 +397,7 @@ class DistributedCodegen : public CodegenBase {
 
   std::unordered_set<std::string> emitted_builtin_variants_;
   std::vector<BuiltinNextLevelSpec> builtin_next_level_specs_;
+  std::map<std::string, size_t> ordering_token_counts_;
 };
 
 }  // namespace codegen

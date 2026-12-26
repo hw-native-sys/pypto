@@ -16,8 +16,9 @@ compiler-added contexts. The definition ID is a codegen constant, not a wrapper 
 ## Overview
 
 Distributed tensors need a communication context at every dispatch boundary:
-host orchestration passes a per-rank `device_ctx`, L2 orchestration forwards it
-through task args, and L1 PTO codegen uses it to lower `pld.system.rank`,
+HOST records a domain context argument with `add_domain_context`. Simpler
+binds it for the target L2, whose orchestration forwards the device context
+through task args. L1 PTO codegen uses it to lower `pld.system.rank`,
 `pld.system.nranks`, `notify`, `wait`, `put`, and remote memory ops.
 
 Older codegen paths synthesized those ctx values independently at several

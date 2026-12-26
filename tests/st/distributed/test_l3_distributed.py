@@ -156,7 +156,7 @@ class TestL3SubWorkerOverride:
     """``prepare(sub_worker_overrides=...)`` swaps a generated sub-worker for a closure."""
 
     @st.cases(_L3_DEP_CASE)
-    def test_prepare_overrides_verify_sub_worker(self, case_run, tmp_path, request):
+    def test_prepare_overrides_verify_sub_worker(self, case_run):
         """The override closure runs in place of the generated ``verify`` placeholder.
 
         Reuses ``L3DependencyProgram`` (host_orch → chip add → ``verify`` sub-worker).
@@ -171,21 +171,13 @@ class TestL3SubWorkerOverride:
         host_b = torch.full((128, 128), 3.0, dtype=torch.float32).share_memory_()
         host_f = torch.zeros((128, 128), dtype=torch.float32).share_memory_()
 
-        # Simpler serializes the closure. Reopen this test's mapping by path
-        # so the parent sees writes from the deserialized callback.
-        marker_path = tmp_path / "override.marker"
-
-        def open_marker() -> torch.Tensor:
-            return torch.from_file(str(marker_path), shared=True, size=2, dtype=torch.float32)
-
-        marker = open_marker().zero_()
-        request.addfinalizer(marker_path.unlink)
+        # Only a pre-fork mailbox binding can update a captured tensor in place.
+        marker = torch.zeros(2, dtype=torch.float32).share_memory_()
 
         def override_verify(args):
             f = _tensor_from_continuous(args[0])
-            shared = open_marker()
-            shared[0] = 1.0
-            shared[1] = float(f.reshape(-1)[0].item())
+            marker[0] = 1.0
+            marker[1] = float(f.reshape(-1)[0].item())
 
         with compiled.prepare(sub_worker_overrides={"verify": override_verify}) as rt:
             rt(host_a, host_b, host_f)

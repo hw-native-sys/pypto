@@ -235,6 +235,10 @@ class DistributedCodegen:
             Complete Python source code as a string
         """
 
+    def get_ordering_token_counts(self) -> dict[str, int]:
+        """Maximum number of trailing INOUT ordering tensors per CHIP callable."""
+        ...
+
     def get_builtin_next_level_specs(self) -> list[BuiltinNextLevelSpec]:
         """Return builtin ``next_levels`` variants referenced by the generated host orchestration."""
         ...

@@ -576,8 +576,9 @@ Functional 输出保持不变。分阶段迁移期间，未标记的手工 Buffe
 #### 抽象（运行时绑定）SubWorker
 
 HOST 层的 `SubWorker` 在子进程中执行 Python 回调。解析器将函数体原样捕获为
-`InlineStmt`。Simpler 序列化回调时会复制闭包捕获的张量，即使张量已调用
-`share_memory_()`。可以通过任务参数传递实时数据，也可以在回调中重新打开共享文件映射。
+`InlineStmt`。使用 mailbox 时，通过 `compiled.prepare(callbacks=...)` 绑定的回调可以继承
+启动前放入共享内存的张量。使用 Direct MPI 或直接向 Simpler 注册回调时，序列化会复制
+闭包捕获的张量。可以通过可写任务参数传回结果，也可以在回调中重新打开共享文件映射。
 将函数体声明为 `...` 即把该 SubWorker 标记为**抽象的运行时绑定回调点**。
 
 ```python
