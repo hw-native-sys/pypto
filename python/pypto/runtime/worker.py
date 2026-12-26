@@ -119,6 +119,61 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
+def _unreleased_l2_host_addresses(worker: Any) -> set[int]:
+    """Find Host addresses kept by a failed launch without a RunHandle."""
+    from simpler.buffer import AddressSpace  # noqa: PLC0415
+
+    # A failed native launch drops its reservation but Simpler keeps
+    # the call values until release is proven. Its failure flag alone
+    # cannot identify which packet is affected.
+    addresses: set[int] = set()
+    for run_id, values in worker._chip_call_values.items():
+        if run_id in worker._chip_run_touched_identities:
+            continue
+        packet = values.args
+        for i in range(packet.tensor_count()):
+            view = packet.tensor(i)
+            if view.address_space == AddressSpace.HOST:
+                addresses.add(int(view.data))
+    return addresses
+
+
+def _retire_l2_host_imports(worker: Any, args: Any) -> None:
+    """Retire borrowed Host registrations on completion or failed packing."""
+    state: dict[str, Any] = getattr(worker, "__dict__", {})
+    pending = state.get("_pypto_l2_storages")
+    if pending is None:
+        return
+    # Simpler has no public release for make_tensor_arg. Check the same
+    # storage under the publication lock, including when descriptor creation
+    # failed after publication. Never free caller storage or device buffers.
+    retired: list[Any] = []
+    with worker._registry_lock:
+        handles = worker._fork_tensor_handles
+        recovery = state.setdefault("_pypto_l2_recovery", {})
+        unreleased = _unreleased_l2_host_addresses(worker) if worker._source_context_failed else ()
+        for base, storage in pending.pop(args, {}).items():
+            handle = handles.get(base)
+            if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
+                continue
+            active = any(handle.identity in used for used in worker._chip_run_touched_identities.values())
+            if active or any(base <= address < base + handle.nbytes for address in unreleased):
+                # Simpler can clear its buffer table before native teardown.
+                # Retain these owners separately through a failed close.
+                # A pending peer can disappear before reaching dispatch.
+                recovery.setdefault(handle.identity, storage)
+                continue
+            recovery.pop(handle.identity, None)
+            if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
+                continue
+            del handles[base]
+            retired.append(handle.identity)
+    registry = state.get("_chip_import_registry")
+    if registry is not None:
+        for identity in retired:
+            registry.unregister(identity)
+
+
 class ChipWorker(Worker):
     """L2 single-chip execution handle, bound to one ``(platform, device_id, runtime)``.
 
@@ -306,6 +361,7 @@ class ChipWorker(Worker):
             # map, and registration cache intact so the same cleanup journal
             # can be driven again.
             raise
+        getattr(self._impl, "__dict__", {}).pop("_pypto_l2_recovery", None)
         self._impl_close_pending = False
         self._impl_needs_rebuild = True
         self._impl_finalizer.detach()
@@ -606,16 +662,12 @@ class ChipWorker(Worker):
             dfx_dir = runtime_output_directory(compiled) / "dfx_outputs"
             dfx_dir.mkdir(parents=True, exist_ok=True)
 
-        orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(
-            compiled.chip_callable,
-            orch_args,
-            cfg,
-            host_tensor_indices=compiled.runtime_config.get("host_tensor_indices", ()),
-            cid=cid,
-        )
+        chip_callable = compiled.chip_callable
+        host_indices = compiled.runtime_config.get("host_tensor_indices", ())
+        orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
+        self._run_chip(chip_callable, orch_args, cfg, host_tensor_indices=host_indices, cid=cid)
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -694,11 +746,14 @@ class ChipWorker(Worker):
         runtime's ``[STRACE]`` log markers, simpler PR #1177); this method
         returns ``None`` as well.
         """
-        if not self._initialized:
-            raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
-        if cid is None:
-            cid = self._register_chip(chip_callable, host_tensor_indices)
-        self._impl.run(cid, orch_args, cfg)
+        try:
+            if not self._initialized:
+                raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
+            if cid is None:
+                cid = self._register_chip(chip_callable, host_tensor_indices)
+            self._impl.run(cid, orch_args, cfg)
+        finally:
+            _retire_l2_host_imports(self._impl, orch_args)
 
     # ------------------------------------------------------------------
     # Context manager — publishes ``self`` on the active stack

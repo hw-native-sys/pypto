@@ -43,6 +43,7 @@ import subprocess
 import sys
 import uuid
 import warnings
+import weakref
 from collections.abc import Callable
 from ctypes import _SimpleCData
 from dataclasses import dataclass, field, replace
@@ -1251,6 +1252,59 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     spec_path.unlink(missing_ok=True)
 
 
+def _l2_host_views(args: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]") -> dict[int, torch.Tensor]:
+    """Bind nested CPU storage wrappers through the same Simpler buffer.
+
+    Separate frombuffer calls can expose different regions of one allocation.
+    Keep each byte offset and let the runtime check read/write overlap using
+    the chip signature. Never extend a storage or replace the caller's results.
+    """
+    spans: list[tuple[int, int, int, torch.Tensor]] = []
+    for i, arg in enumerate(args):
+        if (
+            isinstance(arg, torch.Tensor)
+            and arg.device.type == "cpu"
+            and not arg.is_nested
+            and arg.is_contiguous()
+        ):
+            storage = arg.untyped_storage()
+            start = storage.data_ptr()
+            spans.append((start, start + storage.nbytes(), i, arg))
+    if len(spans) < 2:
+        return {}
+
+    # A containing interval sorts before every strictly nested interval.
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    views: dict[int, torch.Tensor] = {}
+    first = 0
+    while first < len(spans):
+        base, limit, _, owner = spans[first]
+        stop = first + 1
+        while stop < len(spans) and spans[stop][1] <= limit:
+            stop += 1
+        group = spans[first:stop]
+        first = stop
+        if all(start == base and end == limit for start, end, _, _ in group):
+            continue
+
+        # Byte offsets are measured in elements by Torch. A wider dtype
+        # can require dropping unused prefix bytes from the common storage.
+        widest = max(group, key=lambda entry: entry[3].element_size())[3]
+        shift = (widest.data_ptr() - base) % widest.element_size()
+        origin = owner.untyped_storage()
+        if shift:
+            if any(arg.data_ptr() < base + shift for _, _, _, arg in group):
+                continue
+            origin = cast(torch.UntypedStorage, origin[shift:])
+        for _, _, i, arg in group:
+            offset, remainder = divmod(arg.data_ptr() - base - shift, arg.element_size())
+            if not remainder:
+                views[i] = torch.empty(0, dtype=arg.dtype, device="cpu").set_(
+                    origin, offset, arg.shape, arg.stride()
+                )
+    return views
+
+
 # Reached only through function-scope lazy imports (pyright's unused analysis
 # discounts cross-module references to private symbols).
 def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
@@ -1269,14 +1323,47 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     Used by both :func:`_execute_compiled` and the extraction path on
     :class:`pypto.ir.CompiledProgram` (``_build_orch_args``).
     """
-    from .task_interface import (  # noqa: PLC0415
-        TaskArgs,
-        scalar_to_uint64,
-    )
-    from .tensor_arg import make_tensor_arg  # noqa: PLC0415
+    from .task_interface import TaskArgs  # noqa: PLC0415
+    from .worker import _retire_l2_host_imports  # noqa: PLC0415
 
     orch_args = TaskArgs()
-    host_slots = set(host_tensor_indices)
+    try:
+        _pack_l2_args(orch_args, worker, coerced, set(host_tensor_indices))
+    except BaseException:
+        # Simpler can publish a storage before descriptor construction fails.
+        _retire_l2_host_imports(worker, orch_args)
+        raise
+    return orch_args
+
+
+def _retain_l2_host_storage(worker: Any, args: Any, tensor: torch.Tensor) -> None:
+    """Cover the gap between binding the first tensor and Simpler reserving a run."""
+    state: dict[str, Any] = getattr(worker, "__dict__", {})
+    if "_fork_tensor_handles" not in state:
+        return
+    storage = tensor.untyped_storage()
+    with worker._registry_lock:
+        # TaskArgs owns descriptors only. Keep the actual storage (including
+        # an aligned suffix) live even when there is no user-owned wrapper.
+        pending: weakref.WeakKeyDictionary[Any, dict[int, torch.UntypedStorage]] | None = state.get(
+            "_pypto_l2_storages"
+        )
+        if pending is None:
+            pending = weakref.WeakKeyDictionary()
+            state["_pypto_l2_storages"] = pending
+        pending.setdefault(args, {}).setdefault(storage.data_ptr(), storage)
+
+
+def _pack_l2_args(
+    orch_args: Any,
+    worker: Any,
+    coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
+    host_slots: set[int],
+) -> None:
+    from .task_interface import scalar_to_uint64  # noqa: PLC0415
+    from .tensor_arg import make_tensor_arg  # noqa: PLC0415
+
+    views = _l2_host_views(coerced) if len(coerced) > 1 else {}
     tensor_slot = 0
     for i, arg in enumerate(coerced):
         if isinstance(arg, torch.Tensor):
@@ -1290,7 +1377,13 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
                     f"Tensor at position {i} is on {arg.device}, expected CPU. "
                     f"Call .cpu() before packing into orch_args."
                 )
-            tensor = make_tensor_arg(worker, arg)
+            # Empty slices can have live storage but a null view address.
+            # Simpler would publish the storage before rejecting the descriptor.
+            if arg.data_ptr() == 0:
+                raise ValueError(f"Tensor at position {i} has a null host address")
+            view = views.get(i, arg)
+            _retain_l2_host_storage(worker, orch_args, view)
+            tensor = make_tensor_arg(worker, view)
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415
 
@@ -1322,7 +1415,6 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     for arg in coerced:
         if isinstance(arg, _SimpleCData):
             orch_args.add_scalar(scalar_to_uint64(arg))
-    return orch_args
 
 
 def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions | None") -> None:

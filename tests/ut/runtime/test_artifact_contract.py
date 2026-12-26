@@ -95,6 +95,12 @@ def test_pool_capacity(params, scalar, limit):
         validate_l2_capacity([*entries, replace(entries[0], name="extra")])
 
 
+def test_l2_tensor_and_scalar_pools_can_both_be_full(params):
+    tensors = [replace(params[0], name=f"t{i}") for i in range(MAX_KERNEL_TENSORS)]
+    scalars = [replace(params[1], name=f"s{i}") for i in range(MAX_KERNEL_SCALARS)]
+    validate_l2_capacity([*tensors, *scalars])
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -183,6 +189,7 @@ def test_limits_match_actual_pinned_sdk(tmp_path):
         '#include "task_args.h"\n#include <iostream>\n'
         f"static_assert(CHIP_MAX_TENSOR_ARGS == {MAX_KERNEL_TENSORS});\n"
         f"static_assert(CHIP_MAX_SCALAR_ARGS == {MAX_KERNEL_SCALARS});\n"
+        f"static_assert(CHIP_MAX_SIGNATURE_ARGS == {MAX_KERNEL_TENSORS + MAX_KERNEL_SCALARS});\n"
         "static_assert(MAX_TENSOR_DIMS == 5);\n"
         "static_assert(sizeof(((ChipStorageTaskArgs*)nullptr)->scalars_[0]) == 8);\n"
         "int main() { std::cout << to_u64(float(-3.5)) << ' ' << to_u64(int32_t(-7)) "

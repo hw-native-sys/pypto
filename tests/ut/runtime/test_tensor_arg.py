@@ -314,6 +314,196 @@ def test_host_tensor_delegates_to_simpler():
     assert result is sentinel
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int16])
+def test_l2_disjoint_frombuffer_views_share_the_containing_storage(reverse, dtype):
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+    from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
+
+    raw = bytearray(512)
+    left = torch.frombuffer(raw, dtype=torch.float32)[:64]
+    right = torch.frombuffer(raw, dtype=dtype, offset=256)
+    inputs = [right, left] if reverse else [left, right]
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        args = _coerced_to_orch_args(list(inputs), worker)
+        assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity
+        assert [args.tensor(i).byte_offset for i in range(2)] == ([256, 0] if reverse else [0, 256])
+        assert [args.tensor(i).dtype for i in range(2)] == [
+            torch_dtype_to_datatype(x.dtype).value for x in inputs
+        ]
+        assert [args.tensor(i).shapes for i in range(2)] == [tuple(x.shape) for x in inputs]
+
+
+def test_l2_mixed_width_views_can_share_an_aligned_suffix():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float16, offset=2)[31:63]
+    second = torch.frombuffer(raw, dtype=torch.float32, offset=256)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        args = _coerced_to_orch_args([second, first], worker)
+        assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity
+        for i, tensor in enumerate((second, first)):
+            view = args.tensor(i)
+            assert int.from_bytes(view.buffer.body, "little") + view.byte_offset == tensor.data_ptr()
+        run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
+        try:
+            # An interrupted wait may unwind the PyPTO call before the
+            # underlying reservation is retired. TaskArgs only has descriptors.
+            _retire_l2_host_imports(worker, args)
+            other = _coerced_to_orch_args([first, second], worker)
+            assert other.tensor(0).buffer.identity == args.tensor(0).buffer.identity
+        finally:
+            getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
+
+
+def test_l2_failed_launch_retains_only_affected_storage_through_close_retry():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import ChipWorker, _retire_l2_host_imports  # noqa: PLC0415
+
+    owner = ChipWorker(auto_init=False)
+    worker = getattr(owner, "_impl")
+    with patch.object(worker, "init"):
+        owner.init()
+    tensor = torch.ones(128)[8:]
+    storage = weakref.ref(tensor.untyped_storage())
+    args = _coerced_to_orch_args([tensor], worker)
+    run_id, *_ = worker._reserve_l2_args(0, args, None)
+    pending = _coerced_to_orch_args([tensor], worker)
+    worker._discard_l2_reservation(run_id, safe=False)
+    _retire_l2_host_imports(worker, args)
+    # A second packet can be abandoned before it ever reaches submission.
+    del tensor, args, pending
+    gc.collect()
+    assert storage() is not None
+
+    raw = bytearray(512)
+    fresh = torch.frombuffer(raw, dtype=torch.float32)
+    with pytest.raises(ValueError, match="not contiguous"):
+        _coerced_to_orch_args([fresh, fresh[::2]], worker)
+    narrow = torch.frombuffer(raw, dtype=torch.float32, count=64)
+    retry = _coerced_to_orch_args([narrow], worker)
+    _retire_l2_host_imports(worker, retry)
+
+    def fail_after_buffer_cleanup():
+        # Simpler can drop the registry before native finalization fails.
+        worker._fork_tensor_handles.clear()
+        raise RuntimeError("teardown pending")
+
+    with patch.object(worker, "close", fail_after_buffer_cleanup):
+        with pytest.raises(RuntimeError, match="teardown pending"):
+            owner.close()
+    gc.collect()
+    assert storage() is not None
+    owner.close()
+    gc.collect()
+    assert storage() is None
+
+
+def test_l2_descriptor_failure_rolls_back_the_unpacked_tensor():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float32)[:64]
+    narrower = torch.frombuffer(raw, dtype=torch.float32, count=64)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        bind = worker.make_tensor_arg
+
+        def fail_after_registration(*args, **kwargs):
+            bind(*args, **kwargs)
+            raise ValueError("descriptor rejected")
+
+        with patch.object(worker, "make_tensor_arg", fail_after_registration):
+            with pytest.raises(ValueError, match="descriptor rejected"):
+                _coerced_to_orch_args([first], worker)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
+def test_l2_packing_failure_allows_a_narrower_retry():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float32)[:64]
+    narrower = torch.frombuffer(raw, dtype=torch.float32, count=64)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        with pytest.raises(ValueError, match="not contiguous"):
+            _coerced_to_orch_args([first, torch.ones(128)[::2]], worker)
+        with pytest.raises(ValueError, match="null host address"):
+            _coerced_to_orch_args([first[:0]], worker)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
+@pytest.mark.parametrize("fail_packing", [False, True])
+def test_l2_pending_packet_keeps_its_identity_across_another_calls_cleanup(fail_packing):
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    tensor = torch.ones(128)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        first = _coerced_to_orch_args([tensor], worker)
+        pending = _coerced_to_orch_args([tensor], worker)
+        _retire_l2_host_imports(worker, first)
+        if fail_packing:
+            with pytest.raises(ValueError, match="not contiguous"):
+                _coerced_to_orch_args([tensor, tensor[::2]], worker)
+        next_args = _coerced_to_orch_args([tensor], worker)
+        assert next_args.tensor(0).buffer.identity == pending.tensor(0).buffer.identity
+        _retire_l2_host_imports(worker, next_args)
+        _retire_l2_host_imports(worker, pending)
+        narrower = torch.frombuffer(tensor.numpy(), dtype=tensor.dtype, count=64)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
+def test_l2_active_host_binding_survives_another_calls_cleanup():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    tensor = torch.ones(128)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        args = _coerced_to_orch_args([tensor], worker)
+        run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
+        try:
+            _retire_l2_host_imports(worker, args)
+            other = _coerced_to_orch_args([tensor], worker)
+            assert other.tensor(0).buffer.identity == args.tensor(0).buffer.identity
+        finally:
+            getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
+        _retire_l2_host_imports(worker, other)
+        narrower = torch.frombuffer(tensor.numpy(), dtype=tensor.dtype, count=64)
+        assert _coerced_to_orch_args([narrower], worker).tensor_count() == 1
+
+
+def test_l2_overlapping_inputs_keep_one_origin():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    left = torch.frombuffer(raw, dtype=torch.float32)[:64]
+    right = torch.frombuffer(raw, dtype=torch.float32, offset=128, count=64)
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        args = _coerced_to_orch_args([left, right], worker)
+        assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity
+        assert args.tensor(1).byte_offset == 128
+
+
+def test_l2_conflicting_wrappers_still_require_one_storage():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    raw = bytearray(512)
+    first = torch.frombuffer(raw, dtype=torch.float32, count=96)
+    second = torch.frombuffer(raw, dtype=torch.float32, offset=256)
+    with Worker(WorkerSpec(2, device_id=0)) as worker, pytest.raises(ValueError, match="overlapping extent"):
+        _coerced_to_orch_args([first, second], worker)
+
+
 def _submit_host_arg(wire, *, control=True):
     from types import SimpleNamespace  # noqa: PLC0415
 

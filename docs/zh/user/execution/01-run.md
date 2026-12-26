@@ -68,6 +68,11 @@ with ChipWorker(config=cfg) as w:
 
 `alloc_tensor` 返回一个 `DeviceTensor`，编译后的程序在任何接受 `torch.Tensor` 的位置都接受它。运行时把这块 buffer 当作已经常驻，对该实参跳过 H2D 与 D2H。
 
+多个 L2 参数共用一块 CPU 内存时，建议用 `torch.frombuffer` 创建一个 Tensor，
+再传入 `base[:64]` 和 `base[64:]` 这样的切片。这样可以在多次调用中保留同一存储标识
+和各视图的字节偏移。分别包装地址范围重叠的内存时，即使实际使用的元素互不重叠，
+运行时也可能无法判断它们是否属于同一块存储。请保留底层内存直到调用结束。
+
 ## 机制
 
 ### `CompiledProgram` 的契约
