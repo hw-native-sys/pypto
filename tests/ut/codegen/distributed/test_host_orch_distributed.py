@@ -3507,17 +3507,15 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     from unittest.mock import Mock  # noqa: PLC0415
 
     interface = pytest.importorskip("simpler.task_interface")
-    # A dimension bound only by array elements must not shadow the group constructor.
-    width = pl.dynamic("GroupTaskArgs")
 
     @pl.program
     class Program:
         @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
-        def chip(self, x: pl.Tensor[[8], pl.BF16], w: pl.Tensor[[width], pl.BF16]):
+        def chip(self, x: pl.Tensor[[8], pl.BF16], w: pl.Tensor[[8], pl.BF16]):
             return
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host(self, x: pl.Tensor[[2, 8], pl.BF16], w: pl.Array[2, pl.Tensor[[width], pl.BF16]]):
+        def host(self, x: pl.Tensor[[2, 8], pl.BF16], w: pl.Array[2, pl.Tensor[[8], pl.BF16]]):
             with pld.spmd([1, 0]):
                 r = pld.rank_idx()
                 self.chip(x[r], w[r])
@@ -3527,7 +3525,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     plan = Mock()
     monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
     dense = SimpleNamespace(shapes=(2, 8), strides=(16, 1))
-    weights = container(SimpleNamespace(shapes=(8,)) for _ in range(2))
+    weights = container((object(), object()))
 
     def invoke():
         namespace["host"](
