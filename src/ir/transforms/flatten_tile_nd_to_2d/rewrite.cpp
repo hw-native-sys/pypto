@@ -34,6 +34,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -461,6 +462,48 @@ ControlFlowBodyPtr FinishBody(const ControlFlowBodyPtr& body, std::vector<StmtPt
   std::vector<ExprPtr> values;
   for (const auto& value : body->yield_values_) values.push_back(Substitute(value, ctx.var_map));
   return body->WithStmts(std::move(statements))->WithYieldValues(std::move(values));
+}
+
+// DN(A) is ND(A^T) over the same bytes. Explicit transpose needs a fresh
+// copy of those rows. A mask selecting one column needs just one such row,
+// avoiding an intermediate ND matrix whose rows are shorter than 32 bytes.
+VarPtr TryCopyDnColumns(const AssignStmtPtr& assign, const CallPtr& call, const FlattenContext& ctx,
+                        const OpRegistry& reg, std::vector<StmtPtr>& stmts) {
+  const auto src = Substitute(call->args_[0], ctx.var_map);
+  const auto type = As<TileType>(src->GetType());
+  if (!type || !IsFlatVecMatrix(*type) ||
+      tile_view_semantics::GetEffectiveTileView(*type).blayout != TileLayout::col_major) {
+    return nullptr;
+  }
+  const bool mask = IsOp(call, "tile.gather_mask");
+  const auto dst = As<TileType>(call->GetType());
+  if (mask && !IsConstValue(dst->shape_[1], 1)) return nullptr;
+
+  const auto& span = call->span_;
+  auto emit = [&](const CallPtr& value, const std::string& name) {
+    auto var = std::make_shared<Var>(name, value->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(var, value, assign->span_));
+    return var;
+  };
+  auto rows = emit(reg.Create("tile.transpose_view", {src}, span), "dn_rows");
+  if (mask) {
+    // P0101/P1010 select lanes 0/1, P0001..P1000 select lanes 0..3.
+    const int pattern = call->GetKwarg<int>("mask_pattern");
+    const int lane = pattern <= 2 ? pattern - 1 : pattern - 3;
+    const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
+    auto shape = tile_conversion_utils::MakeShapeTuple({one, type->shape_[0]}, span);
+    auto valid = tile_conversion_utils::MakeShapeTuple({one, GetValidShape(type)[0]}, span);
+    auto offset = MakeShapeTupleFromInts({lane, 0}, span);
+    rows = emit(reg.Create("tile.slice", {rows, shape, offset, valid}, span), "selected_row");
+  }
+  auto copy = reg.Create("tile.move", {rows}, {{"target_memory", MemorySpace::Vec}}, span);
+  copy = WithRemappedCallAttrs(call, WithRemappedResultAllocation(copy, assign, ctx), ctx);
+  if (!mask) return emit(copy, assign->var_->name_hint_);
+  auto row = emit(copy, "gathered_row");
+  if (type->dtype_ != dst->dtype_) {
+    row = emit(reg.Create("tile.reinterpret_view", {row}, {{"dtype", dst->dtype_}}, span), "gathered_bits");
+  }
+  return emit(reg.Create("tile.transpose_view", {row}, span), assign->var_->name_hint_);
 }
 
 std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenContext& ctx,
@@ -1106,13 +1149,19 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       }
     }
 
-    // ---- standalone tile.transpose: this pass solely owns scratch materialization ----
+    if ((IsOp(call, "tile.gather_mask") || IsOp(call, "tile.transpose")) &&
+        !IsNdTile(As<TileType>(call->args_[0]->GetType()))) {
+      if (auto copied = TryCopyDnColumns(assign, call, ctx, op_registry, result)) {
+        ctx.Insert(assign->var_, copied);
+        continue;
+      }
+    }
+
+    // ---- materialize scratch for high-level tile.transpose ----
     // High-level transposes arrive in the 3-arg form (input, axis1, axis2); the
     // pto.ttrans scratch is emitted here as the codegen-ready 4-arg form.
     //   >2D  → LowerNdTranspose: per-page 2D transposes, each with sliced scratch.
     //   2D   → emit one scratch tile.create + a 4-arg tile.transpose.
-    // An already-4-arg 2D transpose (e.g. hand-built IR) falls through to the generic
-    // re-create path unchanged.
     if (IsOp(call, "tile.transpose") && batch_matmul_only_vars.count(assign->var_.get()) == 0) {
       if (IsNdTile(As<TileType>(call->args_[0]->GetType()))) {
         auto lowering = LowerNdTranspose(assign, call, ctx, op_registry, span);
@@ -1125,16 +1174,7 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         auto in_type = As<TileType>(in->GetType());
         INTERNAL_CHECK_SPAN(in_type, span)
             << "Internal error: tile.transpose input must be TileType in FlattenTileNdTo2D";
-        // pto.ttrans reuses the SOURCE type for both ins operands, so scratch shape ==
-        // input shape (NOT the transposed output shape), in the input's memory space.
-        MemorySpace scratch_mem =
-            in_type->memory_space_.has_value() ? *in_type->memory_space_ : MemorySpace::Vec;
-        auto scratch_shape = std::make_shared<MakeTuple>(in_type->shape_, span);
-        std::vector<std::pair<std::string, std::any>> scratch_kw = {
-            {"dtype", in_type->dtype_},
-            {"target_memory", scratch_mem},
-        };
-        auto scratch_create = op_registry.Create("tile.create", {scratch_shape}, scratch_kw, span);
+        auto scratch_create = tile_conversion_utils::CreateTransposeScratch(*in_type, span);
         auto scratch_var = std::make_shared<Var>("transpose_tmp", scratch_create->GetType(), span);
         result.push_back(std::make_shared<AssignStmt>(scratch_var, scratch_create, assign->span_));
 

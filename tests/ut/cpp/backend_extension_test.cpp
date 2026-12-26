@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/910/backend_910.h"
@@ -35,6 +36,7 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/ascend/ascend_simt_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -45,6 +47,7 @@
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
@@ -52,12 +55,14 @@
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/l0_tile_chooser.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
@@ -349,6 +354,147 @@ ir::CallPtr Call(const std::string& op, std::vector<ir::ExprPtr> args, Kwargs kw
                                     std::move(kwargs), std::move(result), ir::Span::unknown());
 }
 
+void TestVecLayoutContracts() {
+  using b::LayoutContract;
+  using b::LayoutPattern;
+  using b::LayoutSlot;
+  using b::TileLayoutSpec;
+  constexpr auto vec = ir::MemorySpace::Vec;
+  constexpr LayoutSlot src{LayoutSlot::Kind::Input, 0, vec};
+  constexpr LayoutSlot dst{LayoutSlot::Kind::Output, 0, vec};
+  const auto nd = b::ND();
+  const auto dn = b::DN();
+  const auto tile = Tile(DataType::FP32, vec);
+  const auto call = Call("tile.exp", {tile}, {}, tile->GetType());
+
+  // Missing contracts must also be caught for an emitter outside tile.*.
+  TestBackend backend;
+  backend.FinalizeOpRegistration("custom.missing", {});
+  assert(ExpectValueError([&] { b::ValidateAscendVecLayouts(backend); }).find("custom.missing") !=
+         std::string::npos);
+  const auto reject = [&](const LayoutContract& contract) {
+    assert(ExpectValueError([&] {
+             backend.RegisterOp("custom.invalid").f_codegen({}).set_layout_contract(contract);
+           }).find("custom.invalid") != std::string::npos);
+    assert(!backend.GetOpInfo("custom.invalid"));
+  };
+  reject({});
+  reject({{}});
+  reject({{{src, b::OneOf{}}}});
+  reject({{{src, b::Any{" \t\n"}}}});
+  reject({{{src, nd}, {src, dn}}});
+  reject({{{dst, b::SameAs{src}}}});
+  reject({{{dst, b::TransposeOf{src}}, {src, b::SameAs{dst}}}});
+  assert(ExpectValueError([&] {
+           backend.RegisterOp("custom.empty").set_layout_contract(b::LayoutContractFunc{});
+         }).find("custom.empty") != std::string::npos);
+  auto invalid = [](const b::LayoutContext&) { return LayoutContract{{}}; };
+  const LayoutContract alternatives{{{src, nd}, {dst, dn}}, {{src, dn}, {dst, nd}}};
+  assert(ExpectValueError([&] {
+           backend.RegisterOp("custom.mixed").set_layout_contract(alternatives).set_layout_contract(invalid);
+         }).find("custom.mixed") != std::string::npos);
+  backend.RegisterOp("tile.exp").set_layout_contract(invalid).f_codegen({});
+  assert(ExpectValueError([&] { (void)backend.GetLayoutContract(call); }).find("tile.exp") !=
+         std::string::npos);
+  TestBackend incomplete;
+  incomplete.RegisterOp("tile.exp").set_layout_contract(LayoutContract{{{src, nd}}}).f_codegen({});
+  assert(ExpectValueError([&] { (void)incomplete.GetLayoutContract(call); }).find("result 0") !=
+         std::string::npos);
+
+  TestBackend fixed;
+  fixed.RegisterOp("tile.exp").set_layout_contract(alternatives).f_codegen({});
+  assert(fixed.GetLayoutContract(call).size() == 2);
+  assert(!fixed.GetInputTileLayout("tile.exp", 0));
+  constexpr LayoutSlot other{LayoutSlot::Kind::Input, 1, vec};
+  const LayoutContract related{{{src, nd}, {other, b::SameAs{src}}, {dst, b::TransposeOf{other}}}};
+  assert(b::RequiredFlatOrder(related, other) == ir::TileLayout::row_major);
+  assert(b::RequiredFlatOrder(related, dst) == ir::TileLayout::col_major);
+  const b::OneOf boxed{{LayoutPattern::Exact(TileLayoutSpec::ZZ(32))}};
+  // Combining alternatives preserves each pattern's fractal matching rule.
+  const b::LayoutExpr mixed = b::OneOf{nd, boxed};
+  assert(b::MatchesLayout(mixed, TileLayoutSpec::ND(), {}));
+  assert(b::MatchesLayout(mixed, TileLayoutSpec::ZZ(32), {}));
+  assert(!b::MatchesLayout(mixed, TileLayoutSpec::ZZ(512), {}));
+  assert(!b::MatchesLayout(mixed, TileLayoutSpec::DN(), {}));
+  fixed.RegisterOp("custom.boxed").set_layout_contract(LayoutContract{{{src, boxed}}}).f_codegen({});
+  assert(!fixed.GetInputTileLayout("custom.boxed", 0));
+  assert(LayoutPattern::Order(TileLayoutSpec::NZ()).Matches(TileLayoutSpec::NZ(1024)));
+  assert(!LayoutPattern::Exact(TileLayoutSpec::NZ()).Matches(TileLayoutSpec::NZ(1024)));
+  assert(!LayoutPattern::Order(TileLayoutSpec::ND()).Matches(TileLayoutSpec::ZZ(32)));
+  assert(b::MatchesLayout(b::TransposeOf{src}, TileLayoutSpec::DN(), {call, nullptr}));
+  assert(!b::MatchesLayout(b::SameAs{src}, TileLayoutSpec::DN(), {call, nullptr}));
+
+  for (const b::Backend* target :
+       std::array<const b::Backend*, 2>{&b::Backend910::Instance(), &b::Backend950::Instance()}) {
+    b::ValidateAscendVecLayouts(*target);
+    // Cross-check exemptions once the IR registry is fully initialized.
+    const auto& registry = ir::OpRegistry::GetInstance();
+    for (const auto& name : target->GetRegisteredOpNames()) {
+      if (!registry.IsRegistered(name)) continue;
+      const auto& entry = registry.GetEntry(name);
+      const auto& memory = entry.GetMemorySpec();
+      if (target->HasLayoutContract(name)) {
+        // Include optional Vec scratch even when the common overload omits it.
+        if (!memory) continue;
+        const auto& spec = *memory;
+        std::vector<ir::ExprPtr> args(entry.GetArgumentCount(), std::make_shared<ir::ConstInt>(
+                                                                    0, DataType::INDEX, ir::Span::unknown()));
+        for (size_t i = 0; i < spec.input_constraints.size(); ++i) {
+          const auto& spaces = spec.input_constraints[i];
+          if (std::find(spaces.begin(), spaces.end(), vec) != spaces.end()) args.at(i) = tile;
+        }
+        // When the IR declares input spaces, fixed layouts are only meaningful
+        // on the Vec positions. A scalar between a source and a workspace
+        // still counts towards arity but has no tile order of its own.
+        if (!spec.input_constraints.empty()) {
+          for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i] != tile) assert(!target->GetInputTileLayout(name, i));
+          }
+        }
+        ir::TypePtr result = ir::GetUnknownType();
+        if (spec.deduce_output_memory && spec.deduce_output_memory({}) == vec) {
+          result = tile->GetType();
+          if (entry.GetOutputArity() > 1) {
+            result =
+                std::make_shared<ir::TupleType>(std::vector<ir::TypePtr>(entry.GetOutputArity(), result));
+          }
+        }
+        (void)target->GetLayoutContract(Call(name, std::move(args), {}, result));
+        continue;
+      }
+      if (entry.HasRetargetableMemoryKwarg()) {
+        // This address-only binding accepts a target_memory kwarg but
+        // type deduction limits it to the two MX scale memories.
+        assert(name == "tile.bind_scale_addr");
+        assert(entry.GetExecutionMemoryAccessEvidence() == ir::ExecutionMemoryAccessEvidence::NoAccess);
+        const auto span = ir::Span::unknown();
+        auto shape = std::make_shared<ir::MakeTuple>(ir::As<ir::TileType>(tile->GetType())->shape_, span);
+        assert(ExpectValueError([&] {
+                 (void)registry.Create(name, {tile, shape, shape}, {{"target_memory", vec}}, span);
+               }).find("LeftScale or RightScale") != std::string::npos);
+      }
+      if (entry.OutputMemoryInheritsInput()) {
+        // GM tensor views and explicit L0 / MX destinations cannot inherit Vec.
+        assert(name == "tensor.view" || name == "tile.tget_scale_addr" || name == "tile.extract_into");
+      }
+      assert(entry.GetWorkspaceArgs().empty());
+      if (!memory) continue;
+      const auto& spec = *memory;
+      for (const auto& slots : spec.input_constraints) {
+        assert(std::find(slots.begin(), slots.end(), vec) == slots.end());
+      }
+      assert(!spec.deduce_output_memory || spec.deduce_output_memory({}) != vec);
+    }
+    assert(target->GetInputTileLayout("tile.gather", 1) == ir::TileLayout::row_major);
+    const auto gather = Call("tile.gather", {tile, tile, tile}, {}, tile->GetType());
+    const auto layouts = target->GetLayoutContract(gather);
+    const auto* tmp = b::FindLayoutExpr(layouts.at(0), {LayoutSlot::Kind::Input, 2, vec});
+    assert(tmp && (std::holds_alternative<b::Any>(*tmp) == (target == &b::Backend950::Instance())));
+    assert(b::RequiredFlatOrder(layouts, src) == ir::TileLayout::row_major);
+    assert(!target->GetInputTileLayout("tile.gather", 0));
+  }
+}
+
 void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supported) {
   const auto result = backend.CheckOpSupport(call);
   assert(result.status == (supported ? b::OpSupportStatus::Supported : b::OpSupportStatus::Unsupported));
@@ -574,6 +720,7 @@ int main() {
   try {
     TestBuiltInBackends();
     TestExtensionRegistration();
+    TestVecLayoutContracts();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

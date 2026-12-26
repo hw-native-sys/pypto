@@ -21,6 +21,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/type.h"
 
 // Operator-specific layout rules. Callers validate operands and build the
@@ -49,9 +50,11 @@ inline TileLayoutSpec InferLoadLayout(const std::vector<ExprPtr>& shape, TensorL
     return dn ? TileLayoutSpec::ZN() : TileLayoutSpec::NZ();
   }
 
-  // Even a single FP4 carrier keeps the GM packing axis. Other loads,
-  // including those with an unresolved destination, use the shape default.
+  // Even a single FP4 carrier keeps the GM packing axis.
   if (dtype.IsPackedFp4()) return dn ? TileLayoutSpec::DN() : TileLayoutSpec::ND();
+  // Vec matrix loads preserve the GM byte order. Physical vectors and
+  // unresolved destinations retain the shape default until placement.
+  if (dn && target == MemorySpace::Vec && IsMatrixTransferShape(shape)) return TileLayoutSpec::DN();
   return GetImplicitTileLayout(shape);
 }
 
@@ -91,6 +94,12 @@ inline TileLayoutSpec InferExtractLayout(const std::vector<ExprPtr>& shape, Memo
 }
 
 inline TileLayoutSpec InferSliceLayout(const TileType& source, const std::vector<ExprPtr>& shape) {
+  // Flat vector consumers use the dense order of the result shape.
+  // Scalar accesses still use the parent matrix's pitch.
+  if (IsFlatVecMatrix(source) && !source.dtype_.IsPackedFp4() && shape.size() == 2 &&
+      !IsMatrixTransferShape(shape)) {
+    return GetImplicitTileLayout(shape);
+  }
   // A subview preserves explicit layouts, the FP4 packing axis and L0 operand
   // order. Other implicit layouts follow the shape of the new window.
   if (source.tile_view_ || source.dtype_.IsPackedFp4() || source.memory_space_ == MemorySpace::Left ||

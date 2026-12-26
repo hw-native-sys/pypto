@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
@@ -1043,16 +1044,35 @@ class TileMemorySpaceMutator : public IRMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto rewritten = As<IfStmt>(IRMutator::VisitStmt_(op));
-    if (operand_joins_.empty() || !rewritten->HasElse() || rewritten->return_vars_.empty()) return rewritten;
+    if (!rewritten->HasElse() || rewritten->return_vars_.empty()) return rewritten;
     auto then_values = rewritten->then_body_->yield_values_;
     auto else_values = rewritten->else_body_->yield_values_;
     auto vars = rewritten->return_vars_;
     std::vector<StmtPtr> then_moves, else_moves;
     for (size_t i = 0; i < vars.size(); ++i) {
       auto placement = operand_joins_.find(op->return_vars_[i]);
-      if (placement == operand_joins_.end()) continue;
       auto lhs = As<TileType>(then_values[i]->GetType());
       auto rhs = As<TileType>(else_values[i]->GetType());
+      if (placement == operand_joins_.end()) {
+        // A load without target_memory only acquires its DN layout when
+        // promoted to Vec. Preserve a common layout across the join. For
+        // mixed orders convert just the DN arm before it yields its bytes.
+        if (!lhs || !rhs || !IsFlatVecMatrix(*lhs) || !IsFlatVecMatrix(*rhs)) continue;
+        if (tile_view_semantics::GetEffectiveTileView(*lhs).blayout !=
+            tile_view_semantics::GetEffectiveTileView(*rhs).blayout) {
+          const auto name = auto_name::AddQualifier(vars[i]->name_hint_, "row_major");
+          then_values[i] = tile_conversion_utils::EnsureRowMajorMatrix(then_values[i], name, then_moves,
+                                                                       rewritten->then_body_->yield_span_);
+          else_values[i] = tile_conversion_utils::EnsureRowMajorMatrix(else_values[i], name, else_moves,
+                                                                       rewritten->else_body_->yield_span_);
+        }
+        auto type = InheritTileLayout(vars[i]->GetType(), then_values[i]->GetType());
+        if (type != vars[i]->GetType()) {
+          vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
+          var_cache_[op->return_vars_[i]] = vars[i];
+        }
+        continue;
+      }
       const auto target = placement->second;
 
       const bool different_pad = tile_view_semantics::GetEffectiveTileView(*lhs).pad !=
@@ -1075,7 +1095,7 @@ class TileMemorySpaceMutator : public IRMutator {
       vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
       var_cache_[op->return_vars_[i]] = vars[i];
     }
-    if (vars == rewritten->return_vars_) return rewritten;
+    if (vars == rewritten->return_vars_ && then_moves.empty() && else_moves.empty()) return rewritten;
     auto result = MutableCopy(rewritten);
     result->then_body_ = transform_utils::AppendInTrailingScope(
         rewritten->then_body_->WithYieldValues(std::move(then_values)), then_moves);
@@ -1150,7 +1170,30 @@ class TileMemorySpaceMutator : public IRMutator {
       return_vars[i] = std::move(new_var);
       changed = true;
     }
-    return changed ? loop->WithLoopState(loop->iter_args_, loop->body_, std::move(return_vars)) : rewritten;
+    // The next iteration reads each yielded buffer with the initializer's order.
+    // Request a real layout conversion before memory planning aliases the carry.
+    auto body = loop->body_;
+    auto values = body->yield_values_;
+    std::vector<StmtPtr> moves;
+    for (size_t i = 0; i < values.size() && i < loop->iter_args_.size(); ++i) {
+      const auto& carry = loop->iter_args_[i];
+      const auto dst = As<TileType>(carry->GetType());
+      const auto src = As<TileType>(values[i]->GetType());
+      if (!src || !dst || !IsFlatVecMatrix(*src) || !IsFlatVecMatrix(*dst)) continue;
+      const auto order = tile_view_semantics::GetEffectiveTileLayout(*dst);
+      if (order.SameOrder(tile_view_semantics::GetEffectiveTileLayout(*src))) continue;
+      auto move = tile_layout::CreateMove(values[i], MemorySpace::Vec, body->yield_span_,
+                                          tile_layout::MoveOrder::From(order));
+      auto var = std::make_shared<Var>(auto_name::AddQualifier(carry->name_hint_, "yield"), move->GetType(),
+                                       body->yield_span_);
+      moves.push_back(std::make_shared<AssignStmt>(var, move, body->yield_span_));
+      values[i] = std::move(var);
+    }
+    if (!moves.empty()) {
+      body = transform_utils::AppendInTrailingScope(body->WithYieldValues(std::move(values)), moves);
+      changed = true;
+    }
+    return changed ? loop->WithLoopState(loop->iter_args_, body, std::move(return_vars)) : rewritten;
   }
 
   const std::map<VarPtr, MemorySpace>& var_memory_;
@@ -1199,9 +1242,6 @@ class TileMemorySpaceMutator : public IRMutator {
     const auto* constraints = GetInputConstraints(call->op_->name_);
     if (!constraints) return;
 
-    // Satisfy the consumer during placement when the transfer allows it.
-    const auto* layout_spec = tile_layout::GetConsumerSpec(backend_, call);
-
     for (size_t i = 0; i < constraints->size() && i < call->args_.size(); ++i) {
       if ((*constraints)[i].empty()) continue;
       // AsVarLike: must match the key Phase 2 recorded for an IterArg operand,
@@ -1217,8 +1257,10 @@ class TileMemorySpaceMutator : public IRMutator {
       // MoveCollector only records producers with resolved placement.
       const auto source = var_memory_.at(var);
       const auto target = key.second;
-      const auto order =
-          tile_layout::MoveOrder::ForTransfer(source, target, tile_layout::InputOrder(layout_spec, i));
+      // Query unconditional orders before the transfer. The input still
+      // carries its producer's space, so a call-specific Vec slot may be absent.
+      const auto order = tile_layout::MoveOrder::ForTransfer(
+          source, target, tile_layout::InputOrder(backend_, call, i, target));
       if (source == MemorySpace::Vec &&
           (target == MemorySpace::LeftScale || target == MemorySpace::RightScale)) {
         // MX scales must pass through Mat in their final scale order. Cache the

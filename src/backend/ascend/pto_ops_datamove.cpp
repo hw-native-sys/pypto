@@ -34,6 +34,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -1679,35 +1680,52 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeSort32CodegenPTO("pto.tsort32", op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(3, ND()));
   }
 
-  // tile.gather_mask (TGATHER mask form): only src operand + maskPattern attribute
-  reg("tile.gather_mask", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherMaskCodegenPTO(op, codegen);
-  });
-  // tile.gather_compare (TGATHER compare form, two outputs):
-  // 3-input op returning TupleType{dst, cdst}; outs() bound to downstream
-  // TupleGetItemExpr consumers (parser desugars `dst, cdst = ...`).
-  reg("tile.gather_compare", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherCompareCodegenPTO(op, codegen);
-  });
+  // TGATHER operates on row-major matrices. The compare form also
+  // returns a separate, contiguous row of counts.
+  if (ShouldRegister(exclude_ops, "tile.gather_mask")) {
+    backend.RegisterOp("tile.gather_mask")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))}, {VecOut(), MatrixOrder(ctx, VecOut())}}};
+        })
+        .f_codegen(MakeGatherMaskCodegenPTO);
+  }
+  if (ShouldRegister(exclude_ops, "tile.gather_compare")) {
+    backend.RegisterOp("tile.gather_compare")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+                   {VecIn(2), ND()},
+                   {VecOut(0), ND()},
+                   {VecOut(1), ND()}}};
+        })
+        .f_codegen(MakeGatherCompareCodegenPTO);
+  }
   // The paired scale address is emitted on alloc_tile.
   for (const auto* name : {"tile.bind_scale_addr", "tile.tget_scale_addr"}) {
     reg(name, [](const ir::CallPtr&, codegen::CodegenBase&) -> std::string { return {}; });
   }
-  // tile.scatter (TSCATTER index form, DPS): 3-input op (dst, src, indexes).
-  reg("tile.scatter", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeScatterCodegenPTO(op, codegen);
-  });
-  // tile.scatter_mask (DPS): 2-input op (dst, src) + maskPattern attr. PyPTO
-  // codegen form lowered to a pto.tscatter mask emission — not a distinct ISA
-  // instruction (see MakeScatterMaskCodegenPTO).
-  reg("tile.scatter_mask", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeScatterMaskCodegenPTO(op, codegen);
-  });
+  // Both TSCATTER forms read the old destination and write back to it.
+  if (ShouldRegister(exclude_ops, "tile.scatter")) {
+    backend.RegisterOp("tile.scatter")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+                   {VecIn(1), ND()},
+                   {VecIn(2), ND()},
+                   {VecOut(), MatrixOrder(ctx, VecOut())}}};
+        })
+        .f_codegen(MakeScatterCodegenPTO);
+  }
+  if (ShouldRegister(exclude_ops, "tile.scatter_mask")) {
+    backend.RegisterOp("tile.scatter_mask")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+                   {VecIn(1), ND()},
+                   {VecOut(), MatrixOrder(ctx, VecOut())}}};
+        })
+        .f_codegen(MakeScatterMaskCodegenPTO);
+  }
 
   // tile.mrgsort_format2 (TMRGSORT format2): all inputs and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.mrgsort_format2")) {
@@ -1715,11 +1733,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeMrgSortCodegenPTO("pto.tmrgsort", op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_input_layout(2, ir::TileLayout::row_major)
-        .set_input_layout(3, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(5, ND()));
   }
   // tile.mrgsort_format1 (TMRGSORT format1): src and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.mrgsort_format1")) {
@@ -1727,11 +1741,12 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeMrgSort1CodegenPTO("pto.tmrgsort", op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(1, ND()));
   }
 
-  reg("tile.slice", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  const auto reg_view = RegisterWithContract(
+      backend, exclude_ops, VecSlots(1, Any{"Subview and alias descriptors retain their physical storage"}));
+  reg_view("tile.slice", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     // 3-5 args: (tile, shape, offset[, valid_shape[, drop_dims]]). The optional
     // 5th `drop_dims` operand only affects the result type's rank (already
@@ -2008,7 +2023,10 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
-  reg("tile.tpush_to_aiv_direct", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  const auto dma = RegisterWithContract(
+      backend, exclude_ops,
+      VecSlots(2, Any{"The peer destination descriptor determines the FIXPIPE transfer"}));
+  dma("tile.tpush_to_aiv_direct", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
         << "Direct tpush_to_aiv requires an explicit A5 AIC function";
@@ -2109,7 +2127,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
-  reg("tile.mark_remote_written", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  dma("tile.mark_remote_written", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAIVFunction(), op->span_)
         << "tile.mark_remote_written requires an explicit A5 AIV function";
@@ -2126,6 +2144,8 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   // in-place same-address instruction.
   if (ShouldRegister(exclude_ops, "tile.move")) {
     backend.RegisterOp("tile.move")
+        .set_layout_contract(VecSlots(1, Any{"Transfers use explicit source and target orders. Flat Vec "
+                                             "permutations are resolved separately"}))
         .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
           if (ir::GetFixpipeScaleOperand(call) && backend.GetMemSize(ir::MemorySpace::Scaling) == 0) {
             return {OpSupportStatus::Unsupported,
@@ -2266,22 +2286,40 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.assemble")) {
     backend.RegisterOp("tile.assemble")
+        .set_layout_contract(VecSlots(2, Any{"Writes a matching subwindow in the destination layout"}))
         .f_check_support([&backend](const CallPtr& call) { return CheckAssembleSupport(backend, call); })
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileAssembleCodegenPTO(pto_target, op, codegen);
         });
   }
 
-  reg("tile.tquant_mx_raw", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTQuantMxCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.tquant_mx_raw")) {
+    backend.RegisterOp("tile.tquant_mx_raw")
+        .set_layout_contract(LayoutContract{
+            {{VecIn(0), ND()},
+             {VecIn(1), Any{"TQUANT validates and rebinds the max workspace by physical capacity"}},
+             {VecIn(2), Any{"TQUANT validates and rebinds the scale workspace by physical capacity"}},
+             {VecOut(0), ND()},
+             {VecOut(1), ND()}}})
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTQuantMxCodegenPTO(op, codegen);
+        });
+  }
 
-  reg("tile.tmov_x2zz", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_pack = RegisterWithContract(
+      backend, exclude_ops,
+      {{{VecIn(0), ND()},
+        {VecIn(1), ND()},
+        {VecOut(),
+         OneOf{{LayoutPattern::Exact(TileLayoutSpec::ZZ(ir::tile_view_semantics::kMXScaleFractal))}}}}});
+  reg_pack("tile.tmov_x2zz", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTMovX2ZzCodegenPTO(op, codegen);
   });
 
   if (ShouldRegister(exclude_ops, "tile.gather_row")) {
     backend.RegisterOp("tile.gather_row")
+        .set_layout_contract(
+            VecSlots(3, Any{"The DMA subview encodes the source window and destination row offsets"}))
         .f_check_support([&backend](const CallPtr& call) {
           auto cache = CheckAscendCachePolicySupport(
               backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
@@ -2395,12 +2433,15 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   };
   if (ShouldRegister(exclude_ops, "tile.extract")) {
     backend.RegisterOp("tile.extract")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))}, {VecOut(), MatrixOrder(ctx, VecOut())}}};
+        })
         .f_codegen(emit_extract)
         .f_check_support([&backend](const ir::CallPtr& call) { return CheckExtractSupport(backend, call); });
   }
   reg("tile.extract_into", emit_extract);
 
-  reg("tile.reshape", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg_view("tile.reshape", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
         << "Operation:[tile.reshape] requires 2 arguments (tile, shape), but got " << op->args_.size();
@@ -2440,7 +2481,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
-  reg("tile.reinterpret_view", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg_view("tile.reinterpret_view", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     INTERNAL_CHECK_SPAN(op->args_.size() == 1 || op->args_.size() == 2, op->span_)
         << "Internal error: tile.reinterpret_view requires 1 or 2 arguments (data[, shape]), but got "
         << op->args_.size();
@@ -2508,7 +2549,10 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
-  reg("tile.transpose_view", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  const auto dual = RegisterWithContract(
+      backend, exclude_ops,
+      {{{VecIn(0), Any{"Zero-copy transpose view"}}, {VecOut(), TransposeOf{VecIn(0)}}}});
+  dual("tile.transpose_view", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     // Zero-copy fractal-layout reinterpretation (NZ<->ZN).
     //  - The result var owns a pre-declared pto.alloc_tile already carrying the
     //    transposed (ZN) type, aliased to the source buffer's address through the
@@ -2618,7 +2662,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
-  reg("tile.set_validshape", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg_view("tile.set_validshape", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 3, op->span_)
         << "tile.set_validshape requires 3 arguments (tile, valid_rows, valid_cols), but got "

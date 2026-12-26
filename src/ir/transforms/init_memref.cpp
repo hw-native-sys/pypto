@@ -64,6 +64,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -411,10 +412,13 @@ std::optional<uint64_t> StaticSliceViewSpanBytes(const CallPtr& call, const Shap
     return StaticAccSliceViewSpanBytes(*geometry, parent, requested_shape, view->dtype_);
   }
 
+  // Walk the unit-stride axis first, matching ComputeViewByteOffset.
+  const auto tile = As<TileType>(parent);
+  const bool dn = tile && IsFlatDnVecMatrix(*tile);
   uint64_t max_linear_offset = 0;
   uint64_t stride = 1;
   for (size_t rev = 0; rev < parent->shape_.size(); ++rev) {
-    const size_t i = parent->shape_.size() - 1 - rev;
+    const size_t i = dn ? rev : parent->shape_.size() - 1 - rev;
     auto parent_dim = As<ConstInt>(parent->shape_[i]);
     auto view_dim = As<ConstInt>(requested_shape->elements_[i]);
     if (!parent_dim || !view_dim || parent_dim->value_ <= 0 || view_dim->value_ <= 0 ||

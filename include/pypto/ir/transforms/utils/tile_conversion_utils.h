@@ -28,10 +28,15 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::tile_conversion_utils {
 
@@ -111,6 +116,52 @@ inline std::optional<int64_t> Fp32ColumnCapacity(const std::vector<ExprPtr>& sha
 /// Build a MakeTuple from a shape vector.
 inline ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& shape, const Span& span) {
   return std::make_shared<MakeTuple>(shape, span);
+}
+
+/// Round a static physical axis without changing the logical transfer window.
+inline std::vector<ExprPtr> AlignTileAxis(const std::vector<ExprPtr>& shape, int64_t align, size_t axis,
+                                          const Span& span) {
+  if (align <= 1 || shape.size() != 2 || axis >= shape.size()) return shape;
+  auto extent = As<ConstInt>(shape[axis]);
+  if (!extent || extent->value_ <= 0) return shape;
+
+  const int64_t remainder = extent->value_ % align;
+  if (remainder == 0) return shape;
+  auto boxed = shape;
+  boxed[axis] = std::make_shared<ConstInt>(extent->value_ + align - remainder, DataType::INDEX, span);
+  return boxed;
+}
+
+/// Align the physical storage, leaving the caller's logical transfer extent intact.
+inline std::vector<ExprPtr> VecLoadStorageShape(const TensorType& src, const std::vector<ExprPtr>& shape,
+                                                const Span& span, bool preserve_column_pitch = false) {
+  return AlignTileAxis(shape, DnVecLoadRowAlignment(src, shape, preserve_column_pitch), 0, span);
+}
+
+/// Request ND only before a layout join or a lowering that builds row coordinates.
+/// ResolveBackendOpLayouts lowers this layout-changing move to a physical
+/// transpose. Never reinterpret a packed carrier or reshape a column vector.
+inline ExprPtr EnsureRowMajorMatrix(const ExprPtr& value, const std::string& name,
+                                    std::vector<StmtPtr>& stmts, const Span& span) {
+  const auto tile = As<TileType>(value->GetType());
+  if (!tile || !IsFlatDnVecMatrix(*tile)) {
+    return value;
+  }
+  auto move = OpRegistry::GetInstance().Create("tile.move", {value},
+                                               {{"target_memory", MemorySpace::Vec},
+                                                {"blayout", TileLayout::row_major},
+                                                {"slayout", TileLayout::none_box}},
+                                               span);
+  auto result = std::make_shared<Var>(name, move->GetType(), span);
+  stmts.push_back(std::make_shared<AssignStmt>(result, move, span));
+  return result;
+}
+
+/// Both input operands of a 2D pto.ttrans use the source tile's shape and memory space.
+inline CallPtr CreateTransposeScratch(const TileType& src, const Span& span) {
+  return OpRegistry::GetInstance().Create(
+      "tile.create", {MakeShapeTuple(src.shape_, span)},
+      {{"dtype", src.dtype_}, {"target_memory", src.GetMemorySpace().value_or(MemorySpace::Vec)}}, span);
 }
 
 /// Build a signal-slot offset tuple [rank_expr, 0] for notify/wait ops.

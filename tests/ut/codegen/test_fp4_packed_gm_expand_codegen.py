@@ -893,9 +893,10 @@ def test_dense_dn_tensor_slice_cast_preserves_packing_axis(tmp_path, dtype, dire
         assert "dtype=bf16, rows=128, cols=64, v_row=128, v_col=64" in cast, cast
         assert "rows=64, cols=64, v_row=64, v_col=64" in cast, cast
         assert "v_row=?" not in cast and "v_col=?" not in cast, cast
-    # A BF16 slice is already materialized as row-major values. Encoding must
-    # transpose that snapshot before viewing it as the original DN matrix.
-    assert mlir.count("pto.ttrans ") == (1 if direction == "encode" else 0), mlir
+    # The Vec load already has the DN order required by the packed cast.
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line)
+    assert "blayout=col_major" in load, load
+    assert "pto.ttrans " not in mlir, mlir
     assert "pto.tmov " not in mlir, mlir
     if find_ptoas_binary() is not None:
         pto = tmp_path / "slice_cast_dn.pto"
@@ -942,6 +943,32 @@ def test_dense_dn_tensor_slice_cast_preserves_other_consumer_layout(tmp_path, dt
         pto.write_text(mlir)
         _run_ptoas(str(pto), str(cpp), ["--enable-insert-sync", "--pto-level=level3", "--pto-arch=a5"])
         assert cpp.is_file()
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("dn", [False, True])
+def test_fp4_cast_optional_workspace(planner, dn):
+    rows, cols, dtype = (64, 32, "BF16") if dn else (32, 64, "FP8E4M3FN")
+    src_view = ", pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)" if dn else ""
+    dst_view = ", pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)" if dn else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 32], pl.FP4E2M1X2{src_view}],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.{dtype}{dst_view}]],
+    ):
+        packed = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        tmp = pl.tile.create([32, 64], pl.UINT8, target_memory=pl.Mem.Vec)
+        decoded = pl.tile.cast(packed, pl.{dtype}, tmp=tmp)
+        pl.store(decoded, [0, 0], out)
+""")
+    mlir = _emit_incore_mlir(program, planner)
+    (cast,) = (line for line in mlir.splitlines() if "pto.tcvt " in line)
+    assert ("blayout=col_major" in cast) == dn
+    assert "pto.ttrans " not in mlir
 
 
 def _direct_fp4_to_fp8_program(layout=None, *, partial=False, carrier_cols=128):

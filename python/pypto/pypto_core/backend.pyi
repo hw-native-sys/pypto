@@ -31,6 +31,44 @@ class BackendType:
         """The underlying integer value of the enum member."""
         ...
 
+class LayoutSlot:
+    """An input position or tuple result index in a specific memory space."""
+
+    @property
+    def is_input(self) -> bool: ...
+    @property
+    def index(self) -> int: ...
+    @property
+    def space(self) -> ir.MemorySpace: ...
+
+class LayoutPattern:
+    """Physical order with an optional exact fractal size in bytes."""
+
+    @property
+    def blayout(self) -> ir.TileLayout: ...
+    @property
+    def slayout(self) -> ir.TileLayout: ...
+    @property
+    def fractal(self) -> int | None: ...
+
+class LayoutOneOf:
+    """A flat list of alternative patterns for a single layout slot."""
+
+    @property
+    def layouts(self) -> list[LayoutPattern]: ...
+
+class LayoutSameAs:
+    @property
+    def slot(self) -> LayoutSlot: ...
+
+class LayoutTransposeOf:
+    @property
+    def slot(self) -> LayoutSlot: ...
+
+class LayoutAny:
+    @property
+    def reason(self) -> str: ...
+
 class Mem:
     """Memory component."""
 
@@ -303,6 +341,17 @@ class Backend:
         they are not exact-shape requirements for caller-provided scratch.
         """
 
+    def has_layout_contract(self, op_name: str) -> bool:
+        """Return whether this backend registered a layout contract for the operator."""
+
+    def get_layout_contract(
+        self, call: ir.Call, assigned_result: ir.Type | None = None
+    ) -> list[list[tuple[LayoutSlot, LayoutOneOf | LayoutSameAs | LayoutTransposeOf | LayoutAny]]]:
+        """Resolve alternative signatures for the call. Each inner list is one complete signature."""
+
+    def get_input_tile_layout(self, op_name: str, input_index: int) -> ir.TileLayout | None:
+        """Return the fixed flat order for a Vec input, or None when no such order is required."""
+
     def get_registered_op_names(self) -> list[str]:
         """Return registered operator names in sorted order, including target exclusions.
 
@@ -420,19 +469,18 @@ def get_backend_instance(backend_type: BackendType) -> Backend:
 def get_backend() -> Backend: ...
 def get_input_tile_layout(op_name: str, input_index: int) -> ir.TileLayout | None:
     """
-    Tile layout the configured backend requires for one input of an operator.
+    Unconditional tile layout the configured backend requires for an input.
 
-    ``ResolveBackendOpLayouts`` repairs an operand whose layout disagrees, so an
-    operator whose PTOAS lowering addresses its operands linearly must constrain
-    every tile input; one that reads the layout itself must constrain none.
+    Matrix-only requirements depend on the actual tile shape and layout.
+    ``ResolveBackendOpLayouts`` evaluates them at each call site.
 
     Args:
         op_name: Operator name, e.g. ``"tile.minimums"``
         input_index: Positional index of the input to query
 
     Returns:
-        The required :class:`ir.TileLayout`, or None when that input is
-        unconstrained (including when the operator declares no layout spec)
+        The required flat :class:`ir.TileLayout`, or None for scalars, boxed
+        layouts, unconstrained inputs and call-dependent rules.
 
     Raises:
         ValueError: If backend type has not been configured

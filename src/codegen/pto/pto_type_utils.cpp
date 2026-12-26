@@ -31,6 +31,7 @@
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -50,9 +51,7 @@ std::string FormatMatmulTf32Attr(const ir::CallPtr& call, bool supports_tf32) {
 }
 
 bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor) {
-  const auto layout = tensor.tensor_view_ ? tensor.tensor_view_->layout : ir::TensorLayout::ND;
-  return tensor.shape_.size() >= 2 && ir::IsConstValue(tensor.shape_.back(), 1) &&
-         !ir::IsMxTensorLayout(layout) && !ir::IsConvTensorLayout(layout) && !tensor.dtype_.IsPackedFp4();
+  return ir::tensor_view_semantics::UsesImplicitColumnTensorLayout(tensor);
 }
 
 std::string DataTypeToMLIR(DataType dtype) {
