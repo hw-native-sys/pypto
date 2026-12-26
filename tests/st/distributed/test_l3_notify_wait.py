@@ -36,12 +36,14 @@ Runs on 2 devices via ``@pytest.mark.multi_card(2)``.
 """
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
 from harness import st
+from pypto.ir import DistributedCompiledProgram
 
 
 def _build_signal_handshake_program():
@@ -156,28 +158,51 @@ class TestL3NotifyWait:
 
     @pytest.mark.stages("compile")
     @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_replace_releases_only_the_old_signal_domain(self, case_run):
+        compiled = case_run.compiled
+        replacement = DistributedCompiledProgram.from_dir(
+            compiled.output_dir, distributed_config=compiled._distributed_config
+        )
+        outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
+        with compiled.prepare(persistent=True) as worker:
+            worker(outputs)
+            self._assert_signal_exchange(outputs)
+            (old,) = worker._w.live_domains.values()
+            worker.replace_program(compiled, replacement, unregister_old=True)
+            assert old.freed
+            outputs.zero_()
+            worker(outputs)
+            self._assert_signal_exchange(outputs)
+            (new,) = worker._w.live_domains.values()
+            assert new.name != old.name
+        assert new.freed
+
+    @pytest.mark.stages("compile")
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
     def test_persistent_signal_accumulates_across_runs(self, case_run):
-        """Read counters after both ranks complete, including the second notify."""
-        import ctypes  # noqa: PLC0415
+        """Reuse one domain across submitters after the first Run finishes."""
+        from pypto.runtime.distributed_runner import local_l2_transport  # noqa: PLC0415
 
         compiled = case_run.compiled
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
         with compiled.prepare(persistent=True) as worker:
             native = worker._w
-            readback = native.create_buffer(4)
-            try:
-                worker(outputs)
-                self._assert_signal_exchange(outputs)
-                (first,) = native.live_domains.values()
-                worker(outputs)
-                (second,) = native.live_domains.values()
-                assert first is second
+            if compiled.platform in ("a2a3", "a2a3sim") and local_l2_transport(domains=True) is None:
+                assert worker._uses_direct_mpi
+            worker(outputs)
+            self._assert_signal_exchange(outputs)
+            (first,) = native.live_domains.values()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(worker, outputs).result()
+            (second,) = native.live_domains.values()
+            assert first is second
+
+            def verify(orch, _args, _config):
                 for rank, expected in enumerate((4, 2)):
-                    (signal,) = second[rank].buffers.values()
-                    native.copy_from(readback, signal, nbytes=4)
-                    assert ctypes.c_int32.from_address(int(readback.base)).value == expected
-            finally:
-                native.release_buffer(readback)
+                    data = orch.copy_from_domain(second, rank, 4, buffer=second.buffers[0].name)
+                    assert int.from_bytes(data, byteorder="little", signed=True) == expected
+
+            native.run(native.register(verify, kind="orch"))
         assert first.freed
 
 

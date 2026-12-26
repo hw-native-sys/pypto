@@ -632,9 +632,11 @@ are present.
 #### Abstract (runtime-bound) SubWorkers
 
 A HOST-level `SubWorker` runs a Python callback in a child process. The parser
-captures its body verbatim as an `InlineStmt`. Simpler serializes callbacks for
-dispatch, which copies captured tensors even after `share_memory_()`. Pass live
-data through task arguments or reopen a shared file mapping in the callback.
+captures its body verbatim as an `InlineStmt`. With mailbox, callbacks bound through
+`compiled.prepare(callbacks=...)` inherit tensors placed in shared memory before
+startup. Direct MPI and direct Simpler registration serialize the callback and
+copy captured tensors. Pass results through writable task arguments or reopen
+a shared file mapping in the callback.
 Declaring the body as `...` marks the SubWorker as an **abstract, runtime-bound
 callback point**.
 

@@ -2845,6 +2845,12 @@ def _generate_with_distributed(
     cg = _codegen_core.DistributedCodegen()
     result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results, host_slots)
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
+    # Simpler stages Host ordering tokens by their CHIP signature, independently
+    # of the kernel ABI. Only the actual tensor count is consumed at each call.
+    for name, count in cg.get_ordering_token_counts().items():
+        path = f"next_levels/{name}/kernel_config.py"
+        if path in result_files:  # skip_ptoas may omit the CHIP configuration
+            result_files[path] += f'\nORCHESTRATION["signature"].extend([_D.INOUT] * {count})\n'
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py
     # Only HOST-level (Linqu level >= 3) SubWorkers carry an InlineStmt body

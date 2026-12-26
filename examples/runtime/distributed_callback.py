@@ -10,9 +10,10 @@
 """Runtime-bound SubWorker callbacks in an L3 distributed program.
 
 A HOST-level ``SubWorker`` runs a Python callback in a separate process.
-Use ``...`` to supply its implementation at runtime. Simpler serializes the
-callback, so captured tensors are copied. Declare a writable argument for
-any result that the caller needs to observe.
+Use ``...`` to supply its implementation at runtime. While mailbox callbacks
+bound at ``prepare()`` can inherit shared tensors, Direct MPI and direct
+registration with Simpler serialize the callback. A writable argument
+makes results visible to the caller on both paths.
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
     def inspect_result(f: pl.Tensor[[128, 128], pl.FP32], observed: pl.Out[pl.Tensor[[1], pl.FP32]]):
@@ -102,7 +103,7 @@ def show_abstract_flag() -> None:
 
 def run_with_callback(*, direct: bool = False) -> None:
     """Bind a real closure through PyPTO prepare or a caller-owned Simpler Worker."""
-    from pypto.runtime.distributed_runner import _tensor_from_continuous  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _tensor_from_continuous, local_l2_transport  # noqa: PLC0415
 
     compiled = ir.compile(
         InspectProgram,
@@ -136,7 +137,7 @@ def run_with_callback(*, direct: bool = False) -> None:
             WorkerSpec(3, children=children),
             platform=PLATFORM,
             runtime=exported.runtime_name,
-            transport="mailbox",
+            transport=local_l2_transport() or "auto",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
@@ -147,7 +148,8 @@ def run_with_callback(*, direct: bool = False) -> None:
             entry = exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
             worker.run(worker.register(entry, kind="orch"))
     else:
-        with compiled.prepare(callbacks=callbacks) as rt:
+        transport = "mpi" if local_l2_transport() is None else "mailbox"
+        with compiled.prepare(callbacks=callbacks, l2_transport=transport) as rt:
             rt(host_a, host_b, host_f, observed)
 
     expected = torch.full((128, 128), 5.0, dtype=torch.float32)

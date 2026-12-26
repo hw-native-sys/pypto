@@ -228,14 +228,16 @@ pass 运行之后：
 
 Host 代码生成向 Simpler 请求 `AddressSpace.HOST`。Host 与 Device buffer 使用上文相同的
 按分配分析引擎及分组规则；仅使用 Host 存储不会申请 URMA。
-各 rank 的 `device_context(rank)` 使用通信域已配置的引擎，并跟踪上下文生命周期。
+HOST 将目标 worker 映射到域内 rank，通过 `add_domain_context` 传递通信域句柄。
+Simpler 使用该域已配置的引擎，在目标 L2 绑定上下文。
 
 在 A2/A3 上，用 `pld.tile.remote_load` 等操作读取编译器创建的 Host 域中其他 rank 的窗口时，
 Pass 会为该域申请 `workspace_engines=("sdma",)` 以映射远端窗口。访问本身仍使用
 MTE。用 `pl.load` 读取本地窗口、读取远端 Device 窗口均不会触发 SDMA 申请。
 只要有 Host 域请求 SDMA，代码生成就会给 `host_orch.py` 中的入口函数标记
-`_requires_sdma = True`。单次执行和预创建 L3 worker 都会在选择传输方式、启动 Simpler
-之前合并该标记和 L2 预取需求。[外部创建的通信域](../../user/distributed/03-execution.md#在程序之间共享外部表)
+`_requires_sdma = True`。预创建的 worker 综合该标记、CHIP 预取需求和调用方传入的
+`enable_sdma`，校验后续注册的程序。SDMA 需求本身不决定 L2 传输方式。
+[外部创建的通信域](../../user/distributed/03-execution.md#在程序之间共享外部表)
 在 worker 启动后才绑定内存来源，仍需显式配置。
 
 运行时 API 能力在 worker 初始化加载入口时检查一次，需要初始化时也检查 `initializer`

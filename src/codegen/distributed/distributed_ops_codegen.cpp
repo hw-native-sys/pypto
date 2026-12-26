@@ -122,7 +122,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   const auto roles = ir::GetCollectiveOperandRoles(call->op_);
   INTERNAL_CHECK_SPAN(roles.has_value(), call->span_) << "Missing builtin collective operand roles";
   std::vector<std::string> context_handles;
-  std::vector<std::string> context_exprs;
   for (size_t index : roles->context_args) {
     auto type = ir::As<ir::DistributedTensorType>(call->args_[index]->GetType());
     INTERNAL_CHECK_SPAN(type, call->span_) << "Builtin collective remote operand must be distributed";
@@ -131,9 +130,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
     const auto& buffer = type->window_buffer_.value();
     const auto handle = codegen.GetCommDomainHandleVar(buffer);
     context_handles.push_back(handle);
-    // Host mappings need the accessor to keep the context alive through dispatch.
-    context_exprs.push_back(buffer->memory_source_ == "host" ? handle + ".device_context(" + rank_expr + ")"
-                                                             : handle + "[" + rank_expr + "].device_ctx");
   }
   const auto& handle_var = context_handles.front();
   std::vector<std::string> ordering_handles;
@@ -162,7 +158,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
       const std::string shape = codegen.FormatShapeTuple(dist_type->shape_);
       const std::string dtype_enum =
           "DataType." + DistributedCodegen::DataTypeToSimplerEnum(dist_type->dtype_);
-      codegen.Emit(ta_var + ".add_tensor(" + arg_handle + "[" + rank_expr + "].buffers[\"" + name +
+      codegen.Emit(ta_var + ".add_tensor(" + arg_handle + ".member(" +
+                   codegen.LocalImportName(arg_handle + "_ranks") + "[" + rank_expr + "]).buffers[\"" + name +
                    "\"].tensor(shapes=" + shape + ", dtype=" + dtype_enum + "), " + tag + ")");
       continue;
     }
@@ -183,16 +180,21 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
 
   // Order this task against every domain it touches, including local-only
   // operands. Tokens stay after the real tensors and are not forwarded to AIV.
+  codegen.RecordOrderingTokens(variant, ordering_handles.size());
   for (const auto& handle : ordering_handles) {
     codegen.Emit(ta_var + ".add_tensor(tensors[\"" + handle + "_ord\"][" + rank_expr +
                  "], TensorArgType.INOUT)");
   }
   if (emit_rank_count) {
-    codegen.Emit(ta_var + ".add_scalar(" + handle_var + "[" + rank_expr + "].domain_size)");
+    codegen.Emit(ta_var + ".add_scalar(" + codegen.LocalImportName("builtins") + ".len(" + handle_var +
+                 ".workers))");
   }
   // Contexts follow remote-operand order, even when several share a domain.
   // Entry templates and the managed CHIP kernel signatures use this same ABI.
-  for (const auto& context : context_exprs) codegen.Emit(ta_var + ".add_scalar(" + context + ")");
+  for (const auto& handle : context_handles) {
+    codegen.Emit(ta_var + ".add_domain_context(" + handle + ", " +
+                 codegen.LocalImportName(handle + "_ranks") + "[" + rank_expr + "])");
+  }
   // A genuine dynamic scalar argument (e.g. all_to_all_v's core_num) — a
   // reference to its actual runtime value, unlike the `core_num` out-of-band
   // *attr* parameter just below, which is always baked as a literal.
@@ -283,8 +285,8 @@ REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
 // resulting ``WindowBuffer`` metadata is emitted as part of the domain's
 // ``buffers=[CommBufferSpec(...), ...]``
 // spec list before the first dispatch. The host_orch.py module never needs
-// to reach for the IR-level alloc op again — chip dispatch reads the device
-// wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning
+// to reach for the IR-level alloc op again — chip dispatch reads the view
+// from ``domain.member(domain_rank).buffers["<name>"].tensor(...)``. Returning
 // empty signals the surrounding ``AssignStmt`` visitor to drop the line.
 // ============================================================================
 REGISTER_DISTRIBUTED_OP(pld_tensor_alloc_window_buffer, "pld.tensor.alloc_window_buffer") {

@@ -136,6 +136,7 @@ class SimplerHostCallable:
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
+        Order conflicting accesses to shared windows across all readers and writers.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
             _make_dispatch_orchestration,
@@ -793,8 +794,7 @@ class DistributedCompiledProgram:
         Per-call inputs and outputs are reused-in-place **shared-memory** host
         ``torch.Tensor`` buffers (allocated before ``prepare()``) and/or
         worker-resident ``DeviceTensor`` arguments. Non-shared host tensors are
-        rejected as direct dispatch arguments because the forked chip worker
-        cannot see a buffer allocated after the fork. Explicit
+        rejected as direct dispatch arguments on both transports. Explicit
         ``alloc_tensor(init=...)``, ``copy_to`` and ``copy_from`` operations may
         still use ordinary contiguous CPU tensors: the runtime stages them
         through an owned POSIX shared-memory ``Buffer``.
@@ -819,9 +819,10 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Select mailbox transport for A2/A3 Host domains created
-                later with ``workspace_engines=("sdma",)``. Simpler owns the device
-                workspace. Compiled SDMA requirements also select mailbox transport.
+            enable_sdma: Set to True to allow later registration of programs
+                requiring SDMA if the initial programs do not require it.
+                Request peer access with workspace_engines=("sdma",) on the
+                domain and select the transport with l2_transport.
             disable_pgo: Disable Calendar caching and training for every chip function on
                 an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
             disable_pgo_for: Disable Calendar caching and training for selected chip functions
@@ -835,9 +836,11 @@ class DistributedCompiledProgram:
                 also replace a concrete SubWorker's generated body. Each name
                 must be a sub-worker the program declares; an unknown name
                 raises ``ValueError``. In multi-program mode the callbacks apply
-                to every prepared program. Serialization copies tensors in
-                the closure even after ``share_memory_()``. Return results via
-                task arguments or a shared mapping reopened in the callback.
+                to every prepared program. With mailbox, callbacks supplied
+                here inherit tensors placed in shared memory before startup.
+                Direct MPI serializes the callback and copies captured tensors.
+                Return MPI results through task arguments or reopen a shared
+                mapping in the callback.
             sub_worker_overrides: Deprecated alias for ``callbacks``.
             inherited_host_tensors: Host ranges that predate the fork and that
                 the caller **guarantees** are visible across processes — a
@@ -854,12 +857,14 @@ class DistributedCompiledProgram:
                 shared but not writable, which makes ``copy_from`` into it raise
                 instead of faulting in the forked child.
             startup_timeout_s: Optional positive finite bound, in seconds, for
-                the forked worker hierarchy to report startup readiness. ``None``
+                the worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
             rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
                 applied to generated, persistent and external RDMA DEVICE domains.
                 External domains may override it in ``create_comm_domain``.
-            l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
+            l2_transport: Use ``"mailbox"`` for local device pointers. Supplying callbacks
+                selects mailbox by default to preserve fork-inherited state. Use ``"mpi"``
+                to require Direct MPI and pass callback results through explicit outputs.
 
         Returns:
             A :class:`DistributedWorker`; use it as a context manager or call

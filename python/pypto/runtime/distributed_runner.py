@@ -25,9 +25,9 @@ import types
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -676,7 +676,7 @@ def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
 
 
 def _allocate_host_scratch(specs: Any, tensors: dict[str, Any], world_size: int = 1) -> None:
-    """Materialize generated scratch specs before the Worker forks its children."""
+    """Materialize generated scratch specs before the Worker starts its children."""
 
     def allocate(shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
         dtype = getattr(torch, dtype_name)
@@ -720,18 +720,70 @@ def _load_required_callbacks(output_dir: Path) -> set[str]:
 
 
 def _uses_internal_domains(entry_fn: Any) -> bool:
-    # Generated scopes index local rank contexts. MPI domains instead require
-    # a request opened outside Worker.run() and use member-based addressing.
     return getattr(entry_fn, "_has_internal_domains", False) is True
 
 
-def _default_l3_direct_mpi(platform: str, runtime_name: str, num_sub: int, enable_sdma: bool) -> bool:
+def _run_scoped_mpi_domains() -> bool:
+    # Before Simpler #3994, retained MPI windows require an out-of-Run request
+    # scope. Generated HOST entries first acquire these windows *inside* submit.
+    from simpler.task_interface import CommDomainHandle  # noqa: PLC0415
+
+    return not hasattr(CommDomainHandle, "request")
+
+
+def _supports_mpi_domains(entry_fn: Any) -> bool:
+    # Older generated HOST entries dereference chip-local contexts in the parent.
+    # Before get_or_allocate_domain they accepted a provider without marking internal domains.
+    if inspect.isfunction(entry_fn) and "_domain_provider" in inspect.signature(entry_fn).parameters:
+        return False
+    uses_windows = _uses_internal_domains(entry_fn) or isinstance(
+        getattr(entry_fn, "_window_requirements", None), dict
+    )
+    return not uses_windows or (
+        getattr(entry_fn, "_member_windows", False) is True and _run_scoped_mpi_domains()
+    )
+
+
+def local_l2_transport(*, domains: bool = False) -> str | None:
+    """Use Simpler's local default when MPI is installed, otherwise select mailbox."""
+    if (
+        sys.platform == "linux"
+        and importlib.util.find_spec("mpi4py") is not None
+        and hasattr(importlib.import_module("_task_interface"), "_MpiDirectProgress")
+        and (not domains or _run_scoped_mpi_domains())
+    ):
+        return None
+    return "mailbox"
+
+
+def _default_l3_direct_mpi(platform: str, runtime_name: str) -> bool:
     return (
         sys.platform == "linux"
         and platform in ("a2a3", "a2a3sim")
-        and runtime_name == "tensormap_and_ringbuffer"
-        and not (num_sub or enable_sdma)
+        and runtime_name
+        in (
+            "tensormap_and_ringbuffer",
+            "host_build_graph",
+        )
     )
+
+
+def _prepared_l2_transport(
+    requested: str | None, entries: Iterable[Any], *, has_callbacks: bool, inherited: bool
+) -> str | None:
+    """Choose one transport for every program sharing the prepared worker."""
+    if requested not in (None, "mailbox", "mpi"):
+        raise ValueError(f"l2_transport must be None, 'mailbox' or 'mpi', got {requested!r}")
+    # A supplied callback can write shared state outside its signature.
+    if requested == "mailbox" or (requested is None and has_callbacks):
+        return "mailbox"
+    if inherited or not all(_supports_mpi_domains(entry) for entry in entries):
+        if requested == "mpi":
+            raise ValueError(
+                "l2_transport='mpi' requires MPI-compatible HOST entries and no inherited_host_tensors"
+            )
+        return "mailbox"
+    return requested
 
 
 def _construct_worker(
@@ -739,11 +791,10 @@ def _construct_worker(
     platform: str,
     runtime_name: str,
     num_sub: int,
-    enable_sdma: bool = False,
     startup_timeout_s: float | None = None,
     *,
     disable_pgo: bool = False,
-    use_direct_mpi: bool | None = None,
+    l2_transport: str | None = None,
 ) -> Any:
     """Construct a Simpler L3 Worker from the distributed config."""
     if startup_timeout_s is not None and (not math.isfinite(startup_timeout_s) or startup_timeout_s <= 0):
@@ -758,13 +809,13 @@ def _construct_worker(
     # chip and subworker children. Keep the configured device order intact.
     children = [WorkerSpec(2, device_id=device) for device in dc.device_ids]
     children.extend(WorkerSpec(kind="sub") for _ in range(num_sub))
-    if use_direct_mpi is None:
-        use_direct_mpi = _default_l3_direct_mpi(platform, runtime_name, num_sub, enable_sdma)
-    if use_direct_mpi:
-        use_direct_mpi = importlib.util.find_spec("mpi4py") is not None and hasattr(
-            importlib.import_module("_task_interface"), "_MpiDirectProgress"
-        )
-
+    use_direct_mpi = (
+        l2_transport != "mailbox"
+        and _default_l3_direct_mpi(platform, runtime_name)
+        and local_l2_transport() is None
+    )
+    if l2_transport == "mpi" and not use_direct_mpi:
+        raise ValueError("l2_transport='mpi' requires Linux A2/A3, MPI-enabled Simpler and mpi4py")
     options = {} if startup_timeout_s is None else {"startup_timeout_s": startup_timeout_s}
     worker = Worker(
         WorkerSpec(3, children=children),
@@ -834,23 +885,42 @@ def _pgo_chip_names(names: object) -> frozenset[str]:
     return frozenset(result)
 
 
+# WorkerSpec serializes even mailbox registrations. Send a reference to the
+# pre-fork callback so a captured shared tensor keeps its original storage.
+_FORK_CALLBACKS: dict[str, Callable[..., Any]] = {}
+
+
+def _invoke_fork_callback(key: str, args: Any) -> Any:
+    return _FORK_CALLBACKS[key](args)
+
+
+@contextmanager
+def _fork_callback_keys(callbacks: Mapping[str, Callable[..., Any]]) -> Iterator[dict[str, str]]:
+    """Keep bindings until the local children fork, including on concurrent prepares."""
+    keys = {name: uuid.uuid4().hex for name in callbacks}
+    try:
+        _FORK_CALLBACKS.update((key, callbacks[name]) for name, key in keys.items())
+        yield keys
+    finally:
+        # Each mailbox child has its own copy. Drop parent references on startup failure too.
+        for key in keys.values():
+            _FORK_CALLBACKS.pop(key, None)
+
+
 def _register_callables(
     w: Any,
     sub_worker_fns: dict[str, Any],
     chip_callables: dict[str, Any],
     *,
     disable_pgo_for: frozenset[str] = frozenset(),
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Register SubWorker + Chip callables before ``w.init()``.
-
-    Simpler publishes the registered callables to the matching children
-    during startup. The generated host orchestration submits their handles via
-    ``orch.submit_sub(sub_ids[name], …)`` / ``orch.submit_next_level(callables[name], …)``.
-    """
-    # ``w.register`` returns an opaque ``CallableHandle`` (runtime #891); typed
-    # ``Any`` here and threaded straight back into ``submit_sub`` /
-    # ``submit_next_level``, which accept the handle.
-    sub_ids: dict[str, Any] = {name: w.register(fn, kind="sub") for name, fn in sub_worker_fns.items()}
+    fork_keys: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Register generated code and user callbacks before starting the worker."""
+    sub_ids: dict[str, Any] = {}
+    for name, fn in sub_worker_fns.items():
+        if fork_keys and name in fork_keys:
+            fn = partial(_invoke_fork_callback, fork_keys[name])
+        sub_ids[name] = w.register(fn, kind="sub")
     # A host control tensor can change the schedule within a single Calendar bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
@@ -1587,7 +1657,7 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     rdma_config: Any = None,
-) -> Callable[..., None]:
+) -> Callable[[Any, Any, Any], None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
     # binds ``pld.system.world_size()`` to this kwarg uniformly across comm
@@ -1772,9 +1842,8 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
-    chip_callables, runtime_name, chip_sdma = _assemble_chip_callables(compiled)
+    chip_callables, runtime_name, _ = _assemble_chip_callables(compiled)
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
-    enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
     # The one-shot API uses torch.Tensor for both kinds of arguments. Unbox
     # scalar slots before prebinding turns tensors into Simpler descriptors.
@@ -1827,8 +1896,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 compiled.platform,
                 runtime_name,
                 num_sub,
-                enable_sdma=enable_sdma,
-                use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
+                l2_transport=None if _supports_mpi_domains(entry_fn) else "mailbox",
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
@@ -1973,7 +2041,7 @@ class DistributedWorker(Worker):
     Holds an initialized Simpler L3 Worker plus all setup artifacts
     (chip callables, host_orch entry, sub-worker fns, comm bootstrap) so the
     expensive setup — ``_compile_and_assemble``, generated-module loading, Worker
-    construction + registration + ``init()`` (fork) — happens exactly once.
+    construction + registration + ``init()`` — happens exactly once.
 
     The optional ``config`` fixes ring capacities at worker initialization
     for all programs. Omit ring settings on later dispatches to inherit them.
@@ -1988,9 +2056,8 @@ class DistributedWorker(Worker):
 
     Per-call IO buffers (inputs **and** outputs) are shared-memory host
     ``torch.Tensor`` objects allocated **before** :meth:`prepare` and reused in
-    place across dispatches — the forked chip worker reads/writes them through
-    the inherited shared mapping, and outputs are read straight back from the
-    tensor (no ``copy_from``). Explicit :meth:`alloc_tensor` /
+    place across dispatches. Read outputs from the tensor after completion
+    without an explicit ``copy_from``. Explicit :meth:`alloc_tensor` /
     :meth:`alloc_stacked_tensor` uploads and copy-backs stage through
     runtime-owned POSIX-shm Buffers, so their CPU-contiguous host endpoints may
     be ordinary tensors created after ``prepare``.
@@ -2002,9 +2069,9 @@ class DistributedWorker(Worker):
     The caller owns the files and must keep them open until initialization completes.
 
     Simpler initializes the device SDMA workspace on owned program workers.
-    For external A2/A3 Host domains that need peer access, pass ``enable_sdma=True``
-    to select mailbox transport and ``workspace_engines=("sdma",)`` when creating
-    the domain. Compiled SDMA requirements also select mailbox transport.
+    For external A2/A3 Host domains that need peer access, set
+    ``workspace_engines=("sdma",)`` when creating the domain. The legacy
+    ``enable_sdma`` argument remains accepted and does not select a transport.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
     disables Calendar caching and training across the worker. Use ``disable_pgo_for``
@@ -2037,10 +2104,9 @@ class DistributedWorker(Worker):
     binding raises ``ValueError`` at prepare time. A callback may also replace a
     concrete SubWorker's generated body. Each name must be a sub-worker the
     program declares; an unknown name raises ``ValueError``.
-    Simpler serializes callbacks for child processes. Pass mutable results
-    through task arguments or explicitly shared storage. A tensor captured
-    by the closure is copied even if the parent called ``share_memory_()``.
-    (``sub_worker_overrides`` is a deprecated alias for ``callbacks``.)
+    Caller-supplied callbacks default to mailbox to preserve inherited state.
+    Select ``l2_transport="mpi"`` for callbacks that return results through
+    explicit outputs. ``sub_worker_overrides`` is a deprecated alias for ``callbacks``.
 
     **Multi-program dispatch.** Pass a sequence of compatible
     :class:`DistributedCompiledProgram` objects (or use
@@ -2091,10 +2157,6 @@ class DistributedWorker(Worker):
     ) -> None:
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
         self._init_runtime_state(persistent=persistent)
-        if l2_transport not in (None, "mailbox"):
-            raise ValueError(
-                f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
-            )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         disabled_names = _pgo_chip_names(disable_pgo_for)
         self._disable_pgo_for = disabled_names
@@ -2215,31 +2277,23 @@ class DistributedWorker(Worker):
             self._num_sub = num_sub
             self._enable_sdma = enable_sdma
             self._next_persistent_index = len(programs)
-
-            # One worker hosts all programs. Register their callables before
-            # startup and keep the resulting handles in each program's state.
-            self._uses_direct_mpi = (
-                l2_transport is None
-                and _default_l3_direct_mpi(primary.platform, runtime_name, num_sub, enable_sdma)
-                and not inherited
-                and not window_sources
-                and not any(
-                    state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
-                    for state in self._states.values()
-                )
-            )
             self._w = _construct_worker(
                 self.dc,
                 primary.platform,
                 runtime_name,
                 num_sub,
-                enable_sdma=enable_sdma,
                 disable_pgo=disable_pgo,
                 startup_timeout_s=startup_timeout_s,
-                use_direct_mpi=self._uses_direct_mpi,
+                l2_transport=_prepared_l2_transport(
+                    l2_transport,
+                    (state["entry_fn"] for state in self._states.values()),
+                    has_callbacks=bool(callbacks),
+                    inherited=bool(inherited),
+                ),
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
-            self._register_and_start_worker(loaded, config, disabled_names)
+            with _fork_callback_keys({} if self._uses_direct_mpi else callbacks) as fork_keys:
+                self._register_and_start_worker(loaded, config, disabled_names, fork_keys)
             self._root = _RootOrchestration(self._w)
 
             self._bind_intermediates()
@@ -2298,6 +2352,7 @@ class DistributedWorker(Worker):
         loaded: Sequence[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]],
         config: RunConfig | None,
         disable_pgo_for: frozenset[str],
+        fork_keys: Mapping[str, str],
     ) -> None:
         """Publish all callables before the shared worker starts its children."""
         from ._execution_mode import claim_program_mode  # noqa: PLC0415
@@ -2306,7 +2361,7 @@ class DistributedWorker(Worker):
         bind_tensor_arg_owner(self._w, self)
         for prog, chip_callables, sub_worker_fns in loaded:
             sub_ids, chip_cids = _register_callables(
-                self._w, sub_worker_fns, chip_callables, disable_pgo_for=disable_pgo_for
+                self._w, sub_worker_fns, chip_callables, disable_pgo_for=disable_pgo_for, fork_keys=fork_keys
             )
             self._states[prog]["sub_ids"] = sub_ids
             self._states[prog]["chip_cids"] = chip_cids
@@ -3254,9 +3309,8 @@ class DistributedWorker(Worker):
 
         - a **shared-memory** host ``torch.Tensor`` (call ``.share_memory_()``
           and allocate it **before** :meth:`prepare`, then reuse the same buffer
-          across dispatches, updating its contents in place). The forked chip
-          worker reads/writes it through the inherited shared mapping; read
-          outputs back directly from the tensor — no ``copy_from`` needed.
+          across dispatches, updating its contents in place). After completion, read outputs
+          directly from the tensor without an explicit ``copy_from``.
         - a worker-resident :class:`~pypto.runtime.DeviceTensor` (e.g. a static
           weight from :meth:`alloc_tensor`) or a simpler ``Tensor``.
         - for ``pl.Array[N, pl.Tensor[...]]``, a :class:`StackedDeviceTensor`
@@ -3946,10 +4000,10 @@ class DistributedWorker(Worker):
 
         infos = compiled._get_metadata()[0]
         window_reqs = entry_window_requirements(entry_fn, infos)
-        if self._uses_direct_mpi and (window_reqs or bound_sources or _uses_internal_domains(entry_fn)):
+        if self._uses_direct_mpi and not _supports_mpi_domains(entry_fn):
             raise ValueError(
-                "DistributedWorker initialized in direct MPI mode cannot dynamically register a program "
-                "requiring internal domains or window sources"
+                "Direct MPI requires an MPI-compatible HOST entry for dynamic registration. "
+                "Recompile the program or prepare the worker with l2_transport='mailbox'."
             )
 
         world_size = len(compiled._distributed_config.device_ids)
@@ -4140,6 +4194,10 @@ class DistributedWorker(Worker):
             self._require_open("create_comm_domain")
             if self._closing:
                 raise RuntimeError("cannot create a communication domain while worker is closing")
+            if self._uses_direct_mpi and not _run_scoped_mpi_domains():
+                raise RuntimeError(
+                    "This Simpler version requires l2_transport='mailbox' for external domains"
+                )
             error = self._drain_dispatch_handles()
             if error is not None:
                 raise error
@@ -4175,6 +4233,22 @@ class DistributedWorker(Worker):
                     self._external_domains.pop(domain._ref, None)
                 self._external_cleanup.discard(domain)
         return first_error
+
+    def _fence_domain_backing(self, native: Any) -> None:
+        """Finish an accepted release held by Runs with no explicit window argument."""
+        # Admission is serialized by the caller. Both local and MPI L2s can retain
+        # windows even for a Host-only task. Stop at the actual free.
+        with self._dispatch_cv:
+            pending = sorted(self._active_dispatch_handles, key=lambda item: item._dispatch_id)
+        for handle in pending:
+            if native.freed:
+                break
+            try:
+                handle.result()
+            except Exception:
+                # Terminal errors remain on the unrelated Run for its owner.
+                if not handle.done:
+                    raise
 
     def _release_external_domain(self, domain: CommDomain, *, unwinding: bool = False) -> None:
         with self._dispatch_submit_mu:
