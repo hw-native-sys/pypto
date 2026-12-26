@@ -119,6 +119,25 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
+def _unreleased_l2_host_addresses(worker: Any) -> set[int]:
+    """Find Host addresses kept by a failed launch without a RunHandle."""
+    from simpler.buffer import AddressSpace  # noqa: PLC0415
+
+    # A failed native launch drops its reservation but Simpler keeps
+    # the call values until release is proven. Its failure flag alone
+    # cannot identify which packet is affected.
+    addresses: set[int] = set()
+    for run_id, values in worker._chip_call_values.items():
+        if run_id in worker._chip_run_touched_identities:
+            continue
+        packet = values.args
+        for i in range(packet.tensor_count()):
+            view = packet.tensor(i)
+            if view.address_space == AddressSpace.HOST:
+                addresses.add(int(view.data))
+    return addresses
+
+
 def _retire_l2_host_imports(worker: Any, args: Any) -> None:
     """Retire borrowed Host registrations on completion or failed packing."""
     state: dict[str, Any] = getattr(worker, "__dict__", {})
@@ -131,6 +150,8 @@ def _retire_l2_host_imports(worker: Any, args: Any) -> None:
     retired: list[Any] = []
     with worker._registry_lock:
         handles = worker._fork_tensor_handles
+        recovery = state.setdefault("_pypto_l2_recovery", {})
+        unreleased = _unreleased_l2_host_addresses(worker) if worker._source_context_failed else ()
         for base, storage in pending.pop(args, {}).items():
             handle = handles.get(base)
             if handle is None or not handle._fork_storages or storage not in handle._fork_storages:
@@ -138,13 +159,12 @@ def _retire_l2_host_imports(worker: Any, args: Any) -> None:
             if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
                 continue
             active = any(handle.identity in used for used in worker._chip_run_touched_identities.values())
-            if active or worker._source_context_failed:
-                # An interrupted wait can leave a reservation behind. A
-                # failed native launch can drop it without proving release.
-                # Keep the storage on the registered buffer until its last
-                # user retires it or Simpler clears it during owner close.
-                handle._pypto_l2_storage = storage
+            if active or any(base <= address < base + handle.nbytes for address in unreleased):
+                # Simpler can clear its buffer table before native teardown.
+                # Retain these owners separately through a failed close.
+                recovery[handle.identity] = storage
                 continue
+            recovery.pop(handle.identity, None)
             del handles[base]
             retired.append(handle.identity)
     registry = state.get("_chip_import_registry")
@@ -340,6 +360,7 @@ class ChipWorker(Worker):
             # map, and registration cache intact so the same cleanup journal
             # can be driven again.
             raise
+        getattr(self._impl, "__dict__", {}).pop("_pypto_l2_recovery", None)
         self._impl_close_pending = False
         self._impl_needs_rebuild = True
         self._impl_finalizer.detach()

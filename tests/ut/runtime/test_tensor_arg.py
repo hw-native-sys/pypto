@@ -360,24 +360,41 @@ def test_l2_mixed_width_views_can_share_an_aligned_suffix():
             getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
 
 
-def test_l2_failed_launch_retains_storage_for_the_owner():
+def test_l2_failed_launch_retains_only_affected_storage_through_close_retry():
     from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
-    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
-    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+    from pypto.runtime.worker import ChipWorker, _retire_l2_host_imports  # noqa: PLC0415
 
-    with Worker(WorkerSpec(2, device_id=0)) as worker:
-        tensor = torch.ones(128)
-        storage = weakref.ref(tensor.untyped_storage())
-        args = _coerced_to_orch_args([tensor], worker)
-        run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
-        getattr(worker, "_discard_l2_reservation")(run_id, safe=False)
-        _retire_l2_host_imports(worker, args)
-        del tensor, args
-        gc.collect()
-        assert storage() is not None
-    # This unit-level Worker has no initialized chip to tear down. Its
-    # host registry goes away with the owner.
-    del worker
+    owner = ChipWorker(auto_init=False)
+    worker = getattr(owner, "_impl")
+    with patch.object(worker, "init"):
+        owner.init()
+    tensor = torch.ones(128)[8:]
+    storage = weakref.ref(tensor.untyped_storage())
+    args = _coerced_to_orch_args([tensor], worker)
+    run_id, *_ = worker._reserve_l2_args(0, args, None)
+    worker._discard_l2_reservation(run_id, safe=False)
+    _retire_l2_host_imports(worker, args)
+    del tensor, args
+
+    raw = bytearray(512)
+    fresh = torch.frombuffer(raw, dtype=torch.float32)
+    with pytest.raises(ValueError, match="not contiguous"):
+        _coerced_to_orch_args([fresh, fresh[::2]], worker)
+    narrow = torch.frombuffer(raw, dtype=torch.float32, count=64)
+    retry = _coerced_to_orch_args([narrow], worker)
+    _retire_l2_host_imports(worker, retry)
+
+    def fail_after_buffer_cleanup():
+        # Simpler can drop the registry before native finalization fails.
+        worker._fork_tensor_handles.clear()
+        raise RuntimeError("teardown pending")
+
+    with patch.object(worker, "close", fail_after_buffer_cleanup):
+        with pytest.raises(RuntimeError, match="teardown pending"):
+            owner.close()
+    gc.collect()
+    assert storage() is not None
+    owner.close()
     gc.collect()
     assert storage() is None
 
