@@ -451,7 +451,16 @@ struct HostCollectiveRule {
 
 CallPtr MakeMemberCall(const CallPtr& call, const HostCollectiveRule& rule, const std::string& name) {
   auto member = MutableCopy(call);
-  std::unordered_map<const Expr*, VarPtr> dimensions;
+  std::vector<std::pair<ExprPtr, VarPtr>> dimensions;
+  auto find_or_insert_dim = [&](const ExprPtr& dim) -> VarPtr {
+    for (const auto& [existing, var] : dimensions) {
+      if (AreExprsEqual(existing, dim)) return var;
+    }
+    auto var = std::make_shared<Var>(name + "_dim" + std::to_string(dimensions.size()),
+                                     std::make_shared<ScalarType>(DataType::INDEX), dim->span_);
+    dimensions.emplace_back(dim, var);
+    return var;
+  };
   for (size_t i = 0; i < member->args_.size(); ++i) {
     auto& arg = member->args_[i];
     // AllToAllV's trailing block limit can be a literal or a HOST scalar.
@@ -459,17 +468,13 @@ CallPtr MakeMemberCall(const CallPtr& call, const HostCollectiveRule& rule, cons
     auto type = arg->GetType();
     if (auto window = As<DistributedTensorType>(type)) {
       // A runtime extent can be a HOST-local SSA expression, e.g. the
-      // synthesized signal's world_size. Bind it from the caller's window
-      // descriptor instead of referencing a local across function scopes.
+      // synthesized signal's world_size or a composite dynamic dimension. Bind
+      // structurally equal extents to the same parameter symbol so builtin
+      // type deduction preserves shape-equality checks across separate windows.
       auto shape = window->shape_;
       for (auto& dim : shape) {
         if (IsA<ConstInt>(dim)) continue;
-        auto [it, inserted] = dimensions.try_emplace(dim.get());
-        if (inserted) {
-          it->second = std::make_shared<Var>(name + "_dim" + std::to_string(dimensions.size()),
-                                             std::make_shared<ScalarType>(DataType::INDEX), dim->span_);
-        }
-        dim = it->second;
+        dim = find_or_insert_dim(dim);
       }
       type = std::make_shared<DistributedTensorType>(std::move(shape), window->dtype_);
     }

@@ -603,8 +603,8 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
       emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
-      emitter_.EmitLine("from simpler.group import array_element, view_fields, " + ImportAs("window_members") +
-                        ", require_host");
+      emitter_.EmitLine("from simpler.group import array_element, view_fields, " +
+                        ImportAs("window_members") + ", require_host");
     }
 
     // Recover pl.dynamic() shape dims into local bindings before the body walk

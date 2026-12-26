@@ -17,6 +17,7 @@ Per-dispatch structural expectations separately pin builtin arguments and attrs.
 
 """
 
+import textwrap
 from typing import Any, cast
 
 import pypto.language as pl
@@ -24,7 +25,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.pypto_core import backend as _backend
-from pypto.pypto_core import ir, passes
+from pypto.pypto_core import codegen, ir, passes
 
 
 def _get_func(program: ir.Program, name: str) -> ir.Function:
@@ -1060,6 +1061,68 @@ def test_host_allgather_lowers_to_namesake_builtin():
         kwargs={"dtype": pl.FP32},
         attrs={"dtype": pl.FP32},
     )
+
+
+@pytest.mark.parametrize("kind", ["allgather", "all_to_all", "all_to_all_v"])
+def test_host_collective_deduplicates_composite_dynamic_window_shapes(kind: str):
+    """Separate pld.window sites with structurally equal composite shapes share one dim Var."""
+    inp_rows = 1 if kind == "allgather" else 2
+    calls = {
+        "allgather": "pld.tensor.allgather(inp, data, signal)",
+        "all_to_all": "pld.tensor.all_to_all(inp, data, signal)",
+        "all_to_all_v": "pld.tensor.all_to_all_v(inp, data, signal, counts, recv)",
+    }
+    parsed = cast(
+        ir.Program,
+        pl.parse(
+            textwrap.dedent(f"""
+        import pypto.language as pl
+        import pypto.language.distributed as pld
+
+        N = pl.dynamic("N")
+
+        @pl.program
+        class P:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def chip(
+                self,
+                inp: pld.DistributedTensor[[{inp_rows}, N * 2], pl.FP32],
+                data: pld.DistributedTensor[[2, N * 2], pl.FP32],
+                sig: pld.DistributedTensor[[2, 1], pl.INT32],
+                counts: pld.DistributedTensor[[2, 1], pl.INT32],
+                recv: pld.DistributedTensor[[2, 1], pl.INT32],
+            ):
+                return data
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host_orch(self, x: pl.Tensor[[N], pl.FP32]):
+                inp_buf = pld.alloc_window_buffer({inp_rows} * (N * 2) * pl.FP32.get_byte())
+                data_buf = pld.alloc_window_buffer(2 * (N * 2) * pl.FP32.get_byte())
+                sig_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                counts_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                recv_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                inp = pld.window(inp_buf, [{inp_rows}, N * 2], dtype=pl.FP32)
+                data = pld.window(data_buf, [2, N * 2], dtype=pl.FP32)
+                signal = pld.window(sig_buf, [2, 1], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [2, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [2, 1], dtype=pl.INT32)
+                for r in pl.range(2):
+                    self.chip(inp, data, signal, counts, recv, worker=r)
+                {calls[kind]}
+                return 0
+        """)
+        ),
+    )
+    program = cast(ir.Program, passes.materialize_comm_domain_scopes()(parsed))
+    result = cast(ir.Program, passes.lower_host_tensor_collectives()(program))
+    _, builtin, _ = _group_call(result, f"builtin.tensor.{kind}")
+    first_type, second_type = builtin.args[0].type, builtin.args[1].type
+    assert isinstance(first_type, ir.DistributedTensorType)
+    assert isinstance(second_type, ir.DistributedTensorType)
+    assert first_type.shape[1] is second_type.shape[1]
+    dist_program = cast(ir.Program, passes.materialize_dist_tensor_ctx()(result))
+    source = codegen.DistributedCodegen().generate(dist_program)
+    assert f'callables["builtin.tensor.{kind}__' in source
 
 
 def test_host_allgather_rejects_aliased_input_target_windows():
