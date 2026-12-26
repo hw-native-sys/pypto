@@ -337,6 +337,7 @@ def test_l2_disjoint_frombuffer_views_share_the_containing_storage(reverse, dtyp
 
 def test_l2_mixed_width_views_can_share_an_aligned_suffix():
     from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
     from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
     raw = bytearray(512)
@@ -350,10 +351,35 @@ def test_l2_mixed_width_views_can_share_an_aligned_suffix():
             assert int.from_bytes(view.buffer.body, "little") + view.byte_offset == tensor.data_ptr()
         run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
         try:
+            # An interrupted wait may unwind the PyPTO call before the
+            # underlying reservation is retired. TaskArgs only has descriptors.
+            _retire_l2_host_imports(worker, args)
             other = _coerced_to_orch_args([first, second], worker)
             assert other.tensor(0).buffer.identity == args.tensor(0).buffer.identity
         finally:
             getattr(worker, "_discard_l2_reservation")(run_id, safe=True)
+
+
+def test_l2_failed_launch_retains_storage_for_the_owner():
+    from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+    from pypto.runtime.worker import _retire_l2_host_imports  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        tensor = torch.ones(128)
+        storage = weakref.ref(tensor.untyped_storage())
+        args = _coerced_to_orch_args([tensor], worker)
+        run_id, *_ = getattr(worker, "_reserve_l2_args")(0, args, None)
+        getattr(worker, "_discard_l2_reservation")(run_id, safe=False)
+        _retire_l2_host_imports(worker, args)
+        del tensor, args
+        gc.collect()
+        assert storage() is not None
+    # This unit-level Worker has no initialized chip to tear down. Its
+    # host registry goes away with the owner.
+    del worker
+    gc.collect()
+    assert storage() is None
 
 
 def test_l2_descriptor_failure_rolls_back_the_unpacked_tensor():

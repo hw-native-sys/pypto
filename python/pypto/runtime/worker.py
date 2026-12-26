@@ -137,7 +137,13 @@ def _retire_l2_host_imports(worker: Any, args: Any) -> None:
                 continue
             if any(base in other and other[base] in handle._fork_storages for other in pending.values()):
                 continue
-            if any(handle.identity in used for used in worker._chip_run_touched_identities.values()):
+            active = any(handle.identity in used for used in worker._chip_run_touched_identities.values())
+            if active or worker._source_context_failed:
+                # An interrupted wait can leave a reservation behind. A
+                # failed native launch can drop it without proving release.
+                # Keep the storage on the registered buffer until its last
+                # user retires it or Simpler clears it during owner close.
+                handle._pypto_l2_storage = storage
                 continue
             del handles[base]
             retired.append(handle.identity)
