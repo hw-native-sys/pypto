@@ -350,3 +350,43 @@ def literal_condition(node: ast.expr) -> bool | None:
         except (KeyError, TypeError):
             return None
     return None
+
+
+def decisive_boolean_condition(node: ast.expr) -> bool | None:
+    """Resolve a pure Boolean tree, treating runtime leaves as unknown."""
+    if not (isinstance(node, ast.BoolOp) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not))):
+        return None
+
+    # Check the entire tree before folding. DSL Boolean operators evaluate
+    # both sides, so even a decisive operand cannot hide a call or a trap.
+    def integer_operand(term: ast.expr) -> bool:
+        term = _normalize_signed_literal(term)
+        return isinstance(term, ast.Name) or (isinstance(term, ast.Constant) and type(term.value) is int)
+
+    def simple(term: ast.expr) -> bool:
+        if isinstance(term, ast.BoolOp):
+            return all(simple(value) for value in term.values)
+        if isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not):
+            return simple(term.operand)
+        if isinstance(term, ast.Compare) and len(term.ops) == 1:
+            return isinstance(term.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) and all(
+                integer_operand(value) for value in (term.left, term.comparators[0])
+            )
+        return isinstance(term, ast.Name) or (isinstance(term, ast.Constant) and type(term.value) is bool)
+
+    def resolve(term: ast.expr) -> bool | None:
+        if isinstance(term, ast.UnaryOp):
+            value = resolve(term.operand)
+            return None if value is None else not value
+        if isinstance(term, ast.BoolOp):
+            decisive = isinstance(term.op, ast.Or)
+            unknown = False
+            for operand in term.values:
+                value = resolve(operand)
+                if value is decisive:
+                    return decisive
+                unknown |= value is None
+            return None if unknown else not decisive
+        return literal_condition(term)
+
+    return resolve(node) if simple(node) else None
