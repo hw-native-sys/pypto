@@ -79,8 +79,9 @@ class BufferViewAnalysis : public IRVisitor {
     IRVisitor::VisitStmt_(op);
     if (!follow_joins_ || !op->then_body_ || !op->else_body_ ||
         op->then_body_->yield_values_.size() < op->return_vars_.size() ||
-        op->else_body_->yield_values_.size() < op->return_vars_.size())
+        op->else_body_->yield_values_.size() < op->return_vars_.size()) {
       return;
+    }
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       const auto& left = op->then_body_->yield_values_[i];
       const auto& right = op->else_body_->yield_values_[i];
@@ -108,8 +109,9 @@ class BufferViewAnalysis : public IRVisitor {
         const auto& yielded = op->body_->yield_values_[i];
         if (!arg || !arg->initValue_ || (yielded != arg && yielded != arg->initValue_) ||
             !SameWindowStorage(arg->initValue_, arg) ||
-            !SameWindowStorage(arg->initValue_, op->return_vars_[i]) || !IsWindow(arg->initValue_))
+            !SameWindowStorage(arg->initValue_, op->return_vars_[i]) || !IsWindow(arg->initValue_)) {
           continue;
+        }
         const auto view = Get(arg->initValue_);
         views_[arg.get()] = view;
         views_[op->return_vars_[i].get()] = view;

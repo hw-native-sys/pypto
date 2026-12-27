@@ -513,13 +513,15 @@ class LifetimeAnalyzer : public IRVisitor {
       const auto src = source ? GetTileTypeWithMemRef(source->GetType()) : nullptr;
       const auto dst = GetTileTypeWithMemRef(assign->var_->GetType());
       if (!memory_reuse::SameKnownTileMemorySpace(src, dst) || src->GetMemorySpace() != MemorySpace::Vec ||
-          src->dtype_ != dst->dtype_)
+          src->dtype_ != dst->dtype_) {
         break;
+      }
       const auto before = tile_view_semantics::GetEffectiveTileView(*src);
       const auto after = tile_view_semantics::GetEffectiveTileView(*dst);
       if (before.blayout != TileLayout::row_major || before.slayout != TileLayout::none_box ||
-          before.blayout != after.blayout || before.slayout != after.slayout)
+          before.blayout != after.blayout || before.slayout != after.slayout) {
         break;
+      }
       const auto from = GetDefinedMemRef(src);
       const auto to = GetDefinedMemRef(dst);
       if (!declared_bases_.count(to->base_.get())) break;

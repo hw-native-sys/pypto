@@ -299,11 +299,13 @@ struct AccessWindow {
 std::optional<AccessWindow> GetAccessWindow(const VarPtr& value, const BufferViewAnalysis& views,
                                             const backend::Backend* target) {
   const auto tile = GetTileTypeWithMemRef(value->GetType());
-  if (!tile || !tile->GetMemorySpace()) return std::nullopt;
-  const auto bytes = utils::StaticPhysicalAllocationBytes(tile, *tile->GetMemorySpace(), target);
+  if (!tile) return std::nullopt;
+  const auto space = tile->GetMemorySpace();
+  if (!space) return std::nullopt;
+  const auto bytes = utils::StaticPhysicalAllocationBytes(tile, *space, target);
   if (!bytes || *bytes == 0) return std::nullopt;
   const auto view = views.Get(value);
-  if (*tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2) {
+  if (*space != MemorySpace::Vec || tile->shape_.size() != 2) {
     if (view.window) return std::nullopt;
     return AccessWindow{*bytes, *bytes, *bytes};
   }
@@ -1013,6 +1015,7 @@ void CheckDeclaredUses(const Var* base, std::vector<BoundMember> writers,
   if (writers.empty() || reads.empty()) return;
   std::sort(writers.begin(), writers.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
   std::vector<int> coordinates;
+  coordinates.reserve(writers.size());
   for (const auto& writer : writers) coordinates.push_back(writer.reverse);
   std::sort(coordinates.begin(), coordinates.end());
 
@@ -1107,9 +1110,11 @@ void CheckDeclaredRanges(const Var* base, const std::vector<BoundMember>& writer
   unsigned __int128 bit = 1;
   for (auto diff = key(endpoints[lo]) ^ high; diff > 1; diff >>= 1) bit <<= 1;
   const auto split = high & ~(bit - 1);
-  const size_t mid = std::lower_bound(endpoints.begin() + lo, endpoints.begin() + hi, split,
-                                      [&](auto value, auto bound) { return key(value) < bound; }) -
-                     endpoints.begin();
+  const auto range_begin = endpoints.begin() + static_cast<std::ptrdiff_t>(lo);
+  const auto range_end = endpoints.begin() + static_cast<std::ptrdiff_t>(hi);
+  const auto pivot = std::lower_bound(range_begin, range_end, split,
+                                      [&](auto value, auto bound) { return key(value) < bound; });
+  const size_t mid = static_cast<size_t>(pivot - endpoints.begin());
   for (const auto& [first, last] : {std::pair{lo, mid}, std::pair{mid, hi}}) {
     const auto intersects = [begin = endpoints[first], end = endpoints[last]](const BoundMember& member) {
       return member.begin < end && begin < member.end;
@@ -1149,16 +1154,19 @@ struct DeclaredSlot {
       const auto phase = member.begin % pitch;
       const bool dense = member.pitch == member.width;
       if (dense ? phase != 0 || member.end % pitch != 0
-                : member.pitch != pitch || phase + member.width > pitch)
+                : member.pitch != pitch || phase + member.width > pitch) {
         return false;
+      }
       first = std::max(first, member.begin / pitch);
       last = std::min(last, (member.end - 1) / pitch);
       return first <= last;
     };
-    for (const auto& write : writers)
+    for (const auto& write : writers) {
       if (!compatible(write)) return;
-    for (const auto& read : reads)
+    }
+    for (const auto& read : reads) {
       if (!compatible(read.origin)) return;
+    }
     const auto project = [&](BoundMember& member) {
       member.begin %= pitch;
       member.end = member.begin + (member.pitch == member.width ? pitch : member.width);
