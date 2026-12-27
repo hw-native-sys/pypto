@@ -192,7 +192,11 @@ def repeat_increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar
 
 同一注册内，如果任务顺序、数量、内核、启动宽度、依赖关系或 Graph 插入位置不兼容，
 请使用不同的桶号。每个 Graph 的 [`calendar_hash`](../language/01-functions.md)
-独立于顶层桶号。对于读取 HOST 控制张量的 CHIP 程序，PyPTO 仍会在注册时关闭缓存。
+独立于顶层桶号。
+
+读取 HOST 控制张量时，Calendar 缓存默认仍然开启。如果 `pl.read` 读出的值会改变
+调度，调用方应根据该值选择桶号。例如，上例中的循环次数若来自 HOST 张量，
+即使张量地址不变，也应按本次读出的次数分桶。
 
 原先在 `RunConfig`、即时调用、HOST 调用或 `pl.submit` 里通过 `outer_calendar_hash=`
 指定桶号的代码，需要将分桶逻辑移入 CHIP 函数体。使用新版 Simpler 头文件重新编译已有的编排产物。
@@ -204,10 +208,10 @@ def repeat_increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar
 就会继续复用。需要重新训练时，请为对应层选择新桶号。该选项不影响编译和其他运行时。
 使用即时执行模式时，可在 `pypto.torch.init()` 中设置一次或使用默认值。
 
-在 A5 真机或仿真的 `host_build_graph` 运行时上排查问题时，可用
-`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭 Calendar 缓存和训练。
-若要对比同一程序开启和关闭 PGO 的效果，可在默认开启 PGO 的 Worker 上分别调用
-`worker.register(compiled)` 和 `worker.register(compiled, disable_pgo=True)`，两个句柄使用独立的注册记录。
+若无法保证同一桶内的调度兼容，请显式关闭 Calendar 缓存和训练。可用
+`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭，
+或用 `worker.register(compiled, disable_pgo=True)` 仅为单次注册关闭。
+后者返回的句柄与默认的 `worker.register(compiled)` 使用独立的注册记录。
 `worker.run(compiled, ...)` 和 Worker 上下文内的 `compiled(...)` 使用默认注册。
 Worker 或注册时关闭了 PGO，单次派发无法重新开启。L3 用法见[分布式执行](../distributed/03-execution.md)。
 

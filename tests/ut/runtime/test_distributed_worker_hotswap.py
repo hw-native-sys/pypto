@@ -22,7 +22,7 @@ import pytest
 import torch
 from pypto.ir import DistributedConfig
 from pypto.runtime import distributed_runner
-from pypto.runtime.distributed_runner import DistributedWorker, _ChipCallables
+from pypto.runtime.distributed_runner import DistributedWorker
 
 
 class _DummyDomainHandle:
@@ -118,6 +118,7 @@ def _wire_mocks(
     required_map: dict[Path, set[str]] | None = None,
     entry_attrs_map: dict[Path, dict[str, Any]] | None = None,
     chip_sdma_map: dict[Path, bool] | None = None,
+    stub_chip_assembly: bool = True,
 ) -> None:
     monkeypatch.setattr(distributed_runner, "_construct_worker", lambda *a, **kw: simpler_worker)
     monkeypatch.setattr(distributed_runner, "_make_call_config", lambda *a, **kw: object())
@@ -134,11 +135,9 @@ def _wire_mocks(
     )
     monkeypatch.setattr(distributed_runner, "_load_sub_worker_fns", lambda d: dict(sub_map.get(d, {})))
 
-    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
-        c = _ChipCallables()
-        c[f"chip_{prog.output_dir.name}"] = object()
+    def fake_assemble(prog: Any) -> tuple[dict[str, Any], str, bool]:
         chip_sdma = bool((chip_sdma_map or {}).get(prog.output_dir, False))
-        return c, "tensormap_and_ringbuffer", chip_sdma
+        return {f"chip_{prog.output_dir.name}": object()}, "tensormap_and_ringbuffer", chip_sdma
 
     def fake_load_orch(output_dir: Path) -> tuple[Callable[..., Any], Callable[..., Any] | None]:
         def entry_fn(*a: Any, **kw: Any) -> None:
@@ -165,7 +164,8 @@ def _wire_mocks(
         entry_fn()
         return SimpleNamespace(done=True, result=lambda timeout=None: None)
 
-    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
+    if stub_chip_assembly:
+        monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
     monkeypatch.setattr(distributed_runner, "_load_orch_entry", fake_load_orch)
     monkeypatch.setattr(distributed_runner, "_submit_dispatch", fake_submit_dispatch)
 
@@ -689,42 +689,37 @@ def test_replace_program_holds_submit_lock_across_register_and_unregister(
         dw.close()
 
 
-def test_register_program_preserves_calendar_and_pgo_opt_out(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("disable_pgo_for", [(), ("shared_chip",)])
+def test_register_program_respects_explicit_pgo_policy(
+    monkeypatch: pytest.MonkeyPatch, disable_pgo_for: tuple[str, ...]
 ) -> None:
     p0 = _make_compiled("p0")
     p1 = _make_compiled("p1")
     p0.platform = "a5sim"
     p1.platform = "a5sim"
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {})
+    _wire_mocks(monkeypatch, dummy_w, {}, {}, stub_chip_assembly=False)
 
-    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
-        c = _ChipCallables()
-        if prog is p0:
-            c["shared_chip"] = object()
-            c["other_chip"] = object()
-            return c, "host_build_graph", False
-        c.uses_calendar = True
-        c["shared_chip"] = object()
-        c["hbg_chip"] = object()
-        c["plain_chip"] = object()
-        c.host_tensor_indices["hbg_chip"] = frozenset({0})
-        return c, "host_build_graph", False
+    # Use the artifact loader on both paths. The live program introduces a
+    # second host reader whose PGO policy is independent of the shared name.
+    p0._artifact_runtime = SimpleNamespace(
+        load=lambda: {"shared_chip": (object(), "host_build_graph", {"host_tensor_indices": [0]})}
+    )
+    p1._artifact_runtime = SimpleNamespace(
+        load=lambda: {
+            "shared_chip": (object(), "host_build_graph", {"host_tensor_indices": [0]}),
+            "new_reader": (object(), "host_build_graph", {"host_tensor_indices": [1]}),
+            "plain_chip": (object(), "host_build_graph", {}),
+        }
+    )
 
-    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
-
-    dw = DistributedWorker([p0], disable_pgo_for=("shared_chip",))
-    try:
+    with DistributedWorker([p0], disable_pgo_for=disable_pgo_for) as dw:
         dw.register_program(p1)
-        chip_cids = dw._states[p1]["chip_cids"]
-        assert chip_cids.uses_calendar is True
-        assert chip_cids.host_tensor_indices == {"hbg_chip": frozenset({0})}
-        assert chip_cids["shared_chip"].disable_pgo is True
-        assert chip_cids["hbg_chip"].disable_pgo is True
-        assert chip_cids["plain_chip"].disable_pgo is False
-    finally:
-        dw.close()
+        shared_disabled = "shared_chip" in disable_pgo_for
+        for program in (p0, p1):
+            assert dw._states[program]["chip_cids"]["shared_chip"].disable_pgo is shared_disabled
+        assert dw._states[p1]["chip_cids"]["new_reader"].disable_pgo is False
+        assert dw._states[p1]["chip_cids"]["plain_chip"].disable_pgo is False
 
 
 if __name__ == "__main__":

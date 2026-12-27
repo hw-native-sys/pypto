@@ -563,8 +563,6 @@ class DistributedCompiledProgram:
         a name exports the CHIP callable and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
-        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
-
         if entry is None:
             from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
                 _assemble_chip_callables,
@@ -586,12 +584,7 @@ class DistributedCompiledProgram:
                 entry=host_entry,
                 alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
-                chip_callables={
-                    name: chip_for_export(
-                        chip, self.platform, runtime_name, bool(chips.host_tensor_indices.get(name))
-                    )
-                    for name, chip in chips.items()
-                },
+                chip_callables=chips,
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
@@ -612,14 +605,13 @@ class DistributedCompiledProgram:
             raise KeyError(f"Unknown CHIP entry {entry!r}; available entries: {', '.join(chips)}")
 
         if self._artifact_runtime is not None:
-            chip, runtime, config = self._artifact_runtime.load()[entry]
+            chip, runtime, _ = self._artifact_runtime.load()[entry]
         elif (self.output_dir / BINARY_MANIFEST).is_file():
-            chip, runtime, config = load_prebuilt(self.output_dir, self.platform, kind)[entry]
+            chip, runtime, _ = load_prebuilt(self.output_dir, self.platform, kind)[entry]
         else:
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-            chip, runtime, config = _compile_and_assemble(chips[entry], self.platform)
-        chip = chip_for_export(chip, self.platform, runtime, bool(config.get("host_tensor_indices")))
+            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
         return SimplerCallable(chip, runtime)
 
     @property
@@ -824,7 +816,7 @@ class DistributedCompiledProgram:
                 later with ``workspace_engines=("sdma",)``. Simpler owns the device
                 workspace. Compiled SDMA requirements also select mailbox transport.
             disable_pgo: Disable Calendar caching and training for every chip function on
-                an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
+                an A5 or A5 simulator ``host_build_graph`` worker.
             disable_pgo_for: Disable Calendar caching and training for selected chip functions
                 on the same targets. Each name matches a ``next_levels/<name>``
                 directory in one or more prepared programs, including

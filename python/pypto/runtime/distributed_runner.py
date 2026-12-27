@@ -65,7 +65,6 @@ from .runtime_base import (
     Worker,
     allocate_simpler_buffer,
     release_simpler_buffer,
-    uses_calendar,
     validate_disable_pgo,
 )
 from .window_sources import bind_window_initializers, normalize_window_sources
@@ -520,24 +519,11 @@ def bind_host_tensors(worker: Any, allocations: Mapping[str, Any]) -> dict[str, 
     return bound
 
 
-class _ChipCallables(dict[str, Any]):
-    """CHIP metadata used only when registering or exporting A5 HBG callables."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.uses_calendar = False
-        self.host_tensor_indices: dict[str, frozenset[int]] = {}
-
-    def add(self, name: str, value: Any, config: dict[str, Any]) -> None:
-        self[name] = value
-        self.host_tensor_indices[name] = frozenset(config.get("host_tensor_indices", ()))
-
-
 def _assemble_chip_callables(
     compiled: DistributedCompiledProgram,
     *,
     prefer_prebuilt: bool = False,
-) -> tuple[_ChipCallables, str, bool]:
+) -> tuple[dict[str, Any], str, bool]:
     """Build a ChipCallable for each chip-level task under ``next_levels/{name}/``.
 
     Driven entirely by the on-disk layout — each ``next_levels/{name}/`` that
@@ -561,17 +547,13 @@ def _assemble_chip_callables(
             if artifact_runtime is not None
             else load_prebuilt(compiled.output_dir, compiled.platform, BuildKind.DISTRIBUTED)
         )
-        callables = _ChipCallables()
         runtime_name = next(iter(chips.values()))[1]
-        callables.uses_calendar = uses_calendar(compiled.platform, runtime_name)
-        for name, (chip_callable, _, config) in chips.items():
-            callables.add(name, chip_callable, config)
         return (
-            callables,
+            {name: chip for name, (chip, _, _) in chips.items()},
             runtime_name,
             any(bool(value[2].get("enable_sdma", False)) for value in chips.values()),
         )
-    chip_callables = _ChipCallables()
+    chip_callables: dict[str, Any] = {}
     runtime_name: str | None = None
     enable_sdma = False
     next_levels_dir = compiled.output_dir / "next_levels"
@@ -587,7 +569,7 @@ def _assemble_chip_callables(
             chip_callable, chip_runtime, chip_runtime_config = _compile_and_assemble(
                 chip_dir, compiled.platform
             )
-            chip_callables.add(chip_dir.name, chip_callable, chip_runtime_config)
+            chip_callables[chip_dir.name] = chip_callable
             enable_sdma = enable_sdma or bool(chip_runtime_config.get("enable_sdma", False))
             if runtime_name is None:
                 runtime_name = chip_runtime
@@ -605,7 +587,6 @@ def _assemble_chip_callables(
         )
     # Non-empty chip_callables guarantees the loop set runtime_name at least once.
     assert runtime_name is not None
-    chip_callables.uses_calendar = uses_calendar(compiled.platform, runtime_name)
     return chip_callables, runtime_name, enable_sdma
 
 
@@ -843,12 +824,6 @@ def _register_callables(
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn, kind="sub") for name, fn in sub_worker_fns.items()}
-    # A host control tensor can change the schedule within a single Calendar bucket.
-    # Only the registration policy needs this metadata. HOST receives ordinary handles.
-    if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
-        disable_pgo_for = disable_pgo_for.union(
-            name for name, indices in chip_callables.host_tensor_indices.items() if indices
-        )
     chip_cids = {
         name: w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
         for name, cc in chip_callables.items()
@@ -3838,8 +3813,8 @@ class DistributedWorker(Worker):
     def _register_program_callables(
         self,
         sub_worker_fns: dict[str, Any],
-        chip_callables: _ChipCallables,
-    ) -> tuple[dict[str, Any], _ChipCallables]:
+        chip_callables: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Register all sub-worker and chip callables atomically, rolling back on error."""
         registered_handles: list[Any] = []
         try:
@@ -3848,14 +3823,9 @@ class DistributedWorker(Worker):
                 handle = self._w.register(fn, kind="sub")
                 sub_ids[name] = handle
                 registered_handles.append(handle)
-            chip_cids = _ChipCallables()
-            chip_cids.uses_calendar = chip_callables.uses_calendar
-            chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
+            chip_cids: dict[str, Any] = {}
             for name, cc in chip_callables.items():
-                # HBG host branches may depend on tensor contents, invisible to the argument key.
-                if name in self._disable_pgo_for or (
-                    chip_cids.uses_calendar and chip_cids.host_tensor_indices.get(name)
-                ):
+                if name in self._disable_pgo_for:
                     handle = self._w.register(cc, disable_pgo=True)
                 else:
                     handle = self._w.register(cc)

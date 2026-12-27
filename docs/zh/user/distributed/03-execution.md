@@ -69,6 +69,12 @@ runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledPr
 将该拓扑作为首个参数传给 Simpler Worker。将导出结果的 `callable` 注册到 Worker，在初始化后绑定任务参数和通信域，
 完成派发与回收。导出操作不会执行编译生成的 HOST 入口。
 
+在 A5 HBG 上，如果导出的 CHIP 读取 HOST 张量且没有合适的 Calendar 键，
+请在编排中调用 `pl.system.set_outer_calendar_hash(key)` 并重新编译，
+或使用 `worker.register(exported.callable, disable_pgo=True)` 注册。
+若导出了整个 HOST 编排，对受影响的 CHIP 分别调用
+`worker.register(exported.chip_callables[name], disable_pgo=True)`。
+
 ## DistributedWorker
 
 通过 `compiled.prepare()` 获得。设置（fork、通信引导、kernel 组装）仅执行一次；
@@ -125,11 +131,13 @@ mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量�
 - **`config`** 为同一 Worker 上的所有程序设置[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)。
   将 `RunConfig` 传给 `compiled.prepare`。后续派发可省略容量字段或重复传入相同值。
   修改容量需重新准备 Worker。诊断和 Calendar 模式在派发时指定。
-- **`disable_pgo=True`** 为整个 Worker 关闭在线 Calendar PGO，供 A5 真机或仿真的
-  `host_build_graph` 运行时排查问题。若只关闭指定芯片函数的 PGO，可用
-  `compiled.prepare(disable_pgo_for=["decode"])`。名称对应 `next_levels/<name>/`，
-  主程序和 `extra_compiled` 中的同名函数都会生效。找不到名称时，Worker 启动前会抛出
-  `ValueError`。这些设置在准备阶段确定，不影响 SubWorker。
+- **`disable_pgo=True`** 在 A5 真机或仿真的 `host_build_graph` 运行时上为整个 Worker
+  关闭 Calendar 缓存和训练。读取 HOST 控制张量时，缓存默认仍然开启。
+  若只有 `decode` 无法保证同一桶内的调度兼容，可用
+  `compiled.prepare(disable_pgo_for=["decode"])`。每个名称都必须匹配主程序或
+  `extra_compiled` 中的 `next_levels/<name>/`，否则 Worker 启动前会抛出
+  `ValueError`。该设置也适用于后续注册程序中的同名函数。
+  这些设置在准备阶段确定，不影响 SubWorker。
 - **`persistent=True`** 在多次 Run 之间保留通信域及窗口内容。程序负责信号复用和数据有效性。
   默认情况下 Simpler 在每轮结束后释放通信域。详见 `docs/zh/dev/06-persistent-l3.md`。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。

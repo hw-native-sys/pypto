@@ -2976,9 +2976,12 @@ class TestAssembleChipCallables:
         assert enable_sdma is True
 
     @pytest.mark.parametrize("artifact_cached", [False, True])
-    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-    def test_host_control_disables_pgo_on_a5_hbg_registration(
-        self, tmp_path, stub_device_runner, artifact_cached, platform
+    @pytest.mark.parametrize(
+        ("platform", "disable_pgo_for"),
+        [("a2a3sim", ()), ("a5sim", ()), ("a5sim", ("chip_a",))],
+    )
+    def test_host_control_respects_explicit_pgo_policy(
+        self, tmp_path, stub_device_runner, artifact_cached, platform, disable_pgo_for
     ):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
         compiled.platform = platform
@@ -2992,11 +2995,15 @@ class TestAssembleChipCallables:
             stub_device_runner._compile_and_assemble.side_effect = list(chips.values())
         callables, _, _ = _assemble_chip_callables(compiled)
         worker = MagicMock()
-        _, registered = _register_callables(worker, {}, callables)
+        # A host read can feed the program's own Calendar key. Its metadata
+        # alone must not override the caller's per-chip PGO selection.
+        _, registered = _register_callables(worker, {}, callables, disable_pgo_for=frozenset(disable_pgo_for))
         assert set(registered) == set(chips)
-        options = {"disable_pgo": True} if platform == "a5sim" else {}
-        worker.register.assert_any_call(chips["chip_a"][0], **options)
-        worker.register.assert_any_call(chips["chip_b"][0])
+        options = {"disable_pgo": True} if "chip_a" in disable_pgo_for else {}
+        assert worker.register.call_args_list == [
+            call(chips["chip_a"][0], **options),
+            call(chips["chip_b"][0]),
+        ]
 
     def test_raises_on_inconsistent_runtime(self, tmp_path, stub_device_runner):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])

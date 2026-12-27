@@ -229,12 +229,15 @@ from the communication domain and submits one `GroupTaskArgs` through
 `orch.submit_next_level_group`. Same-level SubWorker calls use
 `orch.submit_sub` without a chip selector.
 
-On A5 `host_build_graph`, including simulation, the top-level CHIP entry
-selects the outer Calendar bucket with `rt_set_outer_calendar_hash(uint64_t)`
-on each bind. Generated HOST modules submit groups directly. Rebuild older
-HOST modules and CHIP libraries together because Simpler changed both
-`CallConfig` and `OrchOps`. PyPTO still disables caching when registering or
-exporting CHIP callables that read HOST control tensors.
+On A5 `host_build_graph`, including simulation, each top-level CHIP entry
+with Calendar caching enabled calls `rt_set_outer_calendar_hash(uint64_t)`
+once per bind. Generated HOST modules submit groups directly.
+HOST tensor indices control argument transfers. Reading HOST control tensors
+does not change the cache policy when registering, replacing or exporting a
+CHIP callable. The caller must
+[choose compatible buckets or explicitly disable caching](../user/execution/01-run.md).
+Rebuild older HOST modules and CHIP libraries together because Simpler changed
+both `CallConfig` and `OrchOps`.
 
 A prepared worker reuses one registered root orchestration until teardown.
 Each `submit` builds its graph synchronously, then releases the callback for
