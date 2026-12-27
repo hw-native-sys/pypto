@@ -12,6 +12,7 @@
 import re
 import sys
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -56,7 +57,7 @@ class TestDistributedCodegen:
         assert "pypto.runtime" not in code and "torch" not in code
         interface.TaskArgs.side_effect = Mock
         namespace["host"](
-            SimpleNamespace(submit_next_level=submit),
+            SimpleNamespace(submit_next_level=submit, scope=nullcontext),
             None,
             SimpleNamespace(output_prefix=None),
             tensors={"x": wires},
@@ -90,6 +91,7 @@ class TestDistributedCodegen:
         namespace = {}
         exec(codegen.DistributedCodegen().generate(program), namespace)
         orch = Mock()
+        orch.scope.side_effect = nullcontext
         namespace["host"](
             orch,
             None,
@@ -100,6 +102,7 @@ class TestDistributedCodegen:
             _keep=[],
             world_size=1,
         )
+        orch.scope.assert_called_once_with()
         orch.submit_next_level.assert_called_once()
         assert orch.submit_next_level.call_args.kwargs["worker"] == 0
 

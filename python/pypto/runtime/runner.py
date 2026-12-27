@@ -76,6 +76,8 @@ if TYPE_CHECKING:
     # time. The field is plumbed through to ``ir.compile()`` lazily anyway.
     from pypto.ir.distributed_compiled_program import DistributedConfig
 
+    from .task_interface import ChipCallable
+
 
 def _load_golden_from_data_dir(out_dir: Path, output_names: set[str]) -> dict[str, torch.Tensor] | None:
     """Load pre-computed golden outputs from ``data/out/{name}.pt`` files.
@@ -1257,6 +1259,9 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
     worker: Any,
     host_tensor_indices: tuple[int, ...] | list[int] = (),
+    *,
+    chip_callable: "ChipCallable | None" = None,
+    tensor_directions: tuple[str, ...] = (),
 ) -> Any:
     """Pack coerced values into address-free simpler ``TaskArgs``.
 
@@ -1271,9 +1276,28 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     """
     from .task_interface import (  # noqa: PLC0415
         TaskArgs,
+        TensorArgType,
         scalar_to_uint64,
     )
     from .tensor_arg import make_tensor_arg  # noqa: PLC0415
+
+    def tensor_tag(slot: int) -> TensorArgType:
+        # Simpler checks a declared signature but takes transfers and access
+        # from the invocation. Use the lowered IR for pre-load extraction and
+        # preserve upload + copyback for untyped legacy callable slots.
+        if chip_callable is not None and slot < chip_callable.sig_count:
+            direction = chip_callable.sig(slot).name
+        elif slot < len(tensor_directions):
+            direction = tensor_directions[slot]
+        else:
+            direction = "INOUT"
+        if direction == "IN":
+            return TensorArgType.INPUT
+        if direction == "OUT":
+            return TensorArgType.OUTPUT_EXISTING
+        if direction == "INOUT":
+            return TensorArgType.INOUT
+        raise ValueError(f"Expected a tensor direction at slot {slot}, got {direction}")
 
     orch_args = TaskArgs()
     host_slots = set(host_tensor_indices)
@@ -1290,24 +1314,25 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
                     f"Tensor at position {i} is on {arg.device}, expected CPU. "
                     f"Call .cpu() before packing into orch_args."
                 )
+            tag = tensor_tag(tensor_slot)
             tensor = make_tensor_arg(worker, arg)
             if tensor_slot in host_slots:
                 from simpler.buffer import TensorTransfer  # noqa: PLC0415
 
-                orch_args.add_tensor(tensor, transfer=TensorTransfer.NONE)
+                orch_args.add_tensor(tensor, tag, transfer=TensorTransfer.NONE)
             else:
-                orch_args.add_tensor(tensor)
+                orch_args.add_tensor(tensor, tag)
             tensor_slot += 1
         elif isinstance(arg, DeviceTensor):
             if tensor_slot in host_slots:
                 raise ValueError(
                     f"Tensor at position {i} is used by HBG host control flow; pass a CPU tensor"
                 )
-            tensor_slot += 1
             try:
-                orch_args.add_tensor(make_tensor_arg(worker, arg))
+                orch_args.add_tensor(make_tensor_arg(worker, arg), tensor_tag(tensor_slot))
             except (TypeError, ValueError) as e:
                 raise ValueError(f"At position {i}: {e}") from e
+            tensor_slot += 1
         # Provably true under the declared union, but a deliberate dispatch guard:
         # out-of-contract types must reach the TypeError below, not silently skip.
         elif isinstance(arg, _SimpleCData):  # pyright: ignore[reportUnnecessaryIsInstance]

@@ -17,7 +17,7 @@ Simpler owns execution, callable slots and native run resources.
 import importlib
 import inspect
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,6 +191,7 @@ def require_runtime() -> Any:
         WorkerSpec=simpler.WorkerSpec,
         CallConfig=interface.CallConfig,
         RuntimeEnv=interface.RuntimeEnv,
+        RunPreparationRefused=getattr(interface, "RunPreparationRefused", ()),
     )
 
 
@@ -227,6 +228,16 @@ def make_call_config(
     return cfg
 
 
+@dataclass
+class DeferredStream:
+    """Keep the original Torch stream until its transferred calls are observed."""
+
+    owner: Any
+    resolve: Callable[[], int]
+    caller_stream: int
+    pending: bool = False
+
+
 class _BorrowedWorkerSession:
     """Bind lifecycle operations to Torch's context on the owner thread.
 
@@ -254,24 +265,38 @@ class _BorrowedWorkerSession:
             and not config.any_dfx_enabled()
             and hasattr(self._native, "retain_stream")
         )
-        self._streams: dict[int, tuple[Any, Any]] = {}
+        self._streams: dict[int, DeferredStream] = {}
+        self._observation_error: BaseException | None = None
         self.capture_anchors: dict[int, CaptureResources] = {}
         self.worker: Any = None
         self._dfx_run_seq = itertools.count(1)
         self._owner = _OwnerThread()
 
-    def claim_observation(self, submission: Any, stream: Any, caller_stream: int) -> bool:
-        # Torch may return a fresh Python wrapper for the same stream on each call.
-        # Keep one original owner per binding until explicit observation succeeds.
+    def claim_observation(self, submission: Any, stream: Any, caller_stream: int) -> DeferredStream | None:
+        # Keep a stable ticket for capture admission, backpressure and checked cleanup.
+        # Worker.enqueue_kernel owns its ticket internally and returns no handle.
+        if not hasattr(submission, "_claim_framework"):
+            return None
         stream_id = stream.stream_id
-        if stream_id not in self._streams:
+        binding = self._streams.get(stream_id)
+        if binding is None:
             if len(self._streams) >= 16:
-                return False  # Extra streams keep per-call observation until the next drain.
-            self._streams[stream_id] = (stream, self._native.retain_stream(stream_id, self._device_id))
-        owner, resolve = self._streams[stream_id]
-        identity = (self._generation, self._device_id, stream_id, caller_stream)
-        submission._claim_framework_observation(owner, identity, resolve)
-        return True
+                return None  # Extra streams keep per-call observation until the next drain.
+            resolve = self._native.retain_stream(stream_id, self._device_id)
+            binding = DeferredStream(stream, resolve, caller_stream)
+        if binding.caller_stream != caller_stream or binding.resolve() != caller_stream:
+            raise RuntimeError("Kernel original stream changed before enqueue")
+        try:
+            submission._claim_framework()
+        except self._api.RunPreparationRefused:
+            # STOP_ON_FAILURE is required only for early retirement. An unclaimed
+            # ticket can still use Simpler's ordinary checked stream-pair wait.
+            if submission._framework_claimed or self._native.check_call(stream_id, self._device_id):
+                raise
+            self.check_context()
+            return None
+        self._streams[stream_id] = binding
+        return binding
 
     @property
     def has_pending_streams(self) -> bool:
@@ -283,19 +308,25 @@ class _BorrowedWorkerSession:
 
         def observe() -> None:
             self._native.bind_context(self._context)
-            self.worker._observe_framework_submissions()
+            # Admission is locked and all eager tickets have retired. A cancelled
+            # queue entry alone has no device work to observe.
+            for stream_id, binding in tuple(self._streams.items()):
+                if binding.pending:
+                    if binding.resolve() != binding.caller_stream:
+                        raise RuntimeError("Kernel original stream changed before observation")
+                    binding.owner.synchronize()
+                del self._streams[stream_id]
 
         try:
             self._owner.call(observe)
         except BaseException as error:
-            # Simpler replays the first observation error even after a retry
-            # proves all bindings safe. Only that receipt permits teardown.
-            if error is getattr(self.worker, "_framework_observation_error", None) and not (
-                self.worker._framework_observation_roots
-            ):
-                self._streams.clear()
-            raise
-        self._streams.clear()
+            # Keep failed and unvisited streams for retry. Report the original
+            # asynchronous failure even if the retry permits safe teardown.
+            if self._observation_error is None:
+                self._observation_error = error
+            raise self._observation_error
+        if self._observation_error is not None:
+            raise self._observation_error
 
     def _register_storage(self, lease: Any, base: int, size: int) -> Any:
         # Only A2/A3 supports adoption. A refusal must not downgrade to an address-only source.

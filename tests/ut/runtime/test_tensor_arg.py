@@ -22,6 +22,7 @@ It must:
 
 import gc
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -338,7 +339,7 @@ def _submit_host_arg(wire, *, control=True):
     exec(source, module)
     submit = MagicMock()
     module["host"](
-        SimpleNamespace(submit_next_level=submit),
+        SimpleNamespace(submit_next_level=submit, scope=nullcontext),
         None,
         None,
         tensors={"x": wire},
@@ -460,7 +461,7 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
                 "pypto.runtime.tensor_arg.make_tensor_arg", side_effect=AssertionError("late binding")
             ):
                 module["host"](
-                    SimpleNamespace(submit_next_level=submit),
+                    SimpleNamespace(submit_next_level=submit, scope=nullcontext),
                     None,
                     SimpleNamespace(output_prefix=None),
                     tensors=bound,
@@ -596,6 +597,7 @@ def test_host_binding_rejects_lazy_negative_views(size):
         "ImportContext",
         "ImportRegistry",
         "MappedArg",
+        "TensorArgType",
         "HOST_CPU",
     ],
 )
@@ -633,7 +635,9 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
         for count in (2, 1):
             storage[2, 3] = count
             ranks = []
-            orch = SimpleNamespace(submit_next_level=lambda *_, worker: ranks.append(worker))
+            orch = SimpleNamespace(
+                submit_next_level=lambda *_, worker: ranks.append(worker), scope=nullcontext
+            )
             module["host"](
                 orch,
                 None,

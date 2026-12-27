@@ -1018,7 +1018,10 @@ class ParamDirection(enum.Enum):
     """Read-write input/output."""
 
 class ArgDirection(enum.Enum):
-    """Call-site argument direction (mirrors runtime TensorArgType one-to-one).
+    """Call-site argument direction and task submission behavior.
+
+    Only Input, Output, InOut and OutputExisting map to TensorArgType tags.
+    NoDep controls dependency inference. Scalar arguments have no tensor tag.
 
     Distinct from `ParamDirection` (callee function-signature contract).
     `ArgDirection` describes the call-site task-submission behavior:
@@ -1039,7 +1042,7 @@ class ArgDirection(enum.Enum):
     """Write-only into an existing tensor → add_output(tensor) / TensorArgType::OUTPUT_EXISTING."""
 
     NoDep = ...
-    """No-dependency existing tensor → add_no_dep / TensorArgType::NO_DEP."""
+    """Skip dependency inference with CoreTaskArgs.add_no_dep or HOST no_dep=True."""
 
     Scalar = ...
     """Scalar (non-tensor) argument → add_scalar."""

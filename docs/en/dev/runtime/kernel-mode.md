@@ -201,6 +201,15 @@ observation timeouts and failed source release retain owners for retry. Explicit
 drain/shutdown may synchronize the retained framework stream and wait for retirement.
 Safely retired failures release resources while preserving the original error.
 
+With diagnostics disabled, A2/A3 can transfer completed eager calls to Torch
+for asynchronous error observation. PyPTO claims the prepared ticket before
+exporting its queue capsule. Simpler checks the caller stream for
+`ACL_STOP_ON_FAILURE`. If the policy prevents transfer, the unclaimed ticket
+uses the ordinary checked wait without changing the stream policy. Drain and
+shutdown synchronize each original stream with transferred work, even after
+the last ticket retires. Failed observations retain the stream for retry and
+preserve the first error. Graph capture keeps its separate model lifetime.
+
 The optional `_torch_npu` extension supplies lifecycle/context and NZ storage
 queries, allocator protection and the Torch queue bridge. Build it with
 `-DPYPTO_BUILD_TORCH_NPU=ON` using matching Torch, torch_npu and CANN

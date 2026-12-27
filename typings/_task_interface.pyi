@@ -233,9 +233,24 @@ class ChipTensor:
 
     def __repr__(self) -> str: ...
 
+class TensorArgType(enum.Enum):
+    INPUT = 0
+
+    OUTPUT = 1
+
+    INOUT = 2
+
+    OUTPUT_EXISTING = 3
+
 class ChipStorageTaskArgs:
     def __init__(self) -> None: ...
-    def add_tensor(self, t: ChipTensor, *, transfer: TensorTransfer | None = ...) -> None:
+    def add_tensor(
+        self,
+        t: ChipTensor,
+        tag: TensorArgType = TensorArgType.INPUT,
+        *,
+        transfer: TensorTransfer | None = ...,
+    ) -> None:
         """Add a ChipTensor. Must be called before any add_scalar()."""
 
     def add_scalar(self, s: object) -> None:
@@ -249,6 +264,8 @@ class ChipStorageTaskArgs:
     def scalar(self, i: int) -> int:
         """Return the scalar at index i."""
 
+    def tag(self, i: int, /) -> TensorArgType: ...
+    def direction(self, i: int, /) -> ArgDirection: ...
     def transfer(self, i: int) -> TensorTransfer: ...
     def tensor_count(self) -> int: ...
     def scalar_count(self) -> int: ...
@@ -262,17 +279,6 @@ class ChipStorageTaskArgs:
     @staticmethod
     def sizeof() -> int:
         """Return sizeof(ChipStorageTaskArgs) in bytes."""
-
-class TensorArgType(enum.Enum):
-    INPUT = 0
-
-    OUTPUT = 1
-
-    INOUT = 2
-
-    OUTPUT_EXISTING = 3
-
-    NO_DEP = 4
 
 class TaskHandle:
     pass
@@ -292,6 +298,7 @@ class GroupTaskArgs:
         rank_stride_bytes: int = 0,
         transfer: TensorTransfer | None = None,
         name: str = "",
+        no_dep: bool = False,
     ) -> None: ...
     def add_scalar(self, value: object) -> None:
         """Append one shared scalar or one value per member from a list or tuple in worker order."""
@@ -305,10 +312,15 @@ class TaskArgs:
     def _with_scalar_values(self, values: Sequence[int]) -> TaskArgs: ...
     def add_domain_context(self, domain: CommDomainHandle, rank: int) -> None: ...
     def add_tensor(
-        self, t: Tensor, tag: TensorArgType = TensorArgType.INPUT, *, transfer: TensorTransfer | None = ...
+        self,
+        tensor: Tensor,
+        tag: TensorArgType = TensorArgType.INPUT,
+        *,
+        transfer: TensorTransfer | None = ...,
+        no_dep: bool = False,
     ) -> None:
         """
-        Add a Tensor arg (the self-describing wire view built by Buffer.tensor) with an optional TensorArgType tag (default INPUT).
+        Declare invocation access with tag. no_dep skips automatic dependency inference.
         """
 
     def add_scalar(self, s: object) -> None:
@@ -333,6 +345,8 @@ class TaskArgs:
     def tag(self, i: int) -> TensorArgType:
         """Return the TensorArgType tag for the tensor at index i."""
 
+    def no_dep(self, i: int) -> bool: ...
+    def direction(self, i: int) -> ArgDirection: ...
     def set_tag(self, i: int, tag: TensorArgType) -> None:
         """Set the TensorArgType tag for the tensor at index i."""
 

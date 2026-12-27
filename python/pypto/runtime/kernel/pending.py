@@ -16,6 +16,7 @@ from typing import Any
 
 from .callable import KernelRegistration
 from .capture import CaptureResources
+from .session import DeferredStream
 
 
 class PendingTicket:
@@ -37,7 +38,7 @@ class PendingTicket:
         self.registration = registration
         self.submission: Any = None
         self.capture: CaptureResources | None = None
-        self.framework_owned = False
+        self.framework_stream: DeferredStream | None = None
         self._enqueue_error: BaseException | None = None
         self._enqueue: Callable[[PendingTicket], None] | None = enqueue
         self._synchronize: Callable[[], None] | None = synchronize
@@ -46,6 +47,10 @@ class PendingTicket:
         self._retire_lock = threading.Lock()
         self._enqueued = False
         self.retired = False
+
+    @property
+    def framework_owned(self) -> bool:
+        return self.framework_stream is not None
 
     def enqueue(self) -> None:
         if self._enqueued:
@@ -89,6 +94,7 @@ class PendingTicket:
         self._synchronize = None
         self._release = None
         self.submission = None
+        self.framework_stream = None
         self.retired = True
 
     def _retire(self, timeout: float | None = None, *, poll: bool = False) -> None:
@@ -99,9 +105,12 @@ class PendingTicket:
                 if self.submission is not None:
                     if poll:
                         # Transfer only this execution, never synchronize a later launch.
-                        self.submission._retire_framework()
-                    elif self.framework_owned:
+                        assert self.framework_stream is not None
+                        if self.submission._retire_framework():
+                            self.framework_stream.pending = True
+                    elif self.framework_stream is not None:
                         self.submission._wait_framework(timeout=timeout)
+                        self.framework_stream.pending = True
                     else:
                         self.submission.wait(timeout=timeout)
             except BaseException as error:
