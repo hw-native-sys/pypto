@@ -84,22 +84,6 @@ class _DummySimplerWorker:
         pass
 
 
-class _LegacySimplerWorker(_DummySimplerWorker):
-    """Test worker simulating an older Simpler release without ``live_domains``."""
-
-    @property
-    def live_domains(self) -> dict[str, _DummyDomainHandle]:  # type: ignore[override]
-        raise AttributeError("live_domains is not supported on legacy worker")
-
-
-class _PinnedSimplerWorker(_LegacySimplerWorker):
-    """Test worker modeling pinned Simpler with ``_live_domains`` dict only."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._live_domains: dict[str, _DummyDomainHandle] = {}
-
-
 def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
     prog = MagicMock(name=f"Compiled_{name}")
     prog.platform = "a2a3sim"
@@ -337,57 +321,6 @@ def test_internal_domains_monotonic_prefix_and_live_domains_release(
         dw.close()
 
 
-def test_unregister_tolerates_worker_without_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    p0 = _make_compiled("p0")
-    legacy_w = _LegacySimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        legacy_w,
-        {},
-        {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
-    )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        assert not hasattr(legacy_w, "live_domains")
-        assert not hasattr(legacy_w, "_live_domains")
-        assert dw.unregister_program(p0) is True
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
-def test_unregister_falls_back_to_private_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    p0 = _make_compiled("p0")
-    pinned_w = _PinnedSimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        pinned_w,
-        {},
-        {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
-    )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        prefix0 = dw._states[p0]["domain_prefix"]
-        dom = _DummyDomainHandle(f"{prefix0}comm_d0")
-        ext_dom = _DummyDomainHandle("external:0")
-        pinned_w._live_domains = {dom.name: dom, ext_dom.name: ext_dom}
-        assert not hasattr(pinned_w, "live_domains")
-        assert dw.unregister_program(p0) is True
-        assert dom.released is True
-        assert ext_dom.released is False
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
 def test_register_program_host_sdma_check(monkeypatch: pytest.MonkeyPatch) -> None:
     p0 = _make_compiled("p0")
     p_host_sdma = _make_compiled("p_host_sdma")
@@ -450,6 +383,35 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
         assert dw._states[p_abstract]["sub_ids"]["sampler_cb"].kind == "sub"
     finally:
         dw.close()
+
+
+def test_mpi_registration_accepts_external_windows_and_internal_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _make_compiled("primary")
+    current = _make_compiled("current")
+    replacement = _make_compiled("replacement")
+    current._get_metadata.return_value = ([SimpleNamespace(is_distributed=True)], [], [])
+    worker = _DummySimplerWorker()
+    monkeypatch.setattr(worker, "_pypto_uses_direct_mpi", True, raising=False)
+    windows = {0: (True, (), None)}
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={
+            current.output_dir: {"_window_requirements": windows},
+            replacement.output_dir: {"_has_internal_domains": True},
+        },
+    )
+    with DistributedWorker([primary]) as dw:
+        dw.register_program(current)
+        assert dw._states[current]["window_requirements"] == windows
+        dw.replace_program(current, replacement, unregister_old=True)
+        assert current not in dw._states
+        assert dw._states[replacement]["domain_prefix"]
+        assert dw.unregister_program(replacement)
 
 
 def test_register_program_window_sources_snapshot_and_validation(

@@ -38,6 +38,7 @@ __all__ = [
     "MAX_TENSOR_DIMS",
     "AddressSpace",
     "CommBufferSpec",
+    "CommDomainHandle",
     "ArgDirection",
     "Buffer",
     "CallConfig",
@@ -58,8 +59,6 @@ __all__ = [
 
 MAX_TENSOR_DIMS: int
 
-class CommDomainHandle: ...
-
 class GroupTaskArgs(_GroupTaskArgs):
     def add_domain_context(self, domain: CommDomainHandle) -> None: ...
 
@@ -71,3 +70,22 @@ class CommBufferSpec:
     nbytes: int
     load_from_host: bool = False
     store_to_host: bool = False
+
+class GlobalDomainMember:
+    buffers: dict[str, Buffer]
+
+class GlobalDomainBuffer:
+    name: str
+    nbytes: int
+    count: int
+
+class CommDomainHandle:
+    workers: tuple[int, ...]
+    name: str
+    buffers: tuple[GlobalDomainBuffer, ...]
+    @property
+    def released(self) -> bool: ...
+    @property
+    def freed(self) -> bool: ...
+    def member(self, domain_rank: int) -> GlobalDomainMember: ...
+    def release(self) -> None: ...

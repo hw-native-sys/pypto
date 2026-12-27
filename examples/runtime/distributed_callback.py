@@ -102,7 +102,7 @@ def show_abstract_flag() -> None:
 
 def run_with_callback(*, direct: bool = False) -> None:
     """Bind a real closure through PyPTO prepare or a caller-owned Simpler Worker."""
-    from pypto.runtime.distributed_runner import _tensor_from_continuous  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _tensor_from_continuous, local_l2_transport  # noqa: PLC0415
 
     compiled = ir.compile(
         InspectProgram,
@@ -136,7 +136,7 @@ def run_with_callback(*, direct: bool = False) -> None:
             WorkerSpec(3, children=children),
             platform=PLATFORM,
             runtime=exported.runtime_name,
-            transport="mailbox",
+            transport=local_l2_transport() or "auto",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}

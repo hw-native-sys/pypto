@@ -17,7 +17,7 @@ the same centralized ``DeviceTensor`` lifecycle (``alloc_tensor`` tracked in an
 owned-set, reclaimed by ``close()``) and the same post-close invalidation.
 
 This drives those paths on real silicon. A single-chip distributed runtime is
-used: it still forks the full HOST → chip hierarchy, so every L3 dispatch path
+used: it still starts the full HOST → chip hierarchy, so every L3 dispatch path
 is exercised, while keeping the device footprint and failure surface minimal.
 The strict-identity rejection (``register``/``run`` with a different compiled)
 is already covered by the mocked unit tests in
@@ -144,8 +144,7 @@ def _no_leak_warning(caplog):
 def test_l3_explicit_dispatch_single_chip(case_run, _no_leak_warning):
     """prepare → register → handle/run dispatch; close auto-frees; reuse-after-close raises."""
     compiled = case_run.compiled
-    # L3 uploads run inside the forked chip worker, so IO and init sources must
-    # be CPU shared-memory tensors allocated BEFORE prepare().
+    # Allocate shared IO before prepare() for compatibility with mailbox workers.
     host_a = torch.full((M, M), 2.0, dtype=torch.float32).share_memory_()
     host_weight = torch.full((M, M), 3.0, dtype=torch.float32).share_memory_()
     host_f = torch.zeros((M, M), dtype=torch.float32).share_memory_()
@@ -154,9 +153,9 @@ def test_l3_explicit_dispatch_single_chip(case_run, _no_leak_warning):
     rt = compiled.prepare()
     try:
         # Static weight uploaded once into device memory; not explicitly freed,
-        # so close() must reclaim it via _close_owned_tensors.
+        # so close() must reclaim it on either transport.
         weight = rt.alloc_tensor((M, M), torch.float32, init=host_weight)
-        assert len(rt._owned_tensors) == 1
+        assert len(rt._owned_tensors) + len(rt._mpi_tensors) == 1
 
         # Explicit register → handle dispatch (symmetric with the L2 path).
         handle = rt.register(compiled)
@@ -177,7 +176,7 @@ def test_l3_explicit_dispatch_single_chip(case_run, _no_leak_warning):
         rt.close()
 
     # close() auto-freed the weight without an explicit free_tensor.
-    assert len(rt._owned_tensors) == 0, "close() must reclaim all owned L3 DeviceTensors"
+    assert not rt._owned_tensors and not rt._mpi_tensors, "close() must reclaim all owned L3 DeviceTensors"
 
     # Post-close reuse is rejected (symmetric with L2 worker/handle invalidation).
     with pytest.raises(RuntimeError, match="called after close"):
@@ -238,8 +237,7 @@ def test_l3_multi_program_shared_kv_cache(test_runner, _no_leak_warning):
     assert isinstance(prefill_c, DistributedCompiledProgram)
     assert isinstance(decode_c, DistributedCompiledProgram)
 
-    # Per-call IO buffers must be shared-memory host tensors allocated BEFORE
-    # the worker forks inside DistributedWorker(...).
+    # Both transports can reuse the same shared IO across calls.
     host_prompt = torch.full((TILE, TILE), 2.0, dtype=torch.float32).share_memory_()
     host_token = torch.zeros((TILE, TILE), dtype=torch.float32).share_memory_()
     host_logits = torch.zeros((TILE, TILE), dtype=torch.float32).share_memory_()
@@ -251,7 +249,7 @@ def test_l3_multi_program_shared_kv_cache(test_runner, _no_leak_warning):
             rt(host_prompt, host_logits)
 
         kv_cache = rt.alloc_tensor((TILE, TILE), torch.float32)
-        assert len(rt._owned_tensors) == 1
+        assert len(rt._owned_tensors) + len(rt._mpi_tensors) == 1
 
         rt.run(prefill_c, host_prompt, kv_cache)  # kv = 2 * prompt = 4.0
 
@@ -268,7 +266,7 @@ def test_l3_multi_program_shared_kv_cache(test_runner, _no_leak_warning):
         rt.close()
 
     # The KV cache was never explicitly freed; close() must reclaim it.
-    assert len(rt._owned_tensors) == 0, "close() must reclaim the resident KV cache"
+    assert not rt._owned_tensors and not rt._mpi_tensors, "close() must reclaim the resident KV cache"
 
 
 if __name__ == "__main__":

@@ -121,8 +121,7 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::pair<std::string, int> ResolveCcuRegistration(const ir::CallPtr& call,
                                                                    const std::string& chip_callee) const;
 
-  /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
-  /// the runtime device_ctx expression for the current dispatch rank.
+  /// Emit the scalar argument, binding a domain context on its target L2.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
                                               const ir::Span& span) const;
 
@@ -218,6 +217,7 @@ class DistributedCodegen : public CodegenBase {
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
+  void EmitDomainRanks(const std::string& domain);
   void EmitExternalWindowArgs(const ir::FunctionPtr& func);
   void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);

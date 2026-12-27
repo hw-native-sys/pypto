@@ -316,6 +316,7 @@ def test_both_rails_render_a_byte_identical_builtin_kernel(tmp_path, dtype_name)
     assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["3", "1", "2"]
     config = (host_dir / "kernel_config.py").read_text()
     assert '"signature": [_D.IN, _D.IN, _D.INOUT, _D.INOUT, _D.INOUT]' in config
+    assert 'ORCHESTRATION["signature"].extend(' not in config
 
 
 def _chip_orchestration_sources(output_dir) -> str:
@@ -1038,7 +1039,7 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     domains = _buffer_domains(host_orch)
     for name in ("plain_buf", "input_buf", "data_buf"):
         handle = domains[name][0]
-        assert f'{handle}[0].buffers["{name}' in mixed, host_orch
+        assert f'{handle}.member({handle}_ranks[0]).buffers["{name}' in mixed, host_orch
     assert mixed.count(".add_tensor(") == 7, mixed
 
     assert host_orch.count('workspace_engines=("urma",)') == 1, host_orch
@@ -1274,7 +1275,7 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
     assert host_orch.count('workspace_engines=("urma",)') == 1
     if memory_source == "host":
         assert "memory_source=AddressSpace.HOST" in host_orch
-        assert "__comm_d0.device_context(0)" in host_orch
+        assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in host_orch
     # No synchronous fallback may be introduced by the lowering.
     assert "DmaEngine" not in host_orch, host_orch
     if skip_ptoas:
@@ -1400,12 +1401,12 @@ def test_all_to_all_v_spmd_forwards_runtime_limit_after_contexts(ascend_backend)
         ("INPUT", "counts"),
         ("INOUT", "recv"),
     ]
-    workers, width = helper.partition("):")[0].split(", ")
+    _, width = helper.partition("):")[0].split(", ")
     domains = _buffer_domains(source)
     data = domains["data_buf"][0]
     assert re.search(r"_spmd\(\w+, width\)", source)
     assert re.findall(r"\.add_(scalar|domain_context)\((.*)\)", helper) == [
-        ("scalar", f"{data}[{workers}[0]].domain_size"),
+        ("scalar", f"builtins.len({data}.members)"),
         ("domain_context", data),
         ("domain_context", domains["signal_buf"][0]),
         ("domain_context", domains["counts_buf"][0]),
@@ -1446,6 +1447,11 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     if kind == "all_to_all_v":
         expected.append(domains["counts_buf"][0])
     assert contexts == expected
+    assert ".domain_size" not in dispatch
+    if kind == "all_to_all":
+        assert ".members)" not in dispatch
+    else:
+        assert f".add_scalar(builtins.len({expected[0]}.members))" in dispatch
     # The builtin accepts only its window operands and declared scalars, even across domains.
     tensors = {"barrier": 1, "allgather": 3, "all_to_all": 3, "all_to_all_v": 5}.get(kind, 2)
     assert dispatch.count(".add_tensor(") == tensors, dispatch
@@ -1676,7 +1682,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
-        assert host_source.count(".add_scalar(") == 3, host_source
+        assert host_source.count(".add_domain_context(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index(
             "orch.submit_next_level(callables["
