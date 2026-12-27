@@ -2195,6 +2195,64 @@ class ResultSlot:
         assert offsets["w"] - offsets["x"] == 1024
         assert offsets["v"] - offsets["x"] == 512
 
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("read_old", [False, True])
+    def test_repeated_write_only_destination(self, ascend_backend, planner, buffer_ir, read_old):
+        source = """
+@pl.program
+class Extract:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, a: pl.Tensor[[16, 16], pl.BF16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        src = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        dst: pl.Tile[[16, 16], pl.BF16, pl.MemRef("left"), pl.Mem.Left] = (
+            pl.tile.create([16, 16], pl.BF16, target_memory=pl.Mem.Left)
+        )
+        rhs = pl.tile.move(src, target_memory=pl.Mem.Right)
+        for i in pl.range(2):
+            updated = pl.tile.extract_into(dst, src, 0, 0)
+            pl.store(pl.matmul(updated, rhs), [0, 0], out)
+"""
+        if read_old:
+            source += "        pl.store(pl.matmul(dst, rhs), [0, 0], out)\n"
+            with pytest.raises(ValueError, match=r"dst.*updated.*same slot.*left"):
+                TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+            return
+        refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+        assert _const_offset(refs["dst"]) == _const_offset(refs["updated"])
+
+    @pytest.mark.parametrize(
+        ("shape", "retained", "offset", "overlaps"),
+        [
+            ("4, 32", "4, 0", "0, 0", False),
+            ("4, 32", "0, 0", "4, 0", False),
+            ("4, 32", "4, 0", "2, 0", True),
+            ("4, 32", "4, 0", "pl.cast(flag, pl.INT64), 0", True),
+            ("8, 16", "0, 0", "0, 16", False),
+            ("8, 16", "0, 16", "0, 16", True),
+        ],
+    )
+    def test_partial_assemble(self, ascend_backend, planner, buffer_ir, shape, retained, offset, overlaps):
+        body = f"""v = pl.tile.slice(x, [{shape}], [{retained}])
+patch = pl.load(a, [0, 0], [{shape}], target_memory=pl.Mem.Vec)
+updated = pl.tile.assemble(x, patch, [{offset}])
+pl.store(v, [0, 0], out)
+pl.store(updated, [0, 0], out)"""
+        if overlaps:
+            with pytest.raises(ValueError, match=r"x.*updated.*same slot.*ping"):
+                self._allocate(body, planner, buffer_ir)
+            return
+        refs = self._allocate(body, planner, buffer_ir)
+        assert _const_offset(refs["x"]) == _const_offset(refs["updated"])
+
+    def test_partial_assemble_result_reads_whole_tile(self, ascend_backend, planner, buffer_ir):
+        body = """patch = pl.load(a, [0, 0], [4, 32], target_memory=pl.Mem.Vec)
+updated = pl.tile.assemble(x, patch, [0, 0])
+later = pl.tile.assemble(updated, patch, [4, 0])
+pl.store(updated, [0, 0], out)
+pl.store(later, [0, 0], out)"""
+        with pytest.raises(ValueError, match=r"updated.*later.*same slot.*ping"):
+            self._allocate(body, planner, buffer_ir)
+
     @pytest.mark.parametrize("kind", ["branch", "writeback"])
     @pytest.mark.parametrize("slot", [0, 1])
     def test_shifted_result(self, ascend_backend, planner, buffer_ir, kind, slot):

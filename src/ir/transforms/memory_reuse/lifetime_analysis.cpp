@@ -55,24 +55,34 @@ namespace {
  */
 class VarUseCollector : public IRVisitor {
  public:
-  explicit VarUseCollector(bool follow_initializers = true) : follow_initializers_(follow_initializers) {}
   std::set<VarPtr> used_vars;
-
-  void VisitExpr_(const IterArgPtr& arg) override {
-    if (follow_initializers_) {
-      IRVisitor::VisitExpr_(arg);
-    } else {
-      VisitVarLike_(arg);
-    }
-  }
 
   void VisitVarLike_(const VarPtr& var) override {
     used_vars.insert(var);
     IRVisitor::VisitVarLike_(var);
   }
+};
 
- private:
-  bool follow_initializers_;
+// Storage liveness needs every reference. A declared value stays live only
+// when its payload is read, including reads in computed operands and attrs.
+class DeclaredReadCollector : public VarUseCollector {
+ public:
+  void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
+
+  void VisitExpr_(const CallPtr& call) override {
+    auto& registry = OpRegistry::GetInstance();
+    if (!call->op_ || !registry.IsRegistered(call->op_->name_)) return IRVisitor::VisitExpr_(call);
+    const auto& entry = registry.GetEntry(call->op_->name_);
+    if (entry.GetIRStage() != OpIRStage::Functional) return IRVisitor::VisitExpr_(call);
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto& arg = call->args_[i];
+      if (AsVarLike(arg) && !ArgEffectReads(entry.GetArgEffect(i, call->kwargs_))) continue;
+      VisitExpr(arg);
+    }
+    for (const auto& [key, value] : call->attrs_) {
+      ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
+    }
+  }
 };
 
 /**
@@ -410,7 +420,7 @@ class LifetimeAnalyzer : public IRVisitor {
     if (!declared_bases_.empty()) {
       // An IterArg read observes the current value. The initializer is read
       // separately at loop entry, not again on every carried use.
-      VarUseCollector direct(false);
+      DeclaredReadCollector direct;
       direct.VisitExpr(expr);
       for (const auto& var : direct.used_vars) RecordDeclaredUse(var, use_order);
     }
@@ -597,6 +607,12 @@ class LifetimeAnalyzer : public IRVisitor {
       const auto join = declared_joins_.find(writer);
       value.is_write = join == declared_joins_.end();
       if (value.is_write) {
+        const auto def = var_def_stmt_.find(writer);
+        if (def != var_def_stmt_.end()) {
+          const auto assign = As<AssignStmt>(def->second);
+          const auto call = assign ? As<Call>(assign->value_) : nullptr;
+          if (call && IsOp(call, "tile.assemble")) value.assemble = call;
+        }
         const int point = var_def_order_.at(writer);
         const auto tile = As<TileType>(writer->GetType());
         const int shift = tile->memory_space_ == MemorySpace::Scaling ? 0 : BranchDelta(point);

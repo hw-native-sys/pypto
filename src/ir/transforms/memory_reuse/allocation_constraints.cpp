@@ -1196,6 +1196,38 @@ struct DeclaredSlot {
   }
 };
 
+// Narrow only the write. Later reads of the assembled result can still
+// observe any byte of the destination. Keep the full window for unknown
+// offsets and for layouts where a row pitch cannot describe the transfer.
+void RestrictAssembleWrite(const CallPtr& call, BoundMember& write) {
+  if (!write.pitch || call->args_.size() != 3) return;
+  const auto dst = As<TileType>(call->args_[0]->GetType());
+  const auto src = As<TileType>(call->args_[1]->GetType());
+  const auto offsets = As<MakeTuple>(call->args_[2]);
+  if (!dst || dst->GetMemorySpace() != MemorySpace::Vec || dst->shape_.size() != 2 ||
+      !tile_view_semantics::GetEffectiveTileLayout(*dst).IsND() || !src || src->shape_.size() != 2 ||
+      !offsets || offsets->elements_.size() != 2) {
+    return;
+  }
+  const auto row = As<ConstInt>(offsets->elements_[0]);
+  const auto col = As<ConstInt>(offsets->elements_[1]);
+  const auto rows = As<ConstInt>(src->shape_[0]);
+  const auto cols = As<ConstInt>(src->shape_[1]);
+  const auto bits = dst->dtype_.GetBit();
+  if (!row || !col || !rows || !cols || row->value_ < 0 || col->value_ < 0 || rows->value_ <= 0 ||
+      cols->value_ <= 0 || bits <= 0 || bits % 8 != 0) {
+    return;
+  }
+  const __int128 bytes = bits / 8;
+  const __int128 pitch = write.pitch;
+  const auto last_row = static_cast<__int128>(row->value_) + rows->value_ - 1;
+  const auto right = (static_cast<__int128>(col->value_) + cols->value_) * bytes;
+  if (right > write.width || last_row > (write.end - write.begin - right) / pitch) return;
+  write.end = write.begin + last_row * pitch + right;
+  write.begin += row->value_ * pitch + col->value_ * bytes;
+  write.width = static_cast<uint64_t>(cols->value_ * bytes);
+}
+
 void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const LifetimeAnalysisResult& lifetimes,
                             const BufferViewAnalysis& views) {
   const auto* context = PassContext::Current();
@@ -1233,7 +1265,11 @@ void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const Life
                          window && offset ? window->pitch : 0,
                          window && offset ? window->width : 0};
     };
-    if (value.is_write) slot.writers.push_back(member(value.writer));
+    if (value.is_write) {
+      auto write = member(value.writer);
+      if (value.assemble) RestrictAssembleWrite(value.assemble, write);
+      slot.writers.push_back(write);
+    }
     for (const auto& use : value.uses) {
       slot.reads.push_back({member(use.view), use.point, use.reverse});
     }

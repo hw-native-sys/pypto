@@ -230,8 +230,14 @@ SSA aliases and views, including a slice followed by a reshape. A later write
 to the same static slot cannot intervene between the definition and a read
 of overlapping bytes. The slot index identifies the slot even when a view
 starts at a nonzero displacement. A writeback creates a new value with the
-destination's storage, so reads
-of its result keep that write live. The final read may occur in the same
+destination's storage, so reads of its result keep that write live.
+A write-only operand such as the destination of `tile.extract_into` does
+not read the old value, even when the call repeats in a loop.
+For a static 2D row-major Vec `tile.assemble`, the check uses the patch
+shape, destination offset and row pitch to locate the write. A later read
+of the result can still access the whole tile. Unknown offsets or layouts
+keep the full destination as the possible write range.
+The final read may occur in the same
 statement as the next write if the operand contract permits it.
 
 The check uses both branch orders to distinguish exclusive arms. An invariant

@@ -71,6 +71,8 @@ struct LifetimeAnalysisResult {
     std::pair<int, int> definition;
     bool is_write;
     std::vector<DeclaredRead> uses;
+    // An assemble modifies only its patch, while users see the full result.
+    CallPtr assemble;
   };
   std::map<const Var*, DeclaredValue> declared_uses;
 };
