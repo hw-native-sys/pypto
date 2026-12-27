@@ -48,8 +48,9 @@ def assembly(monkeypatch, tmp_path):
     calls = []
     runner: Any = ModuleType("pypto.runtime.device_runner")
 
-    def build(directory, platform):
+    def build(directory, platform, *, spmd_variants=None):
         assert directory.is_dir()
+        assert spmd_variants is None or isinstance(spmd_variants, dict)
         result = (object(), "test_runtime", {})
         calls.append((directory, platform, result))
         return result
