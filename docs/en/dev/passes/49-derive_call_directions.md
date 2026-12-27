@@ -25,6 +25,12 @@ writable CHIP slot. The first write to an existing output uses `OutputExisting`.
 A previous writer or an enclosing `InOut` promotes it to `InOut` at the dispatch,
 including when an outlined HOST SPMD wrapper forwards the selected tensor.
 
+HOST SPMD keeps the original CHIP signature for an initial `OutputExisting`
+write. A later `InOut` dispatch selects a separate signature over the same
+binaries. Simpler can then infer dependencies on earlier writers, including
+SubWorkers, while validating the invocation against its signature. `NoDep`
+passes `no_dep=True` with the declared direction and retains explicit waits.
+
 ## Properties
 
 | Required | Produced | Invalidated |

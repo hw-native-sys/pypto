@@ -22,7 +22,7 @@ from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -180,6 +180,34 @@ def fake_runtime(monkeypatch, device_elf):
     runner._compile_and_assemble = Mock(side_effect=compile_)
     monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", runner)
     return SimpleNamespace(runner=runner, interface=task_interface)
+
+
+def test_spmd_variants_restore_distinct_signatures_from_one_binary(tmp_path, fake_runtime):
+    root = tmp_path / "program"
+    kind = BuildKind.DISTRIBUTED
+    _generated(root, kind)
+    config = root / "next_levels/left/kernel_config.py"
+    config.write_text(
+        config.read_text().replace("signature=[D.INOUT]", "signature=[D.OUT, D.IN, D.OUT]")
+        + "\nRUNTIME_CONFIG['spmd_inout_slots'] = [[0], [0, 2]]\n"
+    )
+    _prebuilt.prepare_prebuilt(root, "a2a3sim", kind)
+    chips = _prebuilt.load_prebuilt(root, "a2a3sim", kind)
+    assert fake_runtime.runner._compile_and_assemble.call_count == 2
+    assert set(chips) == {"left", "left$inout$0", "left$inout$0$2", "right"}
+    base = chips["left"][0]
+    assert base["signature"] == [Direction.OUT, Direction.IN, Direction.OUT]
+    assert chips["left$inout$0"][0]["signature"] == [Direction.INOUT, Direction.IN, Direction.OUT]
+    both = chips["left$inout$0$2"][0]
+    assert both["signature"] == [Direction.INOUT, Direction.IN, Direction.INOUT]
+    assert both["binary"] is base["binary"]
+    assert both["children"] is base["children"]
+
+
+@pytest.mark.parametrize("slot", [-1, 0, 2, True, "1"])
+def test_spmd_variant_rejects_invalid_output_slot(slot):
+    with pytest.raises(ValueError, match="Invalid SPMD output slot"):
+        _prebuilt._spmd_signatures("write", {"spmd_inout_slots": [[slot]]}, ["IN", "OUT"])
 
 
 def _publish(tmp_path, kind):
@@ -2980,7 +3008,9 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
         "left": (dynamic, "host_build_graph", {"host_tensor_indices": [0]}),
         "right": (fixed, "host_build_graph", {}),
     }
-    fake_runtime.runner._compile_and_assemble.side_effect = lambda root, platform: chips[root.name]
+    fake_runtime.runner._compile_and_assemble.side_effect = (
+        lambda root, platform, *, spmd_variants=None: chips[root.name]
+    )
     compiled = DistributedCompiledProgram.from_dir(tmp_path)
     exported = compiled.get_simpler_callable()
     assert exported.chip_callables["left"] is dynamic
@@ -2994,7 +3024,7 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     run = exported.bind(
         tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
     )
-    orch = Mock()
+    orch = MagicMock()
     config = SimpleNamespace(output_prefix="")
     for count in (1, 0, 2):
         tensors["count"] = count

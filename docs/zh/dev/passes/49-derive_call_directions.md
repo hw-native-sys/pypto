@@ -24,6 +24,11 @@ PyPTO 采用**两层方向模型**（在 commit `c53dac0d` 引入）：
 存在前序写入者或外层声明为 `InOut` 时，调用点提升为 `InOut`。
 该规则同样适用于 HOST SPMD 包装函数转发的元素。
 
+HOST SPMD 首次以 `OutputExisting` 写入时保留原有 CHIP 签名。后续提升为 `InOut` 的
+调用使用另一份签名，共用同一组二进制。这样 Simpler 校验调用方向时也能推断对前序
+写入者（包括 SubWorker）的依赖。`NoDep` 在传入声明方向的同时设置 `no_dep=True`，
+保留显式任务依赖。
+
 ## Properties
 
 | Required | Produced | Invalidated |

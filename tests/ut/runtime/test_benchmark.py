@@ -66,36 +66,12 @@ def span_root() -> str:
 
 
 def test_span_names_resolve_from_installed_runtime():
-    """``_span_names`` must read the installed runtime, not its legacy fallback.
-
-    The span names live in ``strace_timing._ROUNDS_TABLE_NAMES``, whose keys and
-    values both moved when simpler renamed the span ladder (#1877/#1893: the
-    whole-run entry re-keyed ``host`` -> ``run``, every value re-rooted
-    ``simpler_run`` -> ``chip.run``). :func:`_span_names` swallows a lookup miss
-    and returns :data:`_LEGACY_SPAN_NAMES`, which no *table-bearing* runtime
-    emits — so a future rename would leave every ``host_wall_us`` /
-    ``device_wall_us`` sample silently 0.0 rather than raising. The ``span_root``
-    fixture cannot catch that (it would drift to the same fallback and stay
-    green), so assert here that the resolution actually came from the runtime.
-
-    Gated on the table existing. A pre-#1210 simpler has no
-    ``_ROUNDS_TABLE_NAMES`` at all, and there the legacy names are the documented
-    answer rather than drift — asserting against them would fail a configuration
-    :func:`_span_names` still supports. Once the table exists, a fallback can
-    only mean pypto does not know how that table spells its keys, which is
-    exactly what this guards.
-    """
+    """A silent legacy fallback would make the synthetic fixtures pass with the wrong root."""
     strace_timing = pytest.importorskip("simpler_setup.tools.strace_timing")
-    if not hasattr(strace_timing, "_ROUNDS_TABLE_NAMES"):
-        pytest.skip("pre-#1210 simpler has no _ROUNDS_TABLE_NAMES; the legacy fallback is correct there")
+    if not hasattr(strace_timing, "_ROUNDS_TABLE_NAMES") and not hasattr(strace_timing, "device_phases"):
+        pytest.skip("pre-#1210 simpler uses legacy names")
     names = _span_names()
-
-    assert names != _LEGACY_SPAN_NAMES, (
-        "_span_names() fell back to the legacy pre-#1210 names, so the installed "
-        "simpler spells _ROUNDS_TABLE_NAMES differently than pypto expects; "
-        "every benchmark timing sample would parse as 0.0. Teach "
-        "_RUNTIME_SPAN_KEYS the new spelling."
-    )
+    assert names != _LEGACY_SPAN_NAMES
     # The three subdivisions all nest under the run root, so the resolved set
     # must describe one tree — a half-migrated table would not.
     root = names["host"]
@@ -200,14 +176,16 @@ def test_parse_no_markers_returns_empty(span_root):
     assert stats.invocations == []
 
 
-@pytest.mark.parametrize("scheduler_span", ["l3.dispatch", "node.dispatch", "network1.dispatch"])
+@pytest.mark.parametrize(
+    "scheduler_span", ["l3.dispatch", "node.dispatch", "network1.dispatch", "worker.dispatch"]
+)
 def test_parse_ignores_host_scheduling_spans(span_root, monkeypatch, scheduler_span):
     """Per-task host-scheduler markers must not form a bogus benchmark lane.
 
     These carry no invocation id, so admitting one groups every such span into a
     single forged invocation. simpler #1893 re-spelled the family after the
     emitting level's topology position (``l3.`` -> ``node.``, plus ``network1..3``
-    for the hops above it), so all three spellings are covered.
+    for the hops above it), and newer workers can share the dispatch invocation id.
     """
     lines = [_strace_line(0, scheduler_span, 900_000, pid=99, hid="0")]
     lines += _launch_lines(0, span_root, host_us=50, device_us=5, pid=100)
@@ -228,6 +206,79 @@ def test_parse_ignores_host_scheduling_spans(span_root, monkeypatch, scheduler_s
     fallback_stats = _parse_stats_from_strace("\n".join(lines), rounds=1, warmup=0)
     assert fallback_stats.host_wall_us == [50.0]
     assert fallback_stats.device_wall_us == [5.0]
+
+
+@pytest.mark.parametrize("sched_parent,expected_us", [("exec", 5.0), (None, 0.0), ("missing", 0.0)])
+def test_declared_device_phases_under_nested_dispatch(span_root, sched_parent, expected_us):
+    """TMR needs both phases. A missing phase or broken parent chain yields no Effective sample."""
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    assert span_root == "chip.run"
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = [
+        _strace_line(1, "worker.dispatch", 30_000),
+        _strace_line(1, span_root, 20_000, depth=1),
+        _strace_line(1, wall, 10_000, depth=3, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall",
+        _strace_line(1, wall + ".execute", 10_000, depth=4, dev=True, ts=0)
+        + " di=exec dp=wall dt=Stream dl=Execute",
+        _strace_line(1, wall + ".orch", 3_000, depth=4, dev=True, ts=1_000) + " di=o dp=exec dt=Orch dl=Orch",
+    ]
+    if sched_parent:
+        lines.append(
+            _strace_line(1, wall + ".sched", 4_000, depth=4, dev=True, ts=2_000)
+            + f" di=s dp={sched_parent} dt=Sched dl=Sched"
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=1, warmup=0)
+    assert stats.host_wall_us == [20.0]
+    assert stats.device_wall_us == [10.0]
+    (inv,) = stats.invocations
+    assert inv.root() is inv.by_name()[span_root]
+    assert "worker.dispatch" not in inv.by_name()
+    assert inv.effective_us == expected_us
+    if expected_us:
+        tree = inv.format_tree()
+        assert "   `- execute [dev]" in tree
+        assert "      |- orch [dev]" in tree
+        assert "      `- sched [dev]" in tree
+
+
+def test_mean_invocation_preserves_touching_device_phases(span_root):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i, (start, dur) in enumerate(((1000, 10000), (2000, 11000), (2000, 11000))):
+        lines.extend(
+            [
+                _strace_line(i, span_root, 20_000),
+                _strace_line(i, wall, 15_000, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall",
+                _strace_line(i, wall + ".execute", dur, dev=True, ts=start)
+                + " di=exec dp=wall dt=Stream dl=Execute",
+                _strace_line(i, wall + ".exit", 15_000 - start - dur, dev=True, ts=start + dur)
+                + " di=exit dp=wall dt=Stream dl=Exit",
+                _strace_line(i, wall + ".orch", 3000, dev=True, ts=start) + " di=o dp=exec dt=Orch dl=Orch",
+                _strace_line(i, wall + ".sched", 4000, dev=True, ts=start + 1000)
+                + " di=s dp=exec dt=Sched dl=Sched",
+            ]
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=3, warmup=0)
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.effective_us == 5.0
+    assert "|  |- orch [dev]" in stats.format_mean_tree()
+
+
+def test_run_keyed_chip_work_does_not_mix_with_native_invocations(span_root):
+    lines = [
+        _strace_line(1, name, 55_000, hid="0") + " run_id=1 dispatch_id=42"
+        for name in ("chip.read_request", "chip.prepare_arguments", "chip.deliver_result")
+    ]
+    lines += _launch_lines(1, span_root, host_us=12, device_us=7)
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=1, warmup=0, distributed=True)
+    (dispatch,) = stats.invocations
+    assert dispatch.task == "abc"
+    assert set(dispatch.by_name()) == {span_root, f"{span_root}.runner_run.device_wall"}
+    assert stats.device_wall_us == [7.0]
 
 
 def test_parse_populates_full_span_tree_and_format(span_root):
@@ -272,6 +323,7 @@ def test_parse_populates_full_span_tree_and_format(span_root):
     "name,attrs,is_device",
     [
         ("chip.run.runner_run.device_wall", "clk=dev", True),
+        ("chip.run.runner_run.device_wall", "clk=device", False),
         ("chip.run.runner_run.device_boundaries", "clk=dev", False),
         ("chip.run.runner_run.device_boundaries", "", False),
         ("chip.run", "", False),

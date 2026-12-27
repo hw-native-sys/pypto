@@ -1849,14 +1849,11 @@ def _generate_config_file(
     ``orchestration_signature`` is the orchestration entry's per-tensor
     ``ArgDirection`` names ("IN"/"OUT"/"INOUT"), in ``orch_args`` tensor order
     followed by SCALAR slots (including CommContext pointers) for KERNEL entry
-    validation. PROGRAM signatures exclude scalars. When present, the
-    ``ORCHESTRATION`` dict gains a
-    ``"signature"`` field so the runtime builds a non-empty ChipCallable
-    signature, indexed by the orch tensor index in
-    ``bind_callable_to_runtime_impl``. This lets read-only IN tensors skip the
-    wasteful D2H copy-back and pure-OUT tensors take the on-device memset fast
-    path. Without it the signature is empty and every tensor is conservatively
-    copied back (the pre-existing behavior).
+    validation. PROGRAM signatures exclude scalars. The generated
+    ``ORCHESTRATION["signature"]`` is assembled into the ChipCallable. PyPTO
+    uses it to tag each L2 TaskArgs tensor, falling back to INOUT for
+    undeclared slots. Simpler validates the tags against the signature and
+    uses the tags to skip copyback for inputs and uploads for pure outputs.
 
     ``func_name_to_external_include_dirs`` maps external kernel names to their
     ordered CCEC include search paths. Non-external kernels ignore this map.
@@ -2844,6 +2841,13 @@ def _generate_with_distributed(
 
     cg = _codegen_core.DistributedCodegen()
     result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results, host_slots)
+    # Each promotion set needs a distinct signature. All variants share
+    # the canonical orchestration, kernels and CCU modules on disk.
+    for variant, slots in cg.get_chip_inout_variants().items():
+        chip = variant.partition("$inout$")[0]
+        config = f"next_levels/{chip}/kernel_config.py"
+        if config in result_files:  # Source-only codegen can omit kernel_config.py.
+            result_files[config] += f'\nRUNTIME_CONFIG.setdefault("spmd_inout_slots", []).append({slots!r})\n'
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py

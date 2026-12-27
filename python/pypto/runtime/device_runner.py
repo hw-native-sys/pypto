@@ -42,6 +42,7 @@ import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -554,6 +555,7 @@ def _compile_and_assemble(  # pyright: ignore[reportUnusedFunction]
     platform: str,
     *,
     save_prebuilt: bool = False,
+    spmd_variants: dict[str, ChipCallable] | None = None,
 ) -> tuple[ChipCallable, str, dict[str, Any]]:
     """Compile and assemble one chip artifact under a work-directory lock.
 
@@ -570,6 +572,8 @@ def _compile_and_assemble(  # pyright: ignore[reportUnusedFunction]
 
         record_stats(binary_builds=1)
         with time_stage("build_ns"):
+            if spmd_variants is not None:
+                return _compile_and_assemble_locked(work_dir, platform, spmd_variants=spmd_variants)
             return _compile_and_assemble_locked(work_dir, platform)
 
 
@@ -578,6 +582,7 @@ def _compile_and_assemble_locked(
     platform: str,
     *,
     save_prebuilt: bool = False,
+    spmd_variants: dict[str, ChipCallable] | None = None,
 ) -> tuple[ChipCallable, str, dict[str, Any]]:
     """Compile kernels + orchestration from *work_dir*, assemble ``ChipCallable``.
 
@@ -768,13 +773,24 @@ def _compile_and_assemble_locked(
     # Assemble ChipCallable
     orch_sig = orchestration.get("signature", [])
     func_name = orchestration["function_name"]
-    chip_callable = ChipCallable.build(
-        signature=orch_sig,
+    build_chip = partial(
+        ChipCallable.build,
         func_name=func_name,
         binary=orch_so_binary,
         children=[(fid, callable_) for fid, callable_, _ in kernel_binaries],
         ccu_modules=ccu_modules,
     )
+    chip_callable = build_chip(signature=orch_sig)
+    if spmd_variants is not None and "spmd_inout_slots" in runtime_config:
+        from simpler.task_interface import ArgDirection  # noqa: PLC0415
+
+        from ._prebuilt import _assemble_spmd_variants  # noqa: PLC0415
+
+        spmd_variants.update(
+            _assemble_spmd_variants(
+                work_dir.name, runtime_config, [d.name for d in orch_sig], ArgDirection, build_chip
+            )
+        )
     # ``orch_so_binary`` is the buffer the runtime hashes into the ``hid=`` of this
     # callable's [STRACE] markers; pair it with the per-program display name (NOT
     # ``func_name``, the shared AICPU entry symbol) so benchmark timing can be
@@ -960,7 +976,9 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
             _ring_config.check_compatible(active._config, config)
-            wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
+            wire_args = _coerced_to_orch_args(
+                orch_args, active._impl, host_tensor_indices, chip_callable=chip_callable
+            )
             active._run_chip(chip_callable, wire_args, cfg)
             return
         # The one-shot path opens its own device context, so it takes the same
@@ -979,7 +997,9 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         try:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
-            wire_args = _coerced_to_orch_args(orch_args, worker, host_tensor_indices)
+            wire_args = _coerced_to_orch_args(
+                orch_args, worker, host_tensor_indices, chip_callable=chip_callable
+            )
             # Simpler's L2 ABI now dispatches by callable id (see runtime PR #710);
             # register the callable, run it, then close — close() runs finalize()
             # so explicit unregister is unnecessary here.

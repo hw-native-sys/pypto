@@ -2375,7 +2375,7 @@ void BindIR(nb::module_& m) {
       .export_values();
 
   // ArgDirection enum (call-site task-submission semantics)
-  nb::enum_<ArgDirection>(ir, "ArgDirection", "Call-site argument direction (mirrors runtime TensorArgType)")
+  nb::enum_<ArgDirection>(ir, "ArgDirection", "Call-site argument direction (mirrors CoreTaskArgs tags)")
       .value("Input", ArgDirection::Input, "Read-only input (add_input / TensorArgType::INPUT)")
       .value("Output", ArgDirection::Output,
              "Runtime-allocated output buffer (add_output(create_info) / TensorArgType::OUTPUT)")
@@ -2384,7 +2384,7 @@ void BindIR(nb::module_& m) {
              "Write-only into an existing tensor "
              "(add_output(tensor) / TensorArgType::OUTPUT_EXISTING)")
       .value("NoDep", ArgDirection::NoDep,
-             "No-dependency existing tensor (add_no_dep / TensorArgType::NO_DEP)")
+             "Skip dependency inference (CoreTaskArgs.add_no_dep or HOST no_dep=True)")
       .value("Scalar", ArgDirection::Scalar, "Scalar (non-tensor) argument (add_scalar)");
   // Intentionally do NOT call .export_values(): ArgDirection::InOut would shadow
   // ParamDirection::InOut at module scope. Users access values via the enum class

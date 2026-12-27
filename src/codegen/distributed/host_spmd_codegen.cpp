@@ -432,6 +432,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       tensors.Define(stmt);
     }
   }
+  bool may_snapshot = false;
+  std::vector<size_t> promoted;
   const auto outer_dirs = call->GetArgDirections();
   const auto inner_dirs = plan.dispatch->GetArgDirections();
   std::vector<std::string> scalar_lines, contexts;
@@ -455,12 +457,16 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto name = QuotePythonString(GetExprAsCode(actual));
     auto dir = plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
     std::string tag = ParamDirectionToTensorArgType(dir);
-    if (dir == ir::ParamDirection::Out &&
-        ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
-         (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut))) {
-      tag = "TensorArgType.INOUT";
+    // NoDep suppresses inference without changing what the CHIP reads or writes.
+    if ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::NoDep) ||
+        (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep)) {
+      tag += ", no_dep=True";
+    } else if (plan.chip && dir == ir::ParamDirection::Out &&
+               ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
+                (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut))) {
+      tag = ParamDirectionToTensorArgType(ir::ParamDirection::InOut);
+      promoted.push_back(tensor_index);
     }
-    if (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep) tag = "TensorArgType.NO_DEP";
     const auto index = tensor_index++;
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
       std::string domain, slot;
@@ -482,6 +488,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";
+    may_snapshot |= dir == ir::ParamDirection::In;
     const auto& binding = tensors.Get(arg);
     const auto tensor = args + "_t" + std::to_string(index);
     const auto slots = host_tensor_indices_.find(plan.chip->name_);
@@ -554,9 +561,24 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     options = ", ccu_bindings=" + FormatCcuBindings(regs);
   }
   emitter_.EmitLine("_keep.append(" + args + ")");
+  // Simpler validates each group against its callable. Keep the original
+  // signature for other calls and let TensorMap order promoted overwrites.
+  auto target = chip_name;
+  if (!promoted.empty()) {
+    auto variant = plan.chip->name_ + "$inout";
+    for (auto index : promoted) variant += "$" + std::to_string(index);
+    chip_inout_variants_.try_emplace(variant, std::move(promoted));
+    target = QuotePythonString(variant);
+  }
+  // Bound the lifetime of snapshots for each group, as for a single CHIP.
+  if (may_snapshot) {
+    emitter_.EmitLine("with orch.scope():");
+    emitter_.IncreaseIndent();
+  }
   const auto handle = args + "_handle";
-  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + chip_name + "], " + args +
+  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + target + "], " + args +
                     ", config, workers=" + workers + options + ")");
+  if (may_snapshot) emitter_.DecreaseIndent();
   if (submit) tuple_element_task_handles_[{current_target_var_, 0}] = handle;
 }
 

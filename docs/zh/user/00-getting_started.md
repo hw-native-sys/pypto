@@ -252,7 +252,8 @@ print(stats.device_wall_us_median, stats.device_wall_us_min, len(stats.samples))
 
 `benchmark` 从 `[STRACE]` 标记读取计时。在 worker 生命周期内，它将运行时日志级别
 设为 `timing`，开启设备计时，并将 `stderr` 文件描述符重定向到临时文件。
-`device_wall_us` 记录 L2 单芯片的设备执行时间，分布式程序见下方 L3 说明。
+`device_wall_us` 记录 L2 单芯片的设备总耗时（RunWall），包含运行时提供的进入、执行和退出阶段。
+分布式程序见下方 L3 说明。
 可用 `stats.all_zero_device` 检查设备样本是否全为零。如果运行时完全没有输出计时标记，
 例如构建时未启用 `SIMPLER_HOST_STRACE`，`benchmark` 会抛出 `RuntimeError`。
 
@@ -276,8 +277,8 @@ chip.run                   71784.1us  ±6797.5  [66482.4..89832.6]
 `- validate                40697.7us  ±3063.5  [38606.3..48200.6]
 ```
 
-嵌套关系由点分 span 名重建,因此设备域 span（`...device_wall.*`,标 `[dev]`）会正确挂在
-其 host 父节点下。每个节点是一段**墙钟窗口而非时间划分**:子节点可能并发重叠（如 `orch`/
+设备阶段（标 `[dev]`）挂在声明的父节点下，其余 span 按点分名称重建层次。
+每个节点是一段**墙钟窗口而非时间划分**:子节点可能并发重叠（如 `orch`/
 `sched` 并行）或处于不同时钟域（`runner_run` 是 host 墙钟、`device_wall` 是 NPU 墙钟）,
 故子节点时长之和不必等于父节点。要取原始 span 用
 `stats.invocations[i].by_name()[<name>].dur_us`。
@@ -332,7 +333,10 @@ marker 本身不带名字，只带 `hid` —— 该 callable 编排 `.so` 的 EL
 dispatch。`format_tree()` 的 launch 表头也带上 `round=` / `slot=`。`mean_invocation()`
 只返回一棵树，因此除非用 `pid=` / `slot=` 选定单次 dispatch，否则会抛错。
 
-`effective` 是 orch∪sched 的设备执行窗口（每卡 L2 Effective）；`union` 是跨卡 host
+`effective` 记录每卡 TMR 的 `orch` 与 `sched` 两阶段从最早开始到最晚结束的时间。
+当日志包含阶段声明时，两个窗口都必须通过验证，否则返回零。HBG 可以只提供 `sched`
+或 `calendar` 而不提供 `orch`，可用 `device_wall_us` 查看完整耗时。
+`union` 是跨卡 host
 时间轴并集窗口（能反映起跑错位——host 域，含派发开销）。可导航的
 `round -> rank -> [dispatch]` 网格是 `stats.rounds_dispatches`，每个
 `TraceInvocation` 暴露 `.task`（callable 标识）、`.device_wall_us`、`.host_wall_us`、

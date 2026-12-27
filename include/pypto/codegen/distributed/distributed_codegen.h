@@ -90,6 +90,11 @@ class DistributedCodegen : public CodegenBase {
     return builtin_next_level_specs_;
   }
 
+  /// Map HOST SPMD callable variants to the tensor slots promoted from OUT to INOUT.
+  [[nodiscard]] const std::map<std::string, std::vector<size_t>>& GetChipInoutVariants() const {
+    return chip_inout_variants_;
+  }
+
   /// Mark a builtin variant as seen in this codegen run. Returns true only for
   /// the first sighting, letting registered op handlers de-duplicate
   /// ``next_levels/<variant>/`` materialization.
@@ -393,6 +398,7 @@ class DistributedCodegen : public CodegenBase {
 
   std::unordered_set<std::string> emitted_builtin_variants_;
   std::vector<BuiltinNextLevelSpec> builtin_next_level_specs_;
+  std::map<std::string, std::vector<size_t>> chip_inout_variants_;
 };
 
 }  // namespace codegen

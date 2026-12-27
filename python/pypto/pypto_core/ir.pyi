@@ -1039,7 +1039,7 @@ class ArgDirection(enum.Enum):
     """Write-only into an existing tensor → add_output(tensor) / TensorArgType::OUTPUT_EXISTING."""
 
     NoDep = ...
-    """No-dependency existing tensor → add_no_dep / TensorArgType::NO_DEP."""
+    """Skip dependency inference with CoreTaskArgs.add_no_dep or HOST no_dep=True."""
 
     Scalar = ...
     """Scalar (non-tensor) argument → add_scalar."""

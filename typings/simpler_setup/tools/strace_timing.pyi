@@ -9,8 +9,9 @@
 """Consumed surface of ``simpler_setup.tools.strace_timing``."""
 
 from collections.abc import Iterable, Iterator
+from typing import Protocol
 
-class Span:
+class Span(Protocol):
     pid: int
     tid: int
     inv: int
@@ -35,8 +36,14 @@ class Invocation:
     def root(self) -> Span | None: ...
     def by_name(self) -> dict[str, Span]: ...
 
-_ROUNDS_TABLE_NAMES: dict[str, str]
+class DevicePhase:
+    span: Span
+    parent: DevicePhase | None
 
+_DEVICE_WALL_SPAN: str
+
+def unique_spans(spans: Iterable[Span]) -> list[Span]: ...
+def device_phases(spans: Iterable[Span]) -> dict[str, DevicePhase]: ...
 def parse_spans(lines: Iterable[str]) -> Iterator[Span]: ...
 def invocation_spans(spans: Iterable[Span]) -> list[Span]: ...
 def group_invocations(spans: Iterable[Span]) -> list[Invocation]: ...

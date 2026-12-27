@@ -343,7 +343,7 @@ using IterArgPtr = std::shared_ptr<const IterArg>;
  * @brief Call-site argument direction classification
  *
  * Models the runtime task-submission semantics for each positional argument of a Call.
- * Mirrors the runtime TensorArgType enum (INPUT/OUTPUT/INOUT/OUTPUT_EXISTING/NO_DEP)
+ * Mirrors CoreTaskArgs tags (INPUT/OUTPUT/INOUT/OUTPUT_EXISTING/NO_DEP)
  * one-to-one, plus a Scalar tag for non-tensor arguments.
  *
  * Distinct from `ParamDirection` (which lives on the callee Function and describes
@@ -363,8 +363,9 @@ using IterArgPtr = std::shared_ptr<const IterArg>;
  *                    ``ParamDirection`` (In / Out / InOut): the user opts the
  *                    slot out of auto-dep tracking for both reads and writes
  *                    by guaranteeing disjoint access out-of-band — e.g. paged
- *                    KV-cache writes whose offset is data-dependent. → add_no_dep,
- *                    TensorArgType::NO_DEP
+ *                    KV-cache writes whose offset is data-dependent. CoreTaskArgs uses
+ *                    add_no_dep. HOST TaskArgs keeps the callee direction and
+ *                    sets no_dep=True separately.
  * - Scalar:          Non-tensor scalar argument → add_scalar (must follow all
  *                    tensors in the runtime arg list)
  */

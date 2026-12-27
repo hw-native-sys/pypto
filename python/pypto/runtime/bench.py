@@ -88,8 +88,7 @@ class TraceSpan:
     callers never depend on simpler types.
 
     Attributes:
-        depth: Nesting level; a span at depth ``d`` is a child of the nearest
-            enclosing span at depth ``d-1``.
+        depth: Physical nesting depth. Device phases declare their own parents.
         name: Dotted span path (e.g. ``chip.run.runner_run.device_wall``).
         ts: Start timestamp in nanoseconds (host clock, or device clock when
             :attr:`is_device`).
@@ -113,12 +112,27 @@ class TraceSpan:
         """``True`` when the span's timestamp uses the device clock."""
         # Match simpler's Span contract: legacy boundary records carry device
         # clock attributes, but their own timestamp is host CLOCK_MONOTONIC.
-        return "clk=dev" in self.attrs and not self.name.endswith(".runner_run.device_boundaries")
+        return "clk=dev" in self.attrs.split() and not self.name.endswith(".runner_run.device_boundaries")
 
     @property
     def dur_us(self) -> float:
         """Span duration in microseconds."""
         return self.dur / 1000.0
+
+
+def _phase_parents(spans: list[TraceSpan]) -> dict[str, str] | None:
+    """Resolve declared device phases, preserving legacy captures without phase IDs."""
+    if not any(
+        s.is_device and any(a.startswith(("di=", "dp=", "dt=", "dl=")) for a in s.attrs.split())
+        for s in spans
+    ):
+        return None
+    try:
+        from simpler_setup.tools.strace_timing import device_phases, unique_spans  # noqa: PLC0415
+    except ImportError:
+        return {}
+    phases = device_phases(unique_spans(spans))
+    return {name: phase.parent.span.name for name, phase in phases.items() if phase.parent is not None}
 
 
 @dataclass
@@ -135,11 +149,8 @@ class TraceInvocation:
     spans: list[TraceSpan] = field(default_factory=list[TraceSpan])
 
     def root(self) -> "TraceSpan | None":
-        """The depth-0 span (``chip.run``), or ``None`` if absent."""
-        for s in self.spans:
-            if s.depth == 0:
-                return s
-        return None
+        """The logical dispatch span, independent of its physical scope depth."""
+        return self.by_name().get(_span_names()["host"])
 
     def by_name(self) -> dict[str, "TraceSpan"]:
         """Map span name → its first-seen span."""
@@ -191,11 +202,14 @@ class TraceInvocation:
         dispatch's device-domain ``orch`` / ``sched`` spans — the runtime's
         "Effective" metric (the old device-log "Total") for this single L2 run.
         Both spans share this invocation's device-clock origin, so the union is
-        valid within the dispatch. Returns ``0.0`` when neither span is present
-        (``*sim`` / non-profiling build).
+        valid within the dispatch. Declared phases require both validated
+        windows. Older logs retain their available-window behavior.
         """
         by = self.by_name()
         names = _span_names()
+        parents = _phase_parents(self.spans)
+        if parents is not None and (names["orch"] not in parents or names["sched"] not in parents):
+            return 0.0
         spans = [s for s in (by.get(names["orch"]), by.get(names["sched"])) if s is not None]
         if not spans:
             return 0.0
@@ -208,12 +222,9 @@ class TraceInvocation:
 
         Hierarchy is drawn with ASCII connectors (``|- `` for a non-last child,
         `` `- `` for the last, ``|  `` / ``   `` for continuation) rather than by
-        indentation alone. Nesting is reconstructed from the dotted span names (a
-        span's parent is the span whose name is its longest proper dotted
-        prefix), which is robust to the host/device clock-domain split —
-        device-domain spans (``chip.run.runner_run.device_wall.*``) correctly
-        nest under their host parent even though they are emitted as a separate
-        batch. Siblings are ordered by start timestamp; device-domain spans are
+        indentation alone. Declared phases use their validated device parent.
+        Other spans nest under the longest matching dotted name prefix.
+        Siblings are ordered by start timestamp. Device-domain spans are
         tagged ``[dev]``.
 
         Output is column-aligned: the name column (connectors + leaf + tag) is
@@ -227,7 +238,11 @@ class TraceInvocation:
         for s in self.spans:
             by_name.setdefault(s.name, s)
 
+        phase_parents = _phase_parents(self.spans) or {}
+
         def _parent(name: str) -> "str | None":
+            if name in phase_parents:
+                return phase_parents[name]
             parts = name.split(".")
             for cut in range(len(parts) - 1, 0, -1):
                 cand = ".".join(parts[:cut])
@@ -255,7 +270,10 @@ class TraceInvocation:
 
         def _walk(name: str, prefix: str, child_prefix: str) -> None:
             parent = _parent(name)
-            leaf = name[len(parent) + 1 :] if parent is not None else name
+            if name in phase_parents:
+                leaf = name.rsplit(".", 1)[-1]
+            else:
+                leaf = name[len(parent) + 1 :] if parent is not None else name
             tag = " [dev]" if by_name[name].is_device else ""
             rows.append((f"{prefix}{leaf}{tag}", _columns(name)))
             kids = _by_ts(children[name])
@@ -287,15 +305,8 @@ class TraceInvocation:
         return "\n".join(lines)
 
 
-# Per-launch ``[STRACE]`` span names. ``host`` is the whole run wall; ``device``
-# is the on-NPU orchestrator wall; ``orch`` / ``sched`` subdivide it (their union
-# is the "Effective" on-device execution window). The span root has been renamed
-# twice — ``run_prepared`` -> ``simpler_run`` (simpler #1210), then
-# ``simpler_run`` -> ``chip.run`` when #1877/#1893 made every span lead with the
-# word for the level that emitted it — so the names are sourced at call time from
-# the installed runtime's ``strace_timing._ROUNDS_TABLE_NAMES`` via
-# :func:`_span_names` rather than hardcoded. These legacy names are the pre-#1210
-# fallback, used only when that table is absent entirely.
+# Runtime versions before Simpler #1210 have neither the rounds table
+# nor the device phase declarations introduced by #4061.
 _LEGACY_SPAN_NAMES = {
     "host": "run_prepared",
     "device": "run_prepared.runner_run.device_wall",
@@ -318,43 +329,69 @@ _RUNTIME_SPAN_KEYS = {
 }
 
 
-# Span families the invocation-keyed views must not consume. They share the
-# ``[STRACE]`` grammar but carry no invocation id, so admitting one groups all of
-# its spans into a single forged invocation. ``l3.`` is the pre-#1877 spelling of
+# Mailbox work is keyed by the parent Run, not by the native chip.run
+# invocation. Both counters can share the same (pid, inv).
+_CHIP_WORKER_SPANS = frozenset(
+    {
+        "chip.read_request",
+        "chip.group_read",
+        "chip.check_arguments",
+        "chip.resolve_addresses",
+        "chip.prepare_arguments",
+        "chip.activate",
+        "chip.deliver_result",
+        "chip.observe_result",
+        "chip.submit_request",
+        "chip.wait_and_activate",
+        "chip.publish_execution_end",
+        "chip.publish_result",
+        "chip.direct_submit",
+        "chip.release_execution_credit",
+        "chip.clock_sample",
+    }
+)
+
+
+# Span families the invocation-keyed views must not consume. Their markers
+# can lack an invocation id or reuse it for worker scheduling.
+# ``l3.`` is the pre-#1877 spelling of
 # the per-task scheduler family; #1893 re-spelled it after the level's topology
 # position (``node``, plus ``network1..3`` for each hop above it), and #1886
 # reserved ``ext.`` for producers outside simpler. Applied on top of simpler's own
 # filter, which keeps spellings it does not recognize — see
 # :func:`_parse_stats_from_strace`.
-_NON_INVOCATION_PREFIXES = ("l3.", "node.", "network1.", "network2.", "network3.", "ext.")
+_NON_INVOCATION_PREFIXES = ("l3.", "node.", "network1.", "network2.", "network3.", "ext.", "worker.")
 
 
 @functools.lru_cache(maxsize=1)
 def _span_names() -> dict[str, str]:
     """Resolve the four ``[STRACE]`` span names from the installed runtime.
 
-    Reads ``strace_timing._ROUNDS_TABLE_NAMES`` (added in simpler #1210), trying
-    each spelling in :data:`_RUNTIME_SPAN_KEYS` so one lookup covers both the
-    ``host``-keyed and the ``run``-keyed generation of the table.
-
-    Resolution is all-or-nothing: a table that answers only some of the four
-    keys is a generation this function does not know, and mixing its names with
-    the legacy ones would silently yield spans that match nothing. Falling back
-    wholesale keeps the failure to "every sample is zero" in one place rather
-    than spreading it across metrics.
+    Simpler #4061 replaced the rounds table with per-invocation device
+    phases. Older SDKs use either the run or host spelling for the root.
     """
     try:
-        from simpler_setup.tools.strace_timing import (  # noqa: PLC0415
-            _ROUNDS_TABLE_NAMES,
-        )
-    except (ImportError, AttributeError):
+        from simpler_setup.tools import strace_timing  # noqa: PLC0415
+    except ImportError:
+        return dict(_LEGACY_SPAN_NAMES)
+
+    table = getattr(strace_timing, "_ROUNDS_TABLE_NAMES", None)
+    if table is None:
+        wall = getattr(strace_timing, "_DEVICE_WALL_SPAN", None)
+        if isinstance(wall, str) and wall.endswith(".runner_run.device_wall"):
+            return {
+                "host": wall.removesuffix(".runner_run.device_wall"),
+                "device": wall,
+                "orch": f"{wall}.orch",
+                "sched": f"{wall}.sched",
+            }
         return dict(_LEGACY_SPAN_NAMES)
 
     resolved: dict[str, str] = {}
     for key, candidates in _RUNTIME_SPAN_KEYS.items():
         for candidate in candidates:
             try:
-                resolved[key] = _ROUNDS_TABLE_NAMES[candidate]
+                resolved[key] = table[candidate]
             except (TypeError, KeyError):
                 continue
             break
@@ -437,6 +474,16 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
             durs[s.name].append(s.dur)
             tss[s.name].append(s.ts)
             template.setdefault(s.name, s)
+    # Round shared device boundaries once. Rounding start and duration
+    # independently can make adjacent phases overlap and fail validation.
+    starts = {name: round(statistics.fmean(values)) for name, values in tss.items()}
+
+    def mean_duration(name: str, span: TraceSpan) -> int:
+        if span.is_device and any(field.startswith("di=") for field in span.attrs.split()):
+            ends = [ts + dur for ts, dur in zip(tss[name], durs[name], strict=True)]
+            return round(statistics.fmean(ends)) - starts[name]
+        return round(statistics.fmean(durs[name]))
+
     spans = [
         TraceSpan(
             pid=t.pid,
@@ -445,8 +492,8 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
             hid=t.hid,
             depth=t.depth,
             name=name,
-            ts=round(statistics.fmean(tss[name])),
-            dur=round(statistics.fmean(durs[name])),
+            ts=starts[name],
+            dur=mean_duration(name, t),
             attrs=t.attrs,
         )
         for name, t in template.items()
@@ -1036,8 +1083,8 @@ def _inv_span_us(inv: Any, name: str) -> float:
 
 
 def _is_dispatch_invocation(inv: Any, host_name: str) -> bool:
-    """Whether *inv* contains the canonical dispatch host span at depth 0."""
-    return any(span.depth == 0 and span.name == host_name for span in inv.spans)
+    """Whether *inv* contains the canonical dispatch host span."""
+    return any(span.name == host_name for span in inv.spans)
 
 
 def _has_unstable_slots(rounds_dispatches: list[dict[int, list[TraceInvocation]]]) -> bool:
@@ -1083,7 +1130,7 @@ def _parse_l3_stats(invocations: Any, stats: BenchmarkStats, *, rounds: int, war
 
     # The capture must begin before ``prepare()`` so forked chip workers inherit
     # its fd, but prepare-time setup can emit unrelated invocation groups such as
-    # ``chip.prewarm.build``. Only a depth-0 canonical run root identifies an
+    # ``chip.prewarm.build``. Only the canonical run root identifies an
     # actual dispatch. Do not filter on ``device_wall`` per invocation: retaining
     # a real run with a missing device marker preserves its round alignment and
     # exposes a zero metric.
@@ -1242,7 +1289,11 @@ def _parse_stats_from_strace(
     # through. Then apply simpler's filter too, since it is the authority on the
     # families its own generation emits — #1877 renamed it ``legacy_spans`` ->
     # ``invocation_spans``, so try both names before giving up on it.
-    spans = [span for span in spans if not span.name.startswith(_NON_INVOCATION_PREFIXES)]
+    spans = [
+        span
+        for span in spans
+        if span.name not in _CHIP_WORKER_SPANS and not span.name.startswith(_NON_INVOCATION_PREFIXES)
+    ]
     span_filter = getattr(_strace_timing, "invocation_spans", None) or getattr(
         _strace_timing, "legacy_spans", None
     )

@@ -204,10 +204,17 @@ view metadata triggers rebinding. After dispatch completes, updating values
 in place with `copy_()` preserves the binding. Unregistering a program drops
 its cached HOST descriptors.
 
-Recompile saved distributed programs before replay. The HOST entry no longer
-takes per-domain ordering tensors, and its scratch allocator takes no rank
-count. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
-schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays.
+Recompile saved distributed programs before replay. Generated HOST code
+passes the access direction to `MappedArg` and matches each CHIP tensor tag
+to the callable signature. `no_dep=True` skips automatic dependency inference
+without changing access or transfer. Rebuild Simpler and its native bindings
+together. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
+schema 15 for plain signatures, 16 for external windows and 17 for tensor arrays.
+
+A CHIP submission can snapshot ready HOST inputs. Generated HOST code uses
+a nested Simpler scope for each submission that can take such a snapshot.
+Closing the scope releases its reference without waiting. Completed tasks
+can then free snapshot storage while the HOST still builds the graph.
 
 The generated `host_orch.py` uses Simpler directly. Its `_intermediate_specs()`
 lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
@@ -313,7 +320,7 @@ correctness re-checks and L3 runtime diagnostics.
 
 ### Rebinding arrays after reload
 
-For a HOST signature containing tensor arrays, schema 14 of `distributed_meta.json`
+For a HOST signature containing tensor arrays, schema 17 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
 direction. Dynamic dimensions are stored as `-1`. The entry digest covers
 the generated HOST source, including ordered worker lists,

@@ -235,6 +235,10 @@ class DistributedCodegen:
             Complete Python source code as a string
         """
 
+    def get_chip_inout_variants(self) -> dict[str, list[int]]:
+        """Return HOST SPMD CHIP variants and the output tensor slots promoted to INOUT."""
+        ...
+
     def get_builtin_next_level_specs(self) -> list[BuiltinNextLevelSpec]:
         """Return builtin ``next_levels`` variants referenced by the generated host orchestration."""
         ...
