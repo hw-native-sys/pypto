@@ -552,8 +552,9 @@ const Buffer* DsaProblem::Find(BufferId id) const {
 
 bool DsaProblem::AddBuffer(Buffer buffer) {
   if (!buffer.size || !buffer.alignment || buffer.lifetime.begin < 0 ||
-      buffer.lifetime.begin >= buffer.lifetime.end)
+      buffer.lifetime.begin >= buffer.lifetime.end) {
     return false;
+  }
   if (!index_.emplace(buffer.id, buffers_.size()).second) return false;
   buffers_.push_back(buffer);
   return true;
