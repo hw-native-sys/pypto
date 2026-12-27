@@ -120,19 +120,22 @@ class TraceSpan:
         return self.dur / 1000.0
 
 
-def _phase_parents(spans: list[TraceSpan]) -> dict[str, str] | None:
-    """Resolve declared device phases, preserving legacy captures without phase IDs."""
-    if not any(
-        s.is_device and any(a.startswith(("di=", "dp=", "dt=", "dl=")) for a in s.attrs.split())
-        for s in spans
-    ):
+def _declares_phase(span: TraceSpan) -> bool:
+    return span.is_device and any(a.startswith(("di=", "dp=", "dt=", "dl=")) for a in span.attrs.split())
+
+
+def _phase_parents(spans: list[TraceSpan]) -> dict[str, str | None] | None:
+    """Map valid phases to parents, including RunWall as a root. Legacy captures return None."""
+    if not any(_declares_phase(s) for s in spans):
         return None
     try:
         from simpler_setup.tools.strace_timing import device_phases, unique_spans  # noqa: PLC0415
     except ImportError:
         return {}
     phases = device_phases(unique_spans(spans))
-    return {name: phase.parent.span.name for name, phase in phases.items() if phase.parent is not None}
+    return {
+        name: phase.parent.span.name if phase.parent is not None else None for name, phase in phases.items()
+    }
 
 
 @dataclass
@@ -147,6 +150,12 @@ class TraceInvocation:
     inv: int
     hid: str
     spans: list[TraceSpan] = field(default_factory=list[TraceSpan])
+    # A phase and its parent can have different sample counts. Their mean
+    # timestamps need not nest, so retain the validated per-launch links.
+    _mean_parents: dict[str, str | None] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _validated_parents(self) -> dict[str, str | None] | None:
+        return self._mean_parents if self._mean_parents is not None else _phase_parents(self.spans)
 
     def root(self) -> "TraceSpan | None":
         """The logical dispatch span, independent of its physical scope depth."""
@@ -207,13 +216,20 @@ class TraceInvocation:
         """
         by = self.by_name()
         names = _span_names()
-        parents = _phase_parents(self.spans)
+        parents = self._validated_parents()
         if parents is not None and (names["orch"] not in parents or names["sched"] not in parents):
             return 0.0
         spans = [s for s in (by.get(names["orch"]), by.get(names["sched"])) if s is not None]
         if not spans:
             return 0.0
         return (max(s.ts + s.dur for s in spans) - min(s.ts for s in spans)) / 1000.0
+
+    def _tree_spans(self) -> tuple[list[TraceSpan], dict[str, str | None]]:
+        """Validate declarations within this launch before rendering or pooling samples."""
+        parents = self._validated_parents()
+        if parents is None:
+            return self.spans, {}
+        return [s for s in self.spans if s.name in parents or not _declares_phase(s)], parents
 
     def format_tree(
         self, *, us: bool = True, value_fn: "Callable[[TraceSpan], list[str]] | None" = None
@@ -223,7 +239,8 @@ class TraceInvocation:
         Hierarchy is drawn with ASCII connectors (``|- `` for a non-last child,
         `` `- `` for the last, ``|  `` / ``   `` for continuation) rather than by
         indentation alone. Declared phases use their validated device parent.
-        Other spans nest under the longest matching dotted name prefix.
+        Rejected declarations remain in ``spans`` but are omitted from the tree.
+        RunWall and legacy spans nest under the longest matching dotted name prefix.
         Siblings are ordered by start timestamp. Device-domain spans are
         tagged ``[dev]``.
 
@@ -234,15 +251,14 @@ class TraceInvocation:
         when ``us`` else nanoseconds); :meth:`BenchmarkStats.format_mean_tree`
         uses it to add aligned ``±stdev`` / ``[min..max]`` columns.
         """
+        spans, phase_parents = self._tree_spans()
         by_name: dict[str, TraceSpan] = {}
-        for s in self.spans:
+        for s in spans:
             by_name.setdefault(s.name, s)
 
-        phase_parents = _phase_parents(self.spans) or {}
-
         def _parent(name: str) -> "str | None":
-            if name in phase_parents:
-                return phase_parents[name]
+            if (declared_parent := phase_parents.get(name)) is not None:
+                return declared_parent
             parts = name.split(".")
             for cut in range(len(parts) - 1, 0, -1):
                 cand = ".".join(parts[:cut])
@@ -270,7 +286,7 @@ class TraceInvocation:
 
         def _walk(name: str, prefix: str, child_prefix: str) -> None:
             parent = _parent(name)
-            if name in phase_parents:
+            if phase_parents.get(name) is not None:
                 leaf = name.rsplit(".", 1)[-1]
             else:
                 leaf = name[len(parent) + 1 :] if parent is not None else name
@@ -453,8 +469,10 @@ def _metric_attr(metric: str, *, caller: str) -> str:
     return attr
 
 
-def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | None":
-    """A synthetic :class:`TraceInvocation` averaging *invocations* span-by-span.
+def _mean_with_durations(
+    invocations: Sequence[TraceInvocation],
+) -> tuple[TraceInvocation | None, dict[str, list[int]]]:
+    """Return the synthetic mean invocation and the duration samples used for each span.
 
     Spans are matched by name; ``depth`` / ``attrs`` (hence
     :attr:`TraceSpan.is_device`) come from the first invocation carrying the span.
@@ -465,12 +483,16 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
     into one meaningless tree.
     """
     if not invocations:
-        return None
+        return None, {}
     durs: dict[str, list[int]] = defaultdict(list)
     tss: dict[str, list[int]] = defaultdict(list)
     template: dict[str, TraceSpan] = {}
+    mean_parents: dict[str, str | None] = {}
     for inv in invocations:
-        for s in inv.spans:
+        samples, parents = inv._tree_spans()
+        for name, parent in parents.items():
+            mean_parents.setdefault(name, parent)
+        for s in samples:
             durs[s.name].append(s.dur)
             tss[s.name].append(s.ts)
             template.setdefault(s.name, s)
@@ -499,7 +521,9 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
         for name, t in template.items()
     ]
     first = invocations[0]
-    return TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
+    mean = TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
+    mean._mean_parents = mean_parents or None
+    return mean, durs
 
 
 @dataclass
@@ -791,7 +815,7 @@ class BenchmarkStats:
     def mean_invocation(self, *, pid: int | None = None, slot: int | None = None) -> "TraceInvocation | None":
         """A synthetic :class:`TraceInvocation` whose every span's ``dur`` (and
         ``ts``) is the mean across the measured launches of **one** dispatch
-        (warmup excluded).
+        (warmup excluded). Only valid declarations contribute device phase samples.
 
         Spans are matched by name; ``depth`` / ``attrs`` (hence
         :attr:`TraceSpan.is_device`) come from the first launch that carried the
@@ -819,7 +843,8 @@ class BenchmarkStats:
                 f"({sorted(self.dispatch_groups())}); averaging them by span name would fuse "
                 "distinct dispatches. Pass pid=/slot= to select one, or use format_mean_tree()."
             )
-        return _mean_of(groups[0][1])
+        mean, _ = _mean_with_durations(groups[0][1])
+        return mean
 
     def format_mean_tree(
         self,
@@ -862,13 +887,9 @@ class BenchmarkStats:
 
         out: list[str] = []
         for label, invs in groups:
-            mean_inv = _mean_of(invs)
+            mean_inv, durs = _mean_with_durations(invs)
             if mean_inv is None:
                 continue
-            durs: dict[str, list[int]] = defaultdict(list)
-            for inv in invs:
-                for s in inv.spans:
-                    durs[s.name].append(s.dur)
 
             def _value(span: TraceSpan, durs: dict[str, list[int]] = durs) -> list[str]:
                 ds = durs[span.name]

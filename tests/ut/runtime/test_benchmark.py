@@ -235,11 +235,47 @@ def test_declared_device_phases_under_nested_dispatch(span_root, sched_parent, e
     assert inv.root() is inv.by_name()[span_root]
     assert "worker.dispatch" not in inv.by_name()
     assert inv.effective_us == expected_us
-    if expected_us:
-        tree = inv.format_tree()
+    if sched_parent == "missing":
+        assert f"{wall}.sched" in inv.by_name()
+    for tree in (inv.format_tree(), stats.format_mean_tree()):
+        assert "`- runner_run.device_wall [dev]" in tree
         assert "   `- execute [dev]" in tree
-        assert "      |- orch [dev]" in tree
-        assert "      `- sched [dev]" in tree
+        if expected_us:
+            assert "      |- orch [dev]" in tree
+            assert "      `- sched [dev]" in tree
+        else:
+            assert "      `- orch [dev]" in tree
+            assert "sched [dev]" not in tree
+
+
+@pytest.mark.parametrize("valid_run", [0, 1])
+def test_mean_tree_excludes_orphaned_device_samples(span_root, valid_run):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i in range(2):
+        lines.append(_strace_line(i, span_root, 20_000))
+        # The shorter launch makes the mean RunWall end before the only valid Execute ends.
+        wall_ns = 10_000 if i == valid_run else 6_000
+        lines.append(_strace_line(i, wall, wall_ns, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall")
+        if i == valid_run:
+            lines.append(
+                _strace_line(i, wall + ".execute", 8_000, dev=True, ts=1_000)
+                + " di=exec dp=wall dt=Stream dl=Execute"
+            )
+        lines.append(
+            _strace_line(i, wall + ".sched", 4_000 if i == valid_run else 3_000, dev=True, ts=2_000)
+            + " di=s dp=exec dt=Sched dl=Sched"
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[f"{wall}.sched"].dur == 4_000
+    assert mean.device_wall_us == 8.0
+    assert "      `- sched [dev]" in mean.format_tree()
+    row = next(line for line in stats.format_mean_tree(spread="both").splitlines() if "sched [dev]" in line)
+    assert row.split()[-3:] == ["4.0us", "±0.0", "[4.0..4.0]"]
 
 
 def test_mean_invocation_preserves_touching_device_phases(span_root):
