@@ -2292,7 +2292,7 @@ class Accumulate:
 
     @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
     @pytest.mark.parametrize(
-        ("row", "overlaps"), [("slot * 128 + 64", False), ("slot * 128 + 32", True), ("other * 128", True)]
+        ("row", "overlaps"), [("slot * 192 + 64", False), ("slot * 192 + 32", True), ("other * 192", True)]
     )
     def test_dynamic_l0_rows(self, ascend_backend, planner, buffer_ir, row, overlaps):
         source = f"""
@@ -2304,19 +2304,25 @@ class Windows:
         dst: pl.Tile[[512, 64], pl.BF16, pl.MemRef("right"), pl.Mem.Right] = (
             pl.tile.create([512, 64], pl.BF16, target_memory=pl.Mem.Right)
         )
-        lo = pl.tile.slice(dst, [64, 64], [slot * 128, 0])
+        lo = pl.tile.slice(dst, [64, 64], [slot * 192, 0])
         hi = pl.tile.slice(dst, [64, 64], [{row}, 0])
+        tail = pl.tile.slice(dst, [64, 64], [slot * 192 + 128, 0])
         first = pl.tile.extract_into(lo, src, 0, 0)
         second = pl.tile.extract_into(hi, src, 64, 0)
-        result = pl.tile.assemble(dst, first, [slot * 128, 0])
-        final = pl.tile.assemble(result, second, [{row}, 0])
+        third = pl.tile.extract_into(tail, src, 0, 0)
+        result = pl.tile.assemble(dst, first, [slot * 192, 0])
 """
         if overlaps:
+            # End at the first read to isolate the conflicting extracts.
             with pytest.raises(ValueError, match=r"first.*second.*same slot.*right"):
                 TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
             return
+        source += f"""
+        middle = pl.tile.assemble(result, second, [{row}, 0])
+        final = pl.tile.assemble(middle, third, [slot * 192 + 128, 0])
+"""
         refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
-        assert refs["first"].base_ is refs["second"].base_
+        assert refs["first"].base_ is refs["second"].base_ is refs["third"].base_
 
     @pytest.mark.parametrize(
         ("shape", "retained", "offset", "overlaps"),

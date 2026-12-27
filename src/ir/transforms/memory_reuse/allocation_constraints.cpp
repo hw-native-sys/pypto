@@ -1150,7 +1150,11 @@ struct DeclaredSlot {
     member.pitch = member.width = 0;
     const auto view = views.Get(var);
     const auto op = assemble ? assemble : view.slice;
-    if (!view.root || !op || op->args_.size() < 3 || op->args_[0] != view.root) return;
+    if (!view.root || !op || op->args_.size() < 3) return;
+    // An assemble result still names its entire destination. Only an
+    // unwindowed parent keeps offsets relative to the original root.
+    const auto parent = views.Get(op->args_[0]);
+    if (parent.window || parent.root != view.root) return;
     const auto tile = As<TileType>((assemble ? op->args_[1] : var)->GetType());
     const auto offsets = As<MakeTuple>(op->args_[2]);
     if (!tile || tile->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) return;
