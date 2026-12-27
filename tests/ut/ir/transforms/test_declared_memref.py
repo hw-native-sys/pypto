@@ -2220,6 +2220,104 @@ class Extract:
         refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
         assert _const_offset(refs["dst"]) == _const_offset(refs["updated"])
 
+    def test_fillpad_of_narrower_view_clobbers_parent(self, ascend_backend, planner, buffer_ir):
+        body = """narrow = pl.tile.set_validshape(x, 4, 32)
+padded = pl.tile.fillpad_inplace(narrow)
+pl.store(x, [0, 0], out)"""
+        with pytest.raises(ValueError, match=r"x.*padded.*same slot.*ping"):
+            self._allocate(body, planner, buffer_ir)
+
+    @pytest.mark.parametrize("overwrite", [False, True])
+    def test_fillpad_preserves_valid_payload(self, ascend_backend, planner, buffer_ir, overwrite):
+        body = """if flag > 0:
+    padded = pl.tile.fillpad_inplace(x)
+"""
+        if overwrite:
+            body += """w: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping", slots=2)[0], pl.Mem.Vec] = (
+    pl.load(a, [0, 0], [8, 32])
+)
+"""
+        body += """view = pl.tile.set_validshape(x, 8, 32)
+pl.store(view, [0, 0], out)"""
+        if overwrite:
+            with pytest.raises(ValueError, match=r"x.*w.*same slot.*ping"):
+                self._allocate(body, planner, buffer_ir)
+            return
+        refs = self._allocate(body, planner, buffer_ir)
+        assert _const_offset(refs["x"]) == _const_offset(refs["padded"])
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("read_old", [False, True])
+    def test_created_accumulator_reads_current_slot(self, ascend_backend, planner, buffer_ir, read_old):
+        source = """
+@pl.program
+class Accumulate:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, a: pl.Tensor[[16, 16], pl.BF16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        src = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(src, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(src, target_memory=pl.Mem.Right)
+        acc: pl.Tile[[16, 16], pl.FP32, pl.MemRef("slot"), pl.Mem.Acc] = (
+            pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+        )
+        first = pl.tile.matmul_acc(acc, lhs, rhs)
+        handle: pl.Tile[[16, 16], pl.FP32, pl.MemRef("slot"), pl.Mem.Acc] = (
+            pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+        )
+        pl.store(first, [0, 0], out)
+        second = pl.tile.matmul_acc(acc, lhs, rhs)
+        pl.store(second, [0, 0], out)
+"""
+        if read_old:
+            source += "        pl.store(first, [0, 0], out)\n"
+            with pytest.raises(ValueError, match=r"first.*second.*same slot.*slot"):
+                TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+            return
+        source += """
+        view = pl.tile.slice(acc, [16, 16], [0, 0])
+        third = pl.tile.matmul_acc(view, lhs, rhs)
+        pl.store(third, [0, 0], out)
+        for i, (state,) in pl.range(2, init_values=(acc,)):
+            if i == 0:
+                fresh = pl.tile.matmul_acc(state, lhs, rhs)
+                current = pl.yield_(fresh)
+            else:
+                current = pl.yield_(state)
+            update = pl.tile.matmul_acc(state, lhs, rhs)
+            pl.store(update, [0, 0], out)
+            result = pl.yield_(current)
+"""
+        refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+        assert len({_const_offset(refs[name]) for name in ("acc", "first", "handle", "second")}) == 1
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize(
+        ("row", "overlaps"), [("slot * 128 + 64", False), ("slot * 128 + 32", True), ("other * 128", True)]
+    )
+    def test_dynamic_l0_rows(self, ascend_backend, planner, buffer_ir, row, overlaps):
+        source = f"""
+@pl.program
+class Windows:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, a: pl.Tensor[[128, 64], pl.BF16], slot: pl.Scalar[pl.INDEX], other: pl.Scalar[pl.INDEX]):
+        src = pl.load(a, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+        dst: pl.Tile[[512, 64], pl.BF16, pl.MemRef("right"), pl.Mem.Right] = (
+            pl.tile.create([512, 64], pl.BF16, target_memory=pl.Mem.Right)
+        )
+        lo = pl.tile.slice(dst, [64, 64], [slot * 128, 0])
+        hi = pl.tile.slice(dst, [64, 64], [{row}, 0])
+        first = pl.tile.extract_into(lo, src, 0, 0)
+        second = pl.tile.extract_into(hi, src, 64, 0)
+        result = pl.tile.assemble(dst, first, [slot * 128, 0])
+        final = pl.tile.assemble(result, second, [{row}, 0])
+"""
+        if overlaps:
+            with pytest.raises(ValueError, match=r"first.*second.*same slot.*right"):
+                TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+            return
+        refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+        assert refs["first"].base_ is refs["second"].base_
+
     @pytest.mark.parametrize(
         ("shape", "retained", "offset", "overlaps"),
         [

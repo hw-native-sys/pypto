@@ -6365,8 +6365,8 @@ class TestTileMoveAddressValidation:
         assert "loc=mat" in tmovs[0]
 
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
-    def test_declared_same_address_rejected_after_planning(self, planner, ascend_backend):
-        """A pinned allocation cannot bypass the baked-address invariant."""
+    def test_declared_same_address_rejected_during_planning(self, planner, ascend_backend):
+        """Both planners reject a pinned TMOV alias before addresses reach codegen."""
 
         @pl.program
         class SameAddressMove:
@@ -6385,12 +6385,8 @@ class TestTileMoveAddressValidation:
                 return pl.tile.store(dst, [0, 0], out)
 
         with passes.PassContext([], memory_planner=planner):
-            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(SameAddressMove)
-        function = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
-        program = ir.Program([function], function.name, optimized.span)
-
-        with pytest.raises(ValueError, match="tile.move requires distinct source and destination addresses"):
-            self._generate_mlir(program)
+            with pytest.raises(ValueError, match=r"tile\.move requires disjoint storage.*'shared'"):
+                PassManager.get_strategy(OptimizationStrategy.Default).run_passes(SameAddressMove)
 
 
 class TestTileStoreAttrsCodegen:

@@ -1135,6 +1135,40 @@ struct DeclaredSlot {
   std::vector<BoundMember> writers;
   std::vector<BoundRead> reads;
 
+  // Native L0 layouts are boxed. Compare direct slices in their parent's
+  // logical rows instead of treating a subview as a flat byte interval.
+  // Every range in this slot must use the same coordinate system. An
+  // unrelated origin or a whole-parent access can touch any projected row.
+  VarPtr row_root;
+  ExprPtr row_base;
+  bool mixed_row_origins = false;
+
+  void ProjectL0Rows(const VarPtr& var, const CallPtr& assemble, const BufferViewAnalysis& views,
+                     BoundMember& member) {
+    member.begin = -static_cast<__int128>(UINT64_MAX);
+    member.end = static_cast<__int128>(UINT64_MAX) + 1;
+    member.pitch = member.width = 0;
+    const auto view = views.Get(var);
+    const auto op = assemble ? assemble : view.slice;
+    if (!view.root || !op || op->args_.size() < 3 || op->args_[0] != view.root) return;
+    const auto tile = As<TileType>((assemble ? op->args_[1] : var)->GetType());
+    const auto offsets = As<MakeTuple>(op->args_[2]);
+    if (!tile || tile->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) return;
+    const auto rows = As<ConstInt>(tile->shape_[0]);
+    if (!rows || rows->value_ <= 0) return;
+    const auto origin = SplitOrigin(offsets->elements_[0]);
+    if (!row_root) {
+      row_root = view.root;
+      row_base = origin.symbolic;
+    }
+    if (row_root != view.root || !AreExprsEqual(row_base, origin.symbolic)) {
+      mixed_row_origins = true;
+      return;
+    }
+    member.begin = origin.displacement;
+    member.end = member.begin + rows->value_;
+  }
+
   // When windows share a row, their overlap at a common pitch is exactly
   // their overlap in that row. This distinguishes disjoint columns whose
   // enclosing byte ranges overlap, without expanding the rows.
@@ -1177,6 +1211,8 @@ struct DeclaredSlot {
 
   void Check(const Var* base) {
     if (writers.empty() || reads.empty()) return;
+    // Avoid choosing a privileged origin based on pointer traversal order.
+    if (mixed_row_origins) return CheckDeclaredUses(base, writers, reads);
     ProjectColumns();
     std::vector<__int128> endpoints;
     auto latest = writers.front().begin;
@@ -1249,9 +1285,15 @@ void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const Life
       index = slot->value_;
     }
     auto& slot = slots[{base, index}];
-    const auto member = [&](const VarPtr& view) {
+    const auto member = [&](const VarPtr& view, const CallPtr& assemble = nullptr) {
       const auto tile = GetTileTypeWithMemRef(view->GetType());
       const auto region = tile ? GetDefinedMemRef(tile) : ref;
+      const auto space = tile ? tile->GetMemorySpace() : std::nullopt;
+      if (space == MemorySpace::Left || space == MemorySpace::Right) {
+        BoundMember result{writer, value.definition.first, value.definition.second, 0, 0, 0, 0};
+        slot.ProjectL0Rows(view, assemble, views, result);
+        return result;
+      }
       const auto offset = As<ConstInt>(region->byte_offset_);
       const auto window = tile ? GetAccessWindow(view, views, target) : std::nullopt;
       const __int128 begin = offset ? offset->value_ : 0;
@@ -1266,7 +1308,7 @@ void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const Life
                          window && offset ? window->width : 0};
     };
     if (value.is_write) {
-      auto write = member(value.writer);
+      auto write = member(value.writer, value.assemble);
       if (value.assemble) RestrictAssembleWrite(value.assemble, write);
       slot.writers.push_back(write);
     }

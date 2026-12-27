@@ -233,6 +233,16 @@ starts at a nonzero displacement. A writeback creates a new value with the
 destination's storage, so reads of its result keep that write live.
 A write-only operand such as the destination of `tile.extract_into` does
 not read the old value, even when the call repeats in a loop.
+Creating a handle with `tile.create` leaves the slot untouched. A read-write
+operation such as `tile.matmul_acc` through that handle uses the current
+contents of the slot. Reads of a specific update's result still protect
+that value. `tile.fillpad_inplace` preserves the valid elements, so both
+the input and result keep the original producer live. Filling a narrower
+view can overwrite valid elements of its parent and still counts as a write.
+For direct L0A and L0B slices and assemble patches, the check compares
+logical row ranges when they share a parent and a common row expression.
+For example, 64 rows at `slot * 128` end just before the 64 rows at
+`slot * 128 + 64`. Unrelated row expressions may overlap.
 For a static 2D row-major Vec `tile.assemble`, the check uses the patch
 shape, destination offset and row pitch to locate the write. A later read
 of the result can still access the whole tile. Unknown offsets or layouts

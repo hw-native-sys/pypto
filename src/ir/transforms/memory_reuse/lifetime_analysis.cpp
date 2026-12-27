@@ -67,6 +67,9 @@ class VarUseCollector : public IRVisitor {
 // when its payload is read, including reads in computed operands and attrs.
 class DeclaredReadCollector : public VarUseCollector {
  public:
+  std::set<VarPtr> updates;
+  CallPtr view_definition;
+
   void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
 
   void VisitExpr_(const CallPtr& call) override {
@@ -76,7 +79,20 @@ class DeclaredReadCollector : public VarUseCollector {
     if (entry.GetIRStage() != OpIRStage::Functional) return IRVisitor::VisitExpr_(call);
     for (size_t i = 0; i < call->args_.size(); ++i) {
       const auto& arg = call->args_[i];
-      if (AsVarLike(arg) && !ArgEffectReads(entry.GetArgEffect(i, call->kwargs_))) continue;
+      if (auto var = AsVarLike(arg)) {
+        // A named view forwards later reads to its producer. Building it
+        // does not read the whole parent. Nested expressions still do.
+        if (i == 0 && call == view_definition &&
+            entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) {
+          continue;
+        }
+        const auto effect = entry.GetArgEffect(i, call->kwargs_);
+        if (!ArgEffectReads(effect)) continue;
+        if (ArgEffectWrites(effect)) {
+          updates.insert(var);
+          continue;
+        }
+      }
       VisitExpr(arg);
     }
     for (const auto& [key, value] : call->attrs_) {
@@ -206,7 +222,8 @@ class LifetimeAnalyzer : public IRVisitor {
     if (tile_type && !declared_bases_.empty()) TrackDeclaredValue(op);
 
     // Collect variable uses from value expression (for ALL AssignStmt)
-    CollectUsesFromExpr(op->value_, order);
+    const bool forwards_reads = tile_type && declared_origins_.count(op->var_);
+    CollectUsesFromExpr(op->value_, order, forwards_reads);
   }
 
   void VisitStmt_(const EvalStmtPtr& op) override {
@@ -301,6 +318,12 @@ class LifetimeAnalyzer : public IRVisitor {
       auto then_carrier = yield_carrier(then_yield);
       auto else_carrier = yield_carrier(else_yield);
       TrackDeclaredJoin(rv, then_start, initial_shift);
+      // One arm can update an accumulator while the other forwards its
+      // handle. A later yield of that same slot still forwards the handle.
+      if (declared_joins_.count(rv) && SharesAddress(then_carrier, tile_type) &&
+          SharesAddress(else_carrier, tile_type) && (IsHandle(then_carrier) || IsHandle(else_carrier))) {
+        handle_joins_.insert(rv);
+      }
       if (then_carrier && then_carrier == else_carrier) {
         // Both arms forward existing storage. Preserve that owner without
         // granting the outside value a branch-local sharing exemption.
@@ -384,6 +407,7 @@ class LifetimeAnalyzer : public IRVisitor {
   };
   std::map<VarPtr, std::vector<DeclaredUse>> declared_uses_;
   std::map<VarPtr, RepeatingLoop> declared_joins_;
+  std::set<VarPtr> handle_joins_;
   std::vector<RepeatingLoop> repeating_loops_;
   std::vector<size_t> active_loops_;
 
@@ -410,7 +434,7 @@ class LifetimeAnalyzer : public IRVisitor {
   // yields. Phi and carry bindings themselves have no allocation interval.
   std::map<VarPtr, std::vector<VarPtr>> phi_local_sources_;
 
-  void CollectUsesFromExpr(const ExprPtr& expr, int use_order) {
+  void CollectUsesFromExpr(const ExprPtr& expr, int use_order, bool forwards_reads = false) {
     if (!expr) return;
     VarUseCollector collector;
     collector.VisitExpr(expr);
@@ -421,8 +445,11 @@ class LifetimeAnalyzer : public IRVisitor {
       // An IterArg read observes the current value. The initializer is read
       // separately at loop entry, not again on every carried use.
       DeclaredReadCollector direct;
+      if (forwards_reads) direct.view_definition = As<Call>(expr);
       direct.VisitExpr(expr);
-      for (const auto& var : direct.used_vars) RecordDeclaredUse(var, use_order);
+      // A bare assignment, loop initializer or yield forwards a handle.
+      for (const auto& var : direct.used_vars) RecordDeclaredUse(var, use_order, var == expr);
+      for (const auto& var : direct.updates) RecordDeclaredUse(var, use_order, true);
     }
   }
 
@@ -569,7 +596,11 @@ class LifetimeAnalyzer : public IRVisitor {
     if (const auto call = As<Call>(stmt->value_)) {
       const auto index = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()).value_or(0);
       const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
-      if (ArgEffectWrites(entry.GetArgEffect(index, call->kwargs_))) {
+      // Padding a producer preserves its valid data. A narrower view's
+      // padding, however, may cover valid elements of the original tile.
+      const bool preserves_data = IsOp(call, "tile.fillpad_inplace") && source == DeclaredOrigin(source) &&
+                                  !IsOp(DeclaredDefinitionCall(source), "tile.create");
+      if (ArgEffectWrites(entry.GetArgEffect(index, call->kwargs_)) && !preserves_data) {
         declared_uses_.try_emplace(stmt->var_);
         return;
       }
@@ -577,13 +608,16 @@ class LifetimeAnalyzer : public IRVisitor {
     declared_origins_[stmt->var_] = DeclaredOrigin(source);
   }
 
-  void RecordDeclaredUse(const VarPtr& var, int point) {
+  void RecordDeclaredUse(const VarPtr& var, int point, bool current_slot = false) {
     auto owner = DeclaredOrigin(var);
     const auto carry = declared_carries_.find(owner);
     if (carry != declared_carries_.end()) owner = carry->second.owner;
     if (!owner) return;
     const auto tile = GetTileTypeWithMemRef(owner->GetType());
     if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
+    // A created handle has no initial payload to preserve when forwarded
+    // or updated. A direct consumer of the old destination still needs it.
+    if (current_slot && IsHandle(owner)) return;
     const auto join = declared_joins_.find(owner);
     const auto def = var_def_order_.find(owner);
     if (def == var_def_order_.end() && join == declared_joins_.end()) return;
@@ -599,20 +633,35 @@ class LifetimeAnalyzer : public IRVisitor {
     declared_uses_[owner].push_back({point, index, var});
   }
 
+  bool IsHandle(const VarPtr& source) const {
+    const auto owner = DeclaredOrigin(source);
+    return handle_joins_.count(owner) || IsOp(DeclaredDefinitionCall(owner), "tile.create");
+  }
+
+  static bool SharesAddress(const VarPtr& source, const TileTypePtr& result) {
+    const auto tile = source ? GetTileTypeWithMemRef(source->GetType()) : nullptr;
+    return tile &&
+           CompareBaseAddress(GetDefinedMemRef(tile), GetDefinedMemRef(result)) == AddressRelation::kSame;
+  }
+
+  CallPtr DeclaredDefinitionCall(const VarPtr& var) const {
+    const auto def = var_def_stmt_.find(var);
+    if (def == var_def_stmt_.end()) return nullptr;
+    const auto assign = As<AssignStmt>(def->second);
+    return assign ? As<Call>(assign->value_) : nullptr;
+  }
+
   std::map<const Var*, LifetimeAnalysisResult::DeclaredValue> FinishDeclaredUses() const {
     std::map<const Var*, LifetimeAnalysisResult::DeclaredValue> result;
     for (const auto& [writer, uses] : declared_uses_) {
       auto& value = result[writer.get()];
       value.writer = writer;
       const auto join = declared_joins_.find(writer);
-      value.is_write = join == declared_joins_.end();
-      if (value.is_write) {
-        const auto def = var_def_stmt_.find(writer);
-        if (def != var_def_stmt_.end()) {
-          const auto assign = As<AssignStmt>(def->second);
-          const auto call = assign ? As<Call>(assign->value_) : nullptr;
-          if (call && IsOp(call, "tile.assemble")) value.assemble = call;
-        }
+      value.is_write = false;
+      if (join == declared_joins_.end()) {
+        const auto call = DeclaredDefinitionCall(writer);
+        value.is_write = !IsOp(call, "tile.create");
+        if (IsOp(call, "tile.assemble")) value.assemble = call;
         const int point = var_def_order_.at(writer);
         const auto tile = As<TileType>(writer->GetType());
         const int shift = tile->memory_space_ == MemorySpace::Scaling ? 0 : BranchDelta(point);
