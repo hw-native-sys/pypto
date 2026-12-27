@@ -738,6 +738,43 @@ def test_overflow_diagnostic_omits_ring_note_for_an_unrelated_space(ascend_backe
     assert "reserved by system.reserve_buffer" not in message
 
 
+def test_dsa_rp_fallback_capacity_includes_mx_alignment_after_reservation():
+    """Both MX operands must fit after rounding the 512-byte prefix up to 1024 bytes."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            lhs: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+            rhs: pl.Tensor[[64, 32], pl.FP8E4M3FN],
+            sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+            sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+        ):
+            _prefix = pl.reserve_buffer(name="prefix", size=512)
+            a = pl.load(lhs, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+            b = pl.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+            _result = pl.tile.matmul_mx(a, sa, b, sb)
+
+    prior_type = get_backend_type() if is_backend_configured() else None
+    reset_for_testing()
+    try:
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+            after = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
+    finally:
+        reset_for_testing()
+        if prior_type is not None:
+            set_backend_type(prior_type)
+
+    memrefs = _tile_memrefs_by_name(after)
+    a, b = memrefs["a"], memrefs["b"]
+    assert isinstance(a.byte_offset_, ir.ConstInt)
+    assert isinstance(b.byte_offset_, ir.ConstInt)
+    start_a, start_b = a.byte_offset_.value, b.byte_offset_.value
+    assert all(offset >= 512 and offset % 1024 == 0 for offset in (start_a, start_b))
+    assert start_a + a.size_ <= start_b or start_b + b.size_ <= start_a
+
+
 def test_allocate_memory_addr_uses_default_policy_without_backend():
     """Test that AllocateMemoryAddr falls back to DefaultMemoryAllocatorPolicy when no backend is configured.
 

@@ -94,6 +94,11 @@ half-open lifetime. The problem has:
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
+If the backend supplies no capacity for a memory space, DSA-RP starts with
+the reserved prefix and adds each buffer's size plus up to `alignment - 1`
+bytes of padding using saturating arithmetic. This leaves room to align each
+base in any placement order. A backend-provided capacity remains a hard limit.
+
 Recognition is conservative. It requires complete access information,
 full-allocation handoff endpoints, and a verified initial write. Same-pipe,
 partial-view, or uncertain cases receive no penalty. The active backend maps

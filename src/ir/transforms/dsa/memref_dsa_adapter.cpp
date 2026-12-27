@@ -87,12 +87,13 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     };
     uint64_t capacity = backend ? backend->GetMemSize(space) : 0;
     if (!capacity) {
-      // Without a target limit, retain the aligned no-reuse bound.
+      // The prefix or a preceding buffer can end between aligned bases.
+      // Allow the largest possible gap before each buffer in any order.
       capacity = prefix;
       for (size_t index : indices) {
         const auto& lifetime = allocation_plan.intervals[index];
-        const auto mask = alignment(lifetime) - 1;
-        capacity = SaturatingAdd(capacity, SaturatingAdd(lifetime.size, mask) & ~mask);
+        const auto max_padding = alignment(lifetime) - 1;
+        capacity = SaturatingAdd(capacity, SaturatingAdd(lifetime.size, max_padding));
       }
     }
 
