@@ -1111,8 +1111,8 @@ void CheckDeclaredRanges(const Var* base, const std::vector<BoundMember>& writer
                                       [&](auto value, auto bound) { return key(value) < bound; }) -
                      endpoints.begin();
   for (const auto& [first, last] : {std::pair{lo, mid}, std::pair{mid, hi}}) {
-    const auto intersects = [&](const BoundMember& member) {
-      return member.begin < endpoints[last] && endpoints[first] < member.end;
+    const auto intersects = [begin = endpoints[first], end = endpoints[last]](const BoundMember& member) {
+      return member.begin < end && begin < member.end;
     };
     std::vector<BoundMember> next_writes;
     std::vector<BoundRead> next_reads;
@@ -1194,7 +1194,9 @@ void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const Life
   const auto* target = context ? context->TryGetBackend()
                                : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
   std::map<std::pair<const Var*, int64_t>, DeclaredSlot> slots;
-  for (const auto& [writer, value] : lifetimes.declared_uses) {
+  for (const auto& entry : lifetimes.declared_uses) {
+    const auto* writer = entry.first;
+    const auto& value = entry.second;
     const auto ref = GetDefinedMemRef(GetTileTypeWithMemRef(writer->GetType()));
     const auto* base = ref->base_.get();
     if (!pinned_bases.count(base)) continue;
