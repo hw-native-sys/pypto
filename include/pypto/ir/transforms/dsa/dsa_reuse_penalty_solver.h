@@ -147,9 +147,10 @@ struct DsaSolution {
 
 enum class SolveStatus {
   kFeasible,
-  // Complete exact fallback proved that no capacity-fitting placement exists.
+  // A capacity lower bound or exhaustive search proved that no placement fits.
   kNoFit,
-  kInvalidSolution,
+  // The initial heuristics found no placement and the capacity bound was inconclusive.
+  kHeuristicMiss,
   // The constructive search failed and the exact fallback reached its fixed
   // work budget before proving feasibility or infeasibility.
   kSearchExhausted,
@@ -158,7 +159,6 @@ enum class SolveStatus {
 struct SolverStatistics {
   uint64_t candidate_offsets_evaluated = 0;
   size_t orders_evaluated = 0;
-  size_t selected_order = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
   uint64_t exact_candidates_evaluated = 0;
@@ -167,11 +167,14 @@ struct SolverStatistics {
 };
 
 struct DsaResult {
-  SolveStatus status = SolveStatus::kInvalidSolution;
+  SolveStatus status = SolveStatus::kHeuristicMiss;
   std::optional<DsaSolution> solution;
   uint64_t reuse_cost = 0;
   SolverStatistics statistics;
   std::vector<std::string> diagnostics;
+  /// Mutually disjoint buffers exceeding unreserved capacity, in deterministic
+  /// clique construction order. Other kNoFit results may have no witness.
+  std::optional<std::vector<BufferId>> capacity_conflict;
 };
 
 struct CanonicalGreedyOptions {
@@ -183,6 +186,9 @@ struct CanonicalGreedyOptions {
 /**
  * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
  *
+ * Before placement, a greedy clique of mandatory conflicts gives a lower
+ * bound on required bytes. Exceeding unreserved capacity proves infeasibility.
+ *
  * For each buffer, the solver tests offset zero, aligned ends of forbidden
  * base ranges and soft overlap boundaries. It rejects candidates
  * that violate hard constraints or capacity, then chooses the minimum
@@ -192,7 +198,7 @@ struct CanonicalGreedyOptions {
  * Size-ordered first fit is another heuristic attempt. It ignores penalties
  * when choosing addresses, then competes under the same objective as every
  * other attempt. Only a strictly lower reuse cost replaces the incumbent.
- * If first fit and all priced orders fail, the solver retries
+ * If first fit and all priced orders fail, Solve retries
  * without soft costs, including orders generated independently of those costs.
  * If no feasible placement has been found, backtracking
  * explores every aligned address up to a fixed candidate budget. It either
@@ -202,9 +208,16 @@ class CanonicalGreedySolver {
  public:
   explicit CanonicalGreedySolver(CanonicalGreedyOptions options = {});
 
+  /// Check the capacity bound and run first fit and the initial priced orders.
+  /// A miss leaves feasibility unresolved. Invalid placements raise InternalError.
+  [[nodiscard]] DsaResult SolveHeuristics(const DsaProblem& problem) const;
+
+  /// On a heuristic miss, also try penalty-free orders and bounded backtracking.
   [[nodiscard]] DsaResult Solve(const DsaProblem& problem) const;
 
  private:
+  [[nodiscard]] DsaResult SolveImpl(const DsaProblem& problem, bool allow_recovery) const;
+
   CanonicalGreedyOptions options_;
 };
 

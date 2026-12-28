@@ -439,9 +439,10 @@ struct ResourceBuckets {
 
 }  // namespace
 
-std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& func,
-                                                            const AllocationPlan& allocation_plan,
-                                                            const backend::Backend& backend) {
+std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
+    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    std::vector<std::pair<size_t, size_t>>* pipeline_hazards) {
+  if (pipeline_hazards) pipeline_hazards->clear();
   if (!func || allocation_plan.intervals.empty()) return {};
 
   std::unordered_map<const Var*, size_t> interval_by_base;
@@ -463,10 +464,10 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
     compact_summaries.push_back(CompactSummary(summary));
   }
 
-  std::unordered_set<PairKey, PairKeyHash> separated;
+  std::unordered_map<PairKey, bool, PairKeyHash> separated;
   separated.reserve(allocation_plan.separations.size());
   for (const AllocationSeparation& separation : allocation_plan.separations) {
-    separated.insert(NormalizePair(separation.first, separation.second));
+    separated.emplace(NormalizePair(separation.first, separation.second), separation.IsPipelineOnly());
   }
 
   std::vector<RecognizedReusePenalty> penalties;
@@ -474,7 +475,14 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
   auto emit = [&](size_t first, size_t second) {
     if (first == second) return;
     const PairKey pair = NormalizePair(first, second);
-    if (separated.count(pair) != 0 || !recognized.insert(pair).second) return;
+    const auto hard = separated.find(pair);
+    if (hard != separated.end()) {
+      if (pipeline_hazards && hard->second && recognized.insert(pair).second) {
+        pipeline_hazards->emplace_back(pair.first, pair.second);
+      }
+      return;
+    }
+    if (!recognized.insert(pair).second) return;
     penalties.push_back({pair.first, pair.second, 1});
   };
 

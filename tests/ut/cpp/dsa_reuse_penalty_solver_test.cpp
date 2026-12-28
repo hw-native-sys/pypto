@@ -65,7 +65,7 @@ void TestFeasiblePackingAndTemporalConflict() {
 }
 
 // The deterministic greedy orders miss this placement. Disable shuffled
-// restarts in both tests so the standard library cannot bypass exact search.
+// restarts so the standard library cannot bypass exact search.
 dsa::DsaProblem GreedyMissProblem() {
   auto problem = MakeProblem(16, {{0, 6, 2, {3, 5}},
                                   {1, 6, 2, {2, 7}},
@@ -77,6 +77,15 @@ dsa::DsaProblem GreedyMissProblem() {
   return problem;
 }
 
+void RequireHeuristicMiss(const dsa::DsaResult& result) {
+  Require(result.status == dsa::SolveStatus::kHeuristicMiss && !result.solution && !result.capacity_conflict,
+          "a greedy miss must leave feasibility undecided");
+  Require(!result.statistics.first_fit_seed_feasible && result.statistics.orders_evaluated > 0 &&
+              !result.statistics.exact_fallback_used && !result.statistics.exact_search_complete &&
+              result.statistics.exact_candidates_evaluated == 0,
+          "a heuristic miss must stop after the initial placement attempts");
+}
+
 void TestExactFallbackRecoversGreedyMiss() {
   const auto problem = GreedyMissProblem();
   dsa::DsaSolution witness;
@@ -84,7 +93,12 @@ void TestExactFallbackRecoversGreedyMiss() {
   Require(dsa::ValidateSolution(problem, witness).empty(),
           "strict witness must prove that the characterization instance fits");
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const dsa::CanonicalGreedySolver solver({0, 0});
+  const auto initial = solver.SolveHeuristics(problem);
+  RequireHeuristicMiss(initial);
+  const auto result = solver.Solve(problem);
+  Require(initial.statistics.orders_evaluated == result.statistics.orders_evaluated,
+          "without penalties the full solve must go directly from the initial orders to exact search");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "exact fallback must recover a witness missed by canonical greedy");
   Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
@@ -159,7 +173,14 @@ void TestWeightedPenaltyAvoidance() {
   Require(problem.AddReusePenalty({0, 2, 1}), "valid reuse penalties");
   Require(problem.AddReusePenalty({1, 2, 1}), "valid reuse penalties");
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
+  const dsa::CanonicalGreedySolver solver;
+  const auto initial = solver.SolveHeuristics(problem);
+  const auto result = solver.Solve(problem);
+  Require(initial.status == dsa::SolveStatus::kFeasible && initial.solution &&
+              initial.solution->offsets == RequireSolution(result, "expected weighted placement").offsets &&
+              initial.reuse_cost == result.reuse_cost && initial.statistics.orders_evaluated <= 7 &&
+              !initial.statistics.exact_fallback_used,
+          "both entry points must select the same placement from first fit and the initial priced orders");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "expected weighted instance to fit");
   Require(result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed,
@@ -233,7 +254,12 @@ void TestPenaltyFreeRetryPreservesGeometryOrders() {
     Require(problem.AddReusePenalty(penalty), "valid retry edge");
     Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
             "the new preference must leave the baseline placement feasible");
+    // A zero exact budget still permits penalty-free recovery in the full solver.
+    const auto initial = solver.SolveHeuristics(problem);
+    RequireHeuristicMiss(initial);
     const auto priced = solver.Solve(problem);
+    Require(priced.statistics.orders_evaluated > initial.statistics.orders_evaluated,
+            "only the full solver should retry orders without penalty guidance");
     const auto& solution = RequireSolution(priced, "geometry-only orders must recover feasible placement");
     Require(!priced.statistics.exact_fallback_used && dsa::ValidateSolution(problem, solution).empty(),
             "constructive retry must succeed with a valid placement");
@@ -262,14 +288,67 @@ void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
   Require(result.diagnostics.size() == 1, "report the retry once even when a later order improves it");
 }
 
-void TestCapacityNoFit() {
-  auto problem = MakeProblem(128, {{0, 64, 32, {0, 4}}, {1, 64, 32, {0, 4}}, {2, 64, 32, {0, 4}}});
+dsa::DsaResult RequireCapacityProof(const dsa::DsaProblem& problem) {
+  const dsa::CanonicalGreedySolver solver({0, 0, 0});
+  const auto result = solver.Solve(problem);
+  const auto initial = solver.SolveHeuristics(problem);
+  Require(initial.status == dsa::SolveStatus::kNoFit && !initial.solution &&
+              initial.capacity_conflict == result.capacity_conflict &&
+              initial.statistics.orders_evaluated == 0 &&
+              initial.statistics.candidate_offsets_evaluated == 0 && !initial.statistics.exact_fallback_used,
+          "the heuristic entry point must return the same capacity proof before placement");
+  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && result.capacity_conflict,
+          "the capacity bound must prove infeasibility with no backtracking budget");
+  Require(result.statistics.orders_evaluated == 0 && result.statistics.candidate_offsets_evaluated == 0 &&
+              !result.statistics.exact_fallback_used && result.statistics.exact_candidates_evaluated == 0,
+          "a capacity proof must bypass placement search");
+  return result;
+}
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
-  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution.has_value(),
-          "three co-live 64-byte buffers cannot fit in 128 bytes");
-  Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
-          "kNoFit must be backed by a complete exact search");
+void TestCapacityNoFit() {
+  RequireCapacityProof(MakeProblem(128, {{0, 64, 32, {0, 4}}, {1, 64, 32, {0, 4}}, {2, 64, 32, {0, 4}}}));
+  const auto max = std::numeric_limits<uint64_t>::max();
+  const auto overflow = RequireCapacityProof(MakeProblem(max, {{0, max, 1, {0, 1}}, {1, 1, 1, {0, 1}}}));
+  Require(*overflow.capacity_conflict == std::vector<dsa::BufferId>{0, 1},
+          "the witness includes the vertex that would overflow an unsigned size sum");
+
+  // The reservations consume six bytes in total. Soft and in-place pairs
+  // may still share all four remaining bytes.
+  auto fits = MakeProblem(10, {{0, 4, 1, {0, 1}}, {1, 4, 1, {1, 2}}}, {{0, 4}, {2, 6}});
+  Require(fits.AddReusePenalty({0, 1, 1}) && fits.AddSameBaseOrDisjoint({0, 1}), "valid relations");
+  Require(dsa::CanonicalGreedySolver().Solve(fits).status == dsa::SolveStatus::kFeasible,
+          "the lower bound must count reserved bytes only once and allow equality");
+  RequireCapacityProof(MakeProblem(10, {{0, 5, 1, {0, 1}}}, {{0, 4}, {2, 6}}));
+
+  // Shuffled sparse IDs and duplicate hard relations must not create extra
+  // neighbor counts or leak internal node indices into the witness.
+  auto sparse = MakeProblem(7, {{35, 2, 1, {0, 1}}, {91, 4, 1, {1, 2}}, {8, 3, 1, {2, 3}}});
+  Require(sparse.AddSeparation({91, 8}) && sparse.AddSeparation({91, 35}) && sparse.AddSeparation({35, 91}),
+          "valid sparse-ID relations");
+  const auto feasible = dsa::CanonicalGreedySolver().Solve(sparse);
+  Require(feasible.status == dsa::SolveStatus::kFeasible && !feasible.capacity_conflict,
+          "two leaves may share storage");
+  Require(sparse.AddSeparation({8, 35}), "valid final clique edge");
+  Require(*RequireCapacityProof(sparse).capacity_conflict == std::vector<dsa::BufferId>{91, 8, 35},
+          "the witness returns stable buffer identities including the final vertex");
+}
+
+void TestInconclusiveCapacityBound() {
+  // Every clique of this odd cycle fits, but two addresses cannot color the cycle.
+  auto problem = MakeProblem(
+      2, {{0, 1, 1, {0, 1}}, {1, 1, 1, {1, 2}}, {2, 1, 1, {2, 3}}, {3, 1, 1, {3, 4}}, {4, 1, 1, {4, 5}}});
+  for (dsa::BufferId i = 0; i < 5; ++i) {
+    Require(problem.AddSeparation({i, (i + 1) % 5}), "valid cycle edge");
+  }
+  RequireHeuristicMiss(dsa::CanonicalGreedySolver().SolveHeuristics(problem));
+  const auto bounded = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  Require(bounded.status == dsa::SolveStatus::kSearchExhausted && !bounded.capacity_conflict &&
+              bounded.statistics.exact_candidates_evaluated == 0,
+          "an inconclusive bound cannot prove no fit");
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && !result.capacity_conflict &&
+              result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
+          "exact search must still prove infeasibility when the clique bound is inconclusive");
 }
 
 void TestAlignmentAndReservedRanges() {
@@ -315,7 +394,11 @@ void TestEqualCostKeepsFirstFit() {
   auto problem =
       MakeProblem(13, {{0, 5, 1, {2, 8}}, {1, 5, 1, {5, 8}}, {2, 2, 1, {5, 8}}, {3, 6, 1, {3, 5}}});
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const dsa::CanonicalGreedySolver solver({0, 0});
+  const auto initial = solver.SolveHeuristics(problem);
+  Require(initial.status == dsa::SolveStatus::kFeasible && initial.statistics.selected_first_fit_seed,
+          "the heuristic entry point must keep first fit on an exact penalty tie");
+  const auto result = solver.Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(), "tie case must fit");
   Require(result.reuse_cost == 0, "instance has no reuse penalties");
   const dsa::DsaSolution compact{{{0, 0}, {1, 5}, {2, 10}, {3, 5}}};
@@ -373,9 +456,7 @@ void TestPipelineOnlyRelaxation() {
   Require(strict.AddSeparation({0, 1}), "valid separations");
   Require(strict.AddSeparation({0, 2}), "valid separations");
 
-  const dsa::DsaResult strict_result = dsa::CanonicalGreedySolver().Solve(strict);
-  Require(strict_result.status == dsa::SolveStatus::kNoFit,
-          "three pairwise-separated buffers cannot fit in two slots");
+  RequireCapacityProof(strict);
 
   const dsa::DsaProblem relaxed = strict.RelaxSeparationsToPenalties({{0, 1}}, 1).value();
   Require(relaxed.Separations().size() == 1 && relaxed.Separations()[0].first == 0 &&
@@ -393,6 +474,11 @@ void TestPipelineOnlyRelaxation() {
       "the selected fallback activates exactly the relaxed pair");
   Require(dsa::ValidateSolution(relaxed, RequireSolution(relaxed_result, "expected solution")).empty(),
           "the relaxed placement must retain every non-pipeline hard constraint");
+
+  // A third co-live buffer leaves the space infeasible even after relaxation.
+  Require(strict.AddBuffer({3, 64, 32, {0, 5}}), "valid co-live buffer");
+  RequireCapacityProof(strict);
+  RequireCapacityProof(strict.RelaxSeparationsToPenalties({{0, 1}}, 1).value());
 }
 
 void TestRelaxedPairCanRemainInactive() {
@@ -593,6 +679,7 @@ int main() {
     TestOnlyReuseEdgesRankLayouts();
     TestReusePenaltyContributions();
     TestCapacityNoFit();
+    TestInconclusiveCapacityBound();
     TestPenaltyFreeRetryPreservesGeometryOrders();
     TestPenaltyFreeRetryRanksAllRecoveredPlacements();
     TestAlignmentAndReservedRanges();

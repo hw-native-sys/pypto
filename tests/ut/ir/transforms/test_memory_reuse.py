@@ -8050,7 +8050,8 @@ class TestCapacityGatedReuse:
 
     @staticmethod
     def _two_stage_matmuls(
-        a_shape: tuple[int, int] = (32, 32), b_shape: tuple[int, int] = (32, 32)
+        a_shape: tuple[int, int] = (32, 32),
+        b_shape: tuple[int, int] = (32, 32),
     ) -> ir.Program:
         """Two matmuls whose Left and Right operand pairs are cross-stage pipeline
         clones (``pipeline_membership`` ``"0:0"`` vs ``"0:1"`` — same group, distinct
@@ -8104,6 +8105,17 @@ class TestCapacityGatedReuse:
                 return out1
 
         return Before
+
+    @staticmethod
+    def _retag_stage_ordinals(program: ir.Program, memberships: tuple[str, ...]) -> ir.Program:
+        # Operation attributes accept string literals. Generate the variant from
+        # the same literal-tagged fixture so the only differences are the tags.
+        source = re.sub(
+            r'("pipeline_membership": )"0:(\d+)"',
+            lambda match: f'{match[1]}"{memberships[int(match[2])]}"',
+            ir.python_print(program),
+        )
+        return pl.parse_program(source)
 
     def test_separates_affordable_cross_stage_right_operands(self):
         """Affordable: L0b (64 KB) holds both 2 KB operands, so the gate keeps them
@@ -8177,7 +8189,8 @@ class TestCapacityGatedReuse:
         assert not log.exists() or "PH-DSA-001" not in log.read_text()
 
     @pytest.mark.parametrize(("m", "n", "tight"), [(16, 192, "Right"), (192, 16, "Left")])
-    def test_dsa_rp_relaxes_pipeline_only_after_strict_no_fit(self, tmp_path, m, n, tight):
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_dsa_rp_relaxes_only_the_space_with_a_capacity_proof(self, tmp_path, m, n, tight, nested):
         """Only the space with two 48 KiB operands can drop its pipeline separation.
 
         Left and Right have the same stage tags and local buffer IDs. Both 4 KiB
@@ -8187,6 +8200,8 @@ class TestCapacityGatedReuse:
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
         Before = self._two_stage_matmuls(a_shape=(m, 128), b_shape=(128, n))
+        if nested:
+            Before = self._retag_stage_ordinals(Before, ("9:7;4:1", "4:5;9:2"))
 
         with passes.PassContext(
             [passes.ReportInstrument(str(tmp_path))],
@@ -8200,18 +8215,150 @@ class TestCapacityGatedReuse:
         assert (offsets["r0"] == offsets["r1"]) == (tight == "Right")
         text = (tmp_path / "perf_hints.log").read_text()
         assert text.count("PH-DSA-001") == 1
+        assert "proved that the requested pipeline separations cannot fit" in text
         assert f"in {tight}. 1 of 1 relaxed pair(s) reuse physical storage" in text
+        assert "(1 eligible, 1 overlaps with independent reuse-hazard evidence" in text
+        assert f"relaxed pipeline groups {'4, 9' if nested else '0'})." in text
         assert "pipeline_membership" not in ir.python_print(After)
 
-    def test_finds_max_affordable_double_buffer_depth(self):
-        """Depth-aware: a 3-stage group whose full separation (3 x 32 = 96 KB)
-        exceeds L0b (64 KB) is capped to the max-affordable double-buffering depth
-        k = min(3, floor(64/32)) = 2 — NOT collapsed to depth-1. The stages ping-pong
-        through 2 buffers (stage mod 2): r0 and r2 share, r1 is separate. This is the
-        proper modulo-variable-expansion an all-or-nothing gate would miss."""
+    @pytest.mark.parametrize("trips", [60, 61])
+    def test_dsa_rp_repeating_right_pipeline(self, ascend_backend, trips):
+        """A four-stage main region repeats 15 times. A single tail has no period."""
+        source = f"""
+@pl.program
+class Repeating:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.BF16], w: pl.Tensor[[128, 80], pl.BF16],
+               out: pl.Out[pl.Tensor[[{trips * 16}, 80], pl.FP32]]) -> pl.Tensor[[{trips * 16}, 80], pl.FP32]:
+        xm = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(xm, target_memory=pl.Mem.Left)
+        for i, (state,) in pl.pipeline(0, {trips}, 1, stage=4, init_values=(out,)):
+            wm = pl.tile.load(w, [0, 0], [128, 80], target_memory=pl.Mem.Mat)
+            r = pl.tile.move(wm, target_memory=pl.Mem.Right)
+            c = pl.tile.matmul(lhs, r)
+            stored = pl.tile.store(c, [i * 16, 0], state)
+            result = pl.yield_(stored)
+        return result
+"""
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+            lowered = passes.lower_pipeline_loops()(pl.parse_program(source))
+            scheduled = passes.canonicalize_io_order()(lowered)
+            prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(scheduled))
+            placed = passes.allocate_memory_addr()(prepared)
+
+        def right_tiles(program: ir.Program) -> list[ir.AssignStmt]:
+            function = program.get_function("kernel")
+            assert function is not None
+            result: list[ir.AssignStmt] = []
+
+            class Collector(ir.IRVisitor):
+                def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                    tile = op.var.type
+                    if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Right:
+                        result.append(op)
+                    super().visit_assign_stmt(op)
+
+            Collector().visit_stmt(function.body)
+            return result
+
+        kernel = lowered.get_function("kernel")
+        assert kernel is not None
+        loop = next(stmt for stmt in ir.flatten_to_stmts(kernel.body) if isinstance(stmt, ir.ForStmt))
+        assert isinstance(loop.start, ir.ConstInt) and loop.start.value == 0
+        assert isinstance(loop.stop, ir.ConstInt) and loop.stop.value == 60
+        assert isinstance(loop.step, ir.ConstInt) and loop.step.value == 4
+        tags = []
+        for stmt in right_tiles(lowered):
+            assert isinstance(stmt.value, ir.Call)
+            tags.append(stmt.value.attrs["pipeline_membership"])
+        assert tags[:4] == [f"0:{i}" for i in range(4)]
+        assert tags[4:] == (["1:0"] if trips == 61 else [])
+
+        offsets = []
+        for stmt in right_tiles(placed):
+            tile = stmt.var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None
+            assert tile.memref.size_ == 20480
+            offset = tile.memref.byte_offset_
+            assert isinstance(offset, ir.ConstInt)
+            assert offset.value % 512 == 0
+            assert 0 <= offset.value <= 65536 - 20480
+            offsets.append(offset.value)
+        assert len(offsets) == len(tags)
+        # Four 20 KiB windows cannot all fit. Check physical overlaps without
+        # fixing which address or stage pair the solver chooses to reuse.
+        assert any(abs(a - b) < 20480 for i, a in enumerate(offsets[:4]) for b in offsets[i + 1 : 4])
+
+    def test_dsa_rp_real_pipeline_releases_both_groups(self, tmp_path):
+        """Both Right pairs are released, but only the two 48 KiB operands need to overlap."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
 
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 128], pl.BF16],
+                a: pl.Tensor[[256, 192], pl.BF16],
+                b: pl.Tensor[[256, 64], pl.BF16],
+                y: pl.Out[pl.Tensor[[32, 192], pl.FP32]],
+                z: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
+            ) -> tuple[pl.Tensor[[32, 192], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
+                xm = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
+                left = pl.tile.move(xm, target_memory=pl.Mem.Left)
+                for i in pl.pipeline(0, 2, 1, stage=3):
+                    am = pl.tile.load(a, [i * 128, 0], [128, 192], target_memory=pl.Mem.Mat)
+                    ra = pl.tile.move(am, target_memory=pl.Mem.Right)
+                    ca = pl.tile.matmul(left, ra)
+                    y = pl.store(ca, [i * 16, 0], y)
+                for j in pl.pipeline(0, 2, 1, stage=3):
+                    bm = pl.tile.load(b, [j * 128, 0], [128, 64], target_memory=pl.Mem.Mat)
+                    rb = pl.tile.move(bm, target_memory=pl.Mem.Right)
+                    cb = pl.tile.matmul(left, rb)
+                    z = pl.store(cb, [j * 16, 0], z)
+                return y, z
+
+        with passes.PassContext(
+            [passes.ReportInstrument(str(tmp_path))],
+            memory_planner=passes.MemoryPlanner.DSA_RP,
+            enable_buffer_ir=False,
+        ):
+            pm = PassManager.get_strategy(OptimizationStrategy.Default)
+            pipeline = passes.PassPipeline()
+            for transform in pm.passes[: pm.pass_names.index("AllocateMemoryAddr") + 1]:
+                pipeline.add_pass(transform)
+            after = pipeline.run(Before)
+
+        ranges: list[tuple[int, int]] = []
+
+        class RightRanges(ir.IRVisitor):
+            def visit_assign_stmt(self, stmt):  # type: ignore[override]
+                tile = stmt.var.type
+                if isinstance(tile, ir.TileType) and tile.memory_space == pl.Mem.Right:
+                    assert tile.memref is not None
+                    offset = tile.memref.byte_offset_
+                    assert isinstance(offset, ir.ConstInt)
+                    ranges.append((offset.value, tile.memref.size_))
+                super().visit_assign_stmt(stmt)
+
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        # Clones can have repeated name hints, including the tail. Count each
+        # assignment and identify the two groups by their operand sizes.
+        RightRanges().visit_stmt(kernel.body)
+        ra = [offset for offset, size in ranges if size == 49152]
+        rb = [offset for offset, size in ranges if size == 16384]
+        assert len(ra) == len(rb) == 2, ranges
+        assert len(set(ra)) == 1
+        assert abs(rb[0] - rb[1]) >= 16384
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert text.count("PH-DSA-001") == 1
+        assert "in Right. 1 of 2 relaxed pair(s) reuse physical storage (2 eligible" in text
+        assert "relaxed pipeline groups 0, 1)." in text
+
+    @staticmethod
+    def _three_stage_matmuls() -> ir.Program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
@@ -8267,7 +8414,13 @@ class TestCapacityGatedReuse:
                 out2 = pl.store(m2, [0, 0], out2)
                 return out0, out1, out2
 
-        After = passes.memory_reuse()(passes.init_mem_ref()(Before))
+        return Before
+
+    def test_finds_max_affordable_double_buffer_depth(self):
+        """Three 32 KiB stages fit in two slots by sharing the first and last."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        After = passes.memory_reuse()(passes.init_mem_ref()(self._three_stage_matmuls()))
         bases = self._collect_bases(After, ("r0", "r1", "r2"))
         distinct = {b.name_hint for b in bases.values()}
         assert len(distinct) == 2, (
@@ -8275,6 +8428,89 @@ class TestCapacityGatedReuse:
         )
         assert bases["r0"] is bases["r2"], "stages 0 and 2 (0 mod 2 == 2 mod 2) must share a ping-pong buffer"
         assert bases["r0"] is not bases["r1"], "stages 0 and 1 must occupy different ping-pong buffers"
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_dsa_rp_releases_each_pair_once_for_nested_groups(self, tmp_path, nested):
+        """Three sparse stages yield three pairs even when two groups own the outer pair."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        memberships = ("9:7;4:1", "4:5", "4:200;9:2") if nested else ("4:1", "4:5", "4:200")
+        Before = self._retag_stage_ordinals(self._three_stage_matmuls(), memberships)
+
+        with passes.PassContext(
+            [passes.ReportInstrument(str(tmp_path))],
+            memory_planner=passes.MemoryPlanner.DSA_RP,
+            enable_buffer_ir=False,
+        ):
+            after = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
+
+        offsets = self._collect_offsets(after, ("r0", "r1", "r2"))
+        # Two 32 KiB slots fit. Exactly one pair must overlap regardless of
+        # which stages share a slot or how many groups own that pair.
+        first, second, third = sorted(offsets.values())
+        assert third - first == 32768
+        assert second in (first, third)
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert text.count("PH-DSA-001") == 1
+        assert "in Right. 1 of 3 relaxed pair(s) reuse physical storage (3 eligible" in text
+        assert f"relaxed pipeline groups {'4, 9' if nested else '4'})." in text
+
+    @pytest.mark.parametrize("mandatory", [False, True])
+    def test_dsa_rp_pipeline_fallback_and_mandatory_conflict(self, tmp_path, mandatory):
+        """All four 48 KiB pairs need to share storage. A co-live pair is never released."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        source = [
+            "@pl.program",
+            "class Before:",
+            "    @pl.function(type=pl.FunctionType.InCore)",
+            "    def kernel(self, x: pl.Tensor[[16, 128], pl.BF16], b: pl.Tensor[[1024, 192], pl.BF16],",
+            "               out: pl.Out[pl.Tensor[[128, 192], pl.FP32]]) -> pl.Tensor[[128, 192], pl.FP32]:",
+            "        xm = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Mat)",
+            "        left = pl.tile.move(xm, target_memory=pl.Mem.Left)",
+        ]
+        for group in range(4):
+            stores = []
+            for stage in range(2):
+                index = 2 * group + stage
+                source.extend(
+                    [
+                        f"        bm{index} = pl.tile.load(b, [{index * 128}, 0], [128, 192], "
+                        "target_memory=pl.Mem.Mat)",
+                        f"        r{index} = pl.tile.move(bm{index}, target_memory=pl.Mem.Right, "
+                        f'attrs={{"pipeline_membership": "{group}:{stage}"}})',
+                    ]
+                )
+                stores.extend(
+                    [
+                        f"        acc{index} = pl.tile.matmul(left, r{index})",
+                        f"        out = pl.store(acc{index}, [{index * 16}, 0], out)",
+                    ]
+                )
+                # Only group zero keeps both Right values live at once.
+                if not mandatory or group != 0:
+                    source.extend(stores)
+                    stores.clear()
+            source.extend(stores)
+        source.append("        return out")
+
+        with passes.PassContext(
+            [passes.ReportInstrument(str(tmp_path))],
+            memory_planner=passes.MemoryPlanner.DSA_RP,
+            enable_buffer_ir=False,
+        ):
+            before = passes.init_mem_ref()(pl.parse_program("\n".join(source)))
+            if mandatory:
+                with pytest.raises(ValueError, match=r"within the Right capacity.*mutually disjoint buffers"):
+                    passes.allocate_memory_addr()(before)
+                return
+            after = passes.allocate_memory_addr()(before)
+
+        offsets = self._collect_offsets(after, tuple(f"r{i}" for i in range(8)))
+        assert all(offsets[f"r{i}"] == offsets[f"r{i + 1}"] for i in range(0, 8, 2))
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert "4 of 4 relaxed pair(s) reuse physical storage (4 eligible" in text
+        assert "relaxed pipeline groups 0, 1, 2, 3)." in text
 
     def test_merges_same_stage_operands(self):
         """Within-stage coalescing (the other half of the §5 tie-break): two operands

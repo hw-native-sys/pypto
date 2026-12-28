@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/function.h"
@@ -51,9 +52,13 @@ struct RecognizedReusePenalty {
  * operation and direct-memory-route combinations. The recognizer does not
  * invoke or simulate ptoas, and skips calls whose backend pipe or physical
  * access contract is unknown.
+ *
+ * When requested, retain independent hazard evidence for pipeline-only hard
+ * pairs separately. These pairs still receive no recognizer penalty.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
-    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend);
+    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    std::vector<std::pair<size_t, size_t>>* pipeline_hazards = nullptr);
 
 }  // namespace dsa_adapter
 }  // namespace ir

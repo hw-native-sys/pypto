@@ -376,18 +376,8 @@ AllocationAddresses PlanWithPyPTO(const FunctionPtr& func, const std::vector<Mem
 // A tight Right allocation must never relax affordable Left stage pairs.
 dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
                                const dsa_adapter::PreparedProblem& prepared) {
-  const dsa::CanonicalGreedySolver solver;
-  std::optional<dsa::DsaProblem> relaxed;
-  dsa::DsaResult result = solver.Solve(prepared.strict_problem);
-  if ((result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted) &&
-      !prepared.pipeline_pairs.empty()) {
-    relaxed = dsa_adapter::RelaxPipelineIntent(prepared);
-    result = solver.Solve(*relaxed);
-  }
+  auto [result, relaxed, strict_status] = dsa_adapter::SolveWithPipelineIntent(prepared);
 
-  INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidSolution, func->span_)
-      << "DSA-RP produced an invalid solution for '" << func->name_ << "' in " << MemorySpaceToString(space)
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
   CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
       << "DSA-RP could not find a placement for '" << func->name_ << "' within the "
       << MemorySpaceToString(space) << " capacity"
@@ -406,14 +396,25 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
       << "': " << validation.front();
 
   const size_t active_pipeline_pairs =
-      dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
+      relaxed ? dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_pairs) : 0;
   if (active_pipeline_pairs != 0) {
+    const size_t active_hazards =
+        dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_hazard_pairs);
     std::ostringstream message;
-    message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
-               "separations for '"
+    message << (strict_status == dsa::SolveStatus::kNoFit
+                    ? "DSA-RP proved that the requested pipeline separations cannot fit for '"
+                    : "DSA-RP strict heuristics found no placement for '")
             << func->name_ << "' in " << MemorySpaceToString(space) << ". " << active_pipeline_pairs << " of "
-            << prepared.pipeline_pairs.size()
-            << " relaxed pair(s) reuse physical storage. Pipeline overlap may be reduced.";
+            << prepared.pipeline_pairs.size() << " relaxed pair(s) reuse physical storage ("
+            << prepared.pipeline_pairs.size() << " eligible, " << active_hazards
+            << " overlaps with independent reuse-hazard evidence";
+    message << ", relaxed pipeline groups ";
+    const char* delimiter = "";
+    for (int32_t group : prepared.pipeline_groups) {
+      message << delimiter << group;
+      delimiter = ", ";
+    }
+    message << "). Pipeline overlap may be reduced.";
     EmitDiagnostics({Diagnostic(DiagnosticSeverity::PerfHint, "AllocateMemoryAddr", 0, "PH-DSA-001",
                                 message.str(), func->span_)},
                     "AllocateMemoryAddr");
