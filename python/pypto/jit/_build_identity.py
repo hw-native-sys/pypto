@@ -205,7 +205,12 @@ print(repr({
 
 
 def _reported_launcher_identity(launcher: Path, reason: ValueError) -> tuple[Any, ...]:
-    """Identify non-wheel wrapper launchers via ``check_ptoas_version()``."""
+    """Identify non-wheel wrapper launchers via ``check_ptoas_version()``.
+
+    Unlike wheel console scripts, wrapper scripts are not probed with
+    ``_PTOAS_PROBE``; retain Python interpreter/import selection overrides so
+    changing them cannot silently reuse a stale wrapper artifact.
+    """
     from pypto.backend._ptoas_locate import check_ptoas_version  # noqa: PLC0415
 
     try:
@@ -214,12 +219,30 @@ def _reported_launcher_identity(launcher: Path, reason: ValueError) -> tuple[Any
         raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}: {exc}") from reason
     if not reported:
         raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}") from reason
+    pythonpath = os.environ.get("PYTHONPATH")
+    ptoas_python = os.environ.get("PTOAS_PYTHON")
+    pythonhome = os.environ.get("PYTHONHOME")
+    pythonuserbase = os.environ.get("PYTHONUSERBASE")
+    python_selection = (
+        ptoas_python,
+        pythonpath,
+        pythonhome,
+        pythonuserbase,
+        os.environ.get("PYTHONNOUSERSITE"),
+        os.environ.get("PYTHONSAFEPATH"),
+    )
+    has_relative_python_entry = bool(
+        pythonpath and any(not entry or not os.path.isabs(entry) for entry in pythonpath.split(os.pathsep))
+    ) or any(value and not os.path.isabs(value) for value in (ptoas_python, pythonhome, pythonuserbase))
+    wrapper_cwd = os.getcwd() if has_relative_python_entry else None
     return (
         "reported-launcher",
         str(launcher),
         str(launcher.resolve(strict=True)),
         _file_digest(launcher)[1],
         reported,
+        python_selection,
+        wrapper_cwd,
     )
 
 

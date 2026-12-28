@@ -1147,10 +1147,212 @@ def test_loader_relative_entries_preserve_execution_cwd(tmp_path, monkeypatch, l
     monkeypatch.chdir(other)
     second = _toolchain.capture_toolchain("a2a3", "runtime")
     assert first.usable and second.usable
-    if loader in (None, "/absolute"):
+    if loader in (None, "", "/absolute"):
         assert first.digest == second.digest
     else:
         assert first.digest != second.digest
+
+
+def test_empty_loader_path_matches_unset_loader_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
+    component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
+    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_identity_diagnostics", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+    monkeypatch.setattr(identity, "discover_builds", lambda *args: inputs)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    unset_id = _toolchain.capture_toolchain("a2a3", "runtime")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "")
+    empty_id = _toolchain.capture_toolchain("a2a3", "runtime")
+    assert unset_id.usable and empty_id.usable
+    assert unset_id.digest == empty_id.digest
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "ASCEND_HOME_PATH",
+        "PTOAS_ROOT",
+        "PTOAS_PYTHON",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONNOUSERSITE",
+        "PYTHONSAFEPATH",
+        "CCACHE_CC",
+        "CCACHE_COMPILER",
+        "CCACHE_CONFIGPATH",
+        "CCACHE_DISABLE",
+        "CCACHE_NODISABLE",
+        "CCACHE_PREFIX",
+        "CCACHE_PREFIX_CPP",
+    ],
+)
+def test_tool_selection_env_rediscovers_without_changing_build_identity(monkeypatch, setting):
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
+    component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
+    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
+    calls = []
+
+    def fake_discover(*args):
+        calls.append(os.environ.get(setting))
+        return inputs
+
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_identity_diagnostics", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+    monkeypatch.setattr(identity, "discover_builds", fake_discover)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setenv(setting, "selector-a")
+    first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    monkeypatch.setenv(setting, "selector-b")
+    second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert first.usable and second.usable
+    assert calls == ["selector-a", "selector-b"]
+    assert first.pypto == second.pypto
+    assert first.digest == second.digest
+
+
+def test_build_context_digests_omit_raw_values(monkeypatch):
+    sentinel = "secret-epoch-sentinel-value"
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
+    component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
+    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_identity_diagnostics", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+    monkeypatch.setattr(identity, "discover_builds", lambda *args: inputs)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setenv("PYPTO_CACHE_EPOCH", sentinel)
+    captured = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    digests = _toolchain.get_build_context_digests(captured)
+    assert digests
+    assert "build_context.PYPTO_CACHE_EPOCH" in digests
+    assert all(len(value) == 12 and sentinel not in value for value in digests.values())
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "PTOAS_PYTHON",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONNOUSERSITE",
+        "PYTHONSAFEPATH",
+    ],
+)
+def test_ptoas_shell_wrapper_retains_python_selection_env(tmp_path, monkeypatch, setting):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    wrapper = _write_ptoas_wrapper(tmp_path / "wrapper/ptoas.sh", f'echo "ptoas {min_ver}"')
+    monkeypatch.delenv(setting, raising=False)
+    first = identity._ptoas_identity(str(wrapper))
+    monkeypatch.setenv(setting, f"/custom/{setting.lower()}")
+    second = identity._ptoas_identity(str(wrapper))
+    assert first[0] == "reported-launcher" and second[0] == "reported-launcher"
+    assert first != second
+
+    # Changing Python-import selection also changes ToolchainIdentity.ptoas/digest.
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_identity_diagnostics", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: str(wrapper))
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
+
+    def fake_discover(*args):
+        common = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
+        ptoas_comp = _toolchain.ComponentInputs(
+            unavailable_reason=None,
+            reported_version=_toolchain.digest_record(identity._ptoas_identity(str(wrapper))),
+        )
+        return _toolchain.ToolchainInputs(common, common, common, ptoas_comp, common)
+
+    monkeypatch.setattr(identity, "discover_builds", fake_discover)
+    monkeypatch.delenv(setting, raising=False)
+    tc_first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    monkeypatch.setenv(setting, f"/custom/{setting.lower()}")
+    tc_second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert tc_first.usable and tc_second.usable
+    assert tc_first.ptoas != tc_second.ptoas
+    assert tc_first.digest != tc_second.digest
+
+
+@pytest.mark.parametrize(
+    ("var_name", "value", "expect_cwd_sensitive"),
+    [
+        ("PYTHONPATH", "mods", True),
+        ("PYTHONPATH", f"{os.pathsep}/abs/mods", True),
+        ("PYTHONPATH", f"/abs/mods{os.pathsep}", True),
+        ("PYTHONPATH", "", False),
+        ("PYTHONPATH", "/abs/mods", False),
+        ("PTOAS_PYTHON", "bin/python", True),
+        ("PYTHONHOME", "pyhome", True),
+        ("PYTHONUSERBASE", "userbase", True),
+    ],
+)
+def test_ptoas_shell_wrapper_relative_python_selection_includes_cwd(
+    tmp_path, monkeypatch, var_name, value, expect_cwd_sensitive
+):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    wrapper = _write_ptoas_wrapper(tmp_path / "wrapper/ptoas.sh", f'echo "ptoas {min_ver}"')
+    for key in ("PTOAS_PYTHON", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "")
+    monkeypatch.setenv(var_name, value)
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    monkeypatch.chdir(dir_a)
+    first = identity._ptoas_identity(str(wrapper))
+    monkeypatch.chdir(dir_b)
+    second = identity._ptoas_identity(str(wrapper))
+    assert first[0] == "reported-launcher" and second[0] == "reported-launcher"
+    if expect_cwd_sensitive:
+        assert first != second
+        assert first[-1] == str(dir_a)
+        assert second[-1] == str(dir_b)
+    else:
+        assert first == second
+        assert first[-1] is None
+
+
+def test_content_policy_without_epoch_omits_build_context_diagnostics(monkeypatch):
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
+    component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
+    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_identity_diagnostics", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+    monkeypatch.setattr(_toolchain, "_discover", lambda *args: inputs)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "content")
+    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/lib-a")
+    first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/lib-b")
+    second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert first.usable and second.usable
+    assert first.digest == second.digest
+    assert _toolchain.get_build_context_digests(first) == {}
+    assert _toolchain.get_build_context_digests(second) == {}
+    assert _toolchain._identity_diagnostics == {}
 
 
 @pytest.mark.parametrize("selection", ["relative_compiler", "relative_path", "empty_path"])

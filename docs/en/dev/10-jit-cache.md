@@ -213,7 +213,7 @@ identities; it does not add an independent expected-version or pin audit.
 | PyPTO | Package Python source and bundled codegen template contents, the actually imported native extension's full GNU ELF Build-ID, and the running Python interpreter's version/ABI, resolved executable path and native Build-ID (or content hash). |
 | Runtime | A clean source checkout revision or installed build revision, actual native extension Build-ID, runtime Python sources, and available runtime/PTO-ISA build metadata. A dirty source checkout bypasses persistence. |
 | PTO-ISA | The revision selected by the runtime's `pto_isa.pin`. Checkout acquisition and validation happen on compilation misses. |
-| PTOAS | For a standard wheel launcher: the selected Python interpreter's version, ABI cache tag and native Build-ID (or content hash), the selected PTOAS wheel's `METADATA`/`WHEEL`/`RECORD`, its selected NumPy wheel record, native compiler Build-ID, interpreter startup `.pth` files and observed non-stdlib startup modules. The `ptoas`, `ptodsl`, `TileOps`, and `SoftOps` package origins and search paths must stay inside that wheel; external redirects bypass persistence. Only PTOAS→NumPy and NumPy→no dependencies are supported; other declared requirements bypass persistence. Missing startup or wheel evidence still bypasses persistence. For non-wheel wrapper launchers (such as `ptoas.sh` or other executable shell wrappers): the launcher's invoked and resolved paths, file digest, and complete `ptoas --version` output validated by `check_ptoas_version()`; launchers that are non-executable, fail `--version`, or report an unsupported version bypass persistence, and replacing an underlying binary in place without changing `--version` or the launcher requires bumping `PYPTO_CACHE_EPOCH` or clearing the cache. Standalone ELF builds use Build-ID. |
+| PTOAS | For a standard wheel launcher: the selected Python interpreter's version, ABI cache tag and native Build-ID (or content hash), the selected PTOAS wheel's `METADATA`/`WHEEL`/`RECORD`, its selected NumPy wheel record, native compiler Build-ID, interpreter startup `.pth` files and observed non-stdlib startup modules. The `ptoas`, `ptodsl`, `TileOps`, and `SoftOps` package origins and search paths must stay inside that wheel; external redirects bypass persistence. Only PTOAS→NumPy and NumPy→no dependencies are supported; other declared requirements bypass persistence. Missing startup or wheel evidence still bypasses persistence. For non-wheel wrapper launchers (such as `ptoas.sh` or other executable shell wrappers): the launcher's invoked and resolved paths, file digest, complete `ptoas --version` output validated by `check_ptoas_version()`, and Python interpreter/import selection overrides (`PTOAS_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE`, `PYTHONSAFEPATH`); launchers that are non-executable, fail `--version`, or report an unsupported version bypass persistence, and replacing an underlying binary in place without changing `--version` or the launcher requires bumping `PYPTO_CACHE_EPOCH` or clearing the cache. Standalone ELF builds use Build-ID. |
 | Device and orchestration tools | Selected compiler paths/versions, the invoked executable's and executed GCC driver's Build-IDs, and GCC helper Build-IDs, plus CANN installation build version and linker Build-ID. Unrecognized compiler wrappers, non-ELF executed GCC drivers, CCEC compiler or device linker launchers, or missing CANN build versions bypass persistence. The CCEC compiler and device linker must be executable ELF files; ELF files without a Build-ID use a content hash. |
 
 Native files without a usable Build-ID fall back to content hashing. Build IDs
@@ -249,16 +249,21 @@ patching installed inputs without changing their published identity, set a new
 `PYPTO_CACHE_EPOCH` value or clear the cache. Installed files must remain
 immutable within a process; restart after
 replacing them. Application extra sources are still refreshed on every request.
-The process memo and persisted identity have separate roles. A change to `cwd`
-or `PATH` reruns discovery (including compiler metadata for relative paths).
-If discovery identifies the same effective tools and dependencies, their disk
-cache identity stays unchanged; adding an unused absolute directory to `PATH`
-does not by itself invalidate entries. Actual selected paths/builds still
-participate, so selecting or moving a tool can cause a miss. Other overrides,
-including loader/interpreter settings, remain conservatively in the build key.
-If `LD_LIBRARY_PATH` contains a relative or empty entry (using `:` or `;`),
-the execution `cwd` also participates; absolute-only entries do not force
-invalidation after `chdir`. Build-policy compiler discovery resolves executable
+The process memo and persisted identity have separate roles. A change to `cwd`,
+`PATH`, or tool-selection environment variables (`ASCEND_HOME_PATH`, `PTOAS_ROOT`,
+`PTOAS_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE`,
+`PYTHONSAFEPATH`, and `CCACHE_*` wrapper overrides) reruns discovery (including
+compiler metadata for relative paths). Their raw spelling is not hashed into the
+build identity: if discovery identifies the same effective tools and
+dependencies, the disk cache identity stays unchanged. Actual selected
+paths/builds still participate, so selecting or moving a tool can cause a miss.
+Policy and execution overrides (`PYPTO_CACHE_IDENTITY`, `PYPTO_CACHE_EPOCH`,
+platform, runtime name, sanitizers, incore options, `PYTHONOPTIMIZE`, and
+normalized `LD_LIBRARY_PATH`) remain in the build key.
+An unset or empty `LD_LIBRARY_PATH` adds no search entries and does not capture
+`cwd`; when a non-empty `LD_LIBRARY_PATH` contains a relative or empty entry
+(using `:` or `;`), the execution `cwd` also participates, while absolute-only
+entries do not force invalidation after `chdir`. Build-policy compiler discovery resolves executable
 paths, GCC helpers, and wrapper configuration from `KernelCompiler.project_root`,
 and runs compiler probes there, matching actual binary compilation.
 `PYPTO_CACHE_IDENTITY` and `PYPTO_CACHE_EPOCH` retain their separate namespaces.
@@ -333,6 +338,15 @@ The following fields distinguish why persistence was not used:
 | `forced_rebuilds` | Diagnostic or explicit-output requests that force compilation, regardless of policy. |
 | `bypasses` | Enabled requests that fall back because identity or packaging is unavailable or sources changed. |
 | `last_bypass_reason` | Latest enabled-cache bypass diagnostic, or `None` before any bypass. |
+| `last_miss_reason` | Latest persistent-cache miss diagnostic comparing short per-field digests, or `None` before any miss. |
+
+On writable publication, the store writes a best-effort, non-authoritative
+diagnostic sidecar under `<cache_root>/.diagnostics/<source_digest>.json`
+containing only short per-field digests (never raw environment variable values).
+On a persistent miss (including in read-only mode), the resolver diffs the
+sidecar against the current request's fields, logs the differing field names,
+and records `last_miss_reason`. Cache hits never read or write sidecars, and
+sidecar I/O failures never fail lookups or builds.
 
 Disabled requests and forced rebuilds do not increment `bypasses`. These counters
 are not mutually exclusive: a disabled diagnostic request increments both
@@ -341,7 +355,7 @@ lock rechecks do not add requests. A miss that later encounters unsupported
 packaging also records a bypass. Invalid/storage events are additional counters;
 storage failures use typed results independently of diagnostic wording. Build
 counts record actual stages, and timings exclude device execution. Compare numeric
-fields between snapshots for intervals; `last_bypass_reason` is cumulative context.
+fields between snapshots for intervals; `last_bypass_reason` and `last_miss_reason` are cumulative context.
 
 ```bash
 python -m pypto.jit warm --module my_kernels --config warmup.json
