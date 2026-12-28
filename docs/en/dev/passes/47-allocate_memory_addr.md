@@ -63,23 +63,25 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ## Algorithm
 
-1. **Collect MemRefs**: Traverse the function and collect unique allocation
-   identities and their views.
-2. **Resolve reserve buffers**: Assign explicit bases to AUTO reservations and
-   exclude their ranges from ordinary placement.
-3. **Select placement**:
-   - `PYPTO`: sort MemRefs by name and allocate sequential aligned addresses.
-   - `DSA_RP`: build the in-memory problem described below and run canonical
-     greedy.
-4. **Update in place**: Use `MemRefUpdateMutator` to:
-   - Replace old MemRef references in variable types (TileType/TensorType) with new MemRefs containing real addresses
-   - Rewrite `system.reserve_buffer` kwargs with the resolved explicit `base`
+1. Resolve AUTO reservations and exclude their ranges from ordinary placement.
+2. Collect unique MemRefs and their offsets relative to the allocation base.
+3. Both planners record one byte address per allocation, keyed by the base
+   `Var` identity. `PYPTO` places buffers in policy order with the required
+   alignment. `DSA_RP` validates each space's solution and translates its
+   local buffer IDs to allocation bases.
+4. Once all spaces succeed, shared writeback gives each MemRef a fresh
+   identity at `base address + relative offset`. Views keep their symbolic
+   offsets and slot metadata. The IR mutator rewrites references in types,
+   operands and call attributes together and sets the resolved `base` on
+   `system.reserve_buffer`.
 
 ### DSA-RP policy
 
-Each on-chip memory space is an independent fixed-capacity arena. One
-post-alias allocation identity becomes one buffer with byte size, alignment,
-and a conservative half-open lifetime. The problem has:
+The adapter builds one `DsaProblem` per allocated on-chip memory space. Each
+instance owns its capacity, reserved ranges and local buffer IDs. The solver
+orders and places only buffers from that space. Each post-alias allocation
+identity becomes one buffer with byte size, alignment and a conservative
+half-open lifetime. The problem has:
 
 - **hard constraints** for lifetime interference, reserved ranges, semantic
   no-alias rules, target hazards, and requested pipeline-stage separation.
@@ -91,6 +93,11 @@ and a conservative half-open lifetime. The problem has:
   built-in recognizer identifies as a cross-pipe WAR or WAW handoff; and
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
+
+If the backend supplies no capacity for a memory space, DSA-RP starts with
+the reserved prefix and adds each buffer's size plus up to `alignment - 1`
+bytes of padding using saturating arithmetic. This leaves room to align each
+base in any placement order. A backend-provided capacity remains a hard limit.
 
 Recognition is conservative. It requires complete access information,
 full-allocation handoff endpoints, and a verified initial write. Same-pipe,
@@ -116,26 +123,34 @@ windows relative to the two buffer bases. If any pair overlaps after
 placement, the record contributes its weight once. Separate records add.
 An empty window list selects whole-buffer overlap.
 
-Canonical greedy tries aligned boundaries of legal base ranges and penalty
-windows. Within each order it minimizes incremental penalty, then address.
-Across orders it minimizes reuse cost, then total peak and maximum pool peak.
-A feasible first-fit placement remains a candidate throughout. If first fit
-and all priced orders fail, the solver retries with penalties disabled,
-including orders generated independently of the weights. It compares every
-feasible retry using the original penalties and the same peak tie-breakers.
+Construction enforces the model invariants. Each space starts with a positive
+capacity. Insert buffers before their relations. An insertion rejects invalid
+geometry, unknown endpoints, invalid byte windows or total weight overflow
+without changing the problem. A well-formed problem may still be infeasible.
+The solver consumes the completed instance directly.
+
+The only objective is the sum of active reuse penalties. The solver tries
+size-ordered first fit first. Canonical greedy then considers aligned boundaries
+of legal base ranges and penalty windows. Within each order it minimizes
+incremental penalty and chooses the lowest address on a tie. Across complete
+placements, only a strictly lower cost replaces the incumbent. Peak usage is
+diagnostic only. If all attempts fail, the solver retries without penalties,
+including orders generated independently of the weights. Every feasible
+retry competes under the original penalties and the same tie rule.
 
 If no constructive order fits, a backtracking search tries aligned addresses
 until it finds a feasible placement, rules out every placement in a pool
 (`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
-limit is 100,000 candidates across all pools per solve. This fallback seeks
+limit is 100,000 candidates per space per solve. This fallback seeks
 feasibility only. The allocator validates every selected placement before
 writeback.
 
-Pipeline intent uses a strict-then-soft policy.
+Pipeline intent uses a strict-then-soft policy independently in each space.
 
 1. Run the solver with all requested pipeline separations hard.
 2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
-   sole reason is pipeline intent, add unit reuse penalties and solve again.
+   sole reason is pipeline intent, add unit reuse penalties and solve again
+   in that space. Other spaces keep their own strict constraints and results.
 3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
    overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
    If the relaxed search also fails, the diagnostic distinguishes proven
@@ -155,8 +170,9 @@ profiling interface.
 ### Sequential `PYPTO` policy
 
 - Each memory space has its own address space starting from 0 unless `system.reserve_buffer` already reserved a leading window in that space
-- Addresses are 32-byte aligned: `next_addr = align32(current_addr + size)`
-- MemRefs are sorted by name for deterministic allocation order
+- The default policy orders MemRefs by name. The first occurrence of a base
+  determines its position before `SpaceFootprint` accounts for stricter
+  alignment requirements such as those of MX FP8 operands.
 - DDR MemRefs are skipped (addresses managed externally)
 
 **View MemRefs (slices) share one slot**:
@@ -220,10 +236,10 @@ Pass AllocateMemoryAddr();
 - `memref_collectors::CollectMemRefsWithSpace` collects unique MemRefs and their
   memory spaces for address assignment. During PTO codegen, `PrepareTileStorage`
   records the resulting tile storage in a `TileStoragePlan`.
-- `AllocateMemoryAddresses` assigns sequential aligned addresses per memory space using a `MemoryAllocatorPolicy`
+- `PlanWithPyPTO` assigns sequential aligned addresses per memory space using a `MemoryAllocatorPolicy`
 - `dsa_adapter::BuildDsaAllocationPlan` derives conservative lifetimes and
   mandatory separations in `src/ir/transforms/dsa/allocation_plan.cpp`
-- `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
+- `dsa_adapter::BuildProblems` partitions the allocation facts and reuse penalties by memory space
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result
 - `MemRefUpdateMutator` updates MemRefs in variable and expression types and
@@ -274,12 +290,12 @@ class MemoryAllocatorPolicy {
 | Method | Purpose | Default behavior |
 | ------ | ------- | ---------------- |
 | `ShouldAllocate` | Filter which memory spaces receive addresses | Skip DDR; allocate all on-chip spaces |
-| `AlignAddress` | Align a raw address for a given space | 32-byte alignment |
+| `AlignAddress` | Align a raw address for a given space | Space-specific Cube alignment, otherwise 32 bytes |
 | `OrderMemRefs` | Sort MemRefs within a space before allocation | Ascending by `MemRef::name_hint_` |
 
 ### Default policy
 
-`DefaultMemoryAllocatorPolicy` preserves the original hard-coded behavior (skip DDR, 32-byte alignment, sort by name).
+`DefaultMemoryAllocatorPolicy` supplies the defaults above when no backend is configured.
 
 ### Backend override
 
@@ -294,11 +310,14 @@ class MyBackend : public Backend {
 };
 ```
 
-When no backend is configured (e.g., in unit tests), the pass falls back to `DefaultMemoryAllocatorPolicy` automatically.
-
 ## Capacity verification
 
-Capacity is checked in two places: `AllocateMemoryAddresses`' own in-pass `CHECK`, which owns the only exact footprint (it counts a declared allocation's unbound slots and does not need every tile address to be constant), and the `AllocatedMemoryAddr` property verifier, which tracks the high-water mark (`addr + size`) per memory space. Both compare against `Backend::GetMemSize(space)`, and both emit the note below — which of them a compile hits depends on configuration, so the wording is shared (`ReservedBytesNote`) rather than living in one of them.
+Before writeback, `PlanWithPyPTO` checks the full footprint against the
+backend limit, including unbound slots and buffers with symbolic offsets.
+`DSA_RP` enforces capacity in each space's problem and checks the solution.
+After writeback, the `AllocatedMemoryAddr` property verifier checks the
+high-water mark (`addr + size`) of statically addressed tiles. The verifier
+and `PlanWithPyPTO` share the reservation diagnostic below via `ReservedBytesNote`.
 
 Because `system.reserve_buffer` reserves a leading window that every tile is then allocated *above*, its bytes are counted in the high-water mark but are **not** a MemRef — they are invisible in the per-tile accounting an author can inspect. When the overflowing space is the one that pays for a reserve buffer, the diagnostic therefore names that window explicitly. It is stated as the allocation **floor** (`reserved_end_by_space`, the aligned max-END tiles are placed above) rather than as "bytes the buffers occupy": an explicitly based buffer or an alignment gap makes the floor exceed the summed buffer sizes, and the floor is what the overflow was charged.
 

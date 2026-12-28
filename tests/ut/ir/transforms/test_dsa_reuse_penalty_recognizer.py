@@ -813,6 +813,35 @@ def test_dsa_rp_recognizes_l1_to_l0_route(ascend_backend):
     assert not _overlap(ranges["prior"], ranges["_later"])
 
 
+def test_dsa_rp_scopes_reuse_penalties_to_their_memory_space(ascend_backend):
+    """Mat and Left both have a local pair (0, 1). Only Mat has a cross-pipe handoff."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            x: pl.Tensor[[32, 16], pl.BF16],
+            w: pl.Tensor[[16, 16], pl.BF16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            a = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            _first = pl.tile.move(a, target_memory=pl.Mem.Left)
+            b = pl.load(x, [16, 0], [16, 16], target_memory=pl.Mem.Mat)
+            second = pl.tile.move(b, target_memory=pl.Mem.Left)
+            rhs = pl.load(w, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            right = pl.tile.move(rhs, target_memory=pl.Mem.Right)
+            result = pl.matmul(second, right)
+            return pl.store(result, [0, 0], out)
+
+    pairs = _recognized_pairs(Before)
+    assert frozenset(("a", "b")) in pairs
+    assert frozenset(("_first", "second")) not in pairs
+    ranges = _tile_ranges(_plan_with_dsa_rp(Before))
+    assert not _overlap(ranges["a"], ranges["b"])
+    assert ranges["_first"] == ranges["second"]
+
+
 def test_dsa_rp_recognizes_l0_to_l1_route(ascend_backend):
     """A full Acc-to-Mat assemble is separated from a later inbound load."""
 

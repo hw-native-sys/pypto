@@ -8052,7 +8052,7 @@ class TestCapacityGatedReuse:
     def _two_stage_matmuls(
         a_shape: tuple[int, int] = (32, 32), b_shape: tuple[int, int] = (32, 32)
     ) -> ir.Program:
-        """Two matmuls whose Right operands ``r0``/``r1`` are cross-stage pipeline
+        """Two matmuls whose Left and Right operand pairs are cross-stage pipeline
         clones (``pipeline_membership`` ``"0:0"`` vs ``"0:1"`` — same group, distinct
         stage) with disjoint lifetimes: the minimal fa_fused shape. ``a_shape`` is the
         Left ``[M, K]`` and ``b_shape`` the Right ``[K, N]``; the default ``[32, 32]``
@@ -8079,7 +8079,9 @@ class TestCapacityGatedReuse:
                 b0m: pl.Tile[[b_k, b_n], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     b0, [0, 0], [b_k, b_n], target_memory=pl.Mem.Mat
                 )
-                l0: pl.Tile[[a_m, a_k], pl.BF16, pl.Mem.Left] = pl.tile.move(a0m, target_memory=pl.Mem.Left)
+                l0: pl.Tile[[a_m, a_k], pl.BF16, pl.Mem.Left] = pl.tile.move(
+                    a0m, target_memory=pl.Mem.Left, attrs={"pipeline_membership": "0:0"}
+                )
                 r0: pl.Tile[[b_k, b_n], pl.BF16, pl.Mem.Right] = pl.tile.move(
                     b0m, target_memory=pl.Mem.Right, attrs={"pipeline_membership": "0:0"}
                 )
@@ -8091,7 +8093,9 @@ class TestCapacityGatedReuse:
                 b1m: pl.Tile[[b_k, b_n], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     b1, [0, 0], [b_k, b_n], target_memory=pl.Mem.Mat
                 )
-                l1: pl.Tile[[a_m, a_k], pl.BF16, pl.Mem.Left] = pl.tile.move(a1m, target_memory=pl.Mem.Left)
+                l1: pl.Tile[[a_m, a_k], pl.BF16, pl.Mem.Left] = pl.tile.move(
+                    a1m, target_memory=pl.Mem.Left, attrs={"pipeline_membership": "0:1"}
+                )
                 r1: pl.Tile[[b_k, b_n], pl.BF16, pl.Mem.Right] = pl.tile.move(
                     b1m, target_memory=pl.Mem.Right, attrs={"pipeline_membership": "0:1"}
                 )
@@ -8172,11 +8176,17 @@ class TestCapacityGatedReuse:
         log = tmp_path / "perf_hints.log"
         assert not log.exists() or "PH-DSA-001" not in log.read_text()
 
-    def test_dsa_rp_relaxes_pipeline_only_after_strict_no_fit(self, tmp_path):
-        """A capacity-forced pipeline reuse emits PH-DSA-001 after actual overlap."""
+    @pytest.mark.parametrize(("m", "n", "tight"), [(16, 192, "Right"), (192, 16, "Left")])
+    def test_dsa_rp_relaxes_pipeline_only_after_strict_no_fit(self, tmp_path, m, n, tight):
+        """Only the space with two 48 KiB operands can drop its pipeline separation.
+
+        Left and Right have the same stage tags and local buffer IDs. Both 4 KiB
+        operands in the other space must retain their strict placement. A global
+        relaxation would report two relaxed pairs even if it kept one disjoint.
+        """
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
-        Before = self._two_stage_matmuls(a_shape=(16, 128), b_shape=(128, 192))
+        Before = self._two_stage_matmuls(a_shape=(m, 128), b_shape=(128, n))
 
         with passes.PassContext(
             [passes.ReportInstrument(str(tmp_path))],
@@ -8185,11 +8195,12 @@ class TestCapacityGatedReuse:
         ):
             After = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
 
-        offsets = self._collect_offsets(After, ("r0", "r1"))
-        assert offsets["r0"] == offsets["r1"]
+        offsets = self._collect_offsets(After, ("l0", "l1", "r0", "r1"))
+        assert (offsets["l0"] == offsets["l1"]) == (tight == "Left")
+        assert (offsets["r0"] == offsets["r1"]) == (tight == "Right")
         text = (tmp_path / "perf_hints.log").read_text()
-        assert "PH-DSA-001" in text
-        assert "1 of 1 relaxed pair(s) reuse physical storage" in text
+        assert text.count("PH-DSA-001") == 1
+        assert f"in {tight}. 1 of 1 relaxed pair(s) reuse physical storage" in text
         assert "pipeline_membership" not in ir.python_print(After)
 
     def test_finds_max_affordable_double_buffer_depth(self):
