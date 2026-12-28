@@ -63,6 +63,7 @@ resource lifetime and verification boundaries.
 | `ir.compile` | compile driver | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 | `JITFunction.compile` | specialize + driver | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
 | `JITFunction.lower` | specialize only, stops at `ir.Program` | same |
+| `JITFunction.specialize_program` | signature-mode specialize with annotation overrides, stops at pre-pass `ir.Program` | same |
 | `device_runner._compile_and_assemble` | assembly | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
 | `device_runner._compile_single_kernel` / `_compile_single_orchestration` | assembly | same |
 | `KernelCompiler.compile_incore` | ptoas invocation | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
@@ -358,6 +359,7 @@ The one real cycle is gone. The parameter metadata moved to
 nothing from `pypto.runtime`, and the replay-script writer reads it there;
 `compiled_program` re-exports the names, so nothing else moved. A unit test pins
 the leaf, because pulling one runtime import into it restores the cycle.
+The IR-to-PyTorch dtype helper `to_torch_dtype` is also exported from `pypto.ir`.
 
 `pypto.runtime` importing `pypto.ir.distributed_compiled_program` directly — the
 one place the arrow points back — *is* cycle-avoidance, and stays.

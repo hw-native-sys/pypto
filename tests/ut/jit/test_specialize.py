@@ -1251,5 +1251,112 @@ def test_dead_only_jit_dependency_retains_its_local_tensor_metadata(take_outer):
     assert [dim.value for dim in callee.params[0].type.shape] == [16, 32]
 
 
+def test_specialize_program_overrides_annotations_without_mutation():
+    @pl.jit.inline
+    def kernel(x: pl.Tensor, out: pl.Tensor):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    original_annotations = dict(kernel._func.__annotations__)
+    first = kernel.specialize_program(
+        {
+            "x": pl.Tensor[[16, 32], pl.FP32],
+            "out": pl.Tensor[[16, 32], pl.FP32],
+        },
+        auto_scope=False,
+    )
+    second = kernel.specialize_program(
+        {
+            "x": pl.Tensor[[32, 64], pl.FP16],
+            "out": pl.Tensor[[32, 64], pl.FP16],
+        },
+    )
+
+    assert isinstance(first, ir.Program)
+    assert isinstance(second, ir.Program)
+    assert kernel._func.__annotations__ == original_annotations
+    first_fn = first.get_function("kernel")
+    second_fn = second.get_function("kernel")
+    assert first_fn is not None and second_fn is not None
+    first_type = first_fn.params[0].type
+    second_type = second_fn.params[0].type
+    assert isinstance(first_type, ir.TensorType)
+    assert isinstance(second_type, ir.TensorType)
+    assert [d.value for d in first_type.shape if isinstance(d, ir.ConstInt)] == [16, 32]
+    assert first_type.dtype == DataType.FP32
+    assert first_fn.attrs.get("auto_scope") is False
+    assert [d.value for d in second_type.shape if isinstance(d, ir.ConstInt)] == [32, 64]
+    assert second_type.dtype == DataType.FP16
+    assert "auto_scope" not in second_fn.attrs
+
+
+def test_specialize_program_builds_signature_variants():
+    @pl.jit.inline
+    def copy_helper(src: pl.Tensor, dst: pl.Tensor):
+        return pl.store(pl.load(src, [0, 0], [src.shape[0], src.shape[1]]), [0, 0], dst)
+
+    @pl.jit.inline
+    def caller(
+        a: pl.Tensor,
+        b: pl.Tensor,
+        out_a: pl.Tensor,
+        out_b: pl.Tensor,
+    ):
+        out_a = copy_helper(a, out_a)
+        out_b = copy_helper(b, out_b)
+        return out_a
+
+    program = caller.specialize_program(
+        {
+            "a": pl.Tensor[[8, 16], pl.FP32],
+            "b": pl.Tensor[[16, 8], pl.FP32],
+            "out_a": pl.Tensor[[8, 16], pl.FP32],
+            "out_b": pl.Tensor[[16, 8], pl.FP32],
+        },
+        auto_scope=False,
+    )
+    helpers = [fn for fn in program.functions.values() if fn.name.startswith("copy_helper")]
+    assert len(helpers) == 2
+    shapes = sorted(tuple(d.value for d in fn.params[0].type.shape) for fn in helpers)
+    assert shapes == [(8, 16), (16, 8)]
+
+
+def test_specialize_program_rejects_invalid_annotations_and_extern(tmp_path):
+    @pl.jit.inline
+    def valid_inline(x: pl.Tensor[[16, 16], pl.FP32]):
+        return x
+
+    with pytest.raises(TypeError, match="annotations must be a Mapping"):
+        valid_inline.specialize_program([("x", pl.Tensor[[16, 16], pl.FP32])])  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="annotation keys must be str"):
+        valid_inline.specialize_program({123: pl.Tensor[[16, 16], pl.FP32]})  # type: ignore[dict-item]
+
+    cpp = tmp_path / "dummy.cpp"
+    cpp.write_text("// stub\n", encoding="utf-8")
+
+    @pl.jit.extern(source=str(cpp), core_type="aiv")
+    def extern_stub(x: pl.Tensor[[16, 16], pl.FP32]): ...
+
+    with pytest.raises(ValueError, match="extern"):
+        extern_stub.specialize_program()
+
+
+@pytest.mark.parametrize("auto_scope", [False, True])
+def test_specialize_program_rejects_auto_scope_for_unsupported_kinds(auto_scope):
+    @pl.jit.incore
+    def incore_fn(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    @pl.jit.opaque
+    def opaque_fn(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    with pytest.raises(TypeError, match="auto_scope"):
+        incore_fn.specialize_program(auto_scope=auto_scope)
+
+    with pytest.raises(TypeError, match="auto_scope"):
+        opaque_fn.specialize_program(auto_scope=auto_scope)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -56,6 +56,7 @@ PyPTO 的编译与执行入口比它拥有的概念要多，而且好几个名�
 | `ir.compile` | 编译驱动 | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 | `JITFunction.compile` | 特化 + 驱动 | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
 | `JITFunction.lower` | 只做特化，止于 `ir.Program` | 同上 |
+| `JITFunction.specialize_program` | 支持注解覆写的签名模式特化，止于 pass 前 `ir.Program` | 同上 |
 | `device_runner._compile_and_assemble` | 装配 | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
 | `device_runner._compile_single_kernel` / `_compile_single_orchestration` | 装配 | 同上 |
 | `KernelCompiler.compile_incore` | 调用 ptoas | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
@@ -318,7 +319,8 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 [`ir/param_info.py`](../../../python/pypto/ir/param_info.py) —— 一个不从
 `pypto.runtime` 导入任何东西的叶子模块 —— 重放脚本生成器改从那里读；
 `compiled_program` 重新导出这些名字，所以别处什么都不用动。有一个单测把这个叶子性质
-钉住，因为往里拉进任何一个 runtime 导入都会让环回来。
+钉住，因为往里拉进任何一个 runtime 导入都会让环回来。IR 到 PyTorch dtype 的转换
+函数 `to_torch_dtype` 也从 `pypto.ir` 导出。
 
 `pypto.runtime` 直接导入 `pypto.ir.distributed_compiled_program` —— 箭头唯一反向的
 那一处 —— **确实**是为了避开导入环，保持原样。

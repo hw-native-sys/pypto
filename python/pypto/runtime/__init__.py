@@ -58,6 +58,8 @@ Exporting it is for the change that migrates those signatures.
 to the layer it belongs to.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from . import log_config as _log_config
 from . import shmem_gloo
 from .bench import BenchmarkStats, TraceInvocation, TraceSpan, benchmark
@@ -94,6 +96,23 @@ from .worker import ChipWorker, RegistrationHandle
 # Honour ``PYPTO_RUNTIME_LOG`` before any runtime entry point runs.
 _log_config._ensure_configured()
 
+if TYPE_CHECKING:
+    from ._artifact_sources import check_extern_cacheable as check_extern_cacheable
+else:
+
+    def __getattr__(name: str) -> Any:
+        if name == "check_extern_cacheable":
+            from ._artifact_sources import check_extern_cacheable  # noqa: PLC0415
+
+            globals()[name] = check_extern_cacheable
+            return check_extern_cacheable
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"check_extern_cacheable"})
+
+
 __all__ = [
     "shmem_gloo",
     "benchmark",
@@ -103,6 +122,7 @@ __all__ = [
     "log_level",
     "ensure_pto_isa_root",
     "pto_isa_include_dir",
+    "check_extern_cacheable",
     "check_runtime_pin",
     "runtime_pin_status",
     "RuntimePinMismatch",
