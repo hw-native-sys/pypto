@@ -130,6 +130,8 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
+| `rt.bind_tensors(compiled, *tensors)` | Validate and bind all non-scalar HOST arguments once. Returns a `TensorBinding`. |
+| `rt.submit(compiled, binding, *scalars)` | Reuse bound descriptors and supply all ordinary scalars for this dispatch. `rt.run` accepts the same arguments and waits for completion. |
 | `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | Dynamically register a compatible program after worker initialization. |
 | `rt.unregister_program(compiled)` | Drain dispatches, release program-scoped persistent domains, and unregister callables. Returns `False` if not registered. |
 | `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Atomically register `new_compiled` reusing `old_compiled`'s pre-fork intermediate frames, optionally unregistering `old_compiled`. |
@@ -261,6 +263,33 @@ When an exception leaves a worker or communication domain's `with` block,
 cleanup still drains pending runs. PyPTO logs secondary errors and propagates
 the original exception. On normal exit, a pending run's failure propagates to
 the caller.
+
+### Reuse tensor bindings across dispatches
+
+When the buffers and views stay fixed, call `bind_tensors` once. Pass the
+non-scalar parameters in declaration order, including outputs and external
+windows. A tensor array counts as one argument. A one-element tensor is still
+a tensor. On each submission pass every ordinary scalar in its own declaration
+order. Omit `*scalars` when there are none.
+
+For a HOST signature `decode(tokens, seq_len, weights, window, scale, output)`
+with scalars `seq_len` and `scale`, allocate shared HOST tensors before
+`prepare()` and obtain `weights` and `window` from the same worker.
+
+```python
+binding = rt.bind_tensors(compiled, tokens, weights, window, output)
+for step, batch in enumerate(batches, start=1):
+    tokens.copy_(batch)
+    rt.submit(compiled, binding, step, 0.5).result()
+```
+
+Each submission runs HOST orchestration again. It skips tensor validation
+and descriptor construction. Use a binding only with the same worker and
+program registration. Keep all storage and domains live through completion.
+Changes to buffer contents are visible through the binding. Create a new
+binding when changing storage, shape, strides, dtype, array membership or
+windows. Discard obsolete bindings. The worker does not track their validity.
+Use separate bindings for overlapping requests with distinct mutable buffers.
 
 ### Resident Tensor Ownership
 

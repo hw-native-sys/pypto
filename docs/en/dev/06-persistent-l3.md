@@ -68,6 +68,25 @@ dispatch contract as ordinary runs: up to two PyPTO metadata frames may be
 published, while the backend's negotiated depth determines how many device
 runs can actually overlap.
 
+## Explicit tensor binding
+
+For either persistence mode, `worker.bind_tensors(compiled, *tensors)` uses
+the registered HOST parameter metadata to bind descriptors without reserving
+a dispatch frame. It omits ordinary scalars from the caller's tensor list.
+For external windows it packs an entry `TaskArgs` template with zeroes in
+the ordinary scalar slots. The binding retains its inputs and the distinct
+external domains. The caller manages binding lifetime and compatibility as
+described in [the execution guide](../user/distributed/03-execution.md#reuse-tensor-bindings-across-dispatches).
+
+`worker.submit(compiled, binding, *scalars)` retains the binding in the
+selected frame. It adds descriptors to that frame's private HOST dictionary
+alongside its scratch buffers and the current Python scalar values. With
+external windows, each pass gets a fresh entry argument object. Simpler
+copies the template when there are no ordinary scalars. Otherwise PyPTO
+replaces the entire scalar vector, preserving window indices and the context
+suffix. Each pass checks domain liveness and runs HOST orchestration,
+including construction of fresh group arguments and dependencies.
+
 ## Dynamic post-init registration and hot-swap
 
 On an already-initialized `DistributedWorker` (including `persistent=True`),
@@ -121,8 +140,9 @@ domain ID and generation. The runner passes these scalars through the native HOS
 invocation the HOST entry resolves each distinct ref through the active
 orchestrator and materializes each member's named buffer and device context.
 HOST orchestration passes distributed windows from the start of their named buffer.
-Two frames can reference the same window. PyPTO validates external domain
-references at submission. For each persistent program, the first dispatch
+Two frames can reference the same window. PyPTO validates window arguments
+at binding or ordinary submission and checks domain liveness at every submission.
+For each persistent program, the first dispatch
 that creates internal domains must succeed before another dispatch can reuse
 them. Once ready, the program keeps its original domain prefix. Each dispatch
 rebuilds its HOST graph and submits it directly to Simpler.

@@ -38,7 +38,7 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo, _validate_stacked_tensor
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import DeviceTensor, StackedDeviceTensor, TensorBinding, tensor_arg
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -412,6 +412,99 @@ class TestSetupOnce:
         m["construct"].assert_called_once()
         assert m["worker"].init.call_count == 1
         rt.close()
+
+
+def test_bind_tensors_reuses_descriptors_and_isolates_dispatch_frames(patched_setup, stack_wires):
+    params = [
+        _array_param("weights", 2, [4]),
+        _ParamInfo("n", ParamDirection.In, None, DataType.INT32),
+        _array_param("io", 2, [4]),
+        _param("resident", [4]),
+    ]
+    compiled = _fake_compiled(params, [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    submit = patched_setup["submit_dispatch"]
+    with DistributedWorker(compiled) as rt:
+        shards = [_resident(rt, (4,), worker_id=i) for i in (1, 0)]
+        stack = StackedDeviceTensor(shards, (2, 4), [1, 0])
+        io_array = [stack_wires(None, shard) for shard in reversed(shards)]
+        scratch = ({"scratch": object()}, {"scratch": object()})
+        rt._states[compiled]["base_tensor_frames"] = scratch
+        with pytest.raises(ValueError, match="expects 2 elements"):
+            rt.bind_tensors(compiled, stack, io_array[:1], shards[1])
+        misplaced = StackedDeviceTensor(shards, (2, 4), [0, 1])
+        with pytest.raises(ValueError, match="shard 0"):
+            rt.bind_tensors(compiled, misplaced, io_array, shards[1])
+        binding = rt.bind_tensors(compiled, stack, io_array, shards[1])
+        assert isinstance(binding, TensorBinding)
+        assert not rt._validated_shards
+        assert not any(frame.in_use for frame in rt._dispatch_frames)
+        submit.assert_not_called()
+
+        with patch.object(rt, "_bind_prepared_dispatch_arg", side_effect=AssertionError("rebound")):
+            first = rt.submit(compiled, binding, -1)
+            a = submit.call_args.args[2]
+            assert "entry_args" not in submit.call_args.kwargs
+            a["temporary"] = a["resident"]  # A generated HOST alias belongs to one invocation.
+            second = rt.submit(compiled, binding, 2)
+            b = submit.call_args.args[2]
+            assert a["n"] == -1 and b["n"] == 2
+            assert a["scratch"] is scratch[0]["scratch"]
+            assert b["scratch"] is scratch[1]["scratch"]
+            assert "temporary" not in b
+            assert a["weights"] is b["weights"]
+            assert [t.buffer for t in a["weights"]] == [s.buffer for s in shards]
+            assert a["io"] is b["io"] and a["io"] == tuple(io_array)
+            assert a["resident"] is b["resident"]
+            first.result()
+            second.result()
+            rt.run(compiled, binding, 3)
+        # Ordinary calls still take the full interleaved signature.
+        rt.run(compiled, stack, 4, io_array, shards[1])
+        assert submit.call_count == 4
+
+
+def test_bind_tensors_checks_inputs_and_scalar_arity_before_admission(patched_setup):
+    scalar = _ParamInfo("n", ParamDirection.In, None, DataType.INT32)
+    compiled = _fake_compiled([scalar, _param("x", [4])], [])
+    with DistributedWorker(compiled) as rt, patch.object(rt, "_next_dispatch_frame") as reserve:
+        with pytest.raises(TypeError, match="expects 1 arguments"):
+            rt.bind_tensors(compiled, 3, torch.zeros(4))
+        with pytest.raises(TypeError, match="shared memory"):
+            rt.bind_tensors(compiled, torch.zeros(4))
+        with pytest.raises(TypeError, match="shape"):
+            rt.bind_tensors(compiled, _resident(rt, (2,)))
+        with pytest.raises(TypeError, match=r"StackedDeviceTensor.*pl\.Array"):
+            rt.bind_tensors(compiled, StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0]))
+        binding = rt.bind_tensors(compiled, _resident(rt, (4,)))
+        for scalars in ((), (1, 2)):
+            with pytest.raises(TypeError, match="expects 1 scalar"):
+                rt.submit(compiled, binding, *scalars)
+        reserve.assert_not_called()
+    with pytest.raises(RuntimeError, match="after close"):
+        rt.bind_tensors(compiled)
+
+
+def test_bound_dispatch_keeps_source_alive_until_retirement(patched_setup):
+    compiled = _fake_compiled([_param("x", [4])], [])
+    native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].return_value = native
+    host = torch.ones(4).share_memory_()
+    ref = weakref.ref(host)
+    with DistributedWorker(compiled) as rt:
+        binding = rt.bind_tensors(compiled, host)
+        assert not rt._bound_host_views
+        handle = rt.submit(compiled, binding)
+        patched_setup["submit_dispatch"].reset_mock()
+        del binding, host
+        gc.collect()
+        try:
+            assert ref() is not None
+        finally:
+            native.complete()
+        handle.result()
+        gc.collect()
+        assert ref() is None
 
 
 def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
@@ -5192,7 +5285,7 @@ def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_
             patched_setup["submit_dispatch"].assert_called_once()
 
 
-def _external_window_domain(worker, domain_id):
+def _external_window_domain(worker, domain_id, names=("table",)):
     from pypto.runtime.comm_domain import (  # noqa: PLC0415
         CommDomain,
         DomainBufferSpec,
@@ -5200,7 +5293,7 @@ def _external_window_domain(worker, domain_id):
         build_domain_layout,
     )
 
-    slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
+    slots, _ = build_domain_layout([DomainBufferSpec(name, (4,), DataType.FP32) for name in names])
     domain = CommDomain(worker, (0,), slots, "device", ())
     domain._native = MagicMock(freed=False)
     domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
@@ -5224,6 +5317,84 @@ def external_window_worker(patched_setup, tmp_path, request):
     patched_setup["worker"]._hierarchical_start_cv = threading.Condition()
     with DistributedWorker(compiled) as worker:
         yield worker, compiled, _external_window_domain(worker, 10)
+
+
+def test_bound_static_windows_copy_entry_and_track_release(
+    patched_setup, external_window_worker, monkeypatch
+):
+    rt, compiled, domain = external_window_worker
+    with pytest.raises(TypeError, match="requires DomainTensor"):
+        rt.bind_tensors(compiled, torch.zeros(4).share_memory_())
+    copies = [object(), object(), object()]
+    template = MagicMock()
+    template._copy_for_submit.side_effect = copies
+    monkeypatch.setattr(sys.modules["simpler.task_interface"], "TaskArgs", lambda: template)
+    binding = rt.bind_tensors(compiled, domain.tensor("table"))
+    submit = patched_setup["submit_dispatch"]
+    with patch("pypto.runtime.distributed_runner.pack_window_args", side_effect=AssertionError("repacked")):
+        first = rt.submit(compiled, binding)
+        second = rt.submit(compiled, binding)
+        assert [c.kwargs["entry_args"] for c in submit.call_args_list] == copies[:2]
+        domain.release()
+        assert first.done and second.done
+        with pytest.raises(RuntimeError, match="released"):
+            rt.submit(compiled, binding)
+    assert submit.call_count == 2
+    assert not any(frame.in_use for frame in rt._dispatch_frames)
+
+
+def test_bound_windows_replace_only_scalar_slots(patched_setup, monkeypatch):
+    # The mock native boundary records the complete uint64 vector. In particular,
+    # a negative int32 occupies only the low 32 bits of its slot.
+    task_interface = sys.modules["simpler.task_interface"]
+    template = MagicMock()
+    words: list[int] = []
+
+    def encode(value):
+        return value if isinstance(value, int) else int.from_bytes(bytes(value), sys.byteorder)
+
+    template.add_scalar.side_effect = lambda value: words.append(encode(value))
+    template.scalar_count.side_effect = lambda: len(words)
+    template.scalar.side_effect = words.__getitem__
+    template._with_scalar_values.side_effect = tuple
+    monkeypatch.setattr(task_interface, "TaskArgs", lambda: template)
+    monkeypatch.setattr(task_interface, "scalar_to_uint64", encode, raising=False)
+    params = [
+        _ParamInfo("a", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True),
+        _ParamInfo("n", ParamDirection.In, None, DataType.INT32),
+        _param("x", [4]),
+        _ParamInfo("b", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True),
+        _ParamInfo("scale", ParamDirection.In, None, DataType.FP32),
+    ]
+    compiled = _fake_compiled(params, [])
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {i: (True, (), None) for i in (0, 3)}
+    submit = patched_setup["submit_dispatch"]
+    with DistributedWorker(compiled) as rt:
+        a = _external_window_domain(rt, 10, ("other", "table"))
+        b = _external_window_domain(rt, 11)
+        binding = rt.bind_tensors(compiled, a.tensor("table"), _resident(rt, (4,)), b.tensor("table"))
+        owner = int.from_bytes(b"instance", "little")
+        suffix = (owner, 10, 1, owner, 11, 1)
+        assert tuple(words) == (1, 0, 0, 0, *suffix)
+        with pytest.raises(TypeError):
+            rt.submit(compiled, binding, 1.5, 1.25)  # An int32 slot cannot encode a float.
+        submit.assert_not_called()
+        assert not any(frame.in_use for frame in rt._dispatch_frames)
+        first = rt.submit(compiled, binding, -7, 1.25)
+        second = rt.submit(compiled, binding, 5, -0.5)
+        for invocation, n, scale in zip(submit.call_args_list, (-7, 5), (1.25, -0.5), strict=True):
+            assert invocation.args[2]["n"] == n and invocation.args[2]["scale"] == scale
+            assert invocation.kwargs["entry_args"] == (
+                1,
+                n & 0xFFFFFFFF,
+                0,
+                encode(ctypes.c_float(scale)),
+                *suffix,
+            )
+        assert tuple(words) == (1, 0, 0, 0, *suffix)
+        second.result()
+        first.result()
 
 
 @pytest.mark.parametrize("external_window_worker", [ParamDirection.In, ParamDirection.InOut], indirect=True)

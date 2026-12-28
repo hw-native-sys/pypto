@@ -49,6 +49,7 @@ from .comm_domain import (
 )
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import (
+    TensorBinding,
     bind_tensor_array,
     entry_window_requirements,
     pack_window_args,
@@ -3201,8 +3202,9 @@ class DistributedWorker(Worker):
     def __call__(self, *args: Any, config: RunConfig | None = None) -> None:
         """Dispatch the primary compiled program, reusing all setup.
 
-        Pass one argument per program parameter (in-place). Each argument is
-        either:
+        Pass the result of :meth:`bind_tensors` followed by all ordinary scalars
+        in declaration order, or pass one argument per program parameter in place.
+        The full signature accepts the following arguments:
 
         - a **shared-memory** host ``torch.Tensor`` (call ``.share_memory_()``
           and allocate it **before** :meth:`prepare`, then reuse the same buffer
@@ -3212,6 +3214,7 @@ class DistributedWorker(Worker):
           weight from :meth:`alloc_tensor`) or a simpler ``Tensor``.
         - for ``pl.Array[N, pl.Tensor[...]]``, a :class:`StackedDeviceTensor`
           or an ordered sequence of N Simpler descriptors.
+        - an external :class:`DomainTensor` window or an ordinary scalar.
 
         A non-shared ``torch.Tensor`` is rejected: a buffer allocated after the
         fork is invisible to the chip worker.
@@ -3256,7 +3259,7 @@ class DistributedWorker(Worker):
         # even if every dispatch supplies a different allocation.
         return {}
 
-    def _bind_prepared_host(self, info: ParamInfo, arg: torch.Tensor, slot_id: int) -> Tensor:
+    def _bind_prepared_host(self, info: ParamInfo, arg: torch.Tensor, slot_id: int | None) -> Tensor:
         """Reuse a HOST descriptor for the same shared Torch storage and view."""
         # Ordinary CPU tensors can check sharing on the same untyped storage
         # used for the lookup. Preserve Torch overrides and special layouts.
@@ -3276,7 +3279,7 @@ class DistributedWorker(Worker):
                 "reuse the same buffer across dispatches), so the forked chip worker can see it."
             )
 
-        if storage is None or arg.is_neg():
+        if slot_id is None or storage is None or arg.is_neg():
             return _bind_host_tensor(self._w, arg)
 
         # The prepared worker owns a stable registration for each live pre-fork
@@ -3328,11 +3331,11 @@ class DistributedWorker(Worker):
                 )
 
     def _bind_prepared_stack(
-        self, info: ParamInfo, arg: StackedDeviceTensor, slot_id: int
+        self, info: ParamInfo, arg: StackedDeviceTensor, slot_id: int | None
     ) -> tuple[Any, ...]:
         """Reuse validated descriptors only while the original allocations are live."""
         keys = None
-        if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
+        if slot_id is not None and type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
             cached = self._validated_shards.get((slot_id, id(info)))
             if cached is not None and cached.param is info and cached.source() is arg:
                 # Only shape, dtype and placement are immutable. Let the normal
@@ -3350,12 +3353,12 @@ class DistributedWorker(Worker):
         _validate_stacked_tensor(arg, info)
         shards = tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
         bound = bind_tensor_array(info, shards)
-        if keys is not None:
+        if keys is not None and slot_id is not None:
             self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys, bound)
         return bound
 
-    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
-        """Validate ownership before binding a non-scalar to this dispatch frame."""
+    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int | None = 0) -> Any:
+        """Validate a tensor. Explicit bindings have no frame and bypass the per-slot caches."""
         if isinstance(arg, StackedDeviceTensor):
             return self._bind_prepared_stack(info, arg, slot_id)
         if info.array_extent is not None:
@@ -3379,33 +3382,23 @@ class DistributedWorker(Worker):
             )
         return arg
 
-    def _submit_compiled(
-        self, compiled: DistributedCompiledProgram, *args: Any, config: RunConfig | None = None
-    ) -> DistributedRunHandle:
-        """Submit *compiled* on the shared Worker via one bounded frame.
-
-        ``config`` may change diagnostics and Calendar PGO mode while
-        keeping the worker's ring capacities fixed. Each dispatch
-        builds a fresh ``CallConfig`` so an in-flight dispatch never shares
-        mutable configuration with its successor. Onboard L3 swimlane capture
-        runs a dep-gen graph pass followed by a dep-gen-disabled timing pass on
-        the same prepared Worker; mutable arguments are not restored between
-        the two executions.
-        """
-        self._require_open("submit")
+    def _dispatch_state(self, compiled: DistributedCompiledProgram, op: str) -> dict[str, Any]:
+        self._require_open(op)
         state = self._states.get(compiled)
         if state is None:
             raise ValueError(
-                "DistributedWorker.submit/run requires a DistributedCompiledProgram "
+                f"DistributedWorker.{op} requires a DistributedCompiledProgram "
                 "registered when this worker was constructed."
             )
         if state.get("_unregistering"):
             raise RuntimeError(
-                "DistributedWorker.submit/run cannot dispatch a program whose unregister failed; "
+                f"DistributedWorker.{op} cannot use a program whose unregister failed; "
                 "retry unregister_program() first."
             )
+        return state
 
-        param_infos = state["param_infos"]
+    @staticmethod
+    def _check_dispatch_signature(param_infos: Sequence[ParamInfo], args: Sequence[Any]) -> None:
         n_params = len(param_infos)
         if len(args) != n_params:
             raise TypeError(
@@ -3421,6 +3414,56 @@ class DistributedWorker(Worker):
                     f"Parameter {info.name!r} received a StackedDeviceTensor. "
                     "Declare it as pl.Array[N, pl.Tensor[...]] with one element per shard."
                 )
+
+    def _bind_dispatch_args(
+        self,
+        state: dict[str, Any],
+        args: Sequence[Any],
+        tensors: dict[str, Any],
+        slot_id: int | None,
+    ) -> tuple[TaskArgs | None, tuple[CommDomain, ...]]:
+        """Bind one full signature for an ordinary dispatch or a reusable template."""
+        param_infos = state["param_infos"]
+        entry_args = None
+        domains: tuple[CommDomain, ...] = ()
+        if state["window_requirements"]:
+            entry_args, domains = pack_window_args(param_infos, args, self, state["window_requirements"])
+        for info, arg in zip(param_infos, args, strict=True):
+            if isinstance(arg, DomainTensor):
+                if not state["window_requirements"]:
+                    raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
+                continue
+            if info.shape is None:
+                # HOST uses the original Python value. Bind-time zeroes only
+                # reserve slots in the entry TaskArgs.
+                if slot_id is not None:
+                    tensors[info.name] = arg
+            else:
+                tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, slot_id)
+        return entry_args, domains
+
+    def _submit_compiled(
+        self, compiled: DistributedCompiledProgram, *args: Any, config: RunConfig | None = None
+    ) -> DistributedRunHandle:
+        """Submit *compiled* on the shared Worker via one bounded frame.
+
+        ``config`` may change diagnostics and Calendar PGO mode while
+        keeping the worker's ring capacities fixed. Each dispatch
+        builds a fresh ``CallConfig`` so an in-flight dispatch never shares
+        mutable configuration with its successor. Onboard L3 swimlane capture
+        runs a dep-gen graph pass followed by a dep-gen-disabled timing pass on
+        the same prepared Worker; mutable arguments are not restored between
+        the two executions.
+        """
+        state = self._dispatch_state(compiled, "submit")
+        binding = args[0] if args and isinstance(args[0], TensorBinding) else None
+        if binding is None:
+            self._check_dispatch_signature(state["param_infos"], args)
+        elif len(args) - 1 != len(binding._scalar_slots):
+            raise TypeError(
+                f"TensorBinding expects {len(binding._scalar_slots)} scalar arguments in declaration order, "
+                f"got {len(args) - 1}"
+            )
 
         _ring_config.check_compatible(self._ring_config, config)
         frame, dispatch_id = self._next_dispatch_frame()
@@ -3444,23 +3487,14 @@ class DistributedWorker(Worker):
                 tensors.clear()
                 tensors.update(state["base_tensor_frames"][frame.slot_id])
                 frame.keepalive.extend((compiled, pass_config, config, *args))
-                pass_state = state
-                if state["window_requirements"]:
-                    entry_args, domains = pack_window_args(
-                        param_infos, args, self, state["window_requirements"]
+                if binding is None:
+                    entry_args, frame.external_domains = self._bind_dispatch_args(
+                        state, args, tensors, frame.slot_id
                     )
-                    frame.external_domains = domains
-                    pass_state = {**state, "entry_args": entry_args}
-                for info, arg in zip(param_infos, args, strict=True):
-                    if isinstance(arg, DomainTensor):
-                        if not state["window_requirements"]:
-                            raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
-                        continue
-                    if info.shape is None:
-                        # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
-                        tensors[info.name] = arg
-                        continue
-                    tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, frame.slot_id)
+                else:
+                    entry_args = binding._apply(tensors, args[1:])
+                    frame.external_domains = binding._domains
+                pass_state = state if entry_args is None else {**state, "entry_args": entry_args}
 
                 self._check_dispatch_domains(frame, state["domain_prefix"])
                 handle = DistributedRunHandle(
@@ -3675,6 +3709,49 @@ class DistributedWorker(Worker):
     # library code can use one method name across L2 / L3.
     # ------------------------------------------------------------------
 
+    def bind_tensors(self, compiled: DistributedCompiledProgram, *tensors: Any) -> TensorBinding:
+        """Validate and bind the non-scalar HOST parameters once, in declaration order.
+
+        Include outputs, arrays and external windows. Pass the result to
+        ``submit(compiled, binding, *scalars)`` or ``run(compiled, binding, *scalars)``
+        with all ordinary scalars in declaration order on every call.
+
+        Use the binding only with this worker and program registration. The
+        caller keeps allocations and domains live and rebinds after changing
+        storage, view metadata or array membership. Updating contents in place
+        is allowed once prior users have finished.
+        """
+        with self._dispatch_submit_mu:
+            state = self._dispatch_state(compiled, "bind_tensors")
+            if self._closing:
+                raise RuntimeError("DistributedWorker.bind_tensors() called while the worker is closing")
+            self._require_no_abandoned_frames()
+            params: tuple[ParamInfo, ...] = state["param_infos"]
+            self._check_dispatch_signature([p for p in params if p.shape is not None], tensors)
+
+            # Reconstruct the public signature for the ordinary packer. Window
+            # indices and scalars share one prefix, followed by all domain refs.
+            inputs = iter(tensors)
+            args: list[Any] = []
+            slots: list[tuple[int, ParamInfo]] = []
+            offset = 0
+            for info in params:
+                if info.shape is None:
+                    slots.append((offset, info))
+                    offset += 1
+                    args.append(0)
+                else:
+                    args.append(next(inputs))
+                    if info.is_distributed:
+                        offset += 1
+
+            bound: dict[str, Any] = {}
+            entry_args, domains = self._bind_dispatch_args(state, args, bound, slot_id=None)
+            template = ()
+            if entry_args is not None and slots:
+                template = tuple(entry_args.scalar(i) for i in range(entry_args.scalar_count()))
+            return TensorBinding(bound, tensors, domains, entry_args, template, tuple(slots))
+
     def submit(
         self,
         compiled: DistributedCompiledProgram,
@@ -3690,7 +3767,10 @@ class DistributedWorker(Worker):
 
         Args:
             compiled: A program registered when this worker was constructed.
-            *args: Keep inputs and copyback storage valid through completion.
+            *args: All HOST arguments, or a :class:`TensorBinding` followed by
+                every ordinary scalar in declaration order. Bound submissions
+                skip tensor validation and repeat HOST orchestration.
+                Keep inputs and copyback storage valid through completion.
                 Sharing a window adds no cross-rank ordering. Wait for the
                 earlier result before reusing storage unless the program
                 orders all conflicting accesses, including remote uses.
@@ -4145,9 +4225,9 @@ class DistributedWorker(Worker):
         write ``rt.run(compiled, *args)`` and accept either runtime kind. For a
         multi-program worker this selects which prepared program to dispatch.
 
-        *compiled* must be one of the :class:`DistributedCompiledProgram` objects
-        this worker was constructed from; passing an unregistered one raises
-        ``ValueError``.
+        *compiled* must be registered on this worker. As with :meth:`submit`,
+        pass the full HOST signature or a :class:`TensorBinding` followed by all
+        ordinary scalars in declaration order.
 
         All programs share the ring capacities set at initialization. Omit
         those fields in ``config`` or repeat the same values. Each dispatch
