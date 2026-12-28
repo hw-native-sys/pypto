@@ -103,17 +103,29 @@ resident `DeviceTensor` buffers or external `CommDomain` windows:
   cannot see host shared-memory allocations created after `init()`. Programs
   without HOST scratch tensors register directly. Otherwise callers must
   supply a live `reuse_base_tensors_from` program whose probed intermediate
-  tensors match in keys, shapes, and dtypes. The new program aliases the
-  donor's two worker-global `_DispatchFrame` slots, which stay valid even if
-  the donor program is later unregistered.
+  tensors match in keys, shapes, and dtypes. Use
+  `fork_shm_layout_signature(compiled)` to inspect a program's canonical sorted
+  `(name, shape, dtype)` signature (reading the recorded layout directly for a
+  live registered program without re-invoking the allocator) and
+  `is_fork_shm_layout_compatible(donor, candidate)` to preflight hot-swap
+  compatibility. On mismatch, registration fails fast with per-key diffs
+  (added, removed, or changed `(shape, dtype)`) without mutating live frames
+  or `_states`. The new program aliases the donor's two worker-global
+  `_DispatchFrame` slots, which stay valid even if the donor program is later
+  unregistered.
 - **Monotonic `domain_prefix` isolation & cleanup:** every dynamically
   registered program using internal domains receives a fresh strictly
   monotonic `p{k}:` prefix so its retained `CommDomain`s never collide with
   earlier or external domains. `unregister_program(compiled)` drains pending
   dispatches (rejecting concurrent `close()` and abandoned native frames),
   releases retained internal domains matching `domain_prefix` via
-  `self._w.live_domains`, and unregisters callable handles. Partial
-  cleanup failures retain unresolved handles/domains in state for retry.
+  `self._w.live_domains` (falling back to `self._w._live_domains` when
+  `live_domains` is absent; older mocks/workers exposing neither skip this
+  step and rely on `close()`), unregisters callable handles, and synchronously
+  evicts both `_bound_host_views` and `_validated_shards` entries for the
+  unregistered program's parameters (alongside discarding its `domain_prefix`
+  from `_ready_domain_prefixes`). Partial cleanup failures retain unresolved
+  handles/domains in state for retry.
 - `replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)`
   executes registration and optional unregistration atomically under the
   worker dispatch lock and keeps `_multi_program` and `_compiled` aligned with
