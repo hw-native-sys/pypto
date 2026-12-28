@@ -228,6 +228,7 @@ class SpecializeContext:
     # An incoming Submit needs explicit result arity before its body is lowered.
     requires_return_contract: bool = False
     return_metas: tuple[TensorMeta | None, ...] | None = None
+    annotation_overrides: dict[str, Any] = field(default_factory=dict[str, Any])
 
     # Internal provider hand-off after preparation/validation. Legacy externs
     # derive the equivalent result plan from their validated declaration.
@@ -2030,8 +2031,62 @@ def _materialize_implicit_entry_output(
 # ---------------------------------------------------------------------------
 
 
+def _is_runtime_tensor_type(obj: Any) -> bool:
+    return isinstance(obj, _LangTensor) or (isinstance(obj, type) and issubclass(obj, _LangTensor))
+
+
+def _is_runtime_distributed_tensor_type(obj: Any) -> bool:
+    from pypto.language.distributed.typing.distributed_tensor import DistributedTensor  # noqa: PLC0415
+
+    return isinstance(obj, DistributedTensor) or (
+        isinstance(obj, type) and issubclass(obj, DistributedTensor)
+    )
+
+
+def _resolve_extra_param_annotation(
+    arg: ast.arg,
+    ctx: SpecializeContext,
+    ann_globals: dict[str, Any],
+) -> Any:
+    if arg.arg in ctx.annotation_overrides:
+        return ctx.annotation_overrides[arg.arg]
+    assert arg.annotation is not None
+    return _eval_annotation(ast.unparse(arg.annotation), ann_globals)
+
+
+def _classify_runtime_annotation(
+    name: str,
+    ann: Any,
+    out_params: list[str],
+    inout_params: list[str],
+    tensor_params: list[str],
+    scalar_dtype_strs: dict[str, str],
+    distributed_params: set[str],
+) -> None:
+    """Classify one parameter from a runtime annotation override object."""
+    direction = getattr(ann, "_param_direction", None)
+    inner = getattr(ann, "_param_annotation", ann) if direction in ("Out", "InOut") else ann
+    if direction in ("Out", "InOut") and _is_runtime_tensor_type(inner):
+        (out_params if direction == "Out" else inout_params).append(name)
+        tensor_params.append(name)
+        if _is_runtime_distributed_tensor_type(inner):
+            distributed_params.add(name)
+        return
+    if isinstance(ann, _LangScalar) and ann.dtype is not None:
+        scalar_dtype_strs[name] = values.dtype_str(ann.dtype)
+        return
+    if _is_runtime_tensor_type(ann):
+        tensor_params.append(name)
+        if _is_runtime_distributed_tensor_type(ann):
+            distributed_params.add(name)
+        return
+    if isinstance(ann, DataType):
+        scalar_dtype_strs[name] = values.dtype_str(ann)
+
+
 def _classify_params(
     func_def: ast.FunctionDef,
+    annotation_overrides: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], list[str], list[str], dict[str, str], set[str]]:
     """Classify function parameters.
 
@@ -2055,6 +2110,17 @@ def _classify_params(
     for arg in func_def.args.args:
         name = arg.arg
         if name == "self":
+            continue
+        if annotation_overrides is not None and name in annotation_overrides:
+            _classify_runtime_annotation(
+                name,
+                annotation_overrides[name],
+                out_params,
+                inout_params,
+                tensor_params,
+                scalar_dtype_strs,
+                distributed_params,
+            )
             continue
         ann = arg.annotation
         if ann is None:
@@ -2485,7 +2551,8 @@ class Specializer:
 
         # Classify parameters
         out_params, inout_params, tensor_params, scalar_dtype_strs, distributed_params = _classify_params(
-            func_def
+            func_def,
+            ctx.annotation_overrides or None,
         )
 
         # Inline helpers share the caller's tensor storage, so writes do not
@@ -2544,9 +2611,10 @@ class Specializer:
         scalar_param_names = set(scalar_dtype_strs)
         extra_param_anns: dict[str, str] = {}
         for arg in func_def.args.args:
+            has_override = arg.arg in ctx.annotation_overrides
             if (
                 arg.arg == "self"
-                or arg.annotation is None
+                or (arg.annotation is None and not has_override)
                 or arg.arg in tensor_params
                 or arg.arg in scalar_dtype_strs
             ):
@@ -2555,12 +2623,12 @@ class Specializer:
             # after it returns (or when a module global has the same name).
             # Parameter-dependent axes remain source expressions in this
             # snapshot; resolve this call's constexpr variant only now.
-            if is_inline and arg.arg in ctx.eager_tile_annotations.sources:
+            if is_inline and not has_override and arg.arg in ctx.eager_tile_annotations.sources:
                 extra_param_anns[arg.arg] = _specialize_eager_tile_annotation(
                     ctx, arg.arg, ann_globals, scalar_param_names
                 )
                 continue
-            ann_obj = _eval_annotation(ast.unparse(arg.annotation), ann_globals)
+            ann_obj = _resolve_extra_param_annotation(arg, ctx, ann_globals)
             if isinstance(ann_obj, _LangArray) and ann_obj.extent is not None and ann_obj.dtype is not None:
                 extra_param_anns[arg.arg] = _array_annotation_source(ann_obj, ctx.tensor_meta, arg.arg)
             elif _contains_tile_annotation(ann_obj):

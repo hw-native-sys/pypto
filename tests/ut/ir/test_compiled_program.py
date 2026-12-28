@@ -2175,5 +2175,20 @@ def test_materialized_comm_context_is_uint64_scalar():
     assert outputs == []
 
 
+def test_to_torch_dtype_public_api_and_mapping(monkeypatch):
+    assert "to_torch_dtype" in ir.__all__
+    assert "to_torch_dtype" in param_info.__all__
+    assert ir.to_torch_dtype is param_info._to_torch_dtype
+    assert ir.to_torch_dtype(DataType.FP32) == torch.float32
+    assert ir.to_torch_dtype(DataType.FP16) == torch.float16
+    assert ir.to_torch_dtype(DataType.BF16) == torch.bfloat16
+    assert ir.to_torch_dtype(DataType.INT32) == torch.int32
+    assert ir.to_torch_dtype(DataType.INT64) == torch.int64
+    assert ir.to_torch_dtype(DataType.UINT8) == torch.uint8
+    assert ir.to_torch_dtype(DataType.BOOL) == torch.bool
+    monkeypatch.delitem(param_info._DATATYPE_TO_TORCH, str(DataType.BF16), raising=False)
+    assert ir.to_torch_dtype(DataType.BF16) is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

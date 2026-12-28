@@ -63,15 +63,17 @@ resource lifetime and verification boundaries.
 | `ir.compile` | compile driver | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 | `JITFunction.compile` | specialize + driver | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
 | `JITFunction.lower` | specialize only, stops at `ir.Program` | same |
+| `JITFunction.specialize_program` | signature-mode specialize with annotation overrides, stops at pre-pass `ir.Program` | same |
 | `device_runner._compile_and_assemble` | assembly | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
 | `device_runner._compile_single_kernel` / `_compile_single_orchestration` | assembly | same |
 | `KernelCompiler.compile_incore` | ptoas invocation | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
 
-`ir.compile` is the only supported one; the rest of the table is here so a name
-that turns up in a traceback can be placed on a layer. It also shadows the
-Python builtin `compile`, so prefer `from pypto import ir` and call
-`ir.compile` over importing the name directly. Every option it takes is
-keyword-only; `program` is the one positional parameter.
+`ir.compile` and `JITFunction.specialize_program` are the supported public
+entry points; the rest of the table is here so a name that turns up in a
+traceback can be placed on a layer. `ir.compile` also shadows the Python
+builtin `compile`, so prefer `from pypto import ir` and call `ir.compile` over
+importing the name directly. Every option it takes is keyword-only; `program`
+is the one positional parameter.
 
 Its parameters are documented in [Compiling](../user/execution/00-compile.md).
 
@@ -358,6 +360,7 @@ The one real cycle is gone. The parameter metadata moved to
 nothing from `pypto.runtime`, and the replay-script writer reads it there;
 `compiled_program` re-exports the names, so nothing else moved. A unit test pins
 the leaf, because pulling one runtime import into it restores the cycle.
+The IR-to-PyTorch dtype helper `to_torch_dtype` is also exported from `pypto.ir`.
 
 `pypto.runtime` importing `pypto.ir.distributed_compiled_program` directly — the
 one place the arrow points back — *is* cycle-avoidance, and stays.

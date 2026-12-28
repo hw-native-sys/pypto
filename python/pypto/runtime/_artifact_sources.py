@@ -11,6 +11,7 @@
 
 import json
 import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -379,3 +380,65 @@ def validate_generated_sources(
                     raise ValueError(f"External include directory is outside the artifact: {path}")
                 if path.exists() and not path.is_dir():
                     raise ValueError(f"External include path is not a directory: {path}")
+
+
+def check_extern_cacheable(
+    source: str | Path,
+    extra_include_dirs: Sequence[str | Path] = (),
+    *,
+    platform: str | None = None,
+    runtime_name: str | None = None,
+    binary_policy: str | None = None,
+) -> str | None:
+    """Check whether an external kernel source tree can be packaged into a cached artifact.
+
+    Runs the same packaging checks used during persistent artifact publication
+    inside an isolated temporary directory without modifying the caller's files.
+
+    Args:
+        source: Path to the external kernel source file.
+        extra_include_dirs: Extra compiler include directories referenced by the kernel.
+        platform: Optional target platform name used to resolve implicit SDK include paths.
+        runtime_name: Optional runtime name used to resolve implicit SDK include paths.
+        binary_policy: Optional binary policy (for example ``"a5-text-only"``) controlling
+            which toolchain-owned quoted SDK includes are allowed.
+
+    Returns:
+        ``None`` when the source tree is cacheable, or the diagnostic reason string
+        when packaging raises :class:`UnsupportedArtifactInput`.
+
+    Raises:
+        TypeError: ``source`` is not ``str | Path`` or ``extra_include_dirs`` is not a
+            sequence of ``str | Path`` values.
+    """
+    raw_source = cast(object, source)
+    if not isinstance(raw_source, (str, Path)):
+        raise TypeError(f"source must be str or Path, got {type(raw_source).__name__}")
+    raw_includes = cast(object, extra_include_dirs)
+    if isinstance(raw_includes, (str, bytes, Path)) or not isinstance(raw_includes, Sequence):
+        raise TypeError(f"extra_include_dirs must be a sequence of paths, got {type(raw_includes).__name__}")
+    normalized_includes: list[str] = []
+    for entry in cast(Sequence[object], raw_includes):
+        if not isinstance(entry, (str, Path)):
+            raise TypeError(f"extra_include_dirs entries must be str or Path, got {type(entry).__name__}")
+        normalized_includes.append(str(entry))
+
+    kernel: dict[str, Any] = {
+        "source": str(source),
+        "extra_include_dirs": normalized_includes,
+    }
+    if binary_policy is not None:
+        kernel["binary_policy"] = binary_policy
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _package_external(
+                Path(tmp),
+                kernel,
+                0,
+                platform=platform,
+                runtime_name=runtime_name,
+            )
+    except UnsupportedArtifactInput as exc:
+        return str(exc)
+    return None

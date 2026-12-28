@@ -257,7 +257,9 @@ include 由单独标识的 SDK/工具链提供。空 include 目录可以在发�
 其他引用文件的预处理器或汇编构造不在支持范围内。
 调用方必须在发布前建立完整输入身份；打包器不会发现工具链清单，也不会让任意 C++ 构建
 自动成为封闭构建。`pypto.runtime._artifact_sources` 提供专用的 `ValueError` 子类
-`UnsupportedArtifactInput`，用于表示上述打包限制。适配器可以仅捕获此异常，跳过持久化
+`UnsupportedArtifactInput`，用于表示上述打包限制。如需在不修改源目录的前提下探测
+外部算子源码树是否可缓存，可调用 `pypto.runtime.check_extern_cacheable(...)`：
+打包成功返回 `None`，触发 `UnsupportedArtifactInput` 时返回原因字符串。适配器可以仅捕获此异常，跳过持久化
 发布并对原始输入进行普通私有编译。打包会修改私有暂存树，回退时应丢弃该树。
 文件系统失败、损坏的输入或配置仍作为不同的错误传播，不能把所有 `ValueError` 都当作
 缓存旁路信号。当前显式适配器不会在拒绝打包后自动调用普通编译器。

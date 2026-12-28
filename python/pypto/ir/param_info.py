@@ -110,9 +110,19 @@ _DATATYPE_TO_CTYPE: "dict[str, type[ctypes._SimpleCData[Any]]]" = {
 }
 
 
-def _to_torch_dtype(dtype: DataType) -> torch.dtype | None:
-    """Convert an IR DataType to the corresponding torch.dtype."""
+def to_torch_dtype(dtype: DataType) -> torch.dtype | None:
+    """Convert an IR DataType to the corresponding ``torch.dtype``.
+
+    Args:
+        dtype: IR data type to convert.
+
+    Returns:
+        The matching ``torch.dtype``, or ``None`` if no Torch equivalent is registered.
+    """
     return _DATATYPE_TO_TORCH.get(str(dtype))
+
+
+_to_torch_dtype = to_torch_dtype
 
 
 def _matches_torch_dtype(dtype: DataType, actual: torch.dtype) -> bool:
@@ -267,6 +277,7 @@ def bind_complete_args(
 # ``_to_torch_dtype`` is shared (leaf-imported) by the compiled-program tiers;
 # the listing keeps pyright's unused-function check satisfied.
 __all__ = [
+    "to_torch_dtype",
     "_matches_torch_dtype",
     "_to_torch_dtype",
     "_param_info_to_dict",
