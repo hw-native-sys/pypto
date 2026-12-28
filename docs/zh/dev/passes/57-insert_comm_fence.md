@@ -96,7 +96,17 @@ pass 在分支汇合、循环回边和退出边上取最强的待发布要求。
 
 ## 异步 PUT 源数据的发布
 
-A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）之前，该 pass 检查当前直线代码块中的前序写入。GM 栅栏等待尚未完成的 Vec 到 GM 的 MTE3 Tile 写入及 `DCACHE_BYPASS` 标量写入。没有再次发生可能与源别名的写入时，后续 PUT 可以复用该栅栏。内核入口的只读源无需额外发布。该 pass 以直线代码块为单位维护一个待发布写入状态，而不是按源缓冲区分别跟踪。若要把发布收窄到 PUT 实际读取的缓冲区，就必须证明被写缓冲区与该源互不重叠，而 PyPTO 没有运行时 `noalias` 契约：不同的 SSA 变量、MemRef 乃至不同的张量参数都可能指向同一块分配，因此对其中任意一个的写入都可能正是这次 PUT 需要发布的写入。对于完全无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），同样由该状态覆盖。对于无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），按影响所有源处理。对于控制流边界以及未知或经缓存的 Scalar 写入，无法证明源已发布时，该 pass 会保守地生成整 GM 缓存维护和 GM 栅栏。ISA 单独处理 WQE 发布。
+在 A5 上，`pld.tile.put_async` 读取本地 GM 源之前，pass 会检查哪些写入能到达该 PUT。
+由于外部张量参数可能指向同一块内存，写入任一 GM 缓冲区都可能影响 PUT 的源数据。
+Vec 到 GM 的 MTE3 写入和 `DCACHE_BYPASS` 标量写入需要 GM 栅栏。经缓存的标量写入或
+写入效果未知的操作需要先清理整个 GM 缓存，再执行栅栏。同一路径上的后续 PUT 可以复用
+这次发布，直到再次发生写入。ISA 单独处理 WQE 的发布。
+
+在分支和循环的汇合点，pass 保留所有可达路径中最强的待发布要求。若进入只读循环时没有
+待发布的写入，循环内的 PUT 和循环后的最后一次 PUT 都无需额外发布。迭代末尾的写入
+可能影响下一轮的首次 PUT 和循环后的 PUT。`continue` 将状态带到循环条件处，`break`
+只将状态带到循环出口，`return` 终止当前路径。循环可能执行零次时，跳过循环的路径
+保留入口状态。已知只执行一次的循环没有回边。
 
 ## 本 pass 插入什么
 
@@ -204,7 +214,7 @@ window 参数、别名（`dv = pl.tensor.view(win); remote_store(dv)`）、循�
 ## 发布与复用
 
 `InsertCommMarkers` 负责生产侧，即使对应的 notify 位于另一个循环，也会将发布操作紧接在写入之后。
-`InsertSyncAllPublishes` 和 `InsertGatherPayloadFences` 在消费侧分析前补齐各自所需的发布操作。
+`InsertGmPublishes` 先分析异步 PUT，再分析 `syncall`，让屏障可以复用已为 PUT 插入的发布操作。
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify

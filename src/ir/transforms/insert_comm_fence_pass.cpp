@@ -1091,17 +1091,36 @@ class InsertPayloadAcquires : public StmtOnlyMutator {
 };
 
 enum class PendingPublish { kNone, kFenceOnly, kCleanAndFence };
+enum class PublishPoint { kSyncAll, kAsyncPut };
 
 // Inspect local operands independently of nested control flow. The registered
 // write channel identifies both MTE and FIXPIPE even before tile space inference.
 class GmWrites : public OperandVisitor {
  public:
-  GmWrites(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
+  GmWrites(const ProgramPtr& program, bool gm_pipe, PublishPoint point = PublishPoint::kSyncAll)
+      : program_(program), gm_pipe_(gm_pipe), point_(point) {}
   PendingPublish writes = PendingPublish::kNone;
 
  private:
+  // Unflattened operands may share subexpressions. Join their effects once,
+  // including a cached write nested inside a bypass store.
+  void VisitExpr(const ExprPtr& expr) override {
+    if (writes == PendingPublish::kCleanAndFence || !expr || !visited_.insert(expr.get()).second) return;
+    IRVisitor::VisitExpr(expr);
+  }
+
   void VisitExpr_(const CallPtr& call) override {
     IRVisitor::VisitExpr_(call);
+    if (point_ == PublishPoint::kAsyncPut) {
+      // Different parameters can alias the PUT source. Only a plain MTE3
+      // store or a bypass scalar write is known to bypass the local D-cache.
+      if (IsMte3Store(call) || op_predicates::IsDCacheBypassWrite(call)) {
+        writes = std::max(writes, PendingPublish::kFenceOnly);
+      } else if (MayWritePutPayload(call)) {
+        writes = PendingPublish::kCleanAndFence;
+      }
+      return;
+    }
     const auto* entry = LookupOpEntry(call->op_);
     if (!entry) {
       if (!ResolveVFCall(call, program_)) writes = PendingPublish::kCleanAndFence;
@@ -1147,8 +1166,66 @@ class GmWrites : public OperandVisitor {
     }
   }
 
+  static bool IsMte3Store(const CallPtr& call) {
+    if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
+    auto destination = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
+    const auto* entry = LookupOpEntry(call->op_);
+    return destination && entry && entry->GetArgEffect(*destination, call->kwargs_) == ArgEffect::Write;
+  }
+
+  static bool MayWritePutPayload(const CallPtr& call) {
+    // tile.load has an implicit read effect. These operations do not write
+    // local user payloads. PUT writes a peer's window and stages WQEs in UB.
+    // An async GET lands its payload in GM through the NIC, not through the
+    // issuing core's D-cache or MTE3, and `wait_event` only observes that
+    // arrival. Neither leaves a local write that a later PUT must release
+    // before URMA reads the same buffer. Making a GET payload visible to a
+    // *cached read* is the acquire's job (InsertPayloadAcquires), not this
+    // release's -- treating them as writers here inserts a spurious
+    // whole-cache invalidate that also masks that later acquire.
+    if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view") ||
+        IsOp(call, "pld.system.set_session_config") || IsOp(call, "pld.system.defer_wait_event") ||
+        IsOp(call, "pld.system.wait_event") || IsAsyncEventTransfer(call) ||
+        IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
+        IsOp(call, "system.fence") || IsOp(call, "tensor.read")) {
+      return false;
+    }
+    // `tensor.read` declares no argument effects, so the undeclared-Tensor-arg
+    // fallback below would read as a write to the tensor it loads from. A
+    // Scalar read leaves no pending write; excluding it here is narrower than
+    // declaring a Read effect on the operator, which other passes share.
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry) return true;
+    const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+    if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return false;
+    // Buffer IR uses a different effect interface. At this point a missing or
+    // incomplete functional effect must not hide a possible GM write.
+    if (evidence == ExecutionMemoryAccessEvidence::Unknown || entry->GetIRStage() != OpIRStage::Functional) {
+      return true;
+    }
+    // A functional op returning a Tensor can materialize a new GM result.
+    if (AsTensorTypeLike(call->GetType())) return true;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto& type = call->args_[i]->GetType();
+      if (const auto tile = As<TileType>(type);
+          tile && tile->memory_space_.value_or(MemorySpace::DDR) != MemorySpace::DDR) {
+        continue;
+      }
+      if ((AsTensorTypeLike(type) && !entry->HasDeclaredArgEffect(i)) ||
+          ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const ProgramPtr& program_;
   bool gm_pipe_;
+  PublishPoint point_;
+  std::unordered_set<const Expr*> visited_;
 };
 
 // The normal pipeline has already flattened nested calls. For standalone IR,
@@ -1185,11 +1262,14 @@ class MaterializeSyncAllOperands : public StmtOnlyMutator {
   bool gm_pipe_;
 };
 
-// A syncall publishes all writes reaching it, including via a loop back edge.
-// Missing flow denotes an unreachable edge, distinct from a reachable clean edge.
-class InsertSyncAllPublishes : public StmtOnlyMutator {
+// Both a PUT and a syncall need writes reaching them along any path, including
+// the loop back edge. Run the analysis separately for each point so syncall
+// sees the actual releases inserted for PUT. A missing edge is unreachable,
+// distinct from a reachable edge with no pending write.
+class InsertGmPublishes : public StmtOnlyMutator {
  public:
-  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
+  InsertGmPublishes(const ProgramPtr& program, bool gm_pipe, PublishPoint point)
+      : program_(program), gm_pipe_(gm_pipe), point_(point) {}
 
   StmtPtr Run(const StmtPtr& body) {
     Analyze(body, PendingPublish::kNone);
@@ -1221,7 +1301,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
   Flow Analyze(const ControlFlowBodyPtr& body, State state) {
     auto flow = Analyze(body->stmts_, state);
     if (flow.next && !body->yield_values_.empty()) {
-      GmWrites yields(program_, gm_pipe_);
+      GmWrites yields(program_, gm_pipe_, point_);
       yields.InspectYields(body);
       flow.next = std::max(*flow.next, yields.writes);
     }
@@ -1246,7 +1326,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
       }
       return flow;
     }
-    GmWrites operands(program_, gm_pipe_);
+    GmWrites operands(program_, gm_pipe_, point_);
     operands.InspectOperands(stmt);
     state = std::max(state, operands.writes);
     if (auto branch = As<IfStmt>(stmt)) {
@@ -1269,15 +1349,16 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
       return inner;
     }
 
-    if (IsLeafOp(stmt, "system.syncall")) {
+    const bool publish = point_ == PublishPoint::kAsyncPut ? IsAsyncTransferPut(GetCallFromStmt(stmt))
+                                                           : IsLeafOp(stmt, "system.syncall");
+    if (publish) {
       if (state != State::kNone) {
         auto& release = releases_[stmt.get()];
         release = std::max(release, state);
       }
       return {State::kNone};
     }
-    if (state == State::kCleanAndFence && IsCacheInvalidAll(stmt) &&
-        !GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire")) {
+    if (state == State::kCleanAndFence && IsUntaggedCacheInvalidAll(stmt)) {
       return {State::kFenceOnly};
     }
     if (state == State::kFenceOnly && IsLeafOp(stmt, "system.fence")) return {State::kNone};
@@ -1290,7 +1371,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
     if (trips && *trips == 0) return {entry};
     // A while re-evaluates its condition after fallthrough and continue,
     // whereas for bounds and both kinds of loop initializers execute once.
-    GmWrites test(program_, gm_pipe_);
+    GmWrites test(program_, gm_pipe_, point_);
     if (auto cond = As<WhileStmt>(loop)) test.InspectOperand(cond->condition_);
     State header = entry;
     for (;;) {
@@ -1308,6 +1389,8 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
 
   const ProgramPtr& program_;
   bool gm_pipe_;
+  PublishPoint point_;
+  // Three possible inputs per statement bound nested loop analysis to O(N).
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 3>> memo_;
   std::unordered_map<const Stmt*, State> releases_;
 };
@@ -1435,205 +1518,6 @@ class InsertCommMarkers : public StmtOnlyMutator {
   ProgramPtr program_;
 };
 
-// Order writes to local GM before an async PUT reads its payload.
-//
-// A PUT needs a release for any write that may land in its source. Scoping
-// that to the source buffer alone would need the two buffers to be provably
-// disjoint, and PyPTO has no runtime `noalias` contract: two external tensor
-// parameters may name one allocation, so a write to either may be the write
-// this PUT has to publish. The pass therefore keeps one release state per
-// straight-line block rather than per buffer -- releasing only the written
-// name would leave the peer reading a stale or half-written payload.
-//
-// Reusing the release until the next write still covers what the scoped form
-// was for: a read-only source takes no release, the first PUT after a write
-// takes one, and a repeated PUT with no intervening write reuses it.
-//
-// A GM fence drains every preceding MTE3 store and `DCACHE_BYPASS` scalar
-// store, so it discharges those for all roots at once; opaque or cached
-// Scalar writes stay pending until whole-cache maintenance and a fence.
-class InsertPutPayloadFences : public IRMutator {
- public:
-  StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
-
- protected:
-  StmtPtr VisitStmt_(const SeqStmtsPtr& op) override { return RewriteBlock(op, PendingWrite::kUnknown); }
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return RewriteLeaf(op); }
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return RewriteLeaf(op); }
-
- private:
-  enum class PendingWrite { kNone, kFenceOnly, kUnknown };
-
-  // Incoming tensors may alias even when their SSA variables or MemRefs
-  // differ: PyPTO has no runtime `noalias` contract, so two external tensor
-  // parameters may name one allocation (see
-  // docs/en/dev/passes/22-infer_tile_memory_space.md). Within a straight-line
-  // block all potentially aliasing GM stores therefore share one release
-  // state, keyed by nothing finer than "a write is pending".
-  struct ReleaseState {
-    PendingWrite pending;
-    bool previous_whole_cache_clean = false;
-  };
-
-  // Only the plain Vec-to-GM tile store (MTE3) and DCACHE_BYPASS scalar store
-  // bypass the issuing core's scalar D-cache so we can omit cache maintenance.
-  // Treat other writes — and any store whose operands contain a nested GM write
-  // in unflattened IR — conservatively.
-  static bool IsMte3Store(const CallPtr& call) {
-    if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
-    const auto tile = As<TileType>(call->args_[0]->GetType());
-    if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
-    auto destination = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-    const auto* entry = LookupOpEntry(call->op_);
-    return destination && entry && entry->GetArgEffect(*destination, call->kwargs_) == ArgEffect::Write;
-  }
-
-  class NestedGmWriteFinder : public IRVisitor {
-   public:
-    static bool HasWrite(const CallPtr& call) {
-      if (!call) return false;
-      NestedGmWriteFinder finder;
-      for (const auto& arg : call->args_) {
-        finder.VisitExpr(arg);
-        if (finder.found_) return true;
-      }
-      return false;
-    }
-
-   private:
-    void VisitExpr(const ExprPtr& expr) override {
-      if (found_ || !expr || !visited_.insert(expr.get()).second) return;
-      IRVisitor::VisitExpr(expr);
-    }
-    void VisitExpr_(const VarPtr&) override {}
-    void VisitExpr_(const IterArgPtr&) override {}
-    void VisitExpr_(const SubmitPtr&) override { found_ = true; }
-    void VisitExpr_(const CallPtr& op) override {
-      if (MayWriteGm(op)) {
-        found_ = true;
-        return;
-      }
-      IRVisitor::VisitExpr_(op);
-    }
-
-    bool found_ = false;
-    std::unordered_set<const Expr*> visited_;
-  };
-
-  static bool IsFenceOnlyStore(const CallPtr& call) {
-    if (!call) return false;
-    if (!IsMte3Store(call) && !op_predicates::IsDCacheBypassWrite(call)) return false;
-    return !NestedGmWriteFinder::HasWrite(call);
-  }
-
-  static bool MayWriteGm(const CallPtr& call) {
-    // tile.load has an implicit read effect. These operations do not write
-    // local user payloads. PUT writes a peer's window and stages WQEs in UB.
-    // An async GET lands its payload in GM through the NIC, not through the
-    // issuing core's D-cache or MTE3, and `wait_event` only observes that
-    // arrival. Neither leaves a local write that a later PUT must release
-    // before URMA reads the same buffer. Making a GET payload visible to a
-    // *cached read* is the acquire's job (InsertPayloadAcquires), not this
-    // release's -- treating them as writers here inserts a spurious
-    // whole-cache invalidate that also masks that later acquire.
-    if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
-        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view") ||
-        IsOp(call, "pld.system.set_session_config") || IsOp(call, "pld.system.defer_wait_event") ||
-        IsOp(call, "pld.system.wait_event") || IsAsyncEventTransfer(call) ||
-        IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
-        IsOp(call, "tensor.read")) {
-      return false;
-    }
-    // `tensor.read` declares no argument effects, so the undeclared-Tensor-arg
-    // fallback below would read as a write to the tensor it loads from. A
-    // Scalar read leaves no pending write; excluding it here is narrower than
-    // declaring a Read effect on the operator, which other passes share.
-    const auto* entry = LookupOpEntry(call->op_);
-    if (!entry) return true;
-    const auto evidence = entry->GetExecutionMemoryAccessEvidence();
-    if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return false;
-    // Buffer IR uses a different effect interface. At this point a missing or
-    // incomplete functional effect must not hide a possible GM write.
-    if (evidence == ExecutionMemoryAccessEvidence::Unknown || entry->GetIRStage() != OpIRStage::Functional) {
-      return true;
-    }
-    // A functional op returning a Tensor can materialize a new GM result.
-    if (AsTensorTypeLike(call->GetType())) return true;
-    for (size_t i = 0; i < call->args_.size(); ++i) {
-      const auto& type = call->args_[i]->GetType();
-      if (const auto tile = As<TileType>(type);
-          tile && tile->memory_space_.value_or(MemorySpace::DDR) != MemorySpace::DDR) {
-        continue;
-      }
-      if ((AsTensorTypeLike(type) && !entry->HasDeclaredArgEffect(i)) ||
-          ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
-    auto call = GetCallFromStmt(stmt);
-    if (call && IsAsyncTransferPut(call)) {
-      if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
-        output.push_back(MakeCacheInvalidAll(stmt->span_));
-      }
-      if (state.pending != PendingWrite::kNone) {
-        output.push_back(MakeNoArgOp("system.fence", stmt->span_));
-        state.pending = PendingWrite::kNone;
-      }
-    } else if (call && IsOp(call, "system.fence")) {
-      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kFenceOnly) {
-        state.pending = PendingWrite::kNone;
-      }
-    } else if (call && IsFenceOnlyStore(call)) {
-      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kFenceOnly;
-    } else if ((call && MayWriteGm(call)) || (!call && IsPublishingStmt(stmt))) {
-      state.pending = PendingWrite::kUnknown;
-    }
-    state.previous_whole_cache_clean =
-        IsCacheInvalidAll(stmt) && !call->GetKwarg<bool>("comm_acquire", false);
-    output.push_back(stmt);
-  }
-
-  StmtPtr RewriteLeaf(const StmtPtr& stmt, PendingWrite incoming = PendingWrite::kUnknown) {
-    ReleaseState state{incoming};
-    std::vector<StmtPtr> output;
-    AppendLeaf(stmt, state, output);
-    return output.size() == 1 ? stmt : SeqStmts::Flatten(std::move(output), stmt->span_);
-  }
-
-  StmtPtr RewriteBlock(const StmtPtr& body, PendingWrite incoming) {
-    const auto seq = As<SeqStmts>(body);
-    if (!seq) {
-      if (!As<AssignStmt>(body) && !As<EvalStmt>(body)) return VisitStmt(body);
-      return RewriteLeaf(body, incoming);
-    }
-
-    ReleaseState state{incoming};
-    std::vector<StmtPtr> output;
-    output.reserve(seq->stmts_.size());
-    bool changed = false;
-    for (const auto& stmt : seq->stmts_) {
-      if (As<AssignStmt>(stmt) || As<EvalStmt>(stmt)) {
-        const auto size = output.size();
-        AppendLeaf(stmt, state, output);
-        changed |= output.size() != size + 1;
-      } else {
-        // A structured statement may contain writes or execute zero times.
-        // Start nested blocks and the continuation conservatively instead of
-        // assuming that a release on one path dominates a different path.
-        auto rewritten = VisitStmt(stmt);
-        changed |= rewritten != stmt;
-        output.push_back(std::move(rewritten));
-        state = {PendingWrite::kUnknown};
-      }
-    }
-    return changed ? SeqStmts::Flatten(std::move(output), body->span_) : body;
-  }
-};
-
 }  // namespace
 
 Pass InsertCommFence() {
@@ -1658,10 +1542,10 @@ Pass InsertCommFence() {
       if (cache.has_syncall) body = MaterializeSyncAllOperands(program, gm_pipe).VisitStmt(body);
       body = InsertCommMarkers(program).Run(body);
       if (cache.has_async_put) {
-        body = InsertPutPayloadFences().Run(body);
+        body = InsertGmPublishes(program, gm_pipe, PublishPoint::kAsyncPut).Run(body);
       }
       if (cache.has_syncall) {
-        body = InsertSyncAllPublishes(program, gm_pipe).Run(body);
+        body = InsertGmPublishes(program, gm_pipe, PublishPoint::kSyncAll).Run(body);
       }
       if ((hbg_entry || cache.StartsPayloadAcquire()) && cache.MayCachePayload()) {
         body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body, hbg_entry);

@@ -1734,6 +1734,112 @@ class {name}:
 
 
 @pytest.mark.parametrize(
+    "loop,exit_stmt,release_inside,release_after",
+    [
+        ("for i in pl.range(0)", "", False, False),
+        ("for i in pl.range(1)", "", False, True),
+        ("for i in pl.range(4)", "", True, True),
+        ("for i in pl.range(n)", "continue", True, True),
+        ("for i in pl.range(n)", "break", False, True),
+        ("for i in pl.range(n)", "return", False, False),
+        ("while pl.read(other, [0]) > 0", "continue", True, True),
+    ],
+)
+def test_async_put_loop_publishes_writes_on_reachable_edges(loop, exit_stmt, release_inside, release_after):
+    # The write to a different parameter can still alias the PUT source. A
+    # break reaches only the final PUT, a return reaches neither PUT.
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def send(self, local: pl.Tensor[[32], pl.INT32], remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]],
+             other: pl.InOut[pl.Tensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        {loop}:
+{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+            pld.system.wait_event(pair[1])
+            if n > 1:
+                pl.write(other, [0], 0)
+                {exit_stmt}
+{after}        last = pld.tensor.put_async_event(remote, 1, local, session)
+        pld.system.wait_event(last[1])
+"""
+    release = "pl.system.cacheinvalid()\npl.system.fence()\n"
+    before = pl.parse_program(
+        source.format(name="Before", loop=loop, exit_stmt=exit_stmt, inside="", after="")
+    )
+    expected = pl.parse_program(
+        source.format(
+            name="Expected",
+            loop=loop,
+            exit_stmt=exit_stmt,
+            inside=indent(release, " " * 12) if release_inside else "",
+            after=indent(release, " " * 8) if release_after else "",
+        )
+    )
+    _assert_comm_equal(before, expected)
+
+
+@pytest.mark.parametrize("bound", ["0", "1", "n"])
+def test_async_put_loop_preserves_pending_bypass_store_on_skip(bound):
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def send(self, local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+             remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        pl.write(local, [0], n, cache=pl.CachePolicy.DCACHE_BYPASS)
+        for i in pl.range({bound}):
+{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+            pld.system.wait_event(pair[1])
+{after}        last = pld.tensor.put_async_event(remote, 1, local, session)
+        pld.system.wait_event(last[1])
+"""
+    before = pl.parse_program(source.format(name="Before", bound=bound, inside="", after=""))
+    expected = pl.parse_program(
+        source.format(
+            name="Expected",
+            bound=bound,
+            inside="            pl.system.fence()\n" if bound != "0" else "",
+            after="        pl.system.fence()\n" if bound != "1" else "",
+        )
+    )
+    _assert_comm_equal(before, expected)
+
+
+def test_async_put_nested_loop_releases_bypass_store_before_next_put():
+    # The inner back edge and its exit both carry a bypass write. The PUT
+    # after the inner loop releases it before the outer loop repeats or exits.
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def send(self, local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+             remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        for i in pl.range(n):
+            for j in pl.range(3):
+{inside}                pair = pld.tensor.put_async_event(remote, 1, local, session)
+                pld.system.wait_event(pair[1])
+                pl.write(local, [0], n, cache=pl.CachePolicy.DCACHE_BYPASS)
+{outside}            tail = pld.tensor.put_async_event(remote, 1, local, session)
+            pld.system.wait_event(tail[1])
+        last = pld.tensor.put_async_event(remote, 1, local, session)
+        pld.system.wait_event(last[1])
+"""
+    before = pl.parse_program(source.format(name="Before", inside="", outside=""))
+    expected = pl.parse_program(
+        source.format(
+            name="Expected",
+            inside="                pl.system.fence()\n",
+            outside="            pl.system.fence()\n",
+        )
+    )
+    _assert_comm_equal(before, expected)
+
+
+@pytest.mark.parametrize(
     "bound, conditional, hoist",
     [("1024", False, True), ("0", False, False), ("n", False, True), ("1024", True, True)],
 )
