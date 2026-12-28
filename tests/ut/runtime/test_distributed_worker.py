@@ -2874,6 +2874,8 @@ class TestMultiProgram:
 
         rt = DistributedWorker([prog_a, prog_b], callbacks={"sample": cb_sample, "route": cb_route})
 
+        # Binding callbacks must leave transport selection to the shared Worker.
+        assert m["construct"].call_args.kwargs["l2_transport"] is None
         bound_sets = [call.args[1] for call in m["register"].call_args_list]
         assert {"sample": cb_sample} in bound_sets
         assert {"route": cb_route} in bound_sets
