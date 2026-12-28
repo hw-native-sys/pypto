@@ -278,6 +278,38 @@ def test_mean_tree_excludes_orphaned_device_samples(span_root, valid_run):
     assert row.split()[-3:] == ["4.0us", "±0.0", "[4.0..4.0]"]
 
 
+@pytest.mark.parametrize(
+    "windows,per_launch,expected_mean",
+    [
+        pytest.param([(1, None), (None, 2)], [0.0, 0.0], 0.0, id="no-complete-pair"),
+        pytest.param([(1, 2), (5, None)], [5.0, 0.0], 5.0, id="ignore-incomplete-launch"),
+        pytest.param([(1, 2), (5, 1)], [5.0, 7.0], 6.0, id="different-phase-order"),
+    ],
+)
+def test_mean_effective_pairs_phases_within_each_launch(span_root, windows, per_launch, expected_mean):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i, (orch_us, sched_us) in enumerate(windows):
+        lines.append(_strace_line(i, span_root, 20_000))
+        lines.append(_strace_line(i, wall, 10_000, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall")
+        for name, start_us, dur_ns in (("orch", orch_us, 3_000), ("sched", sched_us, 4_000)):
+            if start_us is not None:
+                lines.append(
+                    _strace_line(i, f"{wall}.{name}", dur_ns, dev=True, ts=start_us * 1_000)
+                    + f" di={name} dp=wall dt={name} dl={name}"
+                )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=len(windows), warmup=0)
+    assert stats.per_round("effective") == per_launch
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.effective_us == expected_mean
+    # Individual phase samples still contribute to the tree without a matching partner.
+    assert mean.by_name()[f"{wall}.orch"].dur_us == 3.0
+    assert mean.by_name()[f"{wall}.sched"].dur_us == 4.0
+
+
 def test_mean_invocation_preserves_touching_device_phases(span_root):
     if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
         pytest.skip("runtime predates declared device phases")

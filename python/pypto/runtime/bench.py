@@ -153,6 +153,7 @@ class TraceInvocation:
     # A phase and its parent can have different sample counts. Their mean
     # timestamps need not nest, so retain the validated per-launch links.
     _mean_parents: dict[str, str | None] | None = field(default=None, init=False, repr=False, compare=False)
+    _mean_effective_us: float | None = field(default=None, init=False, repr=False, compare=False)
 
     def _validated_parents(self) -> dict[str, str | None] | None:
         return self._mean_parents if self._mean_parents is not None else _phase_parents(self.spans)
@@ -212,13 +213,18 @@ class TraceInvocation:
         "Effective" metric (the old device-log "Total") for this single L2 run.
         Both spans share this invocation's device-clock origin, so the union is
         valid within the dispatch. Declared phases require both validated
-        windows. Older logs retain their available-window behavior.
+        windows in the same launch. Mean invocations average the nonzero
+        launch values. Older logs retain their available-window behavior.
         """
-        by = self.by_name()
+        if self._mean_effective_us is not None:
+            return self._mean_effective_us
+        return self._effective_window_us(self._validated_parents())
+
+    def _effective_window_us(self, parents: dict[str, str | None] | None) -> float:
         names = _span_names()
-        parents = self._validated_parents()
         if parents is not None and (names["orch"] not in parents or names["sched"] not in parents):
             return 0.0
+        by = self.by_name()
         spans = [s for s in (by.get(names["orch"]), by.get(names["sched"])) if s is not None]
         if not spans:
             return 0.0
@@ -488,8 +494,15 @@ def _mean_with_durations(
     tss: dict[str, list[int]] = defaultdict(list)
     template: dict[str, TraceSpan] = {}
     mean_parents: dict[str, str | None] = {}
+    effective_samples: list[float] = []
     for inv in invocations:
         samples, parents = inv._tree_spans()
+        # Like Simpler's rounds table, average complete windows. Separately
+        # averaged phases can come from different launches or change order.
+        if parents:
+            effective = inv._effective_window_us(parents)
+            if effective > 0:
+                effective_samples.append(effective)
         for name, parent in parents.items():
             mean_parents.setdefault(name, parent)
         for s in samples:
@@ -522,7 +535,9 @@ def _mean_with_durations(
     ]
     first = invocations[0]
     mean = TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
-    mean._mean_parents = mean_parents or None
+    if mean_parents:
+        mean._mean_parents = mean_parents
+        mean._mean_effective_us = statistics.fmean(effective_samples) if effective_samples else 0.0
     return mean, durs
 
 

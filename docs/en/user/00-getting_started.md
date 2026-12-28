@@ -381,7 +381,10 @@ same reason. `mean_invocation()` returns a single tree, so it raises unless
 
 `effective` spans the first start through the last finish of TMR's `orch` and
 `sched` phases per card. For traces with phase declarations both windows must
-validate, otherwise the result is zero. HBG can report `sched` or `calendar`
+validate in the same launch, otherwise the result is zero.
+`mean_invocation().effective_us` averages the nonzero per-launch values for
+the selected dispatch and returns zero when none qualify. The mean tree
+still averages each phase independently. HBG can report `sched` or `calendar`
 without an `orch` phase. Use `device_wall_us` for its full run.
 `union` is the cross-rank host-timeline window (captures start skew — host-domain, so it
 includes dispatch overhead). The navigable `round -> rank -> [dispatch]` grid is
