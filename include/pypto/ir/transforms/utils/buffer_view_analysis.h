@@ -18,6 +18,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -52,10 +53,7 @@ class BufferViewAnalysis : public IRVisitor {
     const auto var = AsVarLike(value);
     const auto found = views_.find(var.get());
     if (found != views_.end()) return found->second;
-    View view;
-    view.root = var;
-    view.row_bytes = PhysicalRowBytes(As<TileType>(value->GetType()));
-    return view;
+    return NativeView(value);
   }
 
   bool IsWindow(const ExprPtr& value) const { return Get(value).window; }
@@ -72,9 +70,8 @@ class BufferViewAnalysis : public IRVisitor {
   void VisitVarLike_(const VarPtr&) override {}
   void VisitExpr_(const IterArgPtr&) override {}
 
-  // Declared alias checking needs the inherited pitch when both paths
-  // forward the same view. A join that copies into a different buffer has
-  // its own layout, so do not infer a view from just one of its inputs.
+  // A transfer uses the destination layout. A forwarded window keeps its
+  // inherited pitch, which may differ from the other arm's layout.
   void VisitStmt_(const IfStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
     if (!follow_joins_ || !op->then_body_ || !op->else_body_ ||
@@ -86,48 +83,55 @@ class BufferViewAnalysis : public IRVisitor {
       const auto& left = op->then_body_->yield_values_[i];
       const auto& right = op->else_body_->yield_values_[i];
       const auto& result = op->return_vars_[i];
-      if (!SameWindowStorage(left, result) || !SameWindowStorage(right, result)) continue;
-      auto a = Get(left);
-      const auto b = Get(right);
-      if (!a.window || !b.window || a.row_bytes != b.row_bytes) continue;
-      // The physical address and pitch agree even if the two arms loaded
-      // independent roots. Do not retain one arm's source provenance.
-      if (left != right && (!a.root || a.root != b.root || !a.offsets || a.offsets != b.offsets)) {
-        a.root.reset();
-        a.slice.reset();
-        a.offsets.reset();
-      }
-      views_[result.get()] = a;
+      if (!As<TileType>(result->GetType())) continue;
+      const auto a = Incoming(left, result);
+      const auto b = Incoming(right, result);
+      if (a.window || b.window) views_[result.get()] = MergeViews(a, b);
     }
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    if (follow_joins_ && op->body_ && op->body_->yield_values_.size() >= op->iter_args_.size() &&
-        op->return_vars_.size() >= op->iter_args_.size()) {
-      for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-        const auto& arg = op->iter_args_[i];
-        const auto& yielded = op->body_->yield_values_[i];
-        if (!arg || !arg->initValue_ || (yielded != arg && yielded != arg->initValue_) ||
-            !SameWindowStorage(arg->initValue_, arg) ||
-            !SameWindowStorage(arg->initValue_, op->return_vars_[i]) || !IsWindow(arg->initValue_)) {
-          continue;
-        }
-        const auto view = Get(arg->initValue_);
-        views_[arg.get()] = view;
-        views_[op->return_vars_[i].get()] = view;
+    if (!follow_joins_ || !op->body_ || op->body_->yield_values_.size() < op->iter_args_.size() ||
+        op->return_vars_.size() < op->iter_args_.size()) {
+      IRVisitor::VisitLoopStmt_(op);
+      return;
+    }
+    ++loop_depth_;
+    for (const auto& arg : op->iter_args_) {
+      if (SameWindowStorage(arg->initValue_, arg)) {
+        views_[arg.get()] = Inherit(arg->initValue_, arg);
       }
     }
     IRVisitor::VisitLoopStmt_(op);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      if (!As<TileType>(arg->GetType())) continue;
+      const auto initial = Get(arg);
+      const auto next = Incoming(op->body_->yield_values_[i], arg);
+      if (initial.window || next.window) {
+        views_[arg.get()] = MergeViews(initial, next);
+        if (initial.row_bytes != next.row_bytes) {
+          unknown_pitches_.push_back(arg.get());
+        }
+      }
+      const auto& result = op->return_vars_[i];
+      if (SameWindowStorage(arg, result)) views_[result.get()] = Inherit(arg, result);
+    }
+    --loop_depth_;
+    if (loop_depth_ == 0) {
+      PropagateUnknownPitches();
+      pitch_users_.clear();
+    }
   }
 
   void VisitStmt_(const AssignStmtPtr& assign) override {
     if (!As<TileType>(assign->var_->GetType())) return;
     auto view = Get(assign->var_);
     if (AsVarLike(assign->value_)) {
-      view = Get(assign->value_);
+      view = Inherit(assign->value_, assign->var_);
     } else if (const auto call = As<Call>(assign->value_); call && !call->args_.empty()) {
       if (IsOp(call, "tile.slice")) {
-        view = Get(call->args_[0]);
+        view = Inherit(call->args_[0], assign->var_);
         view.window = true;
         view.slice = call;
         const auto offsets = As<MakeTuple>(call->args_[2]);
@@ -144,20 +148,67 @@ class BufferViewAnalysis : public IRVisitor {
           }
         }
       } else if (IsOp(call, "tile.reshape") || IsOp(call, "tile.reinterpret_view")) {
-        view.window = IsWindow(call->args_[0]);
+        view.window = Inherit(call->args_[0], assign->var_).window;
         if (view.window) view.root = nullptr;
         if (!HasDenseRowPitch(call->args_[0])) view.row_bytes = std::nullopt;
       } else if (IsOp(call, "tile.set_validshape")) {
-        view = Get(call->args_[0]);
+        view = Inherit(call->args_[0], assign->var_);
       } else if (follow_joins_) {
         const auto source = op_predicates::GetBufferAliasSource(call);
-        if (SameWindowStorage(source, assign->var_)) view = Get(source);
+        if (SameWindowStorage(source, assign->var_)) view = Inherit(source, assign->var_);
       }
     }
     views_.emplace(assign->var_.get(), view);
   }
 
  private:
+  static View NativeView(const ExprPtr& value) {
+    View view;
+    view.root = AsVarLike(value);
+    view.row_bytes = PhysicalRowBytes(As<TileType>(value->GetType()));
+    return view;
+  }
+
+  View Inherit(const ExprPtr& source, const VarPtr& result) {
+    if (loop_depth_ != 0) {
+      if (const auto var = AsVarLike(source)) {
+        pitch_users_[var.get()].push_back(result.get());
+      }
+    }
+    return Get(source);
+  }
+
+  View Incoming(const ExprPtr& source, const VarPtr& result) {
+    return SameWindowStorage(source, result) ? Inherit(source, result) : NativeView(result);
+  }
+
+  static View MergeViews(const View& a, const View& b) {
+    if (a.window && b.window && a.root && a.root == b.root && a.offsets && a.offsets == b.offsets &&
+        a.row_bytes == b.row_bytes) {
+      return a;
+    }
+    // Independent roots may still agree on the pitch, but neither root
+    // describes both paths.
+    return {true, a.row_bytes == b.row_bytes ? a.row_bytes : std::nullopt, nullptr, nullptr, std::nullopt};
+  }
+
+  // A backedge can invalidate the pitch used earlier in its loop body.
+  // Each dependent loses its pitch at most once, even for nested loops.
+  void PropagateUnknownPitches() {
+    while (!unknown_pitches_.empty()) {
+      const auto* source = unknown_pitches_.back();
+      unknown_pitches_.pop_back();
+      const auto users = pitch_users_.find(source);
+      if (users == pitch_users_.end()) continue;
+      for (const auto* user : users->second) {
+        auto& view = views_[user];
+        if (view.window && !view.row_bytes) continue;
+        view = {true, std::nullopt, nullptr, nullptr, std::nullopt};
+        unknown_pitches_.push_back(user);
+      }
+    }
+  }
+
   static bool SameWindowStorage(const ExprPtr& first, const ExprPtr& second) {
     if (!first || !second) return false;
     const auto a = As<TileType>(first->GetType());
@@ -184,6 +235,9 @@ class BufferViewAnalysis : public IRVisitor {
 
   bool follow_joins_;
   std::unordered_map<const Var*, View> views_;
+  size_t loop_depth_ = 0;
+  std::unordered_map<const Var*, std::vector<const Var*>> pitch_users_;
+  std::vector<const Var*> unknown_pitches_;
 };
 
 }  // namespace pypto::ir

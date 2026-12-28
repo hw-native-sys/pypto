@@ -306,7 +306,10 @@ std::optional<AccessWindow> GetAccessWindow(const VarPtr& value, const BufferVie
   if (!bytes || *bytes == 0) return std::nullopt;
   const auto view = views.Get(value);
   if (*space != MemorySpace::Vec || tile->shape_.size() != 2) {
-    if (view.window) return std::nullopt;
+    // A direct one-dimensional Vec slice has no gaps between rows. A
+    // flattened strided slice has lost its root and lacks that guarantee.
+    const bool vector_slice = *space == MemorySpace::Vec && tile->shape_.size() == 1 && view.root;
+    if (view.window && !vector_slice) return std::nullopt;
     return AccessWindow{*bytes, *bytes, *bytes};
   }
   const auto rows = As<ConstInt>(tile->shape_[0]);
@@ -575,7 +578,7 @@ class ForbidAliasCollector : public IRVisitor {
       // evidence of disjointness for the independent Buffer IR verifier.
       if (relation == WindowRelation::kUnknown || relation == WindowRelation::kDisjoint) continue;
       const bool exact_allowed = contract == AliasContract::kExactOrDisjoint;
-      CHECK_SPAN(exact_allowed && relation != WindowRelation::kPartial, output->span_)
+      CHECK_SPAN(exact_allowed && relation == WindowRelation::kExact, output->span_)
           << constraints.call->op_->name_ << " requires "
           << (exact_allowed ? "exact or disjoint" : "disjoint") << " storage for input '" << input->name_hint_
           << "' and output '" << output->name_hint_ << "' in declared allocation '" << base->name_hint_

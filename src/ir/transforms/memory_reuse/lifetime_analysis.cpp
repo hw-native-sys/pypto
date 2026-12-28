@@ -262,7 +262,10 @@ class LifetimeAnalyzer : public IRVisitor {
     // each branch's order range so we can tell branch-local yield-sources apart.
     int then_start = current_order_;
     const int initial_shift = BranchDelta(then_start);
+    const auto guard = declared_bases_.empty() ? std::nullopt : GetStageGuard(op->condition_);
+    if (guard) active_stages_[guard->selector].push_back(guard->stage);
     VisitControlFlowBody(op->then_body_);
+    if (guard) active_stages_.at(guard->selector).pop_back();
     ClipBranchTransferReads(op->then_body_);
     int then_end = current_order_ - 1;
     int else_start = -1;
@@ -318,11 +321,15 @@ class LifetimeAnalyzer : public IRVisitor {
       auto then_carrier = yield_carrier(then_yield);
       auto else_carrier = yield_carrier(else_yield);
       TrackDeclaredJoin(rv, then_start, initial_shift);
-      // One arm can update an accumulator while the other forwards its
-      // handle. A later yield of that same slot still forwards the handle.
+      // A payload from either arm must survive until the join's last use,
+      // even when the other arm only forwards a handle to the same slot.
       if (declared_joins_.count(rv) && SharesAddress(then_carrier, tile_type) &&
-          SharesAddress(else_carrier, tile_type) && (IsHandle(then_carrier) || IsHandle(else_carrier))) {
-        handle_joins_.insert(rv);
+          SharesAddress(else_carrier, tile_type) && IsHandle(else_carrier)) {
+        if (IsHandle(then_carrier)) {
+          handle_joins_.insert(rv);
+        } else if (guard) {
+          guarded_payloads_.emplace(rv, *guard);
+        }
       }
       if (then_carrier && then_carrier == else_carrier) {
         // Both arms forward existing storage. Preserve that owner without
@@ -408,6 +415,15 @@ class LifetimeAnalyzer : public IRVisitor {
   std::map<VarPtr, std::vector<DeclaredUse>> declared_uses_;
   std::map<VarPtr, RepeatingLoop> declared_joins_;
   std::set<VarPtr> handle_joins_;
+  // Unrolled stages often test (step // group) % count against distinct
+  // constants. Keep the SSA index and both divisors in the selector key.
+  using StageSelector = std::tuple<VarPtr, int64_t, int64_t>;
+  struct StageGuard {
+    StageSelector selector;
+    int64_t stage;
+  };
+  std::map<StageSelector, std::vector<int64_t>> active_stages_;
+  std::map<VarPtr, StageGuard> guarded_payloads_;
   std::vector<RepeatingLoop> repeating_loops_;
   std::vector<size_t> active_loops_;
 
@@ -617,7 +633,7 @@ class LifetimeAnalyzer : public IRVisitor {
     if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
     // A created handle has no initial payload to preserve when forwarded
     // or updated. A direct consumer of the old destination still needs it.
-    if (current_slot && IsHandle(owner)) return;
+    if (current_slot && (IsHandle(owner) || ForwardsHandleOnThisPath(owner))) return;
     const auto join = declared_joins_.find(owner);
     const auto def = var_def_order_.find(owner);
     if (def == var_def_order_.end() && join == declared_joins_.end()) return;
@@ -631,6 +647,34 @@ class LifetimeAnalyzer : public IRVisitor {
             : std::lower_bound(active_loops_.begin(), active_loops_.end(), carry->second.first_inner_loop);
     const auto index = loop == active_loops_.end() ? std::nullopt : std::make_optional(*loop);
     declared_uses_[owner].push_back({point, index, var});
+  }
+
+  static std::optional<StageGuard> GetStageGuard(const ExprPtr& condition) {
+    const auto eq = As<Eq>(condition);
+    const auto stage = eq ? As<ConstInt>(eq->right_) : nullptr;
+    const auto mod = eq ? As<FloorMod>(eq->left_) : nullptr;
+    const auto count = mod ? As<ConstInt>(mod->right_) : nullptr;
+    if (!stage || !count || count->value_ <= 0 || GetScalarDtype(mod) != DataType::INDEX) {
+      return std::nullopt;
+    }
+    const auto div = As<FloorDiv>(mod->left_);
+    const auto group = div ? As<ConstInt>(div->right_) : nullptr;
+    if (div && (!group || group->value_ <= 0 || GetScalarDtype(div) != DataType::INDEX)) {
+      return std::nullopt;
+    }
+    const auto index = AsVarLike(div ? div->left_ : mod->left_);
+    if (!index || GetScalarDtype(index) != DataType::INDEX) return std::nullopt;
+    return StageGuard{{index, group ? group->value_ : 1, count->value_}, stage->value_};
+  }
+
+  // Only the then arm wrote a payload. A later, mutually exclusive stage
+  // necessarily sees the else arm's handle. Outside that arm the payload
+  // remains live through every forwarding use.
+  bool ForwardsHandleOnThisPath(const VarPtr& owner) const {
+    const auto guard = guarded_payloads_.find(owner);
+    if (guard == guarded_payloads_.end()) return false;
+    const auto& stages = active_stages_.at(guard->second.selector);
+    return !stages.empty() && stages.back() != guard->second.stage;
   }
 
   bool IsHandle(const VarPtr& source) const {

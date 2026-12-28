@@ -221,6 +221,9 @@ accessed extent and inherited slice pitch, since a slot can hold a larger tile.
 An identity join or loop carry retains the pitch when it forwards the same
 physical window. Branches may have different producers if their addresses,
 shapes, and pitches agree. A transfer to a different buffer uses its own layout.
+If incoming pitches differ, or a reshape hides the gaps in a strided slice,
+the planner cannot prove an exact match at the same address. It rejects
+in-place reuse there, including uses inside the loop after a backedge.
 Repeated use of the same symbolic index identifies the same slot. Unresolved
 rotations remain the author's responsibility and do not establish disjointness
 for Buffer IR verification. Packing-only restrictions remain placement rules.
@@ -236,7 +239,12 @@ not read the old value, even when the call repeats in a loop.
 Creating a handle with `tile.create` leaves the slot untouched. A read-write
 operation such as `tile.matmul_acc` through that handle uses the current
 contents of the slot. Reads of a specific update's result still protect
-that value. `tile.fillpad_inplace` preserves the valid elements, so both
+that value. A branch result is a handle only if both arms forward handles.
+If either arm yields a written value, the planner preserves it through later
+yields wherever that arm can reach them. For example, if stage 0 writes
+a value and all other stages forward a handle, a branch guarded by stage 1
+of the same index can safely forward the handle.
+`tile.fillpad_inplace` preserves the valid elements, so both
 the input and result keep the original producer live. Filling a narrower
 view can overwrite valid elements of its parent and still counts as a write.
 For direct L0A and L0B slices and assemble patches, the check compares
