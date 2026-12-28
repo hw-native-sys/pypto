@@ -60,15 +60,19 @@ inline TileLayoutSpec TransferLayout(const std::vector<ExprPtr>& shape, MemorySp
   return target == MemorySpace::Right ? TileLayoutSpec::ZN() : GetImplicitTileLayout(shape, target);
 }
 
+// Flat destinations can carry either source order. Scaling has its own
+// fixed ND contract even when the source shape also defaults to ND.
+inline bool InheritsSourceOrder(MemorySpace target) {
+  return target == MemorySpace::Vec || target == MemorySpace::Bias || target == MemorySpace::DDR ||
+         target == MemorySpace::ScalarLocal;
+}
+
 inline TileLayoutSpec InferMoveLayout(const TileType& source, MemorySpace target,
                                       std::optional<TileLayout> blayout, std::optional<TileLayout> slayout) {
   const auto input = tile_view_semantics::GetEffectiveTileLayout(source);
-  auto layout = TransferLayout(source.shape_, target);
-  // A shape-default destination inherits the source order but keeps its own box size.
-  if (layout == GetImplicitTileLayout(source.shape_)) {
-    layout.blayout = input.blayout;
-    layout.slayout = input.slayout;
-  }
+  // Inherit only the order. Acc's 1024-byte boxes do not follow it into Vec.
+  auto layout = InheritsSourceOrder(target) ? TileLayoutSpec{input.blayout, input.slayout}
+                                            : TransferLayout(source.shape_, target);
   if (blayout) layout.blayout = *blayout;
   if (slayout) layout.slayout = *slayout;
 

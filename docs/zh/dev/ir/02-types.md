@@ -524,6 +524,11 @@ Python 解析器和追踪器通过 `implicit_tile_view_defaults` 补齐省略的
 若还要求累加器使用 1024 字节的 box，使用 `layout == TileLayoutSpec::NZ(kAccFractal)`。
 `Transpose()` 分别在 ND/DN、NZ/ZN 和 ZZ/NN 之间互换，并保留 `fractal`。
 
+PTO 代码生成将同一份布局信息保存在 `TileTypeComponents::layout` 中。
+IR 和 PTO 分配检查共用 `GetBoxedTileAlignment(layout, dtype)` 计算分块尺寸。
+MX scale 分块沿用 PTOAS 的独立校验规则。格式化 Cube 类型时会展开打包的 FP4
+维度，描述符本身仍使用 IR 中的单位。
+
 算子特有的布局规则集中在 `src/ir/op/tile_layout_inference.h`。例如，目标为 Right
 列向量时，`tile.move` 和 `tile.extract` 都默认使用 ZN。目标为 Left 时，
 `tile.move` 默认使用 NZ，`tile.extract` 对打包的 FP4 使用 NZ，其他情况使用 ZZ。

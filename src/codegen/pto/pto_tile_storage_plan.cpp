@@ -129,9 +129,7 @@ TileAllocSpec PlanTileAllocSpec(const ir::TileTypePtr& tile_type, bool emit_tile
     CheckTileAllocExtents(*tile_type, c, span);
     spec.extents_validated = true;
   }
-  spec.type_str = FormatTileBufTypeString(MemorySpaceToMLIR(*memory_space), c.dtype_str, c.rows, c.cols,
-                                          c.blayout, c.slayout, c.fractal, c.pad, c.compact, c.v_row, c.v_col,
-                                          c.v_row_dynamic, c.v_col_dynamic);
+  spec.type_str = FormatTileBufTypeString(MemorySpaceToMLIR(*memory_space), c);
 
   const auto& view = tile_type->tile_view_;
   spec.has_dynamic_valid_shape =

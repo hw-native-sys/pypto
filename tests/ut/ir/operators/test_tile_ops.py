@@ -6947,6 +6947,15 @@ class TestTileMoveOp:
         assert view.slayout == (ir.TileLayout.row_major if scatter is None else scatter)
         assert view.fractal == 512
 
+    @pytest.mark.parametrize("target", [ir.MemorySpace.Vec, ir.MemorySpace.Bias])
+    def test_column_move_inherits_transposed_source_order(self, target):
+        """Moving a ZN column into a flat space preserves both orders despite the DN shape default."""
+        source = tile.create([32, 1], DataType.FP16, ir.MemorySpace.Mat, transpose=True)
+        result = tile.move(source, target_memory=target).type
+        assert isinstance(result, ir.TileType)
+        view = result.get_effective_tile_view()
+        assert (view.blayout, view.slayout) == (ir.TileLayout.row_major, ir.TileLayout.col_major)
+
     def test_acc_to_vec_move_keeps_vec_fractal(self):
         """Moving out of Acc must adopt Vec's granularity, not carry 1024 along:
         the cube->vec pipe un-fractalizes the data during transfer."""

@@ -266,15 +266,15 @@ The deduced result `TileView` splits by field:
 
 | Field | Source of the result value |
 | ----- | -------------------------- |
-| `blayout` / `slayout` | The **destination** space's implicit layout wherever it has one of its own (`Mat`, `Acc`, `Left`, `Right`, `LeftScale`, `RightScale`); for the flat spaces (`Vec`, `Bias`, …) the source tile's effective layout carries over. A `blayout` / `slayout` kwarg overrides either |
+| `blayout` / `slayout` | `Vec`, `Bias`, `DDR` and `ScalarLocal` inherit both orders from the source. Other destinations use their transfer layout. Explicit arguments override each order independently, subject to the destination's restrictions |
 | `fractal` | The **destination** space's boxing granularity: `Acc` (L0C, NZ-boxed) is 1024, MX scale tiles are 32, everything else 512. A byte-valued MX-scale Vec-to-Vec reorder or Vec-to-Mat cross-core staging move is the narrow exception: it preserves the source's 32-byte scale boxes |
 | `valid_shape` / `pad` | Carried over from the source |
 | `stride` / `start_offset` | Dropped — the destination is a dense buffer |
 
-The layout comes from the destination because it describes how that buffer is
-boxed; `tile_view_semantics::GetImplicitTileLayout` supplies it. `Right` needs a
-local override — L0B requires `blayout=row_major` even for an `[N, 1]` shape,
-whose implicit `blayout` is `col_major`.
+The destination space determines whether to inherit the source order, even
+for a column vector. For example, moving a ZN `[N, 1]` tile to `Vec` preserves
+ZN despite the DN shape default. For `Right`, L0B requires ZN even for
+`[N, 1]`. The `Scaling` control row requires ND.
 
 `tile.move` stamps the destination `memory_space` itself (see the `TileType`
 contract in [Types](02-types.md#tiletype)), so a result view matching the

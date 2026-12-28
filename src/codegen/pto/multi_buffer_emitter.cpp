@@ -145,9 +145,8 @@ class TilePhiBaseCollector : public ir::IRVisitor {
 // Compare what the backend can represent without rendering PTO types. The
 // payload of a dynamic valid dimension is supplied by a constructor operand.
 auto SlotLayoutKey(const TileTypeComponents& c) {
-  return std::make_tuple(c.dtype_str, c.rows, c.cols, c.blayout, c.slayout, c.fractal, c.pad, c.compact,
-                         c.v_row_dynamic, c.v_row_dynamic ? 0 : c.v_row, c.v_col_dynamic,
-                         c.v_col_dynamic ? 0 : c.v_col);
+  return std::make_tuple(c.dtype_str, c.rows, c.cols, c.layout, c.pad, c.compact, c.v_row_dynamic,
+                         c.v_row_dynamic ? 0 : c.v_row, c.v_col_dynamic, c.v_col_dynamic ? 0 : c.v_col);
 }
 
 /// One allocation's slots, accumulated over every tile bound to it. `blocker`
@@ -415,8 +414,9 @@ void MultiBufferEmitter::PlanRegions(const FunctionPtr& func) {
       region.slot_elements = static_cast<int64_t>(ir::GetDefinedMemRef(type)->size_) /
                              static_cast<int64_t>(type->dtype_.GetBit() / 8);
       auto flat_type = [&](int64_t rows, int64_t columns) {
-        return FormatTileBufTypeString("vec", c.dtype_str, rows, columns, ir::TileLayout::row_major,
-                                       ir::TileLayout::none_box, 512, c.pad, c.compact, rows, columns);
+        return FormatTileBufTypeString(
+            "vec",
+            {c.dtype_str, rows, columns, ir::tile_view_semantics::TileLayoutSpec::ND(), c.pad, c.compact});
       };
       // Full rows are contiguous subviews. Cropping columns would retain the
       // parent's pitch in PTOAS and prevent reshaping back to the tile.

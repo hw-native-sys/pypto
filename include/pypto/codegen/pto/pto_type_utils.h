@@ -22,6 +22,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/type.h"
 
@@ -60,15 +61,6 @@ std::optional<size_t> GetPtoFp4LogicalAxis(const std::string& loc, const std::st
 std::vector<ir::ExprPtr> GetPtoTileCoordinates(const ir::TileType& tile,
                                                const std::vector<ir::ExprPtr>& coordinates);
 
-/// Format a complete !pto.tile_buf<...> type string from individual components.
-/// All dimensions use IR units; packed Cube carriers are expanded for PTOAS.
-/// v_row/v_col are the valid shape dimensions (may differ from rows/cols).
-std::string FormatTileBufTypeString(const std::string& loc, const std::string& dtype_str, int64_t rows,
-                                    int64_t cols, ir::TileLayout blayout, ir::TileLayout slayout,
-                                    uint64_t fractal, ir::PadValue pad, ir::CompactMode compact,
-                                    int64_t v_row, int64_t v_col, bool v_row_dynamic = false,
-                                    bool v_col_dynamic = false);
-
 /// The slot-count bounds ptoas's `!pto.multi_tile_buf` verifier enforces
 /// (`MAX_MULTI_BUFFER_NUM = 16`). Under the PTOAS memory planner a declaration
 /// outside them is rejected — falling back to one alloc per slot would let ptoas
@@ -83,21 +75,23 @@ inline constexpr uint64_t kMaxMultiTileBufSlots = ir::kMaxRotatingSlots;
 /// `[2, 16]`; callers gate on that before reaching here.
 std::string FormatMultiTileBufTypeString(const std::string& slot_type_str, uint64_t count);
 
-/// Intermediate result holder for ExtractTileTypeInfo.
+/// PTO descriptor in IR units. Static views default to full validity.
+/// Allocations supply validity dynamically via operands.
 struct TileTypeComponents {
   std::string dtype_str = "f32";
   int64_t rows = 32;
   int64_t cols = 32;
-  ir::TileLayout blayout = ir::TileLayout::row_major;
-  ir::TileLayout slayout = ir::TileLayout::none_box;
-  uint64_t fractal = 512;
+  ir::tile_view_semantics::TileLayoutSpec layout = ir::tile_view_semantics::TileLayoutSpec::ND();
   ir::PadValue pad = ir::PadValue::null;
   ir::CompactMode compact = ir::CompactMode::null;
-  int64_t v_row = 32;
-  int64_t v_col = 32;
+  int64_t v_row = rows;
+  int64_t v_col = cols;
   bool v_row_dynamic = false;
   bool v_col_dynamic = false;
 };
+
+/// Format a complete !pto.tile_buf descriptor, expanding packed Cube carriers for PTOAS.
+std::string FormatTileBufTypeString(const std::string& loc, const TileTypeComponents& components);
 
 /// Extract dtype, shape, and layout from a TileType into a TileTypeComponents struct.
 ///
@@ -109,6 +103,9 @@ struct TileTypeComponents {
 /// @param dtype_str_override Optional override for the dtype string (e.g.,
 ///                           PTOCodegen::GetTypeString); empty falls back to
 ///                           DataTypeToMLIR(tile_type.dtype_).
+TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type,
+                                       const std::string& dtype_str_override = "");
+
 /// Reject a boxed tile whose physical extent is not a whole number of fractal
 /// boxes, before the `pto.alloc_tile` that declares it reaches PTOAS.
 ///
@@ -170,9 +167,6 @@ void CheckBoxedTileExtents(const DataType& dtype, std::optional<ir::MemorySpace>
 ///                   emitter has no statement in scope.
 void CheckFlatTileExtents(const ir::TileType& tile_type, const TileTypeComponents& components,
                           const ir::Span* span);
-
-TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type,
-                                       const std::string& dtype_str_override = "");
 
 /// Pack a FIXPIPE scalar pre-quantization scale into the ``pre_quant`` operand word.
 ///

@@ -79,6 +79,8 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
   CHECK_SPAN(type->shape_.size() == 1 || type->shape_.size() == 2, span)
       << "Direct Buffer IR codegen supports only rank-1 or rank-2 buffers";
   const auto space = type->memory_space_;
+  using ir::tile_view_semantics::TileLayoutSpec;
+  const TileLayoutSpec layout{type->blayout_, type->slayout_, type->fractal_};
   if (backend::IsMatrixBufferSpace(space)) {
     CHECK_SPAN(type->shape_.size() == 2 && backend::IsMatrixBufferDtype(space, type->dtype_) &&
                    type->pad_ == ir::PadValue::null,
@@ -91,9 +93,8 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
     CHECK_SPAN(space == ir::MemorySpace::Vec &&
                    (backend::IsDenseBufferTransferDtype(type->dtype_) || type->dtype_ == DataType::UINT8 ||
                     type->dtype_ == DataType::INT16 || type->dtype_ == DataType::UINT32) &&
-                   type->blayout_ == ir::TileLayout::row_major &&
-                   type->slayout_ == ir::TileLayout::none_box && type->fractal_ == 512 &&
-                   type->pad_ == ir::PadValue::null && type->compact_ == ir::CompactMode::null,
+                   layout == TileLayoutSpec::ND() && type->pad_ == ir::PadValue::null &&
+                   type->compact_ == ir::CompactMode::null,
                span)
         << "Direct Buffer IR codegen currently requires dense row-major Vec "
            "FP16/BF16/FP32/INT32/INT16/UINT8/UINT32 "
@@ -103,17 +104,13 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
   const bool vector = type->shape_.size() == 1;
   const int64_t rows = vector ? 1 : type->shape_[0];
   const int64_t cols = type->shape_.back();
-  const int64_t valid_rows = vector ? 1 : type->valid_shape_[0];
-  const int64_t valid_cols = type->valid_shape_.back();
-  TileTypeComponents components;
-  components.rows = rows;
-  components.cols = cols;
-  components.slayout = type->slayout_;
-  components.fractal = type->fractal_;
+  TileTypeComponents components{DataTypeToMLIR(type->dtype_), rows, cols, layout, type->pad_, type->compact_};
+  components.v_row = vector ? 1 : type->valid_shape_[0];
+  components.v_col = type->valid_shape_.back();
+  components.v_row_dynamic = components.v_row == -1;
+  components.v_col_dynamic = components.v_col == -1;
   CheckBoxedTileExtents(type->dtype_, space, components, &span);
-  return FormatTileBufTypeString(MemorySpaceToMLIR(space), DataTypeToMLIR(type->dtype_), rows, cols,
-                                 type->blayout_, type->slayout_, type->fractal_, type->pad_, type->compact_,
-                                 valid_rows, valid_cols, valid_rows == -1, valid_cols == -1);
+  return FormatTileBufTypeString(MemorySpaceToMLIR(space), components);
 }
 
 void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span& span) {

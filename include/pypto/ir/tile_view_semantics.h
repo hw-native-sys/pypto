@@ -110,43 +110,33 @@ struct BoxedTileAlignment {
   int64_t cols = 1;
 };
 
-/// Return the physical shape granularity imposed by a boxed TileView.
-///
-/// The result mirrors PTO's boxed ``tile_buf`` contract. Fractal-512 tiles
-/// orient their 32-byte axis according to ``slayout``; accumulator
-/// fractal-1024 tiles are 16x16, and MX-scale fractal-32 tiles are 16x2 or
-/// 2x16 according to ``slayout``. Non-boxed or unsupported layouts return
-/// ``nullopt`` so callers cannot silently apply a guessed alignment.
-inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileView& view, const DataType& dtype) {
-  if (!TileLayoutSpec::From(view).IsBoxed()) return std::nullopt;
+/// Physical granularity of one storage box. The scatter order picks the
+/// packed axis for both ordinary 512-byte boxes and 32-byte MX scales.
+/// An Acc box is always 16x16. Leave unsupported formats unspecified.
+inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileLayoutSpec& layout,
+                                                               const DataType& dtype) {
+  if (!layout.IsBoxed()) return std::nullopt;
+  if (layout.fractal == kAccFractal) return BoxedTileAlignment{16, 16};
 
-  switch (view.fractal) {
-    case kAccFractal:
-      return BoxedTileAlignment{/*rows=*/16, /*cols=*/16};
-    case kMXScaleFractal:
-      if (view.slayout == TileLayout::row_major) {
-        return BoxedTileAlignment{/*rows=*/16, /*cols=*/2};
-      }
-      if (view.slayout == TileLayout::col_major) {
-        return BoxedTileAlignment{/*rows=*/2, /*cols=*/16};
-      }
-      return std::nullopt;
-    case TileLayoutSpec::kDefaultFractal: {
-      constexpr int64_t kAlignedBits = int64_t{32} * 8;
-      const int64_t storage_bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(dtype));
-      if (storage_bits <= 0 || kAlignedBits % storage_bits != 0) return std::nullopt;
-      const int64_t packed_extent = kAlignedBits / storage_bits;
-      if (view.slayout == TileLayout::row_major) {
-        return BoxedTileAlignment{/*rows=*/16, /*cols=*/packed_extent};
-      }
-      if (view.slayout == TileLayout::col_major) {
-        return BoxedTileAlignment{/*rows=*/packed_extent, /*cols=*/16};
-      }
-      return std::nullopt;
-    }
-    default:
-      return std::nullopt;
+  int64_t packed;
+  if (layout.fractal == kMXScaleFractal) {
+    packed = kMXSFractalCols;
+  } else if (layout.fractal == TileLayoutSpec::kDefaultFractal) {
+    constexpr int64_t kAlignedBits = int64_t{32} * 8;
+    const auto bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(dtype));
+    if (bits <= 0 || kAlignedBits % bits != 0) return std::nullopt;
+    packed = kAlignedBits / bits;
+  } else {
+    return std::nullopt;
   }
+
+  if (layout.slayout == TileLayout::row_major) return BoxedTileAlignment{16, packed};
+  if (layout.slayout == TileLayout::col_major) return BoxedTileAlignment{packed, 16};
+  return std::nullopt;
+}
+
+inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileView& view, const DataType& dtype) {
+  return GetBoxedTileAlignment(TileLayoutSpec::From(view), dtype);
 }
 
 /// Physical geometry of an NZ-boxed accumulator (L0C) tile.
@@ -402,7 +392,7 @@ inline bool IsMxScaleView(const TileType& tile_type) {
 
 /// TileType overload that first resolves implicit memory-space layout.
 inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileType& tile_type) {
-  return GetBoxedTileAlignment(GetEffectiveTileView(tile_type), tile_type.dtype_);
+  return GetBoxedTileAlignment(GetEffectiveTileLayout(tile_type), tile_type.dtype_);
 }
 
 /// TileType overload that first resolves implicit memory-space layout.

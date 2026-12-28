@@ -17,7 +17,6 @@
 #include <optional>
 #include <sstream>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -170,10 +169,10 @@ std::vector<ir::ExprPtr> GetPtoTileCoordinates(const ir::TileType& tile,
                                                const std::vector<ir::ExprPtr>& coordinates) {
   const auto space = tile.GetMemorySpace();
   INTERNAL_CHECK(space) << "Internal error: PTO tile coordinates require a memory space";
-  const auto view = ir::tile_view_semantics::GetEffectiveTileView(tile);
+  const auto layout = ir::tile_view_semantics::GetEffectiveTileLayout(tile);
   auto result = coordinates;
   const auto rows = tile.shape_.empty() ? nullptr : As<ir::ConstInt>(tile.shape_[0]);
-  if (auto axis = GetPtoFp4LogicalAxis(MemorySpaceToMLIR(*space), DataTypeToMLIR(tile.dtype_), view.blayout,
+  if (auto axis = GetPtoFp4LogicalAxis(MemorySpaceToMLIR(*space), DataTypeToMLIR(tile.dtype_), layout.blayout,
                                        rows ? rows->value_ : 0)) {
     INTERNAL_CHECK(result.size() == 2) << "Internal error: packed Cube coordinates must be rank two";
     result[*axis] =
@@ -182,14 +181,15 @@ std::vector<ir::ExprPtr> GetPtoTileCoordinates(const ir::TileType& tile,
   return result;
 }
 
-std::string FormatTileBufTypeString(const std::string& loc, const std::string& dtype_str, int64_t rows,
-                                    int64_t cols, ir::TileLayout blayout, ir::TileLayout slayout,
-                                    uint64_t fractal, ir::PadValue pad, ir::CompactMode compact,
-                                    int64_t v_row, int64_t v_col, bool v_row_dynamic, bool v_col_dynamic) {
+std::string FormatTileBufTypeString(const std::string& loc, const TileTypeComponents& c) {
+  auto rows = c.rows;
+  auto cols = c.cols;
+  auto v_row = c.v_row;
+  auto v_col = c.v_col;
   // IR shapes and memory planning count byte carriers. PTOAS v0.72 keeps
   // Cube tile dimensions logical (GitCode PTOAS !381); Vec/GM still count
   // carriers. Convert only the serialized descriptor, never its allocation.
-  if (auto axis = GetPtoFp4LogicalAxis(loc, dtype_str, blayout, rows)) {
+  if (auto axis = GetPtoFp4LogicalAxis(loc, c.dtype_str, c.layout.blayout, rows)) {
     if (*axis == 0) {
       rows *= 2;
       v_row *= 2;
@@ -199,16 +199,16 @@ std::string FormatTileBufTypeString(const std::string& loc, const std::string& d
     }
   }
   std::ostringstream oss;
-  oss << "!pto.tile_buf<loc=" << loc << ", dtype=" << dtype_str;
+  oss << "!pto.tile_buf<loc=" << loc << ", dtype=" << c.dtype_str;
   oss << ", rows=" << rows << ", cols=" << cols;
-  oss << ", v_row=" << (v_row_dynamic ? "?" : std::to_string(v_row));
-  oss << ", v_col=" << (v_col_dynamic ? "?" : std::to_string(v_col));
-  oss << ", blayout=" << TileLayoutToStr(blayout);
-  oss << ", slayout=" << TileLayoutToStr(slayout);
-  oss << ", fractal=" << fractal;
-  oss << ", pad=" << static_cast<int>(pad);
-  if (compact != ir::CompactMode::null) {
-    oss << ", compact=" << static_cast<int>(compact);
+  oss << ", v_row=" << (c.v_row_dynamic ? "?" : std::to_string(v_row));
+  oss << ", v_col=" << (c.v_col_dynamic ? "?" : std::to_string(v_col));
+  oss << ", blayout=" << TileLayoutToStr(c.layout.blayout);
+  oss << ", slayout=" << TileLayoutToStr(c.layout.slayout);
+  oss << ", fractal=" << c.layout.fractal;
+  oss << ", pad=" << static_cast<int>(c.pad);
+  if (c.compact != ir::CompactMode::null) {
+    oss << ", compact=" << static_cast<int>(c.compact);
   }
   oss << ">";
   return oss.str();
@@ -228,31 +228,13 @@ namespace {
 /// Bytes a boxed fractal row is aligned to, mirroring PTOAS' `kAlignedBytes`.
 constexpr int64_t kBoxAlignedBytes = 32;
 
-/// Box granularity PTOAS derives for @p fractal / @p slayout, or nullopt when
-/// the layout is one this rule does not cover (see `CheckBoxedTileExtents`).
-std::optional<std::pair<int64_t, int64_t>> BoxGranularity(uint64_t fractal, ir::TileLayout slayout,
-                                                          int64_t elem_bytes) {
-  if (fractal == ir::tile_view_semantics::kAccFractal) {
-    return std::pair<int64_t, int64_t>{16, 16};
-  }
-  if (fractal != 512 || elem_bytes <= 0 || kBoxAlignedBytes % elem_bytes != 0) {
-    // The MX-scale fractal carries its own contract, and a carrier wider than
-    // the alignment has no whole-box grid; PTOAS diagnoses both itself.
-    return std::nullopt;
-  }
-  const int64_t packed = kBoxAlignedBytes / elem_bytes;
-  if (slayout == ir::TileLayout::row_major) return std::pair<int64_t, int64_t>{16, packed};
-  if (slayout == ir::TileLayout::col_major) return std::pair<int64_t, int64_t>{packed, 16};
-  return std::nullopt;
-}
-
 }  // namespace
 
 void CheckBoxedTileExtents(const ir::TileType& tile_type, const TileTypeComponents& components,
                            const ir::Span* span) {
   // A non-boxed tile is addressed as a flat run of bytes; the box rule is not
   // about it. (PTOAS checks a byte-size alignment there instead.)
-  if (components.slayout == ir::TileLayout::none_box) return;
+  if (!components.layout.IsBoxed()) return;
 
   // `ExtractTileTypeInfo` falls back to its struct default for a dimension that
   // is not a `ConstInt`, so a dynamic physical extent would be checked -- and
@@ -270,20 +252,19 @@ void CheckBoxedTileExtents(const ir::TileType& tile_type, const TileTypeComponen
 
 void CheckBoxedTileExtents(const DataType& dtype, std::optional<ir::MemorySpace> space,
                            const TileTypeComponents& components, const ir::Span* span) {
-  if (components.slayout == ir::TileLayout::none_box) return;
+  if (!components.layout.IsBoxed()) return;
   const int64_t bits = static_cast<int64_t>(ir::storage_size::GetStorageBitWidth(dtype));
   if (bits <= 0 || bits % 8 != 0) return;  // sub-byte carrier: not this rule
-  auto box = BoxGranularity(components.fractal, components.slayout, bits / 8);
+  // MX scale boxes have a separate PTOAS contract. For packed FP4, convert
+  // the shared box dimensions to carrier units along the Cube packing axis.
+  const auto& layout = components.layout;
+  if (layout.fractal == ir::tile_view_semantics::kMXScaleFractal) return;
+  const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(layout, dtype);
   if (!box) return;
-  // Plain locals rather than a structured binding: the lambda below captures
-  // them, which C++17 does not allow for binding names.
-  // BoxGranularity uses bytes. Convert each logical FP4 box to the
-  // carrier units of TileTypeComponents on the axis packed in this space.
   const auto axis = GetPtoFp4LogicalAxis(space ? MemorySpaceToMLIR(*space) : "", components.dtype_str,
-                                         components.blayout, components.rows);
-  const int64_t logical_rows = box->first * (axis && components.slayout == ir::TileLayout::col_major ? 2 : 1);
-  const int64_t logical_cols =
-      box->second * (axis && components.slayout == ir::TileLayout::row_major ? 2 : 1);
+                                         layout.blayout, components.rows);
+  const int64_t logical_rows = box->rows * (axis && layout.slayout == ir::TileLayout::col_major ? 2 : 1);
+  const int64_t logical_cols = box->cols * (axis && layout.slayout == ir::TileLayout::row_major ? 2 : 1);
   const int64_t inner_rows = logical_rows / (axis == 0 ? 2 : 1);
   const int64_t inner_cols = logical_cols / (axis == 1 ? 2 : 1);
 
@@ -319,7 +300,7 @@ void CheckBoxedTileExtents(const DataType& dtype, std::optional<ir::MemorySpace>
 void CheckFlatTileExtents(const ir::TileType& tile_type, const TileTypeComponents& components,
                           const ir::Span* span) {
   // The boxed rule owns everything else; these two partition the tiles.
-  if (components.slayout != ir::TileLayout::none_box) return;
+  if (components.layout.IsBoxed()) return;
 
   const DataType& dtype = tile_type.dtype_;
   const int64_t bits = static_cast<int64_t>(ir::storage_size::GetStorageBitWidth(dtype));
@@ -329,8 +310,8 @@ void CheckFlatTileExtents(const ir::TileType& tile_type, const TileTypeComponent
   // `blayout` names the contiguous axis: row_major runs along the columns,
   // col_major along the rows. Any other value is a layout this rule does not
   // model, so leave it to PTOAS rather than guess.
-  const bool row_major = components.blayout == ir::TileLayout::row_major;
-  if (!row_major && components.blayout != ir::TileLayout::col_major) return;
+  const bool row_major = components.layout.IsRowMajor();
+  if (!row_major && components.layout.blayout != ir::TileLayout::col_major) return;
 
   // `ExtractTileTypeInfo` substitutes its struct default for a non-ConstInt
   // dimension, so checking one would report the placeholder rather than the
@@ -408,7 +389,7 @@ TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type, const std:
   // Valid extent is always conveyed dynamically via `valid_row` / `valid_col`
   // operands on `pto.alloc_tile`; the type string therefore always reads
   // `v_row=?, v_col=?`.  Subview result types infer static valid dims via
-  // InferSubviewTileTypeComponents (in pto_ops_common.cpp) separately.
+  // InferSubviewTileTypeComponents (in pto_ops_shared.cpp) separately.
   c.v_row = c.rows;
   c.v_col = c.cols;
   c.v_row_dynamic = true;
@@ -417,9 +398,7 @@ TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type, const std:
   if (const auto pitch = ir::tile_view_semantics::DenseVectorPitch(tile_type)) {
     (view.blayout == ir::TileLayout::col_major ? c.rows : c.cols) = *pitch;
   }
-  c.blayout = view.blayout;
-  c.slayout = view.slayout;
-  c.fractal = view.fractal;
+  c.layout = ir::tile_view_semantics::TileLayoutSpec::From(view);
   c.pad = view.pad;
   c.compact = view.compact;
   return c;

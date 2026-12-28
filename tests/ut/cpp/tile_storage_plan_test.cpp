@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -30,6 +31,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
@@ -174,6 +176,33 @@ void CheckBodyFacts() {
   assert(scale.mx_payload_var == param && !scale.byte_offset_expr);
 }
 
+void CheckDescriptorLayout() {
+  using ir::tile_view_semantics::GetBoxedTileAlignment;
+  using ir::tile_view_semantics::TileLayoutSpec;
+  using pypto::codegen::CheckBoxedTileExtents;
+  using pypto::codegen::FormatTileBufTypeString;
+  using pypto::codegen::TileTypeComponents;
+
+  const TileTypeComponents transposed{"f32", 8, 16, TileLayoutSpec::ZN()};
+  const auto box = GetBoxedTileAlignment(transposed.layout, DataType::FP32);
+  assert(box && box->rows == 8 && box->cols == 16);
+  CheckBoxedTileExtents(DataType::FP32, ir::MemorySpace::Mat, transposed, &span);
+
+  // MX scales have known geometry but are exempt from the ordinary whole-box check.
+  const TileTypeComponents mx{"ui8", 3, 1, TileLayoutSpec::ZZ(ir::tile_view_semantics::kMXScaleFractal)};
+  const auto mx_box = GetBoxedTileAlignment(mx.layout, DataType::UINT8);
+  assert(mx_box && mx_box->rows == 16 && mx_box->cols == 2);
+  CheckBoxedTileExtents(DataType::UINT8, ir::MemorySpace::Mat, mx, &span);
+
+  // Expanding packed carriers for Cube must leave the same descriptor reusable for Vec.
+  const TileTypeComponents fp4{pypto::codegen::DataTypeToMLIR(DataType::FP4E2M1X2), 16, 32,
+                               TileLayoutSpec::NZ()};
+  const auto mat = FormatTileBufTypeString("mat", fp4);
+  const auto vec = FormatTileBufTypeString("vec", fp4);
+  assert(mat.find("rows=32, cols=32, v_row=32, v_col=32") != std::string::npos);
+  assert(vec.find("rows=16, cols=32, v_row=16, v_col=32") != std::string::npos);
+}
+
 void CheckValidation() {
   auto storage = Storage("bad");
   ir::TileView boxed;
@@ -226,6 +255,7 @@ int main() {
   try {
     CheckGroupsAndPhi();
     CheckBodyFacts();
+    CheckDescriptorLayout();
     CheckValidation();
   } catch (const std::exception& error) {
     std::cerr << "Tile storage plan test failed: " << error.what() << '\n';

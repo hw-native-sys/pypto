@@ -369,24 +369,13 @@ codegen::TileTypeComponents InferSubviewTileTypeComponents(const ir::TileType& s
                                                            const ir::MakeTuple& shape_tuple,
                                                            const ir::MakeTuple& offset_tuple,
                                                            const std::string& dtype_str) {
-  codegen::TileTypeComponents c;
-  c.dtype_str = dtype_str;
-
   auto rows_const = As<ir::ConstInt>(shape_tuple.elements_[0]);
   auto cols_const = As<ir::ConstInt>(shape_tuple.elements_[1]);
   INTERNAL_CHECK(rows_const && cols_const) << "Subview shape must be static for PTO type inference";
-  c.rows = rows_const->value_;
-  c.cols = cols_const->value_;
-
   const auto tv = ir::tile_view_semantics::GetEffectiveTileView(source_tile_type);
-  c.blayout = tv.blayout;
-  c.slayout = tv.slayout;
-  c.fractal = tv.fractal;
-  c.pad = tv.pad;
-  c.compact = tv.compact;
-
-  c.v_row = c.rows;
-  c.v_col = c.cols;
+  const auto layout = ir::tile_view_semantics::TileLayoutSpec::From(tv);
+  codegen::TileTypeComponents c{dtype_str, rows_const->value_, cols_const->value_, layout,
+                                tv.pad,    tv.compact};
   c.v_row_dynamic = true;
   c.v_col_dynamic = true;
 
