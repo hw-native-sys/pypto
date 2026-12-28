@@ -125,7 +125,31 @@ class CarryReadCollector : public DeclaredReadCollector {
  private:
   std::map<VarPtr, std::vector<VarPtr>> sources_;
 
-  void VisitStmt_(const AssignStmtPtr& op) override { VisitExpr(op->value_); }
+  // Renaming a value or passing it into a loop only forwards a later read.
+  void VisitBinding(const VarPtr& result, const ExprPtr& value) {
+    if (const auto source = AsVarLike(value)) {
+      sources_[result].push_back(source);
+    } else {
+      VisitExpr(value);
+    }
+  }
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    // Defer only a metadata view's source. The other operands and attributes
+    // can read data, and a writeback produces a new value in the same slot.
+    const auto call = As<Call>(op->value_);
+    if (call && call->op_ && !call->args_.empty() &&
+        op_predicates::IsBufferAliasingViewOp(call->op_->name_) &&
+        OpRegistry::GetInstance().GetEntry(call->op_->name_).GetExecutionMemoryAccessEvidence() ==
+            ExecutionMemoryAccessEvidence::NoAccess) {
+      if (const auto source = AsVarLike(call->args_.front())) {
+        sources_[op->var_].push_back(source);
+        view_definition = call;
+      }
+    }
+    VisitBinding(op->var_, op->value_);
+    view_definition.reset();
+  }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
@@ -137,7 +161,7 @@ class CarryReadCollector : public DeclaredReadCollector {
     if (const auto loop = As<WhileStmt>(op)) VisitExpr(loop->condition_);
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
       const auto& arg = op->iter_args_[i];
-      VisitExpr(arg->initValue_);
+      VisitBinding(arg, arg->initValue_);
       if (i < op->return_vars_.size()) sources_[op->return_vars_[i]].push_back(arg);
     }
     VisitArm(op->body_, op->iter_args_);
@@ -148,8 +172,8 @@ class CarryReadCollector : public DeclaredReadCollector {
     VisitStmt(body->stmts_);
     for (size_t i = 0; i < body->yield_values_.size(); ++i) {
       const auto& value = body->yield_values_[i];
-      if (const auto source = AsVarLike(value); source && i < results.size()) {
-        sources_[results[i]].push_back(source);
+      if (i < results.size()) {
+        VisitBinding(results[i], value);
       } else {
         VisitExpr(value);
       }

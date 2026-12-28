@@ -2402,7 +2402,8 @@ class AfterLoop:
             with pytest.raises(ValueError, match=r"current.*update.*same slot.*ping"):
                 _run_full_pipeline(pl.parse_program(source), "AllocateMemoryAddr")
 
-    def test_stage_guard_preserves_loop_carry(self, ascend_backend, planner, buffer_ir):
+    @pytest.mark.parametrize("indirect", [False, True])
+    def test_stage_guard_preserves_loop_carry(self, ascend_backend, planner, buffer_ir, indirect):
         # For i = 0 the second iteration must return the first iteration's load.
         source = """
 @pl.program
@@ -2427,11 +2428,57 @@ class InsideLoop:
             else:
                 result = pl.yield_(current)
             final = pl.yield_(result)
-        pl.store(final, [0, 0], out)
 """
+        if indirect:
+            source += """
+        alias = final
+        view = pl.tile.slice(alias, [8, 32], [0, 0])
+        for j, (inner,) in pl.range(2, init_values=(view,)):
+            pl.store(inner, [0, 0], out)
+            unused = pl.yield_(inner)
+"""
+        else:
+            source += "        pl.store(final, [0, 0], out)\n"
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
             with pytest.raises(ValueError, match=r"current.*update.*same slot.*ping"):
                 _run_full_pipeline(pl.parse_program(source), "AllocateMemoryAddr")
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("binding", ["alias", "view", "nested"])
+    def test_forwarded_accumulator_handle(self, ascend_backend, planner, buffer_ir, binding):
+        source = """
+@pl.program
+class ForwardHandle:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, a: pl.Tensor[[16, 16], pl.BF16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        src = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(src, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(src, target_memory=pl.Mem.Right)
+        acc: pl.Tile[[16, 16], pl.FP32, pl.MemRef("slot"), pl.Mem.Acc] = (
+            pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+        )
+        for i, (state,) in pl.range(2, init_values=(acc,)):
+            first = pl.tile.matmul_acc(state, lhs, rhs)
+            pl.store(first, [0, 0], out)
+"""
+        if binding == "nested":
+            source += """
+            for j, (inner,) in pl.range(2, init_values=(state,)):
+                second = pl.tile.matmul_acc(inner, lhs, rhs)
+                pl.store(second, [0, 0], out)
+                updated = pl.yield_(second)
+            result = pl.yield_(updated)
+"""
+        else:
+            value = "state" if binding == "alias" else "pl.tile.slice(state, [16, 16], [0, 0])"
+            source += f"""
+            handle = {value}
+            second = pl.tile.matmul_acc(handle, lhs, rhs)
+            pl.store(second, [0, 0], out)
+            result = pl.yield_(second)
+"""
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+            _run_full_pipeline(pl.parse_program(source), "AllocateMemoryAddr")
 
     def test_mixed_handle_join_preserves_payload(self, ascend_backend, planner, buffer_ir):
         source = """
