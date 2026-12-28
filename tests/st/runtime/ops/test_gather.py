@@ -46,6 +46,7 @@ import torch
 from harness import st
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
+from pypto.pypto_core.passes import MemoryPlanner
 
 # --- Shared init helpers ---
 
@@ -1272,6 +1273,70 @@ def _flat_gather_narrow_case(valid_shape, dtype, computed_index):
     )
 )
 def test_flat_gather_narrow(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def _conditional_gather_rows(
+    src: pl.Tensor[[4, 16], pl.BF16],
+    idx: pl.Tensor[[2], pl.INT32],
+    out: pl.Out[pl.Tensor[[6, 16], pl.BF16]],
+):
+    with pl.spmd(1):
+        scratch = pl.tile.full([2, 16], dtype=pl.BF16, value=2.0)
+        pl.tile.store(scratch, [2, 0], out)
+        tile = pl.tile.full([2, 16], dtype=pl.BF16, value=0.0)
+        other = pl.tile.full([2, 16], dtype=pl.BF16, value=3.0)
+        if pl.read(idx, [pl.tile.get_block_idx()]) > 0:
+            tile = pl.tile.gather_row(tile, src, [0, 0], [0, 0], [1, 16])
+        else:
+            tile = other
+        for r in pl.range(2):
+            row = pl.read(idx, [r])
+            if row >= 0:
+                tile = pl.tile.gather_row(tile, src, [r, 0], [pl.cast(row, pl.INDEX), 0], [1, 16])
+        pl.tile.store(tile, [0, 0], out)
+        # Keep the else source live across the loop so it needs its own storage.
+        pl.tile.store(other, [4, 0], out)
+    return out
+
+
+def _conditional_gather_golden(tensors):
+    rows = tensors["idx"].tolist()
+    expected = torch.full_like(tensors["out"], 3)
+    expected[2:4] = 2
+    if rows[0] > 0:
+        expected[:2] = 0
+        expected[0] = tensors["src"][0]
+    for r, row in enumerate(rows):
+        if row >= 0:
+            expected[r] = tensors["src"][row]
+    return expected
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@pytest.mark.compile(memory_planner=MemoryPlanner.PYPTO, enable_buffer_ir=False)
+@st.cases(
+    *(
+        st.case(
+            _conditional_gather_rows,
+            inputs={
+                "src": st.arange(8, 72, dtype=torch.bfloat16, shape=(4, 16)),
+                "idx": st.tensor(
+                    (2,), torch.int32, init=lambda rows=rows: torch.tensor(rows, dtype=torch.int32)
+                ),
+                "out": st.zeros((6, 16), torch.bfloat16),
+            },
+            name=f"conditional_gather_rows_{rows[0]}_{rows[1]}",
+            golden=_conditional_gather_golden,
+            rtol=0,
+            atol=0,
+        )
+        for rows in ((1, -1), (-1, 2), (1, 2))
+    )
+)
+def test_conditional_gather_row_loop_carry(case_run):
+    """A partial write must preserve the skipped row and both rows of the live else source (#3946)."""
     case_run.assert_passed()
 
 
