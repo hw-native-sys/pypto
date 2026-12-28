@@ -625,6 +625,7 @@ class Case:
     _bound_enable_buffer_ir_explicit: bool = field(default=False, init=False, repr=False)
     _bound_codegen_only: bool = field(default=False, init=False, repr=False)
     _bound_dump_passes: bool = field(default=False, init=False, repr=False)
+    _bound_urma_debug_checks: bool | None = field(default=None, init=False, repr=False)
     _bound_sync_strategy: AutoSyncStrategy | None = field(default=None, init=False, repr=False)
     _bound_enable_software_pipeline: bool | None = field(default=None, init=False, repr=False)
     _bound_runtime: RuntimeKind | None = field(default=None, init=False, repr=False)
@@ -718,6 +719,9 @@ class Case:
     def get_dump_passes(self) -> bool:
         return self._bound_dump_passes
 
+    def get_urma_debug_checks(self) -> bool | None:
+        return self._bound_urma_debug_checks
+
     def get_sync_strategy(self) -> AutoSyncStrategy | None:
         return self._bound_sync_strategy
 
@@ -757,6 +761,7 @@ class Case:
         bound._bound_enable_buffer_ir_explicit = self._bound_enable_buffer_ir_explicit
         bound._bound_codegen_only = self._bound_codegen_only
         bound._bound_dump_passes = self._bound_dump_passes
+        bound._bound_urma_debug_checks = self._bound_urma_debug_checks
         bound._bound_sync_strategy = self._bound_sync_strategy
         bound._bound_enable_software_pipeline = self._bound_enable_software_pipeline
         bound._bound_runtime = self._bound_runtime
@@ -787,6 +792,7 @@ class Case:
         enable_buffer_ir: bool | Any = _UNSET,
         codegen_only: bool | Any = _UNSET,
         dump_passes: bool | Any = _UNSET,
+        urma_debug_checks: bool | Any = _UNSET,
         sync_strategy: AutoSyncStrategy | None | Any = _UNSET,
         enable_software_pipeline: bool | None | Any = _UNSET,
         runtime: RuntimeKind | None | Any = _UNSET,
@@ -826,6 +832,9 @@ class Case:
             _require_opt_type(self.name, "enable_buffer_ir", enable_buffer_ir, bool, allow_none=False)
             bound._bound_enable_buffer_ir = enable_buffer_ir
             bound._bound_enable_buffer_ir_explicit = True
+        if urma_debug_checks is not _UNSET:
+            _require_opt_type(self.name, "urma_debug_checks", urma_debug_checks, bool, allow_none=False)
+            bound._bound_urma_debug_checks = urma_debug_checks
         _apply_extended_bind_knobs(
             bound,
             self.name,

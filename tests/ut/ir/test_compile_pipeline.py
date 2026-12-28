@@ -84,6 +84,32 @@ def test_buffer_ir_option_survives_nested_pipeline_contexts(tmp_path, mode, enab
 
 
 @pytest.mark.parametrize("mode", ["plain", "dump", "profiling", "dump_and_profiling"])
+def test_urma_debug_checks_survive_nested_pipeline_contexts(tmp_path, mode):
+    default = passes.get_default_urma_debug_checks()
+    assert passes.PassContext([]).get_urma_debug_checks() is default
+    seen = []
+
+    def observe(_pass: passes.Pass, _program: ir.Program) -> None:
+        seen.append(passes.PassContext.current_urma_debug_checks())
+
+    instrument = passes.CallbackInstrument(before_pass=observe, name="ObserveUrmaChecks")
+    profiling = CompileProfiler() if "profiling" in mode else nullcontext()
+    with passes.PassContext([instrument], urma_debug_checks=not default) as outer, profiling:
+        _run_pass_pipeline(
+            _scalar_program(),
+            operation="lower",
+            dump_passes="dump" in mode,
+            passes_dump_dir=str(tmp_path / "passes"),
+        )
+        assert passes.PassContext.current() is outer
+        with passes.PassContext([]):
+            assert passes.PassContext.current_urma_debug_checks() is default
+        assert passes.PassContext.current_urma_debug_checks() is not default
+    assert seen and set(seen) == {not default}
+    assert passes.PassContext.current_urma_debug_checks() is default
+
+
+@pytest.mark.parametrize("mode", ["plain", "dump", "profiling", "dump_and_profiling"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_software_pipeline_option_survives_nested_pipeline_contexts(tmp_path, mode, enabled):
     """Dump and profiling contexts must preserve the selected lowering strategy."""

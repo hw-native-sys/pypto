@@ -2411,7 +2411,7 @@ def test_reg_spill_policy_only_stamps_vf_helpers(tmp_path, monkeypatch, allowed)
         helpers=(cast(codegen.VFHelper, helper("vf")), cast(codegen.VFHelper, helper("simt"))),
         allow_reg_spill=allowed,
     )
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True, ptoas=pto_backend._PTOASOptions())
     assert result.error is None
     vf = result.files["vpto/mixed/vf.pto"]
     assert vf.startswith(f"// pypto.reg_spill: {'allow' if allowed else 'deny'}\n")
@@ -2463,7 +2463,7 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
     )
     if allowed is not None:
         unit.allow_reg_spill = allowed
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True, ptoas=pto_backend._PTOASOptions())
     assert result.error is None
     source = result.files[f"vpto/register_kernel/{helper.symbol}.pto"]
     policy = "allow" if allowed is True else "deny"

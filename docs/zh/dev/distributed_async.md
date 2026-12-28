@@ -1,9 +1,9 @@
 # 异步传输校验（Async Transfer Validation）
 
 `pld.tensor.put_async` 和 `pld.tensor.get_async` 在 A5 后端下降为按 dtype 后缀命名的
-外部 helper 调用（`pypto_urma_{put,get}_async_<dtype>`）。helper 会同时校验两端张量的
-范围与通信窗口，通过 IR `engines` 字段申请 URMA workspace，并复用现有运行时入口提交；
-它从不轮询。完成由所属任务拥有：提交时会注册该请求的完成条件，因此后续以目标为
+外部 helper 调用（`pypto_urma_{put,get}_async_<dtype>`）。同一模块中每个实际使用的方向和
+dtype 组合只生成一个函数。该函数使用 IR `engines` 字段申请的 URMA workspace，通过运行时
+提交请求，无需轮询。所属任务负责完成跟踪。提交时会注册该请求的完成条件，因此后续以目标为
 输入的任务要等传输完成后才会被释放。
 远端端点（`put_async.dst` 或 `get_async.src`）必须是窗口绑定的 `DistributedTensor`。
 本地端点（`put_async.src` 或 `get_async.dst`）可以是普通 `Tensor`，也可以是另一通信域的
@@ -23,6 +23,34 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
   动态长度可能大于一，因此不能跳过。
   所以 `[16, 64]` 中的 `[1, 32]` 和 `[2, 4, 64]` 中的 `[1, 2, 64]` 连续，
   而对应的 `[2, 32]` 和 `[2, 1, 64]` 不连续。
+
+## 张量 PUT 和 GET 的设备端参数校验
+
+PyPTO 编译器的 Debug 构建默认开启校验，Release 和 RelWithDebInfo 构建（定义了
+`NDEBUG`）默认关闭。可用 `passes.get_default_urma_debug_checks()` 查询当前安装包的默认值。
+使用 Release 安装包排查问题时，可在编译程序时显式打开校验。
+
+```python
+from pypto import passes
+
+with passes.PassContext([], urma_debug_checks=True):
+    compiled = program.compile(config=cfg)
+```
+
+开启校验后，生成的代码会在提交前逐维检查原始偏移和传输长度。例如，每行有 64 个元素时，
+从列偏移 50 开始传输 32 个元素会跨行。即使下一行仍在分配范围内，校验也会拒绝该请求。
+helper 会检查 peer 是否有效、workspace 是否存在、字节数是否合法、基址加偏移是否溢出，
+以及两端视图和远端窗口是否越界。校验失败时通过任务上报 `ASYNC_COMPLETION_INVALID`。
+若派发参数指针为空，则在读取上下文前触发 trap。
+
+设置 `urma_debug_checks=False` 后，调用方须提供有效的 workspace，确保 peer 位于通信域内且
+不是本卡。两端区域都必须连续且逐维合法，传输字节数须为元素大小的正整数倍。
+偏移、长度和地址必须可表示，两端视图与远端窗口的容量必须足够。
+违反这些前置条件可能读写错误地址，且无法保证报错。
+
+该选项独立于 IR 验证等级，仅作用于上述两个张量算子。Tile 算子、session 等待、
+任务完成登记和运行时提交失败处理均保持不变。JIT 缓存区分两种模式。
+重放已保存的二进制会沿用编译时的模式，切换模式需要重新编译。
 
 ## A5 URMA 显式会话的连续 GET 与 PUT
 
@@ -143,10 +171,9 @@ URMA workspace，并要求通信域申请 `workspace_engines=("urma",)`。
 其连续布局字节数（`product(shape) * dtype_bytes`）必须不超过分配的逻辑大小；即使程序只访问前缀，
 过大的视图也会被拒绝。槽位的物理 cache-line 对齐填充不能通过视图访问。verifier
 还拒绝非窗口的远端端点、非连续区域、缺少 offset/shape 参数、负的常量 peer、非法 engine，
-以及不满足其端点视图的传输区域。符号化的视图或槽位大小在 host 执行 window 声明时检查，早于其消费者。
-生成的 helper 在运行时拒绝非法 peer（`peer < 0`、`peer >= nranks` 或
-`peer == rankId`）、越界的端点或窗口字节范围、为零/未对齐的字节数以及缺失的
-workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
+以及静态可知的端点视图越界。两种模式都会在编译时拒绝常量字节数或偏移溢出。
+符号化的视图或槽位大小在 host 执行 window 声明时检查，早于其消费者。
+两种模式均不会回退到 SDMA 或 RDMA。
 
 **兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期

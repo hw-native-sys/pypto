@@ -760,6 +760,11 @@ def _build_item_pass_context(
         enable_software_pipeline=ctx_sw_pipe,
         report_hardware_loops=report_hardware_loops,
         sync_strategy=ctx_sync,
+        urma_debug_checks=(
+            item_compile.urma_debug_checks
+            if item_compile.urma_debug_checks is not None
+            else _passes.PassContext.current_urma_debug_checks()
+        ),
     )
 
 
@@ -814,6 +819,7 @@ def test_config(request, _session_test_config) -> Iterator[RunConfig]:
             "enable_pypto_l0c_double_buffer",
             "runtime",
             "enable_software_pipeline",
+            "urma_debug_checks",
         }
         & item_compile.explicit_keys
     )
@@ -1102,7 +1108,7 @@ def pytest_configure(config):
         "markers",
         "compile(memory_planner=..., enable_buffer_ir=..., strategy=..., "
         "enable_pypto_l0c_double_buffer=..., codegen_only=..., dump_passes=..., sync_strategy=..., "
-        "enable_software_pipeline=..., runtime=..., num_sub_workers=..., "
+        "enable_software_pipeline=..., urma_debug_checks=..., runtime=..., num_sub_workers=..., "
         "aicpu_thread_num=...): override Stage 1 compilation knobs "
         "for this test item or class. Precedence: inner @pytest.mark.compile > "
         "outer @pytest.mark.compile > CLI (--memory-planner / --strategy).",
@@ -1174,6 +1180,7 @@ _COMPILE_MARKER_KEYS: frozenset[str] = frozenset(
         "dump_passes",
         "sync_strategy",
         "enable_software_pipeline",
+        "urma_debug_checks",
         "runtime",
         "num_sub_workers",
         "aicpu_thread_num",
@@ -1295,12 +1302,10 @@ def _normalize_compile_kwarg(key: str, val: Any, label: str) -> Any:  # noqa: PL
             f"{label}: @pytest.mark.compile(memory_planner=...) expects MemoryPlanner, None, "
             f"or one of {sorted(_MEMORY_PLANNER_NAMES)}, got {val!r}"
         )
-    if key == "enable_buffer_ir":
+    if key in {"enable_buffer_ir", "urma_debug_checks"}:
         if type(val) is bool:
             return val
-        raise pytest.UsageError(
-            f"{label}: @pytest.mark.compile(enable_buffer_ir=...) expects bool, got {val!r}"
-        )
+        raise pytest.UsageError(f"{label}: @pytest.mark.compile({key}=...) expects bool, got {val!r}")
     if key == "codegen_only":
         if type(val) is bool:
             return val
@@ -2182,6 +2187,7 @@ def _bind_declared_case_for_item(
         "dump_passes",
         "sync_strategy",
         "enable_software_pipeline",
+        "urma_debug_checks",
         "runtime",
         "num_sub_workers",
         "aicpu_thread_num",

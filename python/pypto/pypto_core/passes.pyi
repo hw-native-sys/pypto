@@ -204,6 +204,10 @@ def get_default_diagnostic_phase() -> DiagnosticPhase:
 def get_verified_properties() -> IRPropertySet:
     """Get the set of properties automatically verified during compilation."""
 
+def get_default_urma_debug_checks() -> bool:
+    """Whether this compiler build enables A5 tensor URMA validation by default."""
+    ...
+
 def get_default_verification_level() -> VerificationLevel:
     """Get the default verification level (from PYPTO_VERIFY_LEVEL env var, default: Basic)."""
 
@@ -320,6 +324,7 @@ class PassContext:
         enable_software_pipeline: bool = False,
         report_hardware_loops: bool = False,
         sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+        urma_debug_checks: bool = ...,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -334,6 +339,9 @@ class PassContext:
         from the context.
 
         ``sync_strategy`` selects EVENT (default) or BUFID (A5 only).
+
+        ``urma_debug_checks`` emits device argument checks for A5 tensor put_async
+        and get_async. It defaults to on in Debug builds and off in Release.
 
         ``enable_buffer_ir`` defaults to true and selects supported whole kernels
         for Buffer IR. Unsupported kernels retain Tile; false selects Tile for all.
@@ -392,6 +400,15 @@ class PassContext:
 
     def get_enable_software_pipeline(self) -> bool:
         """Get whether eligible pipeline loops use explicit software pipelining."""
+        ...
+
+    def get_urma_debug_checks(self) -> bool:
+        """Whether to emit A5 tensor URMA argument checks."""
+        ...
+
+    @staticmethod
+    def current_urma_debug_checks() -> bool:
+        """Get the active URMA check mode or the compiler build default."""
         ...
 
     def get_enable_pypto_l0c_double_buffer(self) -> bool:
@@ -1186,6 +1203,7 @@ __all__ = [
     "DiagnosticInstrument",
     "get_verified_properties",
     "get_default_verification_level",
+    "get_default_urma_debug_checks",
     "get_default_diagnostic_phase",
     "get_default_verify_properties",
     "get_structural_properties",

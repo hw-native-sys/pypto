@@ -41,6 +41,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "src/backend/ascend/pto_ops_internal.h"
@@ -1080,9 +1081,9 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
 //       dst_byte_offset, src_byte_offset, nbytes, peer,
 //       dst_extent, src_extent)
 //
-// The helper resolves the peer MR, validates the URMA workspace and submits
-// through ``send_request_entry``; codegen supplies the base pointers, byte
-// offsets, the byte count, the peer index and each endpoint's byte span.
+// The helper resolves the peer MR and submits through ``send_request_entry``.
+// Only checked helpers consume the endpoint spans; unchecked calls pass zero
+// in both slots to keep the same private ABI.
 // Nothing is staged through UB and
 // no ``pto.comm.tput``/``tget`` is emitted, so the transfer keeps the
 // producer-InOut -> consumer-In completion contract of the enclosing task.
@@ -1133,6 +1134,32 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
 
   const size_t rank = dst_type->shape_.size();
   INTERNAL_CHECK_SPAN(rank >= 1, op->span_) << op_name << " requires rank >= 1";
+  const bool checks = ir::PassContext::CurrentUrmaDebugChecks();
+
+  // A failed constant fold must never turn a known overflow into unchecked
+  // device arithmetic. Only a genuinely symbolic value needs runtime code.
+  auto checked_product = [&](int64_t a, int64_t b, const char* quantity) {
+    int64_t result = 0;
+    CHECK_SPAN(!__builtin_mul_overflow(a, b, &result), op->span_)
+        << op_name << " static " << quantity << " overflows int64: " << a << " * " << b;
+    return result;
+  };
+  auto constant_int = [](const ExprPtr& expr) -> std::optional<int64_t> {
+    if (auto constant = As<ir::ConstInt>(expr)) return constant->value_;
+    return std::nullopt;
+  };
+  auto static_byte_count = [&](const std::vector<ExprPtr>& shape) -> std::optional<int64_t> {
+    int64_t bytes = element_bytes;
+    bool dynamic = false;
+    for (const auto& dim : shape) {
+      if (const auto extent = constant_int(dim)) {
+        bytes = checked_product(bytes, *extent, "byte count");
+      } else {
+        dynamic = true;
+      }
+    }
+    return dynamic ? std::nullopt : std::optional<int64_t>(bytes);
+  };
 
   // Logical element strides. A direct parameter's wrapper pointer already
   // includes Tensor.start_offset, so only the subregion coordinates contribute
@@ -1155,38 +1182,30 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
     return strides;
   };
 
-  // Sum(coordinate[i] * stride[i]) in elements. A fully static subregion folds
-  // to one constant; only a dynamic coordinate needs the arithmetic. When it is
-  // emitted, GetIndexOffsetCodes clamps each coordinate non-negative, matching
-  // the partition_view path: a negative coordinate is a verifier error, but
-  // codegen must still not produce a negative address if one slips through.
-  auto constant_int = [](const ExprPtr& expr) -> std::optional<int64_t> {
-    if (auto constant = As<ir::ConstInt>(expr)) return constant->value_;
-    return std::nullopt;
-  };
-  auto static_element_offset = [&](const ir::TensorTypePtr& type,
-                                   const std::vector<ExprPtr>& offsets) -> std::optional<int64_t> {
+  // Check the constant part even when a different coordinate is symbolic.
+  // All valid terms are non-negative, so dynamic terms cannot undo overflow.
+  auto emit_byte_offset = [&](const ir::TensorTypePtr& type, const std::vector<ExprPtr>& offsets) {
     const auto strides = logical_strides(type);
     int64_t total = 0;
+    bool dynamic = false;
     for (size_t i = 0; i < offsets.size(); ++i) {
       const auto coordinate = constant_int(offsets[i]);
       const auto stride = constant_int(strides[i]);
-      if (!coordinate.has_value() || !stride.has_value()) return std::nullopt;
-      int64_t term = 0;
-      if (__builtin_mul_overflow(*coordinate, *stride, &term) ||
-          __builtin_add_overflow(total, term, &total)) {
-        return std::nullopt;
+      if (!coordinate || !stride) {
+        dynamic = true;
+        continue;
       }
+      const auto term = checked_product(*coordinate, *stride, "element offset");
+      CHECK_SPAN(!__builtin_add_overflow(total, term, &total), op->span_)
+          << op_name << " static element offset overflows int64 at dimension " << i;
     }
-    return total;
-  };
-  auto emit_element_offset = [&](const ir::TensorTypePtr& type, const std::vector<ExprPtr>& offsets,
-                                 std::optional<int64_t> known) -> std::string {
-    if (known.has_value()) return codegen.GetOrEmitConstant(*known, DataType::INDEX);
-    const auto strides = logical_strides(type);
+    const auto bytes = checked_product(total, element_bytes, "byte offset");
+    if (!dynamic) return codegen.GetOrEmitConstant(bytes, DataType::INT64);
+
     std::string sum = codegen.GetOrEmitConstant(static_cast<int64_t>(0), DataType::INDEX);
     for (size_t i = 0; i < offsets.size(); ++i) {
-      const std::string coordinate = GetIndexOffsetCodes({offsets[i]}, codegen).front();
+      const std::string coordinate = checks ? GetIndexOffsetCodes({offsets[i]}, codegen).front()
+                                            : GetSizeCodes({offsets[i]}, codegen).front();
       const std::string stride = GetSizeCodes({strides[i]}, codegen).front();
       const std::string term = codegen.NewTemp();
       codegen.Emit(term + " = arith.muli " + coordinate + ", " + stride + " : index");
@@ -1194,36 +1213,14 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
       codegen.Emit(next + " = arith.addi " + sum + ", " + term + " : index");
       sum = next;
     }
-    return sum;
-  };
-
-  const std::string element_bytes_index = codegen.GetOrEmitConstant(element_bytes, DataType::INDEX);
-  auto emit_byte_offset = [&](const std::string& elements_index, std::optional<int64_t> known_elements) {
-    if (known_elements.has_value()) {
-      int64_t known_bytes = 0;
-      if (!__builtin_mul_overflow(*known_elements, element_bytes, &known_bytes)) {
-        return codegen.GetOrEmitConstant(known_bytes, DataType::INT64);
-      }
-      // Overflow: fall through to the runtime multiply rather than wrap.
-    }
+    const auto element_bytes_index = codegen.GetOrEmitConstant(element_bytes, DataType::INDEX);
     const std::string bytes_index = codegen.NewTemp();
-    codegen.Emit(bytes_index + " = arith.muli " + elements_index + ", " + element_bytes_index + " : index");
+    codegen.Emit(bytes_index + " = arith.muli " + sum + ", " + element_bytes_index + " : index");
     const std::string bytes_i64 = codegen.NewTemp();
     codegen.Emit(bytes_i64 + " = arith.index_cast " + bytes_index + " : index to i64");
     return bytes_i64;
   };
 
-  auto static_byte_count = [&](const std::vector<ExprPtr>& shape) -> std::optional<int64_t> {
-    int64_t elements = 1;
-    for (const auto& dim : shape) {
-      const auto extent = constant_int(dim);
-      if (!extent.has_value() || *extent <= 0) return std::nullopt;
-      if (__builtin_mul_overflow(elements, *extent, &elements)) return std::nullopt;
-    }
-    int64_t bytes = 0;
-    if (__builtin_mul_overflow(elements, element_bytes, &bytes)) return std::nullopt;
-    return bytes;
-  };
   auto emit_byte_count = [&](const std::vector<ExprPtr>& shape, std::optional<int64_t> known) {
     if (known.has_value()) return codegen.GetOrEmitConstant(*known, DataType::INT64);
     std::string elements_i64 = codegen.GetOrEmitConstant(static_cast<int64_t>(1), DataType::INT64);
@@ -1241,53 +1238,11 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
     return bytes_i64;
   };
 
-  // Byte span of the whole tensor view, stride gaps included:
-  //   (1 + sum((shape_i - 1) * stride_i)) * sizeof(T)
-  // A canonical packed view reduces to prod(shape) * sizeof(T). The adapter
-  // bounds a dynamic subregion against this span, so it must cover gaps: the
-  // IR verifier only bounds static coordinates, and the enclosing window holds
-  // every registered buffer, so a window-only check would let an offset past
-  // one tensor overwrite the next.
-  auto static_span_bytes = [&](const ir::TensorTypePtr& type) -> std::optional<int64_t> {
-    const auto strides = logical_strides(type);
-    int64_t elements = 1;
-    for (size_t i = 0; i < type->shape_.size(); ++i) {
-      const auto dim = constant_int(type->shape_[i]);
-      const auto stride = constant_int(strides[i]);
-      if (!dim.has_value() || !stride.has_value() || *dim <= 0) return std::nullopt;
-      int64_t span = 0;
-      if (__builtin_mul_overflow(*dim - 1, *stride, &span) ||
-          __builtin_add_overflow(elements, span, &elements)) {
-        return std::nullopt;
-      }
-    }
-    int64_t bytes = 0;
-    if (__builtin_mul_overflow(elements, element_bytes, &bytes)) return std::nullopt;
-    return bytes;
-  };
-  auto emit_span_bytes = [&](const ir::TensorTypePtr& type) -> std::string {
-    const auto known = static_span_bytes(type);
-    if (known.has_value()) return codegen.GetOrEmitConstant(*known, DataType::INT64);
-    const auto strides = logical_strides(type);
-    const std::string one_index = codegen.GetOrEmitConstant(static_cast<int64_t>(1), DataType::INDEX);
-    std::string elements_index = one_index;
-    for (size_t i = 0; i < type->shape_.size(); ++i) {
-      const std::string dim = GetSizeCodes({type->shape_[i]}, codegen).front();
-      const std::string stride = GetSizeCodes({strides[i]}, codegen).front();
-      const std::string extent = codegen.NewTemp();
-      codegen.Emit(extent + " = arith.subi " + dim + ", " + one_index + " : index");
-      const std::string term = codegen.NewTemp();
-      codegen.Emit(term + " = arith.muli " + extent + ", " + stride + " : index");
-      const std::string next = codegen.NewTemp();
-      codegen.Emit(next + " = arith.addi " + elements_index + ", " + term + " : index");
-      elements_index = next;
-    }
-    const std::string bytes_index = codegen.NewTemp();
-    codegen.Emit(bytes_index + " = arith.muli " + elements_index + ", " + element_bytes_index + " : index");
-    const std::string bytes_i64 = codegen.NewTemp();
-    codegen.Emit(bytes_i64 + " = arith.index_cast " + bytes_index + " : index to i64");
-    return bytes_i64;
-  };
+  // ValidateAsyncEndpointView requires dense row-major storage on both ends,
+  // so each view's byte span is exactly its full byte count. Check constant
+  // products even when no span is passed, before building implicit strides.
+  const auto dst_span = static_byte_count(dst_type->shape_);
+  const auto src_span = static_byte_count(src_type->shape_);
 
   std::vector<ExprPtr> dst_offsets;
   std::vector<ExprPtr> src_offsets;
@@ -1313,39 +1268,28 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
     transfer_shape = shape_tuple->elements_;
   }
 
-  // The full-slice form transfers nothing outside the view origin, so both
-  // element offsets are the static zero.
-  const auto dst_static_elements =
-      n == 6 ? static_element_offset(dst_type, dst_offsets) : std::optional<int64_t>(0);
-  const auto src_static_elements =
-      n == 6 ? static_element_offset(src_type, src_offsets) : std::optional<int64_t>(0);
-  const std::string dst_byte_offset =
-      emit_byte_offset(emit_element_offset(dst_type, dst_offsets, dst_static_elements), dst_static_elements);
-  const std::string src_byte_offset =
-      emit_byte_offset(emit_element_offset(src_type, src_offsets, src_static_elements), src_static_elements);
-  std::string byte_count = emit_byte_count(transfer_shape, static_byte_count(transfer_shape));
+  // A full view starts at the wrapper pointer on both endpoints.
+  const std::string zero_bytes = codegen.GetOrEmitConstant(int64_t{0}, DataType::INT64);
+  const std::string dst_byte_offset = n == 6 ? emit_byte_offset(dst_type, dst_offsets) : zero_bytes;
+  const std::string src_byte_offset = n == 6 ? emit_byte_offset(src_type, src_offsets) : zero_bytes;
+  std::string byte_count =
+      emit_byte_count(transfer_shape, n == 6 ? static_byte_count(transfer_shape) : dst_span);
   // A dynamic subregion can satisfy the flattened span check and still cross
   // an inner dimension: a 32-wide row slice starting at a runtime column 50 of
   // a 64-wide row is contiguous in memory but selects different elements than
   // the rectangle. The IR verifier bounds static coordinates per dimension, so
   // reproduce that check at runtime. An invalid region collapses to a zero
   // byte count, which the helper rejects with the async-invalid error.
-  if (n == 6) {
+  if (checks && n == 6) {
     const std::string zero_index = codegen.GetOrEmitConstant(static_cast<int64_t>(0), DataType::INDEX);
     // GetIndexOffsetCodes clamps to zero so a negative coordinate cannot reach
     // address generation. That also makes a non-negative check on its result
     // vacuous, so the guard reads the unclamped index value instead; clamping
     // remains in place for the emitted byte offset.
-    auto unclamped_offset = [&](const ExprPtr& expr) -> std::string {
-      if (auto constant = As<ir::ConstInt>(expr)) {
-        return codegen.GetOrEmitConstant(constant->value_, DataType::INDEX);
-      }
-      return codegen.EmitCastToIndex(expr, codegen.GetExprAsCode(expr));
-    };
     std::string in_bounds;
     auto append_dim_checks = [&](const ir::TensorTypePtr& type, const std::vector<ExprPtr>& offsets) {
       for (size_t dim = 0; dim < type->shape_.size(); ++dim) {
-        const std::string off = unclamped_offset(offsets[dim]);
+        const std::string off = GetSizeCodes({offsets[dim]}, codegen).front();
         const std::string extent = GetSizeCodes({transfer_shape[dim]}, codegen).front();
         const std::string limit = GetSizeCodes({type->shape_[dim]}, codegen).front();
         // `off + extent <= limit` can wrap for large runtime coordinates and
@@ -1381,13 +1325,12 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
     };
     append_dim_checks(dst_type, dst_offsets);
     append_dim_checks(src_type, src_offsets);
-    const std::string zero_bytes = codegen.GetOrEmitConstant(static_cast<int64_t>(0), DataType::INT64);
     const std::string guarded = codegen.NewTemp();
     codegen.Emit(guarded + " = arith.select " + in_bounds + ", " + byte_count + ", " + zero_bytes + " : i64");
     byte_count = guarded;
   }
-  const std::string dst_extent = emit_span_bytes(dst_type);
-  const std::string src_extent = emit_span_bytes(src_type);
+  const std::string dst_extent = checks ? emit_byte_count(dst_type->shape_, dst_span) : zero_bytes;
+  const std::string src_extent = checks ? emit_byte_count(src_type->shape_, src_span) : zero_bytes;
   // The helper takes a 64-bit rank coordinate. Keeping the full width avoids
   // aliasing a wide value (2**32 + 1) to a valid but unintended rank.
   const std::string peer = codegen.EmitCastToI64(op->args_[1], codegen.GetExprAsCode(op->args_[1]));

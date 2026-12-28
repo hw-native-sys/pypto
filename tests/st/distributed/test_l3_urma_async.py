@@ -1381,8 +1381,15 @@ class TestL3UrmaAsync:
     """
 
     @st.cases(
-        pytest.param(_EXCHANGE_P2_CASE, marks=pytest.mark.multi_card(2)),
-        pytest.param(_EXCHANGE_P4_CASE, marks=pytest.mark.multi_card(4)),
+        *[
+            pytest.param(
+                case,
+                marks=(pytest.mark.multi_card(nr), pytest.mark.compile(urma_debug_checks=checks)),
+                id=f"p{nr}-checks-{checks}",
+            )
+            for nr, case in ((2, _EXCHANGE_P2_CASE), (4, _EXCHANGE_P4_CASE))
+            for checks in (False, True)
+        ],
     )
     def test_exchange_values(self, case_run):
         case_run.assert_passed()
@@ -1532,6 +1539,7 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
+    @pytest.mark.compile(urma_debug_checks=True)
     @st.cases(st.case(functools.partial(_build_bad_peer, 2), name="urma_invalid_peer_p2"))
     def test_invalid_peer_fails_loudly(self, case_run, test_config, capfd):
         """A runtime peer equal to the domain's rank count is rejected."""
@@ -1539,6 +1547,7 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
+    @pytest.mark.compile(urma_debug_checks=True)
     @st.cases(st.case(functools.partial(_build_out_of_range, 2), name="urma_out_of_range_p2"))
     def test_out_of_range_region_fails_loudly(self, case_run, test_config, capfd):
         """A runtime subregion past the tensor's own extent is rejected."""
@@ -1638,6 +1647,7 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
+    @pytest.mark.compile(urma_debug_checks=True)
     @st.cases(st.case(functools.partial(_build_self_peer, 2), name="urma_self_peer_p2"))
     def test_self_peer_fails_loudly(self, case_run, test_config, capfd):
         """A PUT addressed to the issuing rank is rejected."""
@@ -1668,6 +1678,7 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
+    @pytest.mark.compile(urma_debug_checks=True)
     @st.cases(st.case(functools.partial(_build_zero_length, 2), name="urma_zero_length_p2"))
     def test_zero_length_fails_loudly(self, case_run, test_config, capfd):
         """A runtime transfer extent of zero is rejected."""
@@ -1675,6 +1686,7 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
+    @pytest.mark.compile(urma_debug_checks=True)
     @st.cases(st.case(functools.partial(_build_negative_offset, 2), name="urma_negative_offset_p2"))
     def test_negative_offset_fails_loudly(self, case_run, test_config, capfd):
         """A negative runtime column offset is rejected."""

@@ -576,38 +576,9 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_submit(
 #endif
 """
 
-_URMA_TRANSFER_ADAPTER_TEMPLATE = """\
-// --- URMA async transfer adapter ---
-// V1 completion is owned by the enclosing task: the helpers below only submit
-// the request and register its completion condition. They never poll or wait,
-// and returning does not mean the transfer has completed.
-//
-// ABI: pypto codegen emits
-//   func.call @pypto_urma_{put,get}_async_<dtype>(
-//       raw_args, comm_ctx, dst_base, src_base,
-//       dst_byte_offset, src_byte_offset, nbytes, peer,
-//       dst_extent, src_extent)
-// The C++ definitions below use the same argument order. The local endpoint may
-// be a plain tensor; the remote address is resolved through the peer MR.
-// ``dst_extent``/``src_extent`` are each endpoint tensor view's byte span
-// (including any stride gaps). The window check alone cannot bound a dynamic
-// subregion to the tensor that owns it: the window holds every registered
-// buffer, so a runtime offset past one tensor but inside the window would
-// otherwise overwrite a neighbour. Static subregions are already bounded by
-// the IR verifier; these extents carry the same bound to runtime.
-template <typename T, bool kPut>
-static __aicore__ void pypto_urma_transfer_impl(
-    __gm__ int64_t* raw_args,
-    __gm__ int64_t* comm_ctx_raw,
-    __gm__ T* dst_base,
-    __gm__ T* src_base,
-    int64_t dst_off,
-    int64_t src_off,
-    int64_t nbytes,
-    int64_t peer,
-    int64_t dst_extent,
-    int64_t src_extent)
-{
+# Keep the guards at their respective use sites. In particular, raw_args must
+# be valid before getting the context, and peer must still be i64 when checked.
+_URMA_RAW_ARGS_CHECK = """\
   if (raw_args == nullptr) {
 #if defined(__CPU_SIM)
     __builtin_trap();
@@ -616,9 +587,9 @@ static __aicore__ void pypto_urma_transfer_impl(
 #endif
     return;
   }
+"""
 
-  AsyncCtx ctx = get_async_ctx(raw_args);
-
+_URMA_ARGS_CHECK = """\
   if (comm_ctx_raw == nullptr || dst_base == nullptr || src_base == nullptr ||
       dst_off < 0 || src_off < 0 || nbytes <= 0 ||
       dst_extent <= 0 || src_extent <= 0 ||
@@ -626,10 +597,9 @@ static __aicore__ void pypto_urma_transfer_impl(
     pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
     return;
   }
+"""
 
-  __gm__ CommContext* comm = reinterpret_cast<__gm__ CommContext*>(comm_ctx_raw);
-  const uint64_t workspace_addr =
-      comm_workspace<CommWorkspaceKind::URMA>(*comm).addr;
+_URMA_DOMAIN_CHECK = """\
   if (workspace_addr == 0 || peer < 0 ||
       static_cast<uint64_t>(peer) >= static_cast<uint64_t>(comm->rankNum) ||
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
@@ -637,79 +607,76 @@ static __aicore__ void pypto_urma_transfer_impl(
     pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
     return;
   }
+"""
 
-  auto* workspace = reinterpret_cast<__gm__ uint8_t*>(workspace_addr);
-  const int64_t elems = static_cast<int64_t>(nbytes) / static_cast<int64_t>(sizeof(T));
-  // Address arithmetic stays in integers until every range is validated: a
-  // typed pointer formed past the end of an allocation is already undefined
-  // behavior, even if the next line would reject it. Bounds are checked with
-  // subtraction, not by adding nbytes, so an offset near the top of the
-  // address space cannot wrap the sum. The tensor extent is measured from the
-  // endpoint view's base, so the view-relative offset is the one to compare;
-  // `remote_off` is measured from the window base and is only for the window
-  // check and peer address.
+_URMA_ENDPOINT_CHECK = """\
+  // The window can contain multiple views. Bound each view separately and
+  // check address addition before constructing either typed pointer.
   constexpr uint64_t kMaxAddress = ~static_cast<uint64_t>(0);
-  const uint64_t bytes = static_cast<uint64_t>(nbytes);
-  const uint64_t local_off = static_cast<uint64_t>(kPut ? src_off : dst_off);
-  const uint64_t local_extent = static_cast<uint64_t>(kPut ? src_extent : dst_extent);
-  const uint64_t remote_view_off = static_cast<uint64_t>(kPut ? dst_off : src_off);
-  const uint64_t remote_extent = static_cast<uint64_t>(kPut ? dst_extent : src_extent);
-  const uint64_t local_base_abs =
-      reinterpret_cast<uint64_t>(kPut ? src_base : dst_base);
-  const uint64_t remote_base_abs =
-      reinterpret_cast<uint64_t>(kPut ? dst_base : src_base);
-  const uint64_t local_window = comm->windowsIn[comm->rankId];
-  // The local endpoint may be outside the remote endpoint's communication window.
-  if (local_off > local_extent || bytes > local_extent - local_off ||
-      remote_view_off > remote_extent || bytes > remote_extent - remote_view_off ||
-      local_off > kMaxAddress - local_base_abs ||
-      remote_view_off > kMaxAddress - remote_base_abs) {
+  if (dst_off > dst_extent || nbytes > dst_extent - dst_off ||
+      src_off > src_extent || nbytes > src_extent - src_off ||
+      static_cast<uint64_t>(dst_off) > kMaxAddress - reinterpret_cast<uint64_t>(dst_base) ||
+      static_cast<uint64_t>(src_off) > kMaxAddress - reinterpret_cast<uint64_t>(src_base)) {
     pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
     return;
   }
-  const uint64_t local_abs = local_base_abs + local_off;
-  const uint64_t remote_abs = remote_base_abs + remote_view_off;
-  if (remote_abs < local_window) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-  const uint64_t remote_off = remote_abs - local_window;
-  if (remote_off > comm->winSize || bytes > comm->winSize - remote_off) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-  __gm__ T* local = reinterpret_cast<__gm__ T*>(local_abs);
-  __gm__ T* remote = simpler::urma::peer_mr_ptr<T>(
-      workspace, static_cast<uint32_t>(peer), remote_off);
+"""
 
+_URMA_WINDOW_CHECK = """\
+  if (remote_abs < local_window || remote_off > comm->winSize ||
+      static_cast<uint64_t>(nbytes) > comm->winSize - remote_off) {
+    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
+    return;
+  }
+"""
+
+
+def _render_urma_transfer(op: str, suffix: str, cpp_type: str, checks: bool) -> str:
+    """Specialize a single task-owned PUT/GET helper, retaining the ten-argument PTO ABI."""
+    local, remote = ("src", "dst") if op == "put" else ("dst", "src")
+    extents = "int64_t dst_extent, int64_t src_extent" if checks else "int64_t, int64_t"
+    return f"""\
+extern "C" {{
+static __aicore__ inline void pypto_urma_{op}_async_{suffix}(
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_ctx_raw,
+    __gm__ {cpp_type}* dst_base, __gm__ {cpp_type}* src_base,
+    int64_t dst_off, int64_t src_off, int64_t nbytes, int64_t peer,
+    {extents}) {{
+  using T = {cpp_type};
+{_URMA_RAW_ARGS_CHECK if checks else ""}\
+  AsyncCtx ctx = get_async_ctx(raw_args);
+{_URMA_ARGS_CHECK if checks else ""}\
+  auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_ctx_raw);
+  const auto workspace_addr = comm_workspace<CommWorkspaceKind::URMA>(*comm).addr;
+{_URMA_DOMAIN_CHECK if checks else ""}\
+  auto* workspace = reinterpret_cast<__gm__ uint8_t*>(workspace_addr);
+  const auto id = static_cast<uint32_t>(peer);
+{_URMA_ENDPOINT_CHECK if checks else ""}\
+  const auto local_abs =
+      reinterpret_cast<uint64_t>({local}_base) + static_cast<uint64_t>({local}_off);
+  const auto remote_abs =
+      reinterpret_cast<uint64_t>({remote}_base) + static_cast<uint64_t>({remote}_off);
+  const auto local_window = comm->windowsIn[comm->rankId];
+  const auto remote_off = remote_abs - local_window;
+{_URMA_WINDOW_CHECK if checks else ""}
+  // Only the remote endpoint needs rebasing into the peer MR.
+  const int64_t elems = nbytes / static_cast<int64_t>(sizeof(T));
   using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
-  using FlatStride =
-      pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
+  using FlatStride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
   using Flat = pto::GlobalTensor<T, FlatShape, FlatStride>;
   const auto shape = FlatShape(1, 1, 1, 1, elems);
   const auto stride = FlatStride(elems, elems, elems, elems, 1);
-  Flat dst_tensor(kPut ? remote : local, shape, stride);
-  Flat src_tensor(kPut ? local : remote, shape, stride);
+  Flat {remote}(simpler::urma::peer_mr_ptr<T>(workspace, id, remote_off), shape, stride);
+  Flat {local}(reinterpret_cast<__gm__ T*>(local_abs), shape, stride);
 
-  // TPUT reads a local source, and a TGET may read a peer source that was
-  // populated from a local store before the cross-rank handshake. In both
-  // directions the preceding local stores must be visible before submission.
+  // Publish preceding stores. Completion belongs to the enclosing task.
   pipe_barrier(PIPE_ALL);
-  const bool submitted =
-      kPut ? send_request_entry(
-                 ctx, UrmaTput(dst_tensor, src_tensor, workspace,
-                               static_cast<uint32_t>(peer)))
-           : send_request_entry(
-                 ctx, UrmaTget(dst_tensor, src_tensor, workspace,
-                               static_cast<uint32_t>(peer)));
-  if (!submitted) {
-    // The submission path already published the failing chunk's error code;
-    // flush the registered conditions so the scheduler observes them.
+  if (!send_request_entry(ctx, UrmaT{op}(dst, src, workspace, id))) {{
+    // The runtime has already recorded the failing chunk's error.
     pto2::detail::defer_flush(ctx);
-  }
-}
-
-__PYPTO_URMA_WRAPPERS__
+  }}
+}}
+}} // extern "C"
 """
 
 
@@ -1105,13 +1072,12 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
     return finder.pairs
 
 
-def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
-    """Render the C++ adapter for the async transfers in *func*.
-
-    The PTOAS declaration is dtype-suffixed, so only the ``(put, dtype)`` /
-    ``(get, dtype)`` pairs actually present get a C++ definition. The generic
-    implementation is shared.
-    """
+def _generate_urma_transfer_adapter(
+    *functions: _ir_core.Function, urma_debug_checks: bool | None = None
+) -> str:
+    """Render one typed definition per operation used in the PTOAS module."""
+    if urma_debug_checks is None:
+        urma_debug_checks = _passes.PassContext.current_urma_debug_checks()
     rdma_functions = tuple(func for func in functions if uses_rdma(func))
     functions = tuple(func for func in functions if not uses_rdma(func))
     pairs = {pair for func in functions for pair in _collect_urma_transfer_dtypes(func)}
@@ -1143,33 +1109,19 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
                 f"  {'return ' if native else ''}{helper}(args, comm, session, dst, src, bytes, peer);\n}} }}"
             )
             continue
-        is_put = name == _URMA_PUT_ASYNC_OP
-        op = "put" if is_put else "get"
-        k_put = "true" if is_put else "false"
-        wrappers.append(
-            'extern "C" {\n'
-            f"static __aicore__ void pypto_urma_{op}_async_{suffix}(\n"
-            "    __gm__ int64_t* raw_args, __gm__ int64_t* comm_ctx_raw,\n"
-            f"    __gm__ {cpp_type}* dst_base, __gm__ {cpp_type}* src_base,\n"
-            "    int64_t dst_off, int64_t src_off, int64_t nbytes, int64_t peer,\n"
-            "    int64_t dst_extent, int64_t src_extent) {\n"
-            f"  pypto_urma_transfer_impl<{cpp_type}, {k_put}>(\n"
-            "      raw_args, comm_ctx_raw, dst_base, src_base, dst_off, src_off, nbytes, peer,\n"
-            "      dst_extent, src_extent);\n"
-            "}\n"
-            '} // extern "C"'
-        )
-    if wrappers:
-        parts.append(
-            _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
-        )
+        op = "put" if name == _URMA_PUT_ASYNC_OP else "get"
+        wrappers.append(_render_urma_transfer(op, suffix, cpp_type, urma_debug_checks))
+    # Session and event helpers still publish failures in unchecked tensor builds.
+    if parts or event_wrappers or (wrappers and urma_debug_checks):
+        parts.insert(0, _URMA_ERROR_HELPER)
+    parts.extend(wrappers)
     if event_wrappers:
         spec = _backend_core.get_ascend_urma_spec()
         if spec is None:
             raise ValueError("URMA event transfer adapter requires an Ascend URMA specification")
         adapter = _URMA_EVENT_ADAPTER.replace("__PYPTO_WQE_BYTES__", str(spec.wqe_scratch_bytes))
         parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *event_wrappers, "#endif"])
-    return "\n".join([_URMA_ERROR_HELPER, *parts]) if parts else ""
+    return "\n".join(parts)
 
 
 def _uses_l2_cache_offset(
@@ -1582,6 +1534,7 @@ def _generate_kernel_wrapper(
     ptoas_code: str,
     *,
     group_uses_spmd: bool = False,
+    urma_debug_checks: bool | None = None,
     module_urma_adapter: str | None = None,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
@@ -1599,7 +1552,11 @@ def _generate_kernel_wrapper(
     )
     uses_spmd = group_uses_spmd or abi.uses_spmd_block_ops
     if module_urma_adapter is None:
-        module_urma_adapter = _generate_urma_transfer_adapter(func) if abi.uses_urma_transfer else ""
+        module_urma_adapter = (
+            _generate_urma_transfer_adapter(func, urma_debug_checks=urma_debug_checks)
+            if abi.uses_urma_transfer
+            else ""
+        )
     ptoas_body = _preprocess_ptoas_output(ptoas_code)
     if reg_saturation_vf_adapters:
         ptoas_body = _wrap_vf_adapters_for_reg_saturation(ptoas_body, reg_saturation_vf_adapters)
@@ -2175,39 +2132,41 @@ def _emit_vpto_object(result_files: dict[str, str], object_rel: str, content: by
     )
 
 
+@dataclass(frozen=True)
+class _PTOASOptions:
+    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT
+    dump_passes: bool = False
+    urma_debug_checks: bool = field(default_factory=_passes.PassContext.current_urma_debug_checks)
+
+
 def _emit_single_function_output(
     result_files: dict[str, str],
     func: _ir_core.Function,
     pto_code: str,
     output_dir: str,
     skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
+    ptoas: _PTOASOptions | None = None,
     *,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one InCore function."""
+    ptoas = ptoas or _PTOASOptions()
     suffix = "pto" if skip_ptoas else "cpp"
     kernel_rel = _get_kernel_output_path(func, suffix)
     if skip_ptoas:
         result_files[kernel_rel] = pto_code
         return
 
-    if dump_ptoas_passes:
-        ptoas_cpp = _compile_pto_module(
-            pto_code,
-            func.name,
-            output_dir,
-            memory_planner,
-            dump_ptoas_passes=True,
-            sync_strategy=sync_strategy,
-        )
-    else:
-        ptoas_cpp = _compile_pto_module(
-            pto_code, func.name, output_dir, memory_planner, sync_strategy=sync_strategy
-        )
+    ptoas_cpp = _compile_pto_module(
+        pto_code,
+        func.name,
+        output_dir,
+        ptoas.memory_planner,
+        dump_ptoas_passes=ptoas.dump_passes,
+        sync_strategy=ptoas.sync_strategy,
+    )
     if 'pto.backend = "vpto"' in pto_code.partition("\n")[0]:
         object_path = os.path.join(output_dir, "ptoas", f"{func.name}.o")
         with open(object_path, "rb") as object_file:
@@ -2217,6 +2176,7 @@ def _emit_single_function_output(
         result_files[kernel_rel] = _generate_kernel_wrapper(
             func,
             ptoas_cpp,
+            urma_debug_checks=ptoas.urma_debug_checks,
             uses_reg_saturation=uses_reg_saturation,
             reg_saturation_vf_adapters=reg_saturation_vf_adapters,
         )
@@ -2289,14 +2249,14 @@ def _emit_group_output(
     pto_code: str,
     output_dir: str,
     skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
+    ptoas: _PTOASOptions | None = None,
     *,
     entry_reg_saturation_vf_adapters: dict[str, tuple[str, ...]] | None = None,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
-    memory_planner = _group_memory_planner(members, memory_planner)
+    ptoas = ptoas or _PTOASOptions()
+    memory_planner = _group_memory_planner(members, ptoas.memory_planner)
+    sync_strategy = ptoas.sync_strategy
     if _group_buffer_id_sync(members):
         sync_strategy = _passes.AutoSyncStrategy.BUFID
         header, newline, body = pto_code.partition("\n")
@@ -2307,19 +2267,14 @@ def _emit_group_output(
         result_files[os.path.join("kernels", f"{group_name}.pto")] = pto_code
         return
 
-    if dump_ptoas_passes:
-        ptoas_cpp = _compile_pto_module(
-            pto_code,
-            group_name,
-            output_dir,
-            memory_planner,
-            dump_ptoas_passes=True,
-            sync_strategy=sync_strategy,
-        )
-    else:
-        ptoas_cpp = _compile_pto_module(
-            pto_code, group_name, output_dir, memory_planner, sync_strategy=sync_strategy
-        )
+    ptoas_cpp = _compile_pto_module(
+        pto_code,
+        group_name,
+        output_dir,
+        memory_planner,
+        dump_ptoas_passes=ptoas.dump_passes,
+        sync_strategy=sync_strategy,
+    )
     if 'pto.backend = "vpto"' in pto_code.partition("\n")[0]:
         object_path = os.path.join(output_dir, "ptoas", f"{group_name}.o")
         with open(object_path, "rb") as object_file:
@@ -2330,7 +2285,9 @@ def _emit_group_output(
     group_uses_spmd = any(_uses_spmd_block_ops(f) for f in members)
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.
-    module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
+    module_urma_adapter = _generate_urma_transfer_adapter(
+        *(f for f in members if _uses_urma_transfer(f)), urma_debug_checks=ptoas.urma_debug_checks
+    )
     for func in members:
         result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
             func,
@@ -2414,9 +2371,7 @@ def _emit_unit(
     unit: _CodegenUnit,
     output_dir: str,
     skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    ptoas: _PTOASOptions,
 ) -> _EmitResult:
     """Run ptoas + wrapper generation for one codegen unit.
 
@@ -2432,14 +2387,14 @@ def _emit_unit(
         if helper.kind == "vf":
             policy = f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
         elif helper.kind == "scalar":
-            level = "level2" if memory_planner == _passes.MemoryPlanner.PTOAS else "level3"
-            dump = "dump" if dump_ptoas_passes else "quiet"
-            sync = sync_flag(sync_strategy)
+            level = "level2" if ptoas.memory_planner == _passes.MemoryPlanner.PTOAS else "level3"
+            dump = "dump" if ptoas.dump_passes else "quiet"
+            sync = sync_flag(ptoas.sync_strategy)
             policy = f"// pypto.device_callable: scalar {helper.adapter_symbol} {level} {sync} {dump}\n"
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
     if helpers:
         helper_symbols = {h.symbol for h in helpers}
-        uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
+        uses_bufids = ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and _group_buffer_id_sync(unit.funcs)
         )
         local_files[f"vpto/{unit.name}/manifest.json"] = (
@@ -2509,10 +2464,8 @@ def _emit_unit(
                 unit.pto_code,
                 output_dir,
                 skip_ptoas,
-                memory_planner,
-                dump_ptoas_passes,
+                ptoas,
                 entry_reg_saturation_vf_adapters=entry_adapters,
-                sync_strategy=sync_strategy,
             )
         else:
             _emit_single_function_output(
@@ -2521,11 +2474,9 @@ def _emit_unit(
                 unit.pto_code,
                 output_dir,
                 skip_ptoas,
-                memory_planner,
-                dump_ptoas_passes,
+                ptoas,
                 uses_reg_saturation=unit.funcs[0].name in unit.entry_uses_reg_saturation,
                 reg_saturation_vf_adapters=entry_adapters.get(unit.funcs[0].name, ()),
-                sync_strategy=sync_strategy,
             )
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
@@ -2568,38 +2519,18 @@ def _run_ptoas_phase(
     prof: CompileProfiler | None,
     result_files: dict[str, str],
     errors: list[tuple[str, Exception]],
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    ptoas: _PTOASOptions,
 ) -> None:
-    """Phase 2: run ptoas for all codegen units, sequentially or in parallel."""
+    """Phase 2: use the same options for serial workers and threads without a PassContext."""
     max_workers = _get_max_workers()
 
     if max_workers == 1 or len(units) <= 1:
         for unit in units:
-            result = _emit_unit(
-                unit,
-                output_dir,
-                skip_ptoas,
-                memory_planner=memory_planner,
-                sync_strategy=sync_strategy,
-                dump_ptoas_passes=dump_ptoas_passes,
-            )
+            result = _emit_unit(unit, output_dir, skip_ptoas, ptoas)
             _collect_emit_result(result, unit, prof, result_files, errors)
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    _emit_unit,
-                    unit,
-                    output_dir,
-                    skip_ptoas,
-                    memory_planner,
-                    dump_ptoas_passes,
-                    sync_strategy,
-                )
-                for unit in units
-            ]
+            futures = [executor.submit(_emit_unit, unit, output_dir, skip_ptoas, ptoas) for unit in units]
             for unit, future in zip(units, futures):
                 result = future.result()  # exceptions caught inside _emit_unit
                 _collect_emit_result(result, unit, prof, result_files, errors)
@@ -2627,13 +2558,6 @@ def multi_chip_orch_names(transformed_program: _ir_core.Program) -> list[str]:
         if f.func_type == _ir_core.FunctionType.Orchestration
     ]
     return orch_names if len(orch_names) > 1 else []
-
-
-@dataclass(frozen=True)
-class _PTOASOptions:
-    memory_planner: _passes.MemoryPlanner
-    sync_strategy: _passes.AutoSyncStrategy
-    dump_passes: bool
 
 
 def generate(
@@ -2697,6 +2621,8 @@ def generate(
     if runtime is None:
         runtime = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
 
+    # Snapshot the caller's thread-local check mode before serial PTO emission.
+    # The generated C++ must agree on whether the last two operands carry spans.
     ptoas = _PTOASOptions(memory_planner, sync_strategy, dump_ptoas_passes)
     # Check for distributed functions (level >= HOST = Linqu level 3)
     has_distributed = any(
@@ -3334,9 +3260,7 @@ def _generate_single_chip(
         prof,
         result_files,
         errors,
-        memory_planner=ptoas.memory_planner,
-        sync_strategy=ptoas.sync_strategy,
-        dump_ptoas_passes=ptoas.dump_passes,
+        ptoas,
     )
 
     # Orchestration + config

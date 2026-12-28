@@ -31,8 +31,8 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.remote_store` | push (write local tensor-level value → peer); lowered 1:1 to `pld.tile.remote_store` | `Unknown` (side effect) | TSTORE |
 | `pld.tensor.get` | pull (read peer → local GM) | `Unknown` (side effect) | TGET |
 | `pld.tensor.put` | push (write local → peer) | `Unknown` (side effect) | TPUT |
-| `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5); external helper + adapter |
-| `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5); external helper + adapter |
+| `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5) with [optional device checks](distributed_async.md) |
+| `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5) with [optional device checks](distributed_async.md) |
 | `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.barrier` | synchronise visibility of window data across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |

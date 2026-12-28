@@ -341,6 +341,8 @@ void BindPass(nb::module_& m) {
   passes.def(
       "get_verified_properties", []() { return GetVerifiedProperties(); },
       "Get the set of properties automatically verified during compilation");
+  passes.def("get_default_urma_debug_checks", &GetDefaultUrmaDebugChecks,
+             "Whether this compiler build enables A5 tensor URMA validation by default");
   passes.def("get_default_verification_level", &GetDefaultVerificationLevel,
              "Get the default verification level (from PYPTO_VERIFY_LEVEL env var, default: Basic)");
   passes.def(
@@ -426,7 +428,7 @@ void BindPass(nb::module_& m) {
                           "verification and the diagnostic channel (warnings + performance\n"
                           "hints) for PassPipeline.")
       .def(nb::init<std::vector<PassInstrumentPtr>, VerificationLevel, DiagnosticPhase, DiagnosticCheckSet,
-                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy>(),
+                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy, bool>(),
            nb::arg("instruments"), nb::arg("verification_level") = VerificationLevel::Basic,
            nb::arg("diagnostic_phase") = DiagnosticPhase::PrePipeline,
            nb::arg("disabled_diagnostics") = DiagnosticCheckSet{DiagnosticCheck::UnusedControlFlowResult},
@@ -434,10 +436,12 @@ void BindPass(nb::module_& m) {
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
            nb::arg("report_hardware_loops") = false, nb::arg("sync_strategy") = AutoSyncStrategy::Event,
+           nb::arg("urma_debug_checks") = GetDefaultUrmaDebugChecks(),
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "
            "whole-kernel Buffer IR selection, software pipeline opt-in, and PTOAS synchronization policy. "
+           "urma_debug_checks controls device argument checks for A5 tensor PUT/GET. "
            "Automatic dbC remains disabled "
            "for PyPTO and DSA-RP; "
            "PTOAS retains its existing selection regardless of the flag")
@@ -478,6 +482,10 @@ void BindPass(nb::module_& m) {
            "Whether supported whole kernels use Buffer IR")
       .def("get_enable_software_pipeline", &PassContext::GetEnableSoftwarePipeline,
            "Get whether eligible pipeline loops use explicit software pipelining")
+      .def("get_urma_debug_checks", &PassContext::GetUrmaDebugChecks,
+           "Whether to emit A5 tensor URMA argument checks")
+      .def_static("current_urma_debug_checks", &PassContext::CurrentUrmaDebugChecks,
+                  "Get the active URMA check mode or the compiler build default")
       .def_static("current_backend", &PassContext::CurrentBackend, nb::rv_policy::reference,
                   "Return the backend for the active context or the configured backend")
       .def_static("current", &PassContext::Current, nb::rv_policy::reference,

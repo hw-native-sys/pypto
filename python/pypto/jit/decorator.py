@@ -1255,6 +1255,8 @@ class JITFunction:
             # The ordinary in-memory source hash recursively reads all includes.
             sdk_roots = identified_sdk_roots()
             persistent_digest = persistent_source()
+        # Construct the key on the caller thread while the PassContext that
+        # determines URMA validation is still active.
         key = make_cache_key(
             source_hash=_request_source_hash(
                 persistent_digest or self._get_source_hash(),

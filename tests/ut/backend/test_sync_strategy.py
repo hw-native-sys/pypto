@@ -350,6 +350,7 @@ def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, 
     files = {}
     span = ir.Span.unknown()
     funcs = [ir.Function(name, [], [], ir.SeqStmts([], span), span) for name in ("first", "second")]
+    options = pto_backend._PTOASOptions(sync_strategy=passes.AutoSyncStrategy.BUFID)
     if grouped:
         pto_backend._emit_group_output(
             files,
@@ -358,7 +359,7 @@ def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, 
             "module {}",
             str(tmp_path),
             False,
-            sync_strategy=passes.AutoSyncStrategy.BUFID,
+            ptoas=options,
         )
         unit = "group"
     else:
@@ -368,7 +369,7 @@ def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, 
             "module {}",
             str(tmp_path),
             False,
-            sync_strategy=passes.AutoSyncStrategy.BUFID,
+            ptoas=options,
         )
         unit = "first"
     assert seen == [["--enable-bufid_sync", "--pto-level=level3", "--pto-arch", "a5"]]
@@ -380,8 +381,8 @@ def test_parallel_ptoas_workers_receive_policy_without_context(tmp_path, monkeyp
     seen = []
     monkeypatch.setattr(pto_backend, "_get_max_workers", lambda: workers)
 
-    def emit(unit, output_dir, skip, memory_planner, dump_ptoas_passes, sync_strategy):
-        seen.append(sync_strategy)
+    def emit(unit, output_dir, skip, ptoas):
+        seen.append((ptoas.sync_strategy, ptoas.urma_debug_checks))
         return pto_backend._EmitResult(
             name=unit.name, files={}, ptoas_record=StageRecord(name="ptoas", start=0.0, end=1.0)
         )
@@ -390,10 +391,11 @@ def test_parallel_ptoas_workers_receive_policy_without_context(tmp_path, monkeyp
     units: Any = [
         SimpleNamespace(name=name, stage_record=StageRecord(name=name, start=0.0)) for name in ["a", "b"]
     ]
-    pto_backend._run_ptoas_phase(
-        units, str(tmp_path), False, None, {}, [], sync_strategy=passes.AutoSyncStrategy.BUFID
-    )
-    assert seen == [passes.AutoSyncStrategy.BUFID, passes.AutoSyncStrategy.BUFID]
+    checks = not passes.get_default_urma_debug_checks()
+    with passes.PassContext([], urma_debug_checks=checks):
+        options = pto_backend._PTOASOptions(sync_strategy=passes.AutoSyncStrategy.BUFID)
+    pto_backend._run_ptoas_phase(units, str(tmp_path), False, None, {}, [], options)
+    assert seen == [(passes.AutoSyncStrategy.BUFID, checks)] * 2
 
 
 @pytest.mark.parametrize("layout", ["", "next_levels/rank0"])

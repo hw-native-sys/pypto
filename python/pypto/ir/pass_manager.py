@@ -474,6 +474,7 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            urma_debug_checks=passes.PassContext.current_urma_debug_checks(),
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -532,6 +533,7 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            urma_debug_checks=passes.PassContext.current_urma_debug_checks(),
         ):
             try:
                 return self._pipeline.run(input_ir)

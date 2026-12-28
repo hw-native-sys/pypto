@@ -1,10 +1,10 @@
 # Async transfer validation
 
 `pld.tensor.put_async` and `pld.tensor.get_async` lower on the A5 backend to a
-dtype-suffixed external helper call (`pypto_urma_{put,get}_async_<dtype>`). The
-helper validates the request against both endpoint tensor extents and the
-communication window, requests the URMA workspace from the IR `engines` field,
-and submits through the existing runtime entry point; it never polls.
+dtype-suffixed external helper call (`pypto_urma_{put,get}_async_<dtype>`).
+Each direction and dtype used in a module has one generated function. It
+uses the URMA workspace requested through the IR `engines` field and submits
+through the runtime without polling.
 Completion is owned by the enclosing task: submission registers the request's
 completion condition, so a later task that consumes the destination as an input
 is released only after the transfer retires. The remote endpoint (`put_async.dst`
@@ -28,6 +28,41 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
   span its full extent. Dynamic extents may exceed one and are not skipped.
   Thus `[1, 32]` inside `[16, 64]` and `[1, 2, 64]` inside `[2, 4, 64]` are
   contiguous, but `[2, 32]` and `[2, 1, 64]`, respectively, are not.
+
+## Device argument checks for tensor PUT and GET
+
+PyPTO Debug builds enable these checks by default. Release and RelWithDebInfo
+builds disable them (`NDEBUG`). Query `passes.get_default_urma_debug_checks()`
+for the installed compiler's default. To diagnose a transfer in a Release
+installation, enable checks when compiling the program.
+
+```python
+from pypto import passes
+
+with passes.PassContext([], urma_debug_checks=True):
+    compiled = program.compile(config=cfg)
+```
+
+With checks enabled, generated code validates the original offsets and
+extents per dimension before submission. For example, a 32-element slice
+starting at column 50 of a 64-column row fails even if the next row fits in
+the allocation. The helper rejects an invalid peer, missing workspace,
+invalid byte count, overflowing base-plus-offset address or out-of-bounds
+endpoint or remote window range. It reports `ASYNC_COMPLETION_INVALID`
+through the task. Missing dispatch arguments trap before context access.
+
+With `urma_debug_checks=False`, the caller must supply a valid workspace,
+an in-domain peer other than the local rank, and contiguous regions within
+every dimension of both views. Byte counts must be positive multiples of the
+element size. Offsets, lengths and addresses must be representable, and
+both endpoints and the remote window must cover the transfer. Violations
+can access unintended memory without a diagnostic.
+
+The setting is independent of IR verification and applies only to these two
+tensor operations. Tile operations, session waits, task completion registration
+and runtime submission errors are unchanged. The JIT keys checked and unchecked
+artifacts separately. Replaying a saved binary retains its original mode.
+Recompile to change it.
 
 ## Contiguous GET and PUT with an explicit A5 URMA session
 
@@ -173,11 +208,10 @@ only accesses a prefix. The physical cache-line padding of a slot is not
 addressable through a view. The verifier also rejects a non-window remote endpoint, a
 non-contiguous region, a missing offset/shape argument, a negative constant
 peer, an invalid engine, and a transfer region that does not fit its endpoint
-view. A symbolic view or slot size is checked on the host when the window declaration
-executes, before its consumers. The generated helper rejects at runtime an invalid peer
-(`peer < 0`, `peer >= nranks`, or `peer == rankId`), an out-of-range endpoint
-or window byte range, a zero/unaligned byte count, and a missing workspace. All
-failures are loud; there is no silent SDMA/RDMA fallback.
+view when known statically. Both modes reject overflowing constant byte counts
+and offsets during compilation. A symbolic view or slot size is checked on the
+host when the window declaration executes, before its consumers. Neither mode
+falls back to SDMA or RDMA.
 
 **Compatibility.** The return type (`dst`) and completion guarantee are stable.
 Capacity validation adds no generated-kernel ABI change; symbolic view/slot

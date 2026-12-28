@@ -242,6 +242,9 @@ def compile_option_identity(
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
+        # Tensor URMA checks are configured only through PassContext. Resolve
+        # them here so the AST and runtime keys use the same build default.
+        ("urma_debug_checks", _passes.PassContext.current_urma_debug_checks()),
     )
 
 

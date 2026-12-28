@@ -321,6 +321,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         buffer_ir,
         software_pipeline,
         sync_strategy=sync,
+        urma_debug_checks=_passes.PassContext.current_urma_debug_checks(),
     )
 
     if mplan == _passes.MemoryPlanner.PTOAS:

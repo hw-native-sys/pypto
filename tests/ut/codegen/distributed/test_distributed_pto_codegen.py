@@ -2442,7 +2442,8 @@ def test_remote_load_fp16_tail_padding_widens_the_peer_view_not_its_strides():
 # ---------------------------------------------------------------------------
 
 
-def test_put_async_emits_urma_helper_call():
+@pytest.mark.parametrize("checks", [False, True])
+def test_put_async_emits_urma_helper_call(checks):
     """PUT lowers to one external helper call, with no staging tile.
 
     V1 deliberately does not lower the async op through
@@ -2463,7 +2464,8 @@ def test_put_async_emits_urma_helper_call():
         ):
             pld.tensor.put_async(dst, peer, src)
 
-    mlir = _generate_mlir_a5(P)
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
 
     # Declared once per module, and called once per op.
     declaration = next(
@@ -2473,7 +2475,10 @@ def test_put_async_emits_urma_helper_call():
     assert "i64, i64, i64, i64, i64, i64)" in declaration, declaration
 
     call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
-    assert call.count(",") >= 9, call
+    args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
+    assert len(args) == 10
+    assert args[4:7] == ["%c0_i64", "%c0_i64", "%c2048_i64"]
+    assert args[8:] == (["%c2048_i64"] if checks else ["%c0_i64"]) * 2
     signature = (
         ") : (!pto.ptr<i64>, !pto.ptr<i64>, !pto.ptr<f16>, !pto.ptr<f16>, i64, i64, i64, i64, i64, i64) -> ()"
     )
@@ -2488,7 +2493,8 @@ def test_put_async_emits_urma_helper_call():
     assert "pto.alloc_tile" not in mlir, mlir
 
 
-def test_get_async_uses_the_get_symbol_and_element_bytes():
+@pytest.mark.parametrize("checks", [False, True])
+def test_get_async_uses_the_get_symbol_and_element_bytes(checks):
     """GET shares the emitter but must select the get helper and its own dtype."""
 
     @pl.program
@@ -2502,17 +2508,22 @@ def test_get_async_uses_the_get_symbol_and_element_bytes():
         ):
             pld.tensor.get_async(dst, peer, src)
 
-    mlir = _generate_mlir_a5(P)
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
 
     assert "func.func private @pypto_urma_get_async_f32" in mlir, mlir
     call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line)
     assert "!pto.ptr<f32>" in call, call
+    args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
+    assert args[6] == "%c1024_i64"
+    assert args[8:] == (["%c1024_i64"] if checks else ["%c0_i64"]) * 2
     # 8 * 32 * 4 bytes.
     assert "arith.constant 1024 : i64" in mlir, mlir
     assert "pto.comm.tget" not in mlir, mlir
 
 
-def test_get_async_plain_tensor_result_preserves_base_pointer():
+@pytest.mark.parametrize("checks", [False, True])
+def test_get_async_plain_tensor_result_preserves_base_pointer(checks):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2524,7 +2535,8 @@ def test_get_async_plain_tensor_result_preserves_base_pointer():
             result = pld.tensor.get_async(dst, 1, src)
             pld.tensor.get_async(result, 1, src)
 
-    mlir = _generate_mlir_a5(P)
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
     calls = [line.strip() for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line]
     assert len(calls) == 2, mlir
     # Reusing the result must retain both dst's pointer and src's communication context.
@@ -2533,7 +2545,8 @@ def test_get_async_plain_tensor_result_preserves_base_pointer():
         assert args[:4] == ["%__pypto_deferred_raw_args", "%arg2", "%arg1", "%arg0"], mlir
 
 
-def test_put_async_subregion_offsets_are_bytes_not_elements():
+@pytest.mark.parametrize("checks", [False, True])
+def test_put_async_subregion_offsets_are_bytes_not_elements(checks):
     """Subregion coordinates become byte offsets through the logical strides.
 
     Row offset 2 of a ``[16, 64]`` f16 window is element 128, i.e. 256 bytes —
@@ -2559,26 +2572,39 @@ def test_put_async_subregion_offsets_are_bytes_not_elements():
                 shape=[4, 64],
             )
 
-    mlir = _generate_mlir_a5(P)
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
 
     assert "arith.constant 256 : i64" in mlir, mlir  # dst: 2 rows x 64 x 2 B
     assert "arith.constant 768 : i64" in mlir, mlir  # src: 6 rows x 64 x 2 B
     assert "arith.constant 512 : i64" in mlir, mlir  # transfer: 4 * 64 * 2 B
 
-    # The adapter bounds the subregion against each endpoint's full span, so
-    # the call also carries 16 * 64 * 2 = 2048 bytes for both tensors.
     call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
-    assert "i64, i64, i64, i64, i64, i64) -> ()" in call, call
-    # Both extents are the 2048-byte span of a full [16, 64] f16 tensor.
-    assert call.count("%c2048_i64"), call
+    args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
+    assert args[4:6] == ["%c256_i64", "%c768_i64"]
+    assert args[8:] == (["%c2048_i64"] if checks else ["%c0_i64"]) * 2
+    if checks:
+        assert f"{args[6]} = arith.select " in mlir
+    else:
+        assert args[6] == "%c512_i64"
 
-    # Static coordinates are already IR-verified; the runtime per-dimension
-    # guard is emitted for the general dynamic case.
-    assert "arith.cmpi sge" in mlir, mlir
-    assert "arith.cmpi sle" in mlir, mlir
+
+def _transfer_computations(mlir: str, value: str) -> str:
+    """Follow only this argument's SSA dependencies, ignoring separate view guards."""
+    definitions = dict(re.findall(r"^\s*(%\w+) = (arith\.[^\n]+)", mlir, re.MULTILINE))
+    pending = [value]
+    lines = []
+    while pending:
+        name = pending.pop()
+        if name in definitions:
+            rhs = strip_loc(definitions.pop(name))
+            lines.append(f"{name} = {rhs}")
+            pending.extend(re.findall(r"%\w+", rhs))
+    return "\n".join(lines)
 
 
-def test_put_async_dynamic_subregion_guards_each_dimension():
+@pytest.mark.parametrize("checks", [False, True])
+def test_tensor_async_dynamic_subregion_guards_each_dimension(checks):
     """A dynamic coordinate must be bounded per dimension, not only flattened.
 
     A 32-wide row slice at a runtime column can be contiguous in bytes yet
@@ -2604,17 +2630,120 @@ def test_put_async_dynamic_subregion_guards_each_dimension():
                 shape=[1, 32],
             )
 
-    mlir = _generate_mlir_a5(P)
+            pld.tensor.get_async(
+                src,
+                1,
+                dst,
+                dst_offsets=[0, col],
+                src_offsets=[0, 0],
+                shape=[1, 32],
+            )
 
-    assert "arith.cmpi sge" in mlir, mlir
-    assert "arith.cmpi sle" in mlir, mlir
-    # The bounds check is `extent <= limit - off`, not `off + extent <= limit`:
-    # the sum can wrap for large runtime coordinates and pass the check.
-    assert "arith.subi" in mlir, mlir
-    assert "arith.select" in mlir, mlir
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
+
+    for op, local_index in (("put", 5), ("get", 4)):
+        (operands,) = re.findall(rf"func.call @pypto_urma_{op}_async_f32\(([^)]+)\)", mlir)
+        args = operands.split(", ")
+        offset = _transfer_computations(mlir, args[local_index])
+        assert "arith.index_cast %arg2 : i32 to index" in offset
+        assert "%c4_index" in offset
+        assert ("arith.maxsi" in offset) is checks
+        assert args[8:] == (["%c4096_i64"] if checks else ["%c0_i64"]) * 2
+        if checks:
+            count = _transfer_computations(mlir, args[6])
+            assert "arith.select" in count and ", %c128_i64, %c0_i64 : i64" in count
+            # Validate the original column before subtracting it. Clamping here
+            # would turn negative coordinates into valid requests.
+            assert "arith.maxsi" not in count
+            (column,) = re.findall(r"(%\w+) = arith.index_cast %arg2 : i32 to index", count)
+            assert f"arith.cmpi sge, {column}, %c0_index" in count
+            assert f"arith.cmpi sle, {column}, %c64_index" in count
+            (room,) = re.findall(rf"(%\w+) = arith.subi %c64_index, {column} : index", count)
+            assert f"arith.cmpi sle, %c32_index, {room}" in count
+        else:
+            assert args[6] == "%c128_i64"
 
 
-def test_put_async_above_urma_chunk_limit_emits_one_full_extent_call():
+@pytest.mark.parametrize("checks", [False, True])
+def test_urma_dynamic_length_and_endpoint_spans(checks):
+    """A dynamic transfer length is needed even when dynamic span calculations are omitted."""
+    rows = pl.dynamic("URMA_ROWS")
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[rows, 64], pl.BF16],
+            src: pld.DistributedTensor[[16, 64], pl.BF16],
+            length: pl.Scalar[pl.INT32],
+            peer: pl.Scalar[pl.INT64],
+        ):
+            pld.tensor.get_async(dst, peer, src, dst_offsets=[0, 0], src_offsets=[0, 0], shape=[length, 64])
+
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
+    (operands,) = re.findall(r"func.call @pypto_urma_get_async_bf16\(([^)]+)\)", mlir)
+    args = operands.split(", ")
+    count = _transfer_computations(mlir, args[6])
+    assert "%arg2" in count and "%c64_index" in count and "%c2_i64" in count
+    assert ("arith.select" in count) is checks
+    assert args[7] == "%arg3"
+    if checks:
+        assert "arith.muli" in _transfer_computations(mlir, args[8])
+        assert args[9] == "%c2048_i64"
+    else:
+        assert args[8:] == ["%c0_i64", "%c0_i64"]
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_tensor_async_rejects_overflowing_static_byte_count(checks):
+    # The element count fits i64 but its FP32 byte count does not.
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[2147483648, 1073741824], pl.FP32],
+            src: pld.DistributedTensor[[2147483648, 1073741824], pl.FP32],
+        ):
+            pld.tensor.get_async(dst, 1, src)
+
+    with (
+        passes.PassContext([], urma_debug_checks=checks),
+        pytest.raises(ValueError, match="static byte count overflows int64"),
+    ):
+        _generate_mlir_a5(P)
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_urma_static_offset_overflow_with_dynamic_column(checks):
+    # A symbolic row limit prevents the IR verifier from bounding this row.
+    # The constant row contribution fits i64 in elements but overflows in bytes.
+    rows = pl.dynamic("URMA_OFFSET_ROWS")
+    row = 1 << 56
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[rows, 64], pl.FP32],
+            src: pl.Tensor[[1, 64], pl.FP32],
+            col: pl.Scalar[pl.INT32],
+        ):
+            pld.tensor.put_async(dst, 1, src, dst_offsets=[row, col], src_offsets=[0, 0], shape=[1, 1])
+
+    with (
+        passes.PassContext([], urma_debug_checks=checks),
+        pytest.raises(ValueError, match="static byte offset overflows int64"),
+    ):
+        _generate_mlir_a5(P)
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_put_async_above_urma_chunk_limit_emits_one_full_extent_call(checks):
     """A15: PyPTO emits one helper call with the full byte count.
 
     The URMA runtime chunks transfers above ``kUrmaMaxWqeTransferBytes``
@@ -2634,7 +2763,8 @@ def test_put_async_above_urma_chunk_limit_emits_one_full_extent_call():
         ):
             pld.tensor.put_async(dst, peer, src)
 
-    mlir = _generate_mlir_a5(P)
+    with passes.PassContext([], urma_debug_checks=checks):
+        mlir = _generate_mlir_a5(P)
     assert mlir.count("func.call @pypto_urma_put_async_f32") == 1, mlir
     # 65537 x 1024 x 4 = 268,439,552 bytes = 256 MiB + 4 KiB.
     assert "arith.constant 268439552 : i64" in mlir, mlir

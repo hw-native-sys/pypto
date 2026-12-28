@@ -54,6 +54,16 @@ def _identity(
 class TestCompileOptionIdentity:
     """Each compile option that changes the artifact must split the identity."""
 
+    def test_urma_checks_follow_active_context(self):
+        with passes.PassContext([], urma_debug_checks=True):
+            checked = run_config_compile_identity(None)
+            with passes.PassContext([], urma_debug_checks=False):
+                unchecked = run_config_compile_identity(None)
+            assert run_config_compile_identity(None) == checked
+        assert checked[:-1] == unchecked[:-1]
+        assert checked[-1] == ("urma_debug_checks", True)
+        assert unchecked[-1] == ("urma_debug_checks", False)
+
     def test_analyze_auto_scopes_for_deps_splits_identity(self):
         """AUTO-scope auto-deps changes generated code, so it must split."""
         assert _identity(analyze_auto_scopes_for_deps=False) != _identity(analyze_auto_scopes_for_deps=True)

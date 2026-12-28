@@ -882,7 +882,7 @@ def _generate_access_bundle(functions, tmp_path, *, group=False):
         helpers=helpers,
         entry_helpers=owners,
     )
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, ptoas=pto_backend._PTOASOptions())
     assert result.error is None, result.error
     return unit, result.files
 
@@ -1892,7 +1892,7 @@ def test_bundle_manifest_preserves_both_interfaces_and_effects(tmp_path, monkeyp
         entry_helpers=bundle.entry_helpers,
     )
     monkeypatch.setattr(pto_backend, "_emit_single_function_output", lambda *args, **kwargs: None)
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True, ptoas=pto_backend._PTOASOptions())
     assert result.error is None
     manifest = json.loads(result.files["vpto/register_kernel/manifest.json"])
     assert manifest["schema_version"] == 5
@@ -1930,7 +1930,7 @@ def test_execution_rejects_old_ptoas_before_emitting_tile_adapter(tmp_path, monk
         raise RuntimeError("VF Tile adapter synchronization requires PTOAS >= v0.70")
 
     monkeypatch.setattr(pto_backend, "_check_ptoas_version", reject)
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, ptoas=pto_backend._PTOASOptions())
     assert isinstance(result.error, RuntimeError)
     assert "v0.70" in str(result.error)
     assert result.files == {}

@@ -305,11 +305,24 @@ RuntimeKind RuntimeKindFromName(const std::string& name) {
   return kDefaultRuntimeKind;  // unreachable; CHECK throws
 }
 
+bool GetDefaultUrmaDebugChecks() {
+#ifdef NDEBUG
+  return false;
+#else
+  return true;
+#endif
+}
+
+bool PassContext::CurrentUrmaDebugChecks() {
+  const auto* ctx = Current();
+  return ctx ? ctx->GetUrmaDebugChecks() : GetDefaultUrmaDebugChecks();
+}
+
 PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, VerificationLevel verification_level,
                          DiagnosticPhase diagnostic_phase, DiagnosticCheckSet disabled_diagnostics,
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
                          RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
-                         bool report_hardware_loops, AutoSyncStrategy sync_strategy)
+                         bool report_hardware_loops, AutoSyncStrategy sync_strategy, bool urma_debug_checks)
     : report_hardware_loops_(report_hardware_loops),
       instruments_(std::move(instruments)),
       verification_level_(verification_level),
@@ -321,6 +334,7 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       enable_buffer_ir_(enable_buffer_ir),
       enable_software_pipeline_(enable_software_pipeline),
       sync_strategy_(sync_strategy),
+      urma_debug_checks_(urma_debug_checks),
       previous_(nullptr) {
   CHECK(!enable_software_pipeline_ || memory_planner_ == MemoryPlanner::PyPTO)
       << "enable_software_pipeline requires memory_planner=PYPTO";

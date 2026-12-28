@@ -21,12 +21,11 @@ from pypto.backend.pto_backend import (
     _URMA_ERROR_HELPER,
     _URMA_EVENT_ADAPTER,
     _URMA_SESSION_ADAPTER,
-    _URMA_TRANSFER_ADAPTER_TEMPLATE,
     _URMA_TRANSFER_INCLUDE,
     _generate_urma_transfer_adapter,
 )
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
-from pypto.pypto_core import backend
+from pypto.pypto_core import backend, passes
 
 
 @pytest.fixture
@@ -163,8 +162,52 @@ void send_request_entry(AsyncCtx&, Request, pto::comm::AsyncSession&);
     assert result.returncode == 0, result.stderr
 
 
+@pytest.fixture
+def transfer_func():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP32],
+            src: pld.DistributedTensor[[16, 64], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+            _back = pld.tensor.get_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+
+    func = P.get_function("exchange")
+    assert func is not None
+    return func
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_urma_group_keeps_event_validation(
+    tmp_path, monkeypatch, transfer_func, lowered_deferred_get_program, checks
+):
+    """Each translation unit contains all siblings' helpers. Only tensor guards vary."""
+    deferred_get = lowered_deferred_get_program.get_function("kernel")
+    assert deferred_get is not None
+    monkeypatch.setattr(pto_backend, "_compile_pto_module", lambda *args, **kwargs: "")
+    files = {}
+    options = pto_backend._PTOASOptions(urma_debug_checks=checks)
+    with passes.PassContext([], urma_debug_checks=not checks):
+        pto_backend._emit_group_output(
+            files, "mixed", [transfer_func, deferred_get], "module {}", str(tmp_path), False, options
+        )
+    assert len(files) == 2
+    for source in files.values():
+        for op in ("put", "get"):
+            assert source.count(f"void pypto_urma_{op}_async_f32(") == 1
+        assert ("dst_extent" in source) is checks
+        assert source.count("void pypto_urma_deferred_get_f32(") == 1
+        assert "nbytes > (256LL << 20)" in source
+        assert "pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID)" in source
+
+
+@pytest.mark.parametrize("checks", [False, True])
 @pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
-def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
+def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name, checks):
     if not os.environ.get("ASCEND_HOME_PATH"):
         pytest.skip("A5 device compilation requires CANN (ASCEND_HOME_PATH)")
     pytest.importorskip("simpler_setup")
@@ -193,11 +236,12 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
     backend.set_backend_type(backend.BackendType.Ascend950)
     func = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P).get_function("kernel")
     assert func is not None
-    adapter = _generate_urma_transfer_adapter(func)
+    adapter = _generate_urma_transfer_adapter(func, urma_debug_checks=checks)
     assert "pypto_urma_put_async_f32" in adapter
     assert "pypto_urma_get_async_f32" in adapter
-    assert "pypto_urma_transfer_impl<float, true>" in adapter
-    assert "pypto_urma_transfer_impl<float, false>" in adapter
+    assert "pypto_urma_transfer_impl" not in adapter
+    assert ("dst_extent" in adapter) is checks
+    assert adapter.count("void pypto_urma_fail(") == 1  # Shared with event transfers.
 
     source = tmp_path / "urma_adapter.cpp"
     source.write_text(
@@ -208,8 +252,12 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
         + "  pto::comm::AsyncSession session{};\n"
         + "  pypto_urma_deferred_get_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
         + "  pypto_urma_deferred_put_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
-        + "  pypto_urma_put_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
-        + "  pypto_urma_get_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
+        # Runtime operands keep both submission paths live under optimization.
+        + "  auto* comm = reinterpret_cast<__gm__ int64_t*>(args[0]);\n"
+        + "  auto* dst = reinterpret_cast<__gm__ float*>(args[1]);\n"
+        + "  auto* src = reinterpret_cast<__gm__ float*>(args[2]);\n"
+        + "  pypto_urma_put_async_f32(args, comm, dst, src, 0, 0, args[3], args[4], 4096, 4096);\n"
+        + "  pypto_urma_get_async_f32(args, comm, src, dst, 0, 0, args[3], args[4], 4096, 4096);\n"
         + "}\n"
     )
     binary = KernelCompiler("a5").compile_incore(
@@ -220,7 +268,8 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
     assert binary
 
 
-def test_urma_adapter_accepts_local_memory_outside_remote_domain(tmp_path):
+@pytest.mark.parametrize("checks", [False, True])
+def test_urma_adapter_accepts_local_memory_outside_remote_domain(tmp_path, transfer_func, checks):
     """Execute the generated guards with CPU stubs; keep endpoint/window bounds."""
     compiler = shutil.which("c++")
     if compiler is None:
@@ -235,7 +284,8 @@ def test_urma_adapter_accepts_local_memory_outside_remote_domain(tmp_path):
 constexpr int SIMPLER_ERROR_NONE = 0;
 constexpr int SIMPLER_ERROR_ASYNC_COMPLETION_INVALID = 1;
 constexpr int PIPE_ALL = 0;
-int errors = 0, submissions = 0;
+int errors = 0, submissions = 0, flushes = 0;
+bool submit_ok = true;
 uint64_t submitted_dst = 0, submitted_src = 0;
 struct AsyncCtx { int32_t* completion_error_code{}; int64_t* args{}; };
 AsyncCtx get_async_ctx(int64_t* args) { return {nullptr, args}; }
@@ -252,7 +302,7 @@ template <CommWorkspaceKind> Workspace& comm_workspace(CommContext& c) { return 
 namespace pto2 {
 namespace detail {
 void defer_error(AsyncCtx&, int32_t) { ++errors; }
-void defer_flush(AsyncCtx&) {}
+void defer_flush(AsyncCtx&) { ++flushes; }
 }
 }
 namespace simpler::urma {
@@ -352,7 +402,7 @@ bool send_request_entry(AsyncCtx&, Request request) {
   ++submissions;
   submitted_dst = request.dst;
   submitted_src = request.src;
-  return true;
+  return submit_ok;
 }
 bool send_request_entry(AsyncCtx& ctx, Request request, pto::comm::AsyncSession&) {
   return send_request_entry(ctx, request);
@@ -368,32 +418,55 @@ int main() {
   // Cover local pointers both below and above the remote domain's window.
   for (uint64_t address : {uint64_t{0x8000}, uint64_t{0x30000}}) {
     auto* local = reinterpret_cast<float*>(address);
-    errors = submissions = 0;
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 4, 8, 32, 1, 64, 64);
+    errors = submissions = flushes = 0;
+    const int64_t span = checks ? 64 : 0;
+    submit_ok = true;
+    pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 4, 8, 32, 1, span, span);
     assert(errors == 0 && submissions == 1);
     assert(submitted_dst == 0x20044 && submitted_src == address + 8);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, remote, 8, 4, 32, 1, 64, 64);
+    pypto_urma_get_async_f32(&raw_args, ctx, local, remote, 8, 4, 32, 1, span, span);
     assert(errors == 0 && submissions == 2);
     assert(submitted_dst == address + 8 && submitted_src == 0x20044);
-    // Local view bounds remain enforced in each direction.
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 0, 40, 32, 1, 64, 64);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, remote, 40, 0, 32, 1, 64, 64);
-    assert(errors == 2 && submissions == 2);
-    // Remote view bounds and the selected communication window remain enforced.
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 40, 0, 32, 1, 64, 64);
+    assert(flushes == 0);
+    // Simpler owns the error code on submission failure. Publish it once.
+    submit_ok = false;
+    pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 4, 8, 32, 1, span, span);
+    pypto_urma_get_async_f32(&raw_args, ctx, local, remote, 8, 4, 32, 1, span, span);
+    assert(errors == 0 && submissions == 4 && flushes == 2);
+    submit_ok = true;
     auto* outside = reinterpret_cast<float*>(0x10100);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, outside, 0, 0, 32, 1, 64, 64);
-    assert(errors == 4 && submissions == 2);
-
+    if (checks) {
+      // Local view bounds remain enforced in each direction.
+      pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 0, 40, 32, 1, span, span);
+      pypto_urma_get_async_f32(&raw_args, ctx, local, remote, 40, 0, 32, 1, span, span);
+      assert(errors == 2 && submissions == 4);
+      // Remote view bounds and the selected communication window remain enforced.
+      pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 40, 0, 32, 1, span, span);
+      pypto_urma_get_async_f32(&raw_args, ctx, local, outside, 0, 0, 32, 1, span, span);
+      assert(errors == 4 && submissions == 4);
+      // Check rank before narrowing, and base + byte offset before forming pointers.
+      pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 0, 0, 32, (1LL << 32) + 1, span, span);
+      pypto_urma_get_async_f32(&raw_args, ctx, local, remote, 0, 0, 32, 0, span, span);
+      auto* high = reinterpret_cast<float*>(UINT64_MAX - 3);
+      pypto_urma_get_async_f32(&raw_args, ctx, high, remote, 8, 0, 32, 1, span, span);
+      pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 0, 0, 0, 1, span, span);
+      pypto_urma_get_async_f32(&raw_args, ctx, local, remote, 0, 0, 3, 1, span, span);
+      comm.workspace.addr = 0;
+      pypto_urma_put_async_f32(&raw_args, ctx, remote, local, 0, 0, 32, 1, span, span);
+      assert(errors == 10 && flushes == 12 && submissions == 4);
+      comm.workspace.addr = 1;
+    }
+    // Exercise the event path independently of the tensor check mode.
+    errors = submissions = 0;
     pto::comm::AsyncSession session;
     pypto_urma_submit<true, false>(&raw_args, ctx, session, remote, local, 32, 1);
-    assert(errors == 4 && submissions == 3 && submitted_dst == 0x20040 && submitted_src == address);
+    assert(errors == 0 && submissions == 1 && submitted_dst == 0x20040 && submitted_src == address);
     pypto_urma_submit<true, false>(&raw_args, ctx, session, outside, local, 32, 1);
     comm.winSize = 1ULL << 34;
     pypto_urma_submit<true, false>(
         &raw_args, ctx, session, remote, local, (1LL << 32) + 32, 1);
     comm.winSize = 256;
-    assert(errors == 6 && submissions == 3);
+    assert(errors == 2 && submissions == 1);
 
     // Each freshly built session starts with the ISA defaults.
     pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::OneCqe;
@@ -407,12 +480,12 @@ int main() {
     };
     assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
     assert(submitted_dst == 0x20044 && submitted_src == address);
-    assert(errors == 6 && submissions == 3 && pto::comm::native_posts == 1);
+    assert(errors == 2 && submissions == 1 && pto::comm::native_posts == 1);
     assert(!pypto_urma_wait_event(&raw_args, put(outside), session));
-    assert(errors == 7 && pto::comm::native_posts == 1);
+    assert(errors == 3 && pto::comm::native_posts == 1);
     pto::comm::fail_post = true;
     assert(!pypto_urma_wait_event(&raw_args, put(remote), session));
-    assert(errors == 8 && submissions == 3 && pto::comm::native_posts == 2);
+    assert(errors == 4 && submissions == 1 && pto::comm::native_posts == 2);
 
     // Setters leave the queue untouched. Posts and waits retain the live policy.
     pto::comm::fail_post = false;
@@ -420,9 +493,9 @@ int main() {
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER;
     pto::comm::expected_batch = 4;
     pypto_urma_set_session_config(session, 0, 1, 4);
-    assert(pto::comm::native_posts == 2 && submissions == 3);
+    assert(pto::comm::native_posts == 2 && submissions == 1);
     (void)put(remote + 1);
-    assert(errors == 8 && pto::comm::native_posts == 3);
+    assert(errors == 4 && pto::comm::native_posts == 3);
     pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::Final;
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
     pto::comm::expected_batch = 2;
@@ -434,7 +507,7 @@ int main() {
     assert(pypto_urma_wait_event(&raw_args, done, session));
     assert(submitted_dst == address && submitted_src == 0x20044);
     pto::comm::expect_put = true;
-    assert(errors == 8 && pto::comm::native_posts == 4);
+    assert(errors == 4 && pto::comm::native_posts == 4);
     assert(session.cfg.urma.cqePolicy == pto::comm::expected_policy);
     assert(session.submitMode == pto::comm::expected_mode && session.batchSize == 2);
     pypto_urma_set_session_config(session, 1, 0, UINT32_MAX);
@@ -442,11 +515,11 @@ int main() {
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::IMMEDIATE;
     pto::comm::expected_batch = UINT32_MAX;
     assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
-    assert(errors == 8 && pto::comm::native_posts == 5);
+    assert(errors == 4 && pto::comm::native_posts == 5);
 
     simpler::urma::poll_ok = false;
     assert(!pypto_urma_wait_event(&raw_args, put(remote), session));
-    assert(pto::comm::native_posts == 6 && submissions == 3);
+    assert(pto::comm::native_posts == 6 && submissions == 1);
     simpler::urma::poll_ok = true;
 
     // Both policies exist before either post. Switch back to the first logical
@@ -477,7 +550,7 @@ int main() {
     assert(pto::comm::native_posts == 10 && pto::comm::posting_session == &session);
     pypto_urma_set_session_config(session, 1, 0, UINT32_MAX);
     pypto_urma_submit<false, false>(&raw_args, ctx, session, local, remote, 32, 1);
-    assert(submissions == 4 && submitted_dst == address && submitted_src == 0x20040);
+    assert(submissions == 2 && submitted_dst == address && submitted_src == 0x20040);
   }
 }
 """
@@ -485,15 +558,16 @@ int main() {
     source.write_text(
         "#include <initializer_list>\n"
         + preamble
-        + _URMA_ERROR_HELPER
+        + (_URMA_ERROR_HELPER if not checks else "")
+        + _generate_urma_transfer_adapter(transfer_func, urma_debug_checks=checks)
         + _URMA_SESSION_ADAPTER
         + _URMA_EVENT_ADAPTER.replace("__PYPTO_WQE_BYTES__", "2048")
-        + _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "")
+        + f"constexpr bool checks = {str(checks).lower()};"
         + cases
     )
     binary = tmp_path / "adapter_guards"
     subprocess.run([compiler, "-std=c++17", str(source), "-o", str(binary)], check=True, capture_output=True)
-    subprocess.run([str(binary)], check=True, capture_output=True)
+    subprocess.run([str(binary)], check=True)
 
 
 if __name__ == "__main__":

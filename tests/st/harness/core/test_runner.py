@@ -191,6 +191,7 @@ class CompileOverrides:
     runtime: passes.RuntimeKind | None = None
     num_sub_workers: int = 0
     aicpu_thread_num: int = 0
+    urma_debug_checks: bool | None = None
     explicit_keys: frozenset[str] = frozenset()
 
 
@@ -271,6 +272,8 @@ def _cache_key(
     l0c_tag = f"@l0cdb{int(l0c_db)}" if l0c_db is not None else ""
     cg_tag = "@cgonly" if _case_is_codegen_only(tc, compile_overrides) else ""
     dp_tag = "@dumppasses" if _case_dumps_passes(tc, compile_overrides) else ""
+    checks = _resolve_urma_checks(tc, compile_overrides)
+    urma_tag = f"@urma_checks{int(checks)}" if checks is not None else ""
     sync = _resolve_case_sync_strategy(tc, compile_overrides)
     sync_tag = f"@sync_{sync.name.lower()}" if sync is not None else ""
     sw_tag = f"@swpipe{int(eff_sw)}" if eff_sw is not None else ""
@@ -284,7 +287,7 @@ def _cache_key(
     mc_tag = f"@mc{mc}" if mc is not None else ""
     return (
         f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}"
-        f"{strategy_tag}{l0c_tag}{cg_tag}{dp_tag}{sync_tag}{sw_tag}{rt_tag}{subw_tag}{aicpu_tag}{mc_tag}"
+        f"{strategy_tag}{l0c_tag}{cg_tag}{dp_tag}{sync_tag}{sw_tag}{rt_tag}{subw_tag}{aicpu_tag}{mc_tag}{urma_tag}"
     )
 
 
@@ -447,6 +450,15 @@ def _resolve_case_l0c_double_buffer(
     if ovr is not None and "enable_pypto_l0c_double_buffer" in ovr.explicit_keys:
         return ovr.enable_pypto_l0c_double_buffer
     getter = getattr(test_case, "get_enable_pypto_l0c_double_buffer", None)
+    return getter() if callable(getter) else None
+
+
+def _resolve_urma_checks(test_case: Any, compile_overrides: CompileOverrides | None) -> bool | None:
+    # The precompile worker sees the bound case, not the parent thread's context.
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "urma_debug_checks" in ovr.explicit_keys:
+        return ovr.urma_debug_checks
+    getter = getattr(test_case, "get_urma_debug_checks", None)
     return getter() if callable(getter) else None
 
 
@@ -735,6 +747,10 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
         enable_software_pipeline=sw_pipe,
         report_hardware_loops=report_hw_loops,
         sync_strategy=sync_strat,
+        urma_debug_checks=_coalesce(
+            _resolve_urma_checks(test_case, compile_overrides),
+            passes.PassContext.current_urma_debug_checks(),
+        ),
     ):
         compiled = ir.compile(program, **kwargs)
 

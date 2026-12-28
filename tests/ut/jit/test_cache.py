@@ -21,7 +21,9 @@ from threading import Event, current_thread
 from typing import Any
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
+from pypto.backend import BackendType
 from pypto.ir import DistributedConfig, OptimizationStrategy
 from pypto.jit import _ast_analysis, _call_binding
 from pypto.jit._persistent import _specialization_digest
@@ -182,6 +184,7 @@ class TestMakeCacheKey:
             ("gather_compare_scratch_version", 2),
             ("enable_software_pipeline", False),
             ("allow_reg_spill", False),
+            ("urma_debug_checks", passes.get_default_urma_debug_checks()),
         )
 
     def test_tensor_shape_in_key(self):
@@ -546,6 +549,17 @@ class TestMakeCacheKey:
     def test_software_pipeline_splits_key(self):
         assert self._make_key() != self._make_key(enable_software_pipeline=True)
 
+    @pytest.mark.parametrize("distributed", [False, True])
+    def test_urma_debug_checks_split_memory_and_persistent_keys(self, distributed):
+        config = DistributedConfig(device_ids=[0, 1]) if distributed else None
+        with passes.PassContext([], urma_debug_checks=True):
+            checked = self._make_key(distributed_config=config)
+            with passes.PassContext([], urma_debug_checks=False):
+                unchecked = self._make_key(distributed_config=config)
+            assert self._make_key(distributed_config=config) == checked
+        assert checked != unchecked
+        assert _specialization_digest(checked) != _specialization_digest(unchecked)
+
     def test_runtime_splits_key(self):
         """The runtime is baked into the artifact's ``kernel_config.py`` and decides
         which worker can bind it, so a ``host_build_graph`` call must not reuse a
@@ -629,6 +643,62 @@ def test_graph_jit_caches_runtime_specific_artifacts(tmp_path, monkeypatch, hbg_
         assert ("rt_submit_graph(" in code) is (runtime == hbg)
         assert "rt_submit_aiv_task(" in code
         assert ".dump(" in code
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_urma_jit_checks_match_pto_and_wrappers(tmp_path, monkeypatch, workers, runtime, ascend_backend):
+    """Both stages must agree after the pass pipeline exits, including on PTOAS workers."""
+    from pypto.backend import pto_backend  # noqa: PLC0415
+    from pypto.jit import decorator  # noqa: PLC0415
+
+    monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path))
+    monkeypatch.setattr(decorator, "_ptoas_available", lambda: True)
+    monkeypatch.setattr(pto_backend, "_get_max_workers", lambda: workers)
+    monkeypatch.setattr(
+        pto_backend, "_run_ptoas", lambda source, target, **kwargs: Path(target).write_text("// stub\n")
+    )
+
+    @pl.jit.incore
+    def push(
+        src: pl.Tensor[[32], pl.FP32], dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]
+    ) -> pld.DistributedTensor[[32], pl.FP32]:
+        return pld.tensor.put_async(dst, 1, src)
+
+    @pl.jit.incore
+    def pull(src: pld.DistributedTensor[[32], pl.FP32], dst: pl.InOut[pl.Tensor[[32], pl.FP32]]):
+        pld.tensor.get_async(dst, 1, src)
+
+    @pl.jit
+    def chip(x: pl.InOut[pl.Tensor[[32], pl.FP32]], window: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]):
+        after = push(x, window)
+        pull(after, x)
+
+    @pl.jit.host
+    def host(x: pl.InOut[pl.Tensor[[32], pl.FP32]]):
+        buf = pld.alloc_window_buffer(128)
+        window = pld.window(buf, [32], dtype=pl.FP32)
+        chip(x, window, worker=0)
+
+    config = RunConfig(backend_type=ascend_backend, distributed_config=DistributedConfig(device_ids=[0, 1]))
+    artifacts = {}
+    for checks in (False, True):
+        with passes.PassContext([], runtime=runtime, urma_debug_checks=checks):
+            compiled = host.compile(config=config)
+            artifacts[checks] = compiled
+        folder = compiled.output_dir / "next_levels" / "chip"
+        for name in ("push", "pull"):
+            pto = (folder / "ptoas" / f"{name}.pto").read_text()
+            cpp = (folder / "kernels" / "aiv" / f"{name}.cpp").read_text()
+            span = "%c128_i64" if checks else "%c0_i64"
+            assert f", {span}, {span})" in next(line for line in pto.splitlines() if "func.call @" in line)
+            assert ("pypto_urma_fail(" in cpp) is checks
+    assert artifacts[False] is not artifacts[True]
+    with passes.PassContext([], runtime=runtime, urma_debug_checks=False):
+        assert host.compile(config=config) is artifacts[False]
 
 
 class TestResolveMemoryPlanner:

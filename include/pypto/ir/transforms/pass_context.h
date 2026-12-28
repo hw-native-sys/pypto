@@ -281,6 +281,9 @@ inline constexpr RuntimeKind kDefaultRuntimeKind = RuntimeKind::TensorMapAndRing
  */
 [[nodiscard]] RuntimeKind RuntimeKindFromName(const std::string& name);
 
+/// Build-time default for A5 tensor PUT/GET argument checks, independent of IR verification.
+[[nodiscard]] bool GetDefaultUrmaDebugChecks();
+
 class PassContext {
  public:
   /**
@@ -310,6 +313,7 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
+   * @param urma_debug_checks Emit device-side validation for A5 tensor put_async/get_async.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -319,7 +323,8 @@ class PassContext {
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
-                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event);
+                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event,
+                       bool urma_debug_checks = GetDefaultUrmaDebugChecks());
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -398,6 +403,11 @@ class PassContext {
   /** @brief Whether eligible pipeline loops use explicit software pipelining. */
   [[nodiscard]] bool GetEnableSoftwarePipeline() const;
 
+  [[nodiscard]] bool GetUrmaDebugChecks() const { return urma_debug_checks_; }
+
+  /// Resolve the same mode for PTO, wrapper generation and JIT cache lookup.
+  [[nodiscard]] static bool CurrentUrmaDebugChecks();
+
   /**
    * @brief Get the currently active context (top of thread-local stack)
    * @return Pointer to current context, or nullptr if none
@@ -439,6 +449,7 @@ class PassContext {
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
   AutoSyncStrategy sync_strategy_;
+  bool urma_debug_checks_;
   PassContext* previous_;
 
   static thread_local PassContext* current_;

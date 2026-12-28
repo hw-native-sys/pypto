@@ -649,11 +649,11 @@ def put_async(
 
     .. warning::
 
-       This dependency gate does not yet enforce completion: task-completion
-       integration (the enclosing task releasing the consumer) is still
-       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
-       this way may run before the transfer lands. Do not rely on this
-       pattern for correctness until that integration ships.
+       Release builds omit device argument checks by default. Ensure a valid
+       non-self peer and in-bounds regions on both endpoints. Invalid inputs
+       may access unintended memory. Compile under
+       ``passes.PassContext([], urma_debug_checks=True)`` to diagnose them.
+       See ``docs/en/dev/distributed_async.md`` for the full contract.
     """
     (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async", dst=dst)
     src_expr = _unwrap(src)
@@ -805,11 +805,11 @@ def get_async(
 
     .. warning::
 
-       This dependency gate does not yet enforce completion: task-completion
-       integration (the enclosing task releasing the consumer) is still
-       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
-       this way may run before the transfer lands. Do not rely on this
-       pattern for correctness until that integration ships.
+       Release builds omit device argument checks by default. Ensure a valid
+       non-self peer and in-bounds regions on both endpoints. Invalid inputs
+       may access unintended memory. Compile under
+       ``passes.PassContext([], urma_debug_checks=True)`` to diagnose them.
+       See ``docs/en/dev/distributed_async.md`` for the full contract.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async", src=src)
     dst_expr = _unwrap(dst)

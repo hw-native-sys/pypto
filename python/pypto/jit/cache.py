@@ -110,6 +110,9 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
+    The shared compile identity reads the effective tensor URMA check mode
+    from the active PassContext, including for distributed specializations.
+
     Args:
         source_hash: Hash of captured source dependencies, including folded constants.
         param_names: Ordered list of all parameter names (preserves arg order).

@@ -3001,7 +3001,8 @@ class TestGenerateKernelWrapper:
         assert ") + signal_tensor->start_offset;" in wrapper
         assert "deferred_kernel(signal, expected, args);" in wrapper
 
-    def test_urma_transfer_wrapper_injects_adapter_and_forwards_raw_args(self):
+    @pytest.mark.parametrize("checks", [False, True])
+    def test_urma_transfer_wrapper_injects_adapter_and_forwards_raw_args(self, checks):
         @pl.program
         class UrmaWrapperProgram:
             @pl.function(type=pl.FunctionType.InCore)
@@ -3015,20 +3016,37 @@ class TestGenerateKernelWrapper:
 
         func = UrmaWrapperProgram.get_function("kernel")
         assert func is not None
-        wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
+        with passes.PassContext([], urma_debug_checks=checks):
+            wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
 
         assert '#include "backend/urma/urma_completion_kernel.h"' in wrapper
         assert '#include "platform_comm/comm_context.h"' in wrapper
-        assert "static __aicore__ void pypto_urma_put_async_f16(" in wrapper
-        assert "pypto_urma_transfer_impl<half, true>" in wrapper
+        assert wrapper.count("static __aicore__ inline void pypto_urma_put_async_f16(") == 1
+        assert "pypto_urma_transfer_impl" not in wrapper
+        assert "UrmaTget(" not in wrapper
         assert "comm_workspace<CommWorkspaceKind::URMA>" in wrapper
-        assert "UrmaTput(" in wrapper
+        assert "send_request_entry(ctx, UrmaTput(dst, src, workspace, id))" in wrapper
         assert "pipe_barrier(PIPE_ALL)" in wrapper
-        # Dynamic subregions are bounded against each endpoint tensor's extent,
-        # not only against the whole communication window.
-        assert "int64_t dst_extent, int64_t src_extent" in wrapper
-        assert "bytes > local_extent - local_off" in wrapper
-        assert "bytes > remote_extent - remote_view_off" in wrapper
+        assert "pto2::detail::defer_flush(ctx);" in wrapper
+        if checks:
+            assert "int64_t dst_extent, int64_t src_extent" in wrapper
+            assert "nbytes > dst_extent - dst_off" in wrapper
+            assert "nbytes > src_extent - src_off" in wrapper
+            assert wrapper.index("raw_args == nullptr") < wrapper.index("get_async_ctx(raw_args)")
+            assert wrapper.index("peer < 0") < wrapper.index("static_cast<uint32_t>(peer)")
+            assert wrapper.index("kMaxAddress") < wrapper.index("peer_mr_ptr<T>")
+        else:
+            for guard in (
+                "dst_extent",
+                "src_extent",
+                "raw_args == nullptr",
+                "workspace_addr == 0",
+                "comm->rankNum",
+                "comm->winSize",
+                "kMaxAddress",
+                "pypto_urma_fail(",
+            ):
+                assert guard not in wrapper
         # The kernel wrapper forwards the raw dispatch args required by the ABI.
         assert ", args);" in wrapper
         assert "pypto_register_counter_completion" not in wrapper
@@ -3064,13 +3082,22 @@ class TestGenerateKernelWrapper:
                 peer: pl.Scalar[pl.INT32],
             ):
                 pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                pld.tensor.get_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
 
         func = TransferProgram.get_function("kernel")
         assert func is not None
         wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
 
-        assert f"static __aicore__ void pypto_urma_put_async_{suffix}(" in wrapper
-        assert f"pypto_urma_transfer_impl<{cpp_type}, true>" in wrapper
+        for op in ("put", "get"):
+            symbol = f"static __aicore__ inline void pypto_urma_{op}_async_{suffix}("
+            assert wrapper.count(symbol) == 1
+            signature, body = wrapper.split(symbol)[1].split(") {", 1)
+            assert len(signature.split(",")) == 10
+            assert f"__gm__ {cpp_type}* dst_base, __gm__ {cpp_type}* src_base" in signature
+            assert f"using T = {cpp_type};" in body.split('} // extern "C"')[0]
+            assert wrapper.count(f"UrmaT{op}(") == 1
+        assert "pypto_urma_transfer_impl" not in wrapper
 
     def test_ptoas_code_made_static(self):
         func = _make_func("my_kernel", [("a", "tensor"), ("s", "scalar"), ("out", "tensor")])
