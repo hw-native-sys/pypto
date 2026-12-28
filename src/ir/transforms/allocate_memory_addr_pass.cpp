@@ -46,7 +46,6 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
-#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
@@ -62,6 +61,7 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/allocation_cleanup.h"
 
 namespace pypto {
 namespace ir {
@@ -147,41 +147,6 @@ std::string CapacityMessage(const FunctionPtr& func, MemorySpace space, uint64_t
   return "Function '" + func->name_ + "': " + MemorySpaceToString(space) + " buffer usage (" +
          std::to_string(used) + " bytes) exceeds platform limit (" + std::to_string(limit) + " bytes)" +
          ReservedBytesNote(resolution, space, func);
-}
-
-class StripPipelineMembershipMutator : public IRMutator {
- public:
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto visited = IRMutator::VisitExpr_(op);
-    auto call = As<Call>(visited);
-    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
-      return visited;
-    }
-    auto attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
-    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
-                                  call->span_);
-  }
-};
-
-bool IsUnusedAllocStmt(const StmtPtr& stmt, const std::set<const Var*>& used_bases) {
-  const auto assign = As<AssignStmt>(stmt);
-  const auto call = assign ? As<Call>(assign->value_) : nullptr;
-  return call && (IsOp(call, "tile.alloc") || IsOp(call, "tensor.alloc")) &&
-         used_bases.count(assign->var_.get()) == 0;
-}
-
-StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body) {
-  const auto used_bases = memref_collectors::CollectUsedBasePtrs(body);
-  const auto sequence = As<SeqStmts>(body);
-  if (!sequence) return body;
-
-  std::vector<StmtPtr> retained;
-  retained.reserve(sequence->stmts_.size());
-  for (const StmtPtr& statement : sequence->stmts_) {
-    if (!IsUnusedAllocStmt(statement, used_bases)) retained.push_back(statement);
-  }
-  return retained.size() == sequence->stmts_.size() ? body
-                                                    : SeqStmts::Flatten(std::move(retained), body->span_);
 }
 
 // Rewrite IR references to addressed MemRefs and resolve reserve_buffer bases.
@@ -622,8 +587,9 @@ FunctionPtr WriteBackPlacement(FunctionPlacement& placement,
   // DSA-RP consumed this provenance while constructing strict pipeline
   // separations. It also skips MemoryReuse, which normally removes original
   // allocations that MaterializeSemanticAliases made unreachable.
-  auto new_body = StripPipelineMembershipMutator().VisitStmt(updated->body_);
-  new_body = RemoveUnusedAllocStatements(new_body);
+  auto new_body = allocation_cleanup::StripPipelineMembership(updated->body_);
+  new_body = allocation_cleanup::RemoveUnusedAllocStatements(
+      new_body, memref_collectors::CollectUsedBasePtrs(new_body));
   if (new_body == updated->body_) return updated;
   auto result = MutableCopy(updated);
   result->body_ = std::move(new_body);

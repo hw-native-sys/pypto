@@ -57,6 +57,7 @@
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
 #include "src/ir/transforms/memory_reuse/storage.h"
+#include "src/ir/transforms/utils/allocation_cleanup.h"
 #include "src/ir/transforms/utils/simt_utils.h"
 
 namespace pypto {
@@ -3766,7 +3767,8 @@ static StmtPtr CoalesceConditionalOverwriteIfPhis(const FunctionPtr& func, const
   auto rewritten = RetypeApplier(std::move(rewrites), {}, {}, /*refresh_vec_joins=*/true).VisitStmt(body);
   rewritten = NormalizeIdentityCopyBuffersBeforeYieldFixup(rewritten);
   // The alternative planners skip MemoryReuse and its allocation cleanup.
-  return RemoveUnusedAllocStatements(rewritten, memref_collectors::CollectUsedBasePtrs(rewritten));
+  return allocation_cleanup::RemoveUnusedAllocStatements(rewritten,
+                                                         memref_collectors::CollectUsedBasePtrs(rewritten));
 }
 
 // Semantic must-alias materialization — the "Step 0" formerly at the head of
@@ -3903,7 +3905,8 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     new_body = NormalizeIdentityCopyBuffers(new_body);
     // Retargeted producers no longer use their original allocations. Removing
     // those now is also necessary for PTOAS, which skips MemoryReuse entirely.
-    new_body = RemoveUnusedAllocStatements(new_body, memref_collectors::CollectUsedBasePtrs(new_body));
+    new_body = allocation_cleanup::RemoveUnusedAllocStatements(
+        new_body, memref_collectors::CollectUsedBasePtrs(new_body));
   } else if (planner == MemoryPlanner::PtoAS) {
     // A single producer cannot be re-pointed to two independent outputs.
     // Separate conflicting siblings while leaving ordinary If copies to PTOAS.

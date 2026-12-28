@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
+#include "src/ir/transforms/utils/allocation_cleanup.h"
 
 namespace pypto {
 namespace ir {
@@ -186,12 +187,12 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
 
   // Step 5: Remove alloc statements for MemRefs no longer in use
   auto used_bases = memref_collectors::CollectUsedBasePtrs(new_body);
-  new_body = memory_reuse::RemoveUnusedAllocStatements(new_body, used_bases);
+  new_body = allocation_cleanup::RemoveUnusedAllocStatements(new_body, used_bases);
 
   // Step 6: Strip the now-consumed pipeline_membership attr so it does not ride
   // downstream into later passes / codegen. It was only needed to carry stage
   // identity from LowerPipelineLoops to the reuse decision above.
-  new_body = memory_reuse::StripPipelineMembership(new_body);
+  new_body = allocation_cleanup::StripPipelineMembership(new_body);
 
   auto result = std::make_shared<const Function>(func->name_, func->params_, func->param_directions_,
                                                  func->return_types_, new_body, func->span_, func->func_type_,
