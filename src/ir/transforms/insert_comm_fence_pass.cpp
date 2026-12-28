@@ -1279,22 +1279,34 @@ class InsertGmPublishes : public StmtOnlyMutator {
  private:
   using State = PendingPublish;
   using Edge = std::optional<State>;
+  // A reachable publication point can consume the incoming writes. Any
+  // local write or explicit maintenance keeps release placement path-specific.
+  enum class LoopUse { kNone, kConsumes, kKeepInside };
   struct Flow {
     Edge next;
     Edge on_break{};
     Edge on_continue{};
+    LoopUse use = LoopUse::kNone;
   };
 
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return Publish(op); }
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return Publish(op); }
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return Publish(op, op); }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return Publish(op, op); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return Publish(op, StmtOnlyMutator::VisitLoopStmt_(op));
+  }
 
-  StmtPtr Publish(const StmtPtr& stmt) const {
+  void RecordRelease(const StmtPtr& stmt, State state) {
+    auto& release = releases_[stmt.get()];
+    release = std::max(release, state);
+  }
+
+  StmtPtr Publish(const StmtPtr& stmt, const StmtPtr& rewritten) const {
     const auto it = releases_.find(stmt.get());
-    if (it == releases_.end()) return stmt;
+    if (it == releases_.end()) return rewritten;
     std::vector<StmtPtr> out;
     if (it->second == State::kCleanAndFence) out.push_back(MakeCacheInvalidAll(stmt->span_));
     out.push_back(MakeNoArgOp("system.fence", stmt->span_));
-    out.push_back(stmt);
+    out.push_back(rewritten);
     return SeqStmts::Flatten(std::move(out), stmt->span_);
   }
 
@@ -1304,6 +1316,7 @@ class InsertGmPublishes : public StmtOnlyMutator {
       GmWrites yields(program_, gm_pipe_, point_);
       yields.InspectYields(body);
       flow.next = std::max(*flow.next, yields.writes);
+      if (yields.writes != State::kNone) flow.use = LoopUse::kKeepInside;
     }
     return flow;
   }
@@ -1323,17 +1336,34 @@ class InsertGmPublishes : public StmtOnlyMutator {
         flow.next = part.next;
         flow.on_break = std::max(flow.on_break, part.on_break);
         flow.on_continue = std::max(flow.on_continue, part.on_continue);
+        flow.use = std::max(flow.use, part.use);
       }
       return flow;
     }
+
+    // The clean-entry analysis includes bounds, conditions, yields and
+    // nested loops. Reuse its memoized exits after publishing once before
+    // a read-only loop, including the skip edge of a dynamic loop.
+    if (state != State::kNone && IsA<LoopStmt>(stmt)) {
+      const auto clean = Analyze(stmt, State::kNone);
+      if (clean.use == LoopUse::kConsumes) {
+        RecordRelease(stmt, state);
+        return clean;
+      }
+    }
     GmWrites operands(program_, gm_pipe_, point_);
     operands.InspectOperands(stmt);
-    state = std::max(state, operands.writes);
+    auto flow = AnalyzeNode(stmt, std::max(state, operands.writes));
+    if (operands.writes != State::kNone) flow.use = LoopUse::kKeepInside;
+    return flow;
+  }
+
+  Flow AnalyzeNode(const StmtPtr& stmt, State state) {
     if (auto branch = As<IfStmt>(stmt)) {
       const auto left = Analyze(branch->then_body_, state);
       const auto right = Analyze(branch->else_body_, state);
       return {std::max(left.next, right.next), std::max(left.on_break, right.on_break),
-              std::max(left.on_continue, right.on_continue)};
+              std::max(left.on_continue, right.on_continue), std::max(left.use, right.use)};
     }
     if (auto loop = As<LoopStmt>(stmt)) return AnalyzeLoop(loop, state);
     if (IsA<ReturnStmt>(stmt)) return {std::nullopt};
@@ -1346,22 +1376,23 @@ class InsertGmPublishes : public StmtOnlyMutator {
     if (scoped_body) {
       auto inner = Analyze(scoped_body, state);
       inner.next = std::max(inner.next, Edge{state});
+      // A scoped operation may run on a subset of lanes.
+      if (inner.use != LoopUse::kNone) inner.use = LoopUse::kKeepInside;
       return inner;
     }
 
     const bool publish = point_ == PublishPoint::kAsyncPut ? IsAsyncTransferPut(GetCallFromStmt(stmt))
                                                            : IsLeafOp(stmt, "system.syncall");
     if (publish) {
-      if (state != State::kNone) {
-        auto& release = releases_[stmt.get()];
-        release = std::max(release, state);
-      }
-      return {State::kNone};
+      if (state != State::kNone) RecordRelease(stmt, state);
+      return {State::kNone, {}, {}, LoopUse::kConsumes};
     }
-    if (state == State::kCleanAndFence && IsUntaggedCacheInvalidAll(stmt)) {
-      return {State::kFenceOnly};
+    if (IsUntaggedCacheInvalidAll(stmt)) {
+      return {std::min(state, State::kFenceOnly), {}, {}, LoopUse::kKeepInside};
     }
-    if (state == State::kFenceOnly && IsLeafOp(stmt, "system.fence")) return {State::kNone};
+    if (IsLeafOp(stmt, "system.fence")) {
+      return {state == State::kFenceOnly ? State::kNone : state, {}, {}, LoopUse::kKeepInside};
+    }
     return {state};
   }
 
@@ -1381,7 +1412,7 @@ class InsertGmPublishes : public StmtOnlyMutator {
       const auto next_header = std::max(header, back.value_or(State::kNone));
       if (trips == 1 || next_header == header) {
         const Edge skip = trips ? std::nullopt : Edge{entry};
-        return {std::max({skip, trip.on_break, back})};
+        return {std::max({skip, trip.on_break, back}), {}, {}, trip.use};
       }
       header = next_header;  // Strictly increases at most twice.
     }

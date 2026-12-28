@@ -1780,8 +1780,11 @@ class {name}:
     _assert_comm_equal(before, expected)
 
 
-@pytest.mark.parametrize("bound", ["0", "1", "n"])
-def test_async_put_loop_preserves_pending_bypass_store_on_skip(bound):
+@pytest.mark.parametrize("bound", ["0", "1", "15", "n"])
+@pytest.mark.parametrize("bypass", [False, True])
+def test_async_put_loop_hoists_incoming_release(bound, bypass):
+    # A dynamic loop publishes even on its skip path. A statically empty
+    # loop has no reachable PUT, so only the tail needs the release.
     source = """
 @pl.program
 class {name}:
@@ -1789,23 +1792,98 @@ class {name}:
     def send(self, local: pl.InOut[pl.Tensor[[32], pl.INT32]],
              remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
         session = pld.system.make_session(pld.get_comm_ctx(remote))
-        pl.write(local, [0], n, cache=pl.CachePolicy.DCACHE_BYPASS)
-        for i in pl.range({bound}):
-{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+        pl.write(local, [0], n{policy})
+{entry}        for i in pl.range({bound}):
+            pair = pld.tensor.put_async_event(remote, 1, local, session)
             pld.system.wait_event(pair[1])
 {after}        last = pld.tensor.put_async_event(remote, 1, local, session)
         pld.system.wait_event(last[1])
 """
-    before = pl.parse_program(source.format(name="Before", bound=bound, inside="", after=""))
+    policy = ", cache=pl.CachePolicy.DCACHE_BYPASS" if bypass else ""
+    release = "        pl.system.fence()\n"
+    if not bypass:
+        release = "        pl.system.cacheinvalid()\n" + release
+    before = pl.parse_program(source.format(name="Before", bound=bound, policy=policy, entry="", after=""))
     expected = pl.parse_program(
         source.format(
             name="Expected",
             bound=bound,
-            inside="            pl.system.fence()\n" if bound != "0" else "",
-            after="        pl.system.fence()\n" if bound != "1" else "",
+            policy=policy,
+            entry=release if bound != "0" else "",
+            after=release if bound == "0" else "",
         )
     )
     _assert_comm_equal(before, expected)
+
+
+def test_async_put_release_precedes_outermost_read_only_loop():
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def send(self, local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+             remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        pl.write(local, [0], n)
+{entry}        for i in pl.range(n):
+            while pl.read(local, [0]) > 0:
+                if i > 0:
+                    pair = pld.tensor.put_async_event(remote, 1, local, session)
+                    pld.system.wait_event(pair[1])
+                break
+        last = pld.tensor.put_async_event(remote, 1, local, session)
+        pld.system.wait_event(last[1])
+"""
+    before = pl.parse_program(source.format(name="Before", entry=""))
+    expected = pl.parse_program(
+        source.format(name="Expected", entry="        pl.system.cacheinvalid()\n        pl.system.fence()\n")
+    )
+    _assert_comm_equal(before, expected)
+
+
+def test_async_put_release_stays_inside_loop_with_a_new_write():
+    # A clean entry would only need a fence for the bypass store. The
+    # cached write reaching the first iteration still needs a cache clean.
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def send(self, local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+             remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        pl.write(local, [0], n)
+        for i in pl.range(15):
+            pl.write(local, [1], n, cache=pl.CachePolicy.DCACHE_BYPASS)
+{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+            pld.system.wait_event(pair[1])
+"""
+    before = pl.parse_program(source.format(name="Before", inside=""))
+    expected = pl.parse_program(
+        source.format(
+            name="Expected", inside="            pl.system.cacheinvalid()\n            pl.system.fence()\n"
+        )
+    )
+    _assert_comm_equal(before, expected)
+
+
+def test_async_put_loop_reuses_explicit_release():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def send(
+            self,
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            remote: pl.InOut[pld.DistributedTensor[[32], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], 1)
+            for _i in pl.range(15):
+                pl.system.cacheinvalid()
+                pl.system.fence()
+                pair = pld.tensor.put_async_event(remote, 1, local, session)
+                pld.system.wait_event(pair[1])
+
+    _assert_comm_equal(Before, Before)
 
 
 def test_async_put_nested_loop_releases_bypass_store_before_next_put():
@@ -2844,6 +2922,30 @@ def test_syncall_joins_distinct_write_channels():
                 pl.write(data, [0, 1], n)
             pl.system.cacheinvalid()
             pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_hoists_release_for_incoming_write():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def sync(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def sync(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
             pl.system.syncall(core_type=pl.KernelType.AIV)
 
     _assert_comm_equal(Before, Expected)

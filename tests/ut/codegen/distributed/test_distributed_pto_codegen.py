@@ -3740,19 +3740,22 @@ def test_urma_gather_put_payload_release_placement(scenario):
         assert scatter < cache < fence < submit, mlir
 
 
-def test_urma_put_loop_keeps_read_only_batch_free_of_payload_fences():
+@pytest.mark.parametrize("cached_write", [False, True])
+def test_urma_put_loop_keeps_read_only_batch_free_of_payload_fences(cached_write):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            src: pl.Tensor[[4096], pl.FP32],
-            dst: pld.DistributedTensor[[4096], pl.FP32],
+            src: pl.InOut[pl.Tensor[[4096], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[4096], pl.FP32]],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(dst))
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=16
             )
+            if cached_write:
+                pl.write(src, [0], pl.const(1.0, pl.FP32))
             for i in pl.range(15):
                 local = pl.tensor.view(src, [256], offsets=[i * 256])
                 remote = pl.tensor.view(dst, [256], offsets=[i * 256])
@@ -3770,8 +3773,12 @@ def test_urma_put_loop_keeps_read_only_batch_free_of_payload_fences():
     assert mlir.count(submit) == 2
     assert mlir.index("scf.for") < mlir.index(submit) < mlir.rindex(submit)
     assert mlir.count("func.call @pypto_urma_wait_event") == 1
-    assert "pto.cmo.cacheinvalid" not in mlir
-    assert "pto.fence.barrier_all" not in mlir
+    assert mlir.count("pto.cmo.cacheinvalid") == int(cached_write)
+    assert mlir.count("pto.fence.barrier_all") == int(cached_write)
+    if cached_write:
+        assert (
+            mlir.index("pto.cmo.cacheinvalid") < mlir.index("pto.fence.barrier_all") < mlir.index("scf.for")
+        )
 
 
 def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
