@@ -1062,6 +1062,38 @@ class TestGatherCompare:
 
 
 @pl.jit
+def _gather_dn_indices(
+    src: pl.Tensor[[16, 16], pl.FP32],
+    idx: pl.Tensor[[16, 16], pl.INT32],
+    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        data = pl.load(src, [0, 0], [16, 16])
+        indices = pl.tile.transpose_view(pl.load(idx, [0, 0], [16, 16]))
+        tmp = pl.tile.create([16, 16], pl.INT32)
+        out = pl.store(pl.tile.gather(data, indices, tmp), [0, 0], out)
+    return out
+
+
+@st.cases(
+    st.case(
+        _gather_dn_indices,
+        inputs={
+            "src": st.arange(256, dtype=torch.float32, shape=(16, 16)),
+            "idx": st.arange(256, dtype=torch.int32, shape=(16, 16)),
+            "out": st.zeros((16, 16), torch.float32),
+        },
+        golden=lambda t: torch.take(t["src"], t["idx"].T.long()),
+        rtol=0,
+        atol=0,
+    )
+)
+def test_gather_dn_indices(case_run):
+    # The square view changes only the index order. A linear read returns src unchanged.
+    case_run.assert_passed()
+
+
+@pl.jit
 def _flat_gather_gm(src: pl.Tensor, idx: pl.Tensor, out: pl.Out[pl.Tensor]):
     with pl.at(level=pl.Level.CORE_GROUP):
         indices = pl.add(idx, 1)

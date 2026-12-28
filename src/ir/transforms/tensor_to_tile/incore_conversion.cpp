@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/op_conversion_registry.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
@@ -105,15 +106,7 @@ CallPtr MarkCompilerMatBridge(const CallPtr& call, MemorySpace space) {
 /// ``[B*M, N]`` tile; the box rule binds that packed extent, not this one).
 std::vector<ExprPtr> BoxCubeMAxis(const std::vector<ExprPtr>& shape, int64_t align, size_t axis,
                                   const Span& span) {
-  if (align <= 1 || shape.size() != 2 || axis >= shape.size()) return shape;
-  auto extent = As<ConstInt>(shape[axis]);
-  if (!extent || extent->value_ <= 0) return shape;
-
-  const int64_t remainder = extent->value_ % align;
-  if (remainder == 0) return shape;
-  auto boxed = shape;
-  boxed[axis] = std::make_shared<ConstInt>(extent->value_ + align - remainder, DataType::INDEX, span);
-  return boxed;
+  return tile_conversion_utils::AlignTileAxis(shape, align, axis, span);
 }
 
 /// Derive addressable extents from the actual tile's layout. Flat Vec TCVT
@@ -452,9 +445,9 @@ bool UsesDefaultTileInputs(const CallPtr& call) {
            IsOp(call, "tensor.gather_row"));
 }
 
-/// A dense BF16 DN -> packed FP4 cast needs a column-major Vec tile. Ordinary
-/// BF16 GM loads intentionally produce the default Vec layout, so this one
-/// consumer instead loads the identical ND storage and transposes its metadata.
+/// A dense BF16 DN -> packed FP4 cast needs a column-major Vec tile. The
+/// direct GM bridge loads the identical ND storage and transposes its metadata.
+/// An existing DN slice can supply its column-major Vec tile directly.
 bool NeedsPackedFp4DnCastLoad(const CallPtr& call, size_t index) {
   if (index != 0 || !IsOp(call, "tensor.cast") || call->args_.empty()) return false;
   auto source = AsTensorTypeLike(call->args_[0]->GetType());
@@ -585,6 +578,16 @@ struct ConsumerSpaceReq {
   int64_t cube_m_align = 0;
   size_t cube_m_axis = 0;
 };
+
+// Apply the same storage rule to a whole operand, a slice, and a load inserted
+// at the consumer. The GM window is always derived from the unpadded shape.
+std::vector<ExprPtr> LoadStorageShape(const TensorType& source, const std::vector<ExprPtr>& shape,
+                                      const ConsumerSpaceReq& req, const Span& span) {
+  if (req.space == MemorySpace::Vec) {
+    return tile_conversion_utils::VecLoadStorageShape(source, shape, span);
+  }
+  return BoxCubeMAxis(shape, req.cube_m_align, req.cube_m_axis, span);
+}
 
 bool NeedsFp8Boxing(const Var* var, const ConsumerSpaceReq& req) {
   const auto type = AsTensorTypeLike(var->GetType());
@@ -1257,9 +1260,12 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (IsOp(call, "tensor.slice")) {
       auto consumer_req = consumer_collector_.GetConsumerReq(op->var_.get());
       const auto slice_type = AsTensorTypeLike(op->var_->GetType());
+      const auto source = AsTensorTypeLike(call->args_[0]->GetType());
+      const bool dn_matrix = source && slice_type && DnVecLoadRowAlignment(*source, slice_type->shape_) > 1;
       const bool shared_payload = slice_type && IsLowPrecisionPayload(slice_type->dtype_) && consumer_req &&
                                   consumer_collector_.HasVectorUse(op->var_.get());
-      if (shared_payload || (!consumer_req && consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()))) {
+      if (shared_payload ||
+          (!consumer_req && (dn_matrix || consumer_collector_.NeedsLowPrecisionStorage(op->var_.get())))) {
         consumer_req = ConsumerSpaceReq{MemorySpace::Vec};
       }
       if (consumer_req) {
@@ -1285,8 +1291,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] = BridgeInputSpaces(
         call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
-    PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    ReconcileSharedVectorOperands(op->var_, As<Call>(op->value_), bridged_args, bridge_stmts);
+    PrepareOperands(op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
     auto conv_result =
         ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
     RestoreLogicalTileShape(op->var_, call, bridged_args, conv_result);
@@ -1337,7 +1342,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
 
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->expr_), 0));
-    PrepareColumnOperands(call, bridged_args, bridge_stmts);
+    PrepareOperands(nullptr, As<Call>(op->expr_), call, bridged_args, bridge_stmts);
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
 
     std::vector<StmtPtr> stmts;
@@ -1347,8 +1352,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
       stmts.push_back(VisitStmt(prologue_stmt));
     }
     auto new_result = VisitExpr(conv_result.result);
-    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
-      // The native destinations and coefficient normalization both use an SSA definition.
+    // A discarded computation still needs a destination in PTO. In-place
+    // writes already have one and must remain evaluations.
+    if (As<TileType>(new_result->GetType()) && !op_registry_.GetEntry(call->op_->name_).WritesAnyArg()) {
       auto discarded = std::make_shared<Var>("discarded", new_result->GetType(), op->span_);
       stmts.push_back(std::make_shared<AssignStmt>(discarded, new_result, op->span_));
     } else {
@@ -1398,6 +1404,83 @@ class TensorToTileMutator : public TypePropagatingMutator {
     } else if (IsOp(call, "tensor.read") ||
                (UsesDefaultTileInputs(call) && !IsOp(call, "tensor.set_validshape"))) {
       for (auto& arg : args) arg = PackColumnView(arg, stmts, call->span_);
+    }
+  }
+
+  // Gather and scatter build row offsets, reshapes and preserve masks before
+  // layout resolution. Keep the physical DN pitch out of these calculations.
+  void PrepareIndexedOperands(const CallPtr& original, std::vector<ExprPtr>& args,
+                              std::vector<StmtPtr>& stmts) {
+    const bool gather = IsOp(original, "tensor.gather");
+    const bool update = IsOp(original, "tensor.scatter_update") || IsOp(original, "tile.scatter_update");
+    if (!gather && !update && !IsOp(original, "tensor.scatter") && !IsOp(original, "tensor.scatter_mask")) {
+      return;
+    }
+    const auto& span = original->span_;
+    const bool has_dim = gather && original->HasKwarg("dim");
+    const auto index = AsTensorTypeLike(original->args_[1]->GetType());
+    if (has_dim) {
+      const int dim = original->GetKwarg<int>("dim");
+      if (!index || index->shape_.size() != 2 || (dim != -1 && dim != 1)) return;
+    }
+
+    auto emit = [&](const CallPtr& call, const std::string& name) {
+      auto var = std::make_shared<Var>(name, call->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
+      return var;
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+      const auto logical = AsTensorTypeLike(original->args_[i]->GetType());
+      auto& arg = args[i];
+      if (!logical || logical->shape_.size() != 2) {
+        // tile.scatter_update also flattens its index before the backend
+        // can see it. Explicit tiles have no tensor load padding to trim.
+        if (update && i == 1) {
+          arg = tile_conversion_utils::EnsureRowMajorMatrix(arg, "su_idx_nd", stmts, span);
+        }
+        continue;
+      }
+      const std::string name =
+          gather ? (i == 0 ? "gather_src" : "gather_idx") : "scatter_arg" + std::to_string(i);
+      if (auto tensor = AsTensorTypeLike(arg->GetType())) {
+        // Flat gather reads its GM source directly. With dim, only DN
+        // operands need staging before row addressing, even for a loop
+        // over single rows: TLOAD cannot load a DN partition into an ND row.
+        if (!gather || (!has_dim && i == 0)) continue;
+        if (has_dim && (!tensor->tensor_view_ || tensor->tensor_view_->layout != TensorLayout::DN)) continue;
+        auto valid = GetValidShape(tensor);
+        auto shape = tensor->shape_;
+        if (has_dim && i == 0) {
+          // Only the rows covered by the index are read.
+          shape[0] = index->shape_[0];
+          valid[0] = shape[0];
+        }
+        const auto physical = tile_conversion_utils::VecLoadStorageShape(*tensor, shape, span,
+                                                                         /*preserve_column_pitch=*/has_dim);
+        arg = emit(op_registry_.Create("tile.load",
+                                       {arg, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
+                                        MakeShapeTuple(valid, span)},
+                                       {{"target_memory", MemorySpace::Vec}}, span),
+                   name);
+      }
+      const auto tile = As<TileType>(arg->GetType());
+      const bool trim = !(gather && i == 0) && tile && IsFlatVecMatrix(*tile) &&
+                        !AreExprVectorsEqual(tile->shape_, logical->shape_);
+      // A direct TGATHER/MGATHER can consume the eventual repair. Only
+      // row-wise expansion and removing physical padding need ND now.
+      if (gather && !has_dim && !trim) continue;
+
+      auto nd = tile_conversion_utils::EnsureRowMajorMatrix(arg, name + "_nd", stmts, span);
+      if (gather && i == 0 && nd != arg) conversion_context_.packed_tiles.insert(nd);
+      arg = nd;
+      if (trim) {
+        // Trim after normalization: a prefix of ND rows is contiguous.
+        arg = emit(op_registry_.Create("tile.slice",
+                                       {nd, MakeShapeTuple(logical->shape_, span), MakeZeroOffsets(2, span),
+                                        MakeShapeTuple(GetValidShape(tile), span)},
+                                       span),
+                   name + "_window");
+      }
     }
   }
 
@@ -1571,7 +1654,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
       auto expanded = ExpandStorage(transpose(source), {shape[1], shape[0]}, span, stmts);
       return transpose(expanded);
     }
-    auto expand = op_registry_.Create("tile.fillpad_expand", {source, MakeShapeTuple(shape, span)}, {}, span);
+    auto expand = op_registry_.Create("tile.fillpad_expand", {source, MakeShapeTuple(shape, span)},
+                                      {{"pad_value", PadValue::zero}}, span);
     auto storage = std::make_shared<Var>("boxed_storage", expand->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(storage, expand, span));
     auto valid = GetValidShape(type);
@@ -1819,13 +1903,46 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return lowered;
   }
 
-  // A pointwise consumer of a shared low-bit value must see the same
-  // physical rectangle for both operands. The logical shapes are checked
-  // before any storage is enlarged, so this does not change broadcasting.
+  void PrepareOperands(const VarPtr& result, const CallPtr& original, const CallPtr& call,
+                       std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
+    PrepareColumnOperands(call, args, stmts);
+    PrepareIndexedOperands(original, args, stmts);
+    ReconcileSharedVectorOperands(result, original, args, stmts);
+    if (!original || !IsOp(original, "tensor.reshape") || args.empty()) return;
+    const auto tensor = AsTensorTypeLike(original->args_[0]->GetType());
+    const auto tile = As<TileType>(args[0]->GetType());
+    if (!tensor || !tile || tensor->shape_.size() != 2 || !IsMatrixTransferShape(tile->shape_) ||
+        tile->GetMemorySpace().value_or(MemorySpace::Vec) != MemorySpace::Vec ||
+        tile_view_semantics::GetEffectiveTileLayout(*tile).IsBoxed() || tile->dtype_.IsPackedFp4()) {
+      return;
+    }
+
+    // Reshape counts physical elements. Normalize the row order before selecting
+    // the logical rectangle, so padding between DN columns cannot become data.
+    const auto& span = call->span_;
+    args[0] = tile_conversion_utils::EnsureRowMajorMatrix(args[0], "reshape_nd", stmts, span);
+    // FP8 has its own pitch-aware packing path. For an unplaced load the
+    // extract contract requests ND once the Vec layout becomes known.
+    if ((result && IsMxFp8DataType(tile->dtype_)) || AreExprVectorsEqual(tile->shape_, tensor->shape_)) {
+      return;
+    }
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    auto extract =
+        op_registry_.Create("tile.extract", {args[0], zero, zero, MakeShapeTuple(tensor->shape_, span)},
+                            {{"target_memory", MemorySpace::Vec}}, span);
+    auto window = std::make_shared<Var>("reshape_window", extract->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(window, extract, span));
+    args[0] = std::move(window);
+  }
+
+  // A padded DN input or shared low-bit value can make equally shaped
+  // operands differ in physical storage. Preserve logical broadcasting.
   void ReconcileSharedVectorOperands(const VarPtr& result, const CallPtr& original,
                                      std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
-    if (!original || !consumer_collector_.NeedsLowPrecisionStorage(result.get()) || args.size() < 2) return;
-    const auto logical = AsTensorTypeLike(result->GetType());
+    if (!original || args.size() < 2) return;
+    const bool low_precision = result && consumer_collector_.NeedsLowPrecisionStorage(result.get());
+    if (!low_precision && !UsesDefaultTileInputs(original)) return;
+    const auto logical = AsTensorTypeLike(result ? result->GetType() : original->GetType());
     if (!logical || logical->shape_.size() != 2) return;
     std::vector<size_t> matching;
     auto physical = logical->shape_;
@@ -1845,7 +1962,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
         if (*actual > *cur) physical[axis] = tile->shape_[axis];
       }
     }
-    if (matching.size() < 2) return;
+    if (matching.size() < 2 || (!low_precision && AreExprVectorsEqual(physical, logical->shape_))) return;
     for (const auto i : matching) {
       physical = BoxTileForStorage(*As<TileType>(args[i]->GetType()), physical, original->span_);
     }
@@ -1901,17 +2018,22 @@ class TensorToTileMutator : public TypePropagatingMutator {
          consumer_collector_.NeedsLowPrecisionStorage(var.get()))) {
       req = ConsumerSpaceReq{MemorySpace::Vec};
     }
+    // A known Vec compute input needs its DN pitch at type deduction time.
+    // Otherwise an intermediate such as abs(x) looks ND until memory
+    // inference, after gather has already expanded into row slices.
+    if (default_compute && !req && var && consumer_collector_.HasVectorUse(var.get()) &&
+        DnVecLoadRowAlignment(*tensor_type, tensor_type->shape_) > 1) {
+      req = ConsumerSpaceReq{MemorySpace::Vec};
+    }
     // There is no GM -> Acc load. Keep the natural load so memory inference
     // reports the unsupported accumulator input at its consumer.
     if (req && req->space == MemorySpace::Acc) req.reset();
     std::vector<std::pair<std::string, std::any>> kwargs;
     if (req) kwargs.emplace_back("target_memory", req->space);
     AppendCachePolicyKwarg(source, cache_policies_, &kwargs);
-    ExprPtr shapes = MakeShapeTuple(tensor_type->shape_, span);
-    if (req && req->cube_m_align > 0) {
-      auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
-      if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
-    }
+    auto physical = LoadStorageShape(*tensor_type, tensor_type->shape_,
+                                     req.value_or(ConsumerSpaceReq{MemorySpace::Vec}), span);
+    auto shapes = MakeShapeTuple(physical, span);
     auto load = op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span);
     if (var && consumer_collector_.NeedsLowPrecisionStorage(var.get()) &&
         (!req || req->space == MemorySpace::Vec)) {
@@ -2047,14 +2169,10 @@ class TensorToTileMutator : public TypePropagatingMutator {
         << "tensor.slice conversion does not support rank-0 tiles; keep one unit axis or use tensor.read "
            "for a scalar result";
 
-    // A cube operand answered here rather than in BridgeInputSpaces must get the
-    // same row boxing, or a sliced left operand keeps its unaligned physical row
-    // count all the way to ptoas. `valid_shape` already names the slice window,
-    // so only the allocation grows. Skipped when the slice drops a dimension:
-    // the result is then not the rank-2 tile the M-axis rule is about.
+    // Only the allocation grows. valid_shape already names the slice window.
     ExprPtr physical_shape_arg = shape_arg;
-    if (req.cube_m_align > 0 && drop_dims.empty()) {
-      auto boxed = BoxCubeMAxis(full_shape, req.cube_m_align, req.cube_m_axis, call->span_);
+    if (drop_dims.empty()) {
+      auto boxed = LoadStorageShape(*tensor_type, full_shape, req, call->span_);
       if (!AreExprVectorsEqual(boxed, full_shape)) {
         physical_shape_arg = MakeShapeTuple(boxed, call->span_);
       }
@@ -2223,7 +2341,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
                          int64_t m_align, size_t m_axis, const ExprPtr& shared_n) -> VarPtr {
       auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), call->span_);
       auto valid = MakeShapeTuple(GetValidShape(tensor_type), call->span_);
-      auto boxed = BoxCubeMAxis(tensor_type->shape_, m_align, m_axis, call->span_);
+      auto boxed = LoadStorageShape(*tensor_type, tensor_type->shape_, {space, m_align, m_axis}, call->span_);
       if (shared_n) boxed[m_axis] = shared_n;
       auto shapes = MakeShapeTuple(boxed, call->span_);
       std::vector<std::pair<std::string, std::any>> load_kw = {{"target_memory", space}};

@@ -20,9 +20,13 @@ valid shape, and the source's dtype (FP16/FP32/INT16/INT32). Indices must refer 
 valid source elements; negative indexing and bounds checking are not provided.
 A contiguous ND source still in GM lowers directly to `tile.mgather`, without
 loading the entire source into UB. Both GM sources and indices may be local
-`DistributedTensor` windows. Tile indices must be in Vec with an unboxed row-major
-layout; non-Vec indices must be moved first, and transposed/boxed index layouts
-are rejected before codegen. Physical index columns
+`DistributedTensor` windows. The compiler converts DN tensor indices to ND for
+both direct loads and slices, dropping any storage-only rows before gather.
+Computed sources such as `pl.abs(pl.slice(x_dn, shape, offsets))` also use
+row-major order for flat indexing. The source tensor in GM must still be contiguous ND.
+Explicit tile indices must be unboxed Vec tiles. Flat DN matrices, including
+`tile.transpose_view` results, are converted to ND in logical index order.
+Boxed indices and indices in other memory spaces are rejected. Physical index columns
 must be a positive static multiple of 16 for FP16/INT16 sources, or 8 for
 FP32/INT32, so both index and output rows are 32-byte aligned. This restriction
 applies even to a single row and is checked at the flat-gather boundary, not
@@ -36,10 +40,11 @@ values = pl.gather(src, index=indices)  # Physical [1, 16], valid [1, 8].
 ```
 
 An on-chip source lowers to `tile.gather`
-with compiler-managed scratch; it must be static 2D row-major Vec with 32-byte-aligned
-rows (or one row). Strided on-chip windows are packed first: `tile.extract` for
-floating point, exact integer `tile.adds(..., 0)` for INT16/INT32. Proven packed
-computed sources are reused without a copy; unknown storage still gets packed.
+with compiler-managed scratch. It requires a static 2D unboxed Vec tile with
+32-byte-aligned rows (or one row). A DN matrix is packed by the physical
+transpose to ND. Other strided windows use `tile.extract` for floating point
+or exact integer `tile.adds(..., 0)` for INT16/INT32. Proven packed
+computed sources are reused without a copy.
 Specifying `dim` retains axis indexing (rank 2/3, any axis), and mask/compare
 forms are unchanged. See [gather lowering](../passes/13-convert_tensor_to_tile_ops.md#flat-gather-lowering).
 
@@ -176,6 +181,17 @@ The A2/A3 ISA also supports
 
 `pl.store(tile, offsets, out, ...)` and `pl.tile.store(tile, offsets, out, ...)` both emit
 `pto.tstore` and return `out`. The source memory and the destination dtype select the transfer.
+
+For flat Vec matrices, `tile.load` preserves the GM layout. ND loads are row-major and DN loads
+are column-major. When a store, an explicit Vec move or an elementwise operation requires the
+other layout, [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) reorders the
+data while preserving logical coordinates. The `tile.transpose_view` operation itself stays zero-copy.
+
+For a DN Vec matrix, `tile.read(t, [r, c])` and `tile.write(t, [r, c], value)` address
+`c * physical_rows + r`. Each physical column must span a multiple of 32 bytes. Tensor lowering
+pads the allocation and keeps the GM window unchanged. For an explicit FP32 tile with 10 valid
+rows, use `pl.tile.load(x, [0, 0], [16, 32], valid_shape=[10, 32])`. The column pitch is 16
+elements even though the load reads only 10 elements per column.
 
 | Source and control | Ascend 910 (A2/A3) | Ascend 950 (A5) |
 | ------------------ | ------------------ | --------------- |

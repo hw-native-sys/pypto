@@ -64,6 +64,9 @@ enum class AscendPtoTarget { kA2A3, kA5 };
 void RegisterPTOOps(Backend& backend, AscendPtoTarget target,
                     const std::unordered_set<std::string>& exclude_ops = {});
 
+/// Audit the completed target registry, including overrides and custom emitters.
+void ValidateAscendVecLayouts(const Backend& backend);
+
 /// Register sel/sels with explicit target rules before registering other PTO ops.
 /// Target selection occurs only here; queries never consult BackendConfig.
 void RegisterSelectOps(Backend& backend, AscendPtoTarget target);

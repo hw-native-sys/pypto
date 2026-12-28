@@ -18,6 +18,7 @@
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/core/dtype.h"
@@ -146,8 +147,15 @@ void RegisterSelect(Backend& backend, AscendPtoTarget target, SelectForm form) {
     codegen.Emit(select_op + " " + pto_ops_detail::FormatInsOutsClause(inputs, {{dst_ssa, dst_type}}));
     return std::string{};
   });
-  for (size_t i = 0; i < 4; ++i) entry.set_input_layout(i, ir::TileLayout::row_major);
-  entry.set_output_layout(ir::TileLayout::row_major);
+  if (scalar && target == AscendPtoTarget::kA5) {
+    entry.set_layout_contract(LayoutContract{{{VecIn(0), ND()},
+                                              {VecIn(1), ND()},
+                                              {VecIn(2), Any{"A5 TSELS duplicates the scalar in a register"}},
+                                              {VecOut(), ND()}}});
+  } else {
+    // PTOAS checks the TSEL workspace order even on A5. TSELS has a scalar at index 3.
+    entry.set_layout_contract(VecSlots(scalar ? 3 : 4, ND()));
+  }
 }
 
 }  // namespace

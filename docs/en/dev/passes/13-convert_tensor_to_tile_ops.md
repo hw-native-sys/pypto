@@ -553,9 +553,13 @@ SSA alias uses the same tile as its fifth operand. Both memory planners see the
 workspace lifetime before allocating UB. URMA keeps four operands. The later
 `MaterializeAsyncSessions` pass still handles session merging and event completion.
 
+## Logical shapes with aligned DN storage
+
+A DN FP32 tensor of shape `[10, 32]` loads into a Vec tile of shape `[16, 32]` with ten valid rows. Binary operations reconcile the storage shapes of equally sized operands even if the result is discarded. Before reshaping to `[5, 64]`, the compiler converts the data to ND and extracts the ten logical rows. The reshape sees exactly 320 elements.
+
 ## Transpose Lowering
 
-`tensor.transpose` lowers to a plain 3-arg **`tile.transpose(input, axis1, axis2)`**. The PTO `pto.ttrans` instruction needs a scratch workspace tile (same shape/dtype as the source), but that scratch is a pure codegen detail — not a semantic operand. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) is the **sole owner** of scratch materialization: it emits the codegen-ready 4-arg form (`tile.create` + `tile.transpose(..., tmp)`) for both 2D and per-page >2D transposes, still before the memory allocator runs (so the scratch gets a real UB address). Keeping scratch out of the high-level op means `tensor.transpose` and the DSL `pl.tile.transpose(tile, axis1, axis2)` stay 1:1 with the semantic operation.
+`tensor.transpose` lowers to `tile.transpose(input, axis1, axis2)`. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) materializes a flat 2D DN transpose by copying its ND transpose view. For a 2D ND transpose or a page of a higher-rank transpose, it supplies a source-shaped scratch tile for `pto.ttrans` before memory allocation. The example below uses ND input.
 
 ```python
 # Before
@@ -570,6 +574,8 @@ y_tile = pl.tile.transpose(x_tile, 0, 1, transpose_tmp)
 ```
 
 ## Scatter Update Lowering
+
+Scatter operations use logical row counts. The pass converts DN matrices to ND and removes storage-only rows before constructing masks or flattening indices. For example, a `[2, 8]` INT32 index loaded into an aligned `[8, 8]` tile supplies 16 row numbers in logical row order. For column scatter, only the temporary row offsets need block alignment. Their valid extent remains the source row count.
 
 `tensor.scatter_update` / `tile.scatter_update` (whole-row scatter, `dim=-2` only) lower to a per-element `tile.scatter` (`pto.tscatter`) plus a `tile.sel` preserve-blend. The hardware `pto.tscatter` writes per element using a flattened destination index (`dst.flat[idx[k, c]] = src[k, c]`) and treats its `dst` operand as **write-only** (unwritten slots are not preserved), so the pass reconstructs the "keep `input` on unwritten rows" semantics itself.
 
@@ -616,13 +622,16 @@ producers have been lowered:
 | GM `TensorType` / local `DistributedTensorType` window | Keep the source in GM; load only the indices if necessary; emit `tile.mgather(..., coalesce="elem")` into Vec |
 | On-chip `TileType` | Reuse a proven packed source, otherwise pack it; allocate index-shaped INT32 scratch; emit `tile.gather` |
 
-Flat gather is self-loading: generic operand bridging must not load the whole GM
-source. Vec indices are reused; their memory space and unboxed row-major layout
-are rechecked after producer lowering. Scratch/result valid shapes are restored
+Flat gather loads its own indices and keeps a GM source in GM. After producer
+lowering it checks that tile indices are unboxed and in Vec. Flat DN matrices
+can reach `ResolveBackendOpLayouts` directly. A physical transpose to ND also
+packs a strided source, so it needs no extra extraction. Normalize earlier
+when trimming storage-only rows or computing row offsets for axis gather.
+Scratch/result valid shapes are restored
 explicitly for `tile.gather`. See the [operator contract](../ir/05-tensor-tile-ops.md)
 for dtype, shape, alignment, and bounds requirements.
 
-Strided sources are packed using `tile.extract` for floating point or exact integer
+Other strided sources are packed using `tile.extract` for floating point or exact integer
 `tile.adds(..., 0)` for INT16/INT32, which A2/A3 TEXTRACT cannot copy.
 The converter receives a read-only `ConversionContext` containing packed-storage
 facts collected from earlier lowered producers in one SSA traversal. Registered

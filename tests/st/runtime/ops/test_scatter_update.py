@@ -24,6 +24,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
 
@@ -544,6 +545,39 @@ class TestScatterUpdateOperations:
         """tile.read INT32 scalar used as tile.assemble row offset isolates tinsert lowering."""
         result = test_runner.run(IndexCastToTileInsertTestCase())
         assert result.passed, f"Test failed: {result.error}"
+
+
+@pl.jit
+def _scatter_update_dn_index(
+    base: pl.Tensor[[128, 32], pl.FP32],
+    idx: pl.Tensor[[8, 8], pl.INT32],
+    src: pl.Tensor[[64, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[128, 32], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        indices = pl.tensor.view(idx, [8, 8], layout=pl.TensorLayout.DN)
+        result = pl.scatter_update(base, -2, indices, src)
+        out = pl.assemble(out, result, [0, 0])
+    return out
+
+
+@st.cases(
+    st.case(
+        _scatter_update_dn_index,
+        inputs={
+            "base": st.full((128, 32), -1, torch.float32),
+            "idx": st.arange(64, dtype=torch.int32, shape=(8, 8)),
+            "src": st.arange(2048, dtype=torch.float32, shape=(64, 32)),
+            "out": st.zeros((128, 32), torch.float32),
+        },
+        golden=lambda t: t["base"].index_copy(0, t["idx"].T.flatten().long(), t["src"]),
+        rtol=0,
+        atol=0,
+    )
+)
+def test_scatter_update_dn_index(case_run):
+    # Even an aligned DN index must be flattened in logical row order.
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -280,7 +281,8 @@ REGISTER_OP("tile.row_min")
           << "The operator tile.row_min requires input dtype in {INT16, INT32, FP16, FP32}, but got "
           << input_type->dtype_.ToString();
       const TileView input_view = tile_view_semantics::GetEffectiveTileView(*input_type);
-      CHECK_SPAN(TileLayoutSpec::From(input_view).IsND(), args[0]->span_)
+      // ResolveBackendOpLayouts can convert a flat DN Vec matrix before TROWMIN.
+      CHECK_SPAN(CanResolveToND(*input_type), args[0]->span_)
           << "The operator tile.row_min requires an ND input layout (blayout=row_major, "
              "slayout=none_box), but got blayout="
           << TileLayoutToString(input_view.blayout) << ", slayout=" << TileLayoutToString(input_view.slayout);

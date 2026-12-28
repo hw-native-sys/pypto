@@ -434,7 +434,7 @@ class Before:
 
     @pytest.mark.parametrize("op_name", ["tile.row_expand_sub", "tile.row_sum", "tile.matmul"])
     def test_layout_aware_op_declares_no_input_constraint(self, op_name):
-        """The complement: an operator that reads the layout must not be repaired.
+        """A matrix-only requirement does not impose a layout on all operand shapes.
 
         A `row_expand` carrier's layout selects the broadcast rule, a reduction
         produces a `col_major` column, and matmul addresses fractals — rewriting
@@ -448,8 +448,347 @@ class Before:
         finally:
             backend.reset_for_testing()
 
+    def test_flat_exp_stores_reuse_both_layouts(self):
+        """Keep the partial extent and use the row-major result directly for the ND store."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                nd: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                result: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                pl.store(result, [0, 0], nd)
+                pl.store(result, [0, 0], dn)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                nd: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                x: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                y: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x)
+                tmp2 = pl.tile.create([32, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                z: pl.Tile[[16, 32], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(y, 0, 1, tmp2)
+                restored = pl.tile.transpose_view(z)
+                pl.store(y, [0, 0], nd)
+                pl.store(restored, [0, 0], dn)
+
+        after = _run_pass(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_reuses_nd_result(self):
+        """Keep the swapped valid extents through the chain and the final ND store."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                d: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.abs(c)
+                pl.store(d, [0, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                x: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                d: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.abs(c)
+                pl.store(d, [0, 0], out)
+
+        after = _run_pass(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_preserves_shared_dn_result(self):
+        """An additional use after sqrt still observes the original DN result of exp."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                pl.store(c, [0, 0], out)
+                pl.store(b, [0, 0], dn)
+
+        after = _run_pass(Before)
+        # The input repair, exp restoration and sqrt input repair must all remain.
+        assert str(after).count("pl.tile.transpose(") == 3
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_preserves_explicit_allocation(self):
+        """A single SSA use cannot rule out other readers of an explicitly bound buffer."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048)
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.MemRef(buf, 0, 2048), pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                pl.store(c, [0, 0], out)
+
+        after = _run_pass(Before)
+        func = after.get_function("repro")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        # A transpose with a bound result type is printed as pl._dump.call.
+        transposes = [
+            s.var.type
+            for s in func.body.stmts
+            if isinstance(s, ir.AssignStmt)
+            and isinstance(s.value, ir.Call)
+            and s.value.op.name == ir.get_op("tile.transpose").name
+        ]
+        assert len(transposes) == 3
+        restored = transposes[1]
+        assert isinstance(restored, ir.TileType) and restored.memref is not None
+        assert restored.memref.base_.name_hint == "buf"
+        bound = [
+            s.var.type for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "b"
+        ]
+        assert len(bound) == 1 and isinstance(bound[0], ir.TileType) and bound[0].memref is not None
+        ir.assert_structural_equal(bound[0].memref, restored.memref)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    @pytest.mark.parametrize(
+        ("dtype", "expr"),
+        [
+            ("FP32", "pl.tile.exp(pl.tile.transpose_view(t))"),
+            ("FP32", "pl.tile.move(t, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)"),
+            ("FP8E4M3FN", "pl.tile.move(t, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)"),
+        ],
+    )
+    def test_layout_repair_binds_physical_write(self, dtype, expr):
+        """The final view and its backing transpose must use the declared slot."""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[32, 32], pl.{dtype}], out: pl.Out[pl.Tensor[[32, 32], pl.{dtype}]]):
+        t = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        bound: pl.Tile[[32, 32], pl.{dtype}, pl.MemRef("stage"), pl.Mem.Vec] = {expr}
+        pl.store(bound, [0, 0], out)
+""")
+        after = passes.init_mem_ref()(_run_pass(program))
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        bound = [
+            stmt
+            for stmt in func.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.var.type, ir.TileType)
+            and stmt.var.type.memref is not None
+            and stmt.var.type.memref.base_.name_hint == "stage"
+        ]
+        assert any(stmt.var.name_hint == "bound" for stmt in bound)
+        writes = [
+            stmt
+            for stmt in bound
+            if isinstance(stmt.value, ir.Call) and stmt.value.op.name == ir.get_op("tile.transpose").name
+        ]
+        assert len(writes) == 1
+
+    def test_restored_flat_result_refreshes_padding_and_consumers(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                a = pl.load(x, [0, 0], [16, 32], valid_shape=[12, 32], target_memory=pl.Mem.Vec)
+                padded = pl.fillpad(a, pad_value=pl.PadValue.zero)
+                view = pl.tile.transpose_view(padded)
+                b = pl.tile.exp(view)
+                pl.store(b, [0, 0], out)
+                _other = pl.tile.abs(b)
+
+        after = _run_pass(Before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.AssignTypeSymmetry)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
+        assert not diagnostics, [d.message for d in diagnostics]
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_layout_move_refreshes_padding_and_consumers(self):
+        """The physical transpose drops the old pad descriptor on both sides of the assignment."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
+                a = pl.load(x, [0, 0], [16, 32], valid_shape=[12, 32], target_memory=pl.Mem.Vec)
+                p = pl.fillpad(a, pad_value=pl.PadValue.zero)
+                b = pl.tile.move(p, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)
+                pl.store(b, [0, 0], out)
+
+        after = _run_pass(Before)
+        func = after.get_function("repro")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        assignments = [stmt for stmt in func.body.stmts if isinstance(stmt, ir.AssignStmt)]
+        bound = next(stmt for stmt in assignments if stmt.var.name_hint == "b")
+        assert isinstance(bound.var.type, ir.TileType) and bound.var.type.tile_view is not None
+        assert bound.var.type.tile_view.pad == pl.PadValue.null
+        ir.assert_structural_equal(bound.var.type, bound.value.type)
+        # The ND store needs a second conversion. Its view must read the updated binding.
+        assert any(
+            isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == ir.get_op("tile.transpose_view").name
+            and stmt.value.args[0] is bound.var
+            for stmt in assignments
+        )
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    @pytest.mark.parametrize("mask", [False, True])
+    def test_dn_gather_vector_binding(self, mask):
+        """Rebuilding the call with an ND source must preserve its vector result type."""
+        cols = 2 if mask else 16
+        expr = (
+            "pl.tile.gather_mask(t, mask_pattern=pl.tile.MaskPattern.P0101)"
+            if mask
+            else "pl.tile.gather(t, idx, tmp)"
+        )
+        before = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, {cols}], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[{"16, 1" if mask else "1, 16"}], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [16, {cols}], target_memory=pl.Mem.Vec)
+        idx = pl.tile.full([1, 16], pl.INT32, 0)
+        tmp = pl.tile.create([1, 16], pl.INT32)
+        a = {expr}
+        pl.store(a, [0, 0], out)
+""")
+        after = _run_pass(before)
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        result = next(s for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "a")
+        ir.assert_structural_equal(result.var.type, result.value.type)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    @pytest.mark.parametrize("assigned", [False, True])
+    def test_scatter_updates_original_dn_destination(self, assigned):
+        """A later read of the destination must observe the scatter, even without a result binding."""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        dst = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        src = pl.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        {"b = " if assigned else ""}pl.tile.scatter_mask(dst, src, mask_pattern=pl.tile.MaskPattern.P0101)
+        pl.store(dst, [0, 0], out)
+""")
+        after = _run_pass(program)
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        writes = [
+            stmt.value
+            for stmt in func.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == ir.get_op("tile.assemble").name
+        ]
+        assert len(writes) == 1 and isinstance(writes[0].args[0], ir.Var)
+        assert writes[0].args[0].name_hint == "dst"
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_stops_at_branch(self):
+        """Even a single use in a nested block cannot elide the outer DN binding."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                flag: pl.Scalar[pl.BOOL],
+                a: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                if flag:
+                    c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                    pl.store(c, [0, 0], out)
+
+        after = _run_pass(Before)
+        assert str(after).count("pl.tile.transpose(") == 3
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_explicit_flat_layout_move_permutes_bytes(self):
+        """A Vec copy cannot implement a change in matrix order."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                y = pl.tile.move(v, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major)
+                pl.store(y, [0, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                y: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                pl.store(y, [0, 0], out)
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
     def test_rewrites_matrix_exp_through_row_major_move(self):
-        """`tile.exp` on a non-vector col_major tile should be repaired through `tile.move`."""
+        """`tile.exp` on a boxed col_major tile still uses `tile.move`."""
 
         @pl.program
         class Before:
@@ -525,6 +864,36 @@ class Before:
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
+
+    def test_assigned_mscatter_repairs_vec_inputs_and_preserves_gm_result(self):
+        """An assigned scatter to GM returns a tensor, so only its two inputs need conversion."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[16, 32], pl.FP32],
+                idx: pl.Tensor[[16, 32], pl.INT32],
+                out: pl.Out[pl.Tensor[[512], pl.FP32]],
+            ) -> pl.Tensor[[512], pl.FP32]:
+                a = pl.load(src, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                b = pl.load(idx, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                values = pl.tile.transpose_view(a)
+                indices = pl.tile.transpose_view(b)
+                stored = pl.tile.mscatter(values, indices, out)
+                return stored
+
+        after = _run_pass(Before)
+        assert str(after).count("pl.tile.transpose(") == 2
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        result = next(
+            s for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "stored"
+        )
+        assert isinstance(result.var.type, ir.TensorType)
+        ir.assert_structural_equal(result.var.type, result.value.type)
+        ir.assert_structural_equal(_run_pass(after), after)
 
     def test_repairs_eval_stmt_mscatter_inputs_through_row_major_reshape(self):
         """`tile.mscatter` as a bare statement repairs its col-major tile inputs.

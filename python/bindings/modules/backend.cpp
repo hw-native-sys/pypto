@@ -14,9 +14,11 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>          // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/optional.h>     // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/pair.h>         // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/shared_ptr.h>   // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/string.h>       // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/string_view.h>  // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/variant.h>      // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/vector.h>       // IWYU pragma: keep (nanobind type caster)
 
 #include <cstddef>
@@ -39,6 +41,7 @@
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/capability.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
@@ -180,6 +183,27 @@ void BindBackend(nb::module_& m) {
   backend_mod.def("get_built_in_backends", &backend::GetBuiltInBackends, nb::rv_policy::reference,
                   "Return all registered built-in backend singletons.");
 
+  nb::class_<backend::LayoutSlot>(backend_mod, "LayoutSlot")
+      .def_prop_ro(
+          "is_input",
+          [](const backend::LayoutSlot& slot) { return slot.kind == backend::LayoutSlot::Kind::Input; })
+      .def_ro("index", &backend::LayoutSlot::index)
+      .def_ro("space", &backend::LayoutSlot::space);
+  nb::class_<backend::LayoutPattern>(backend_mod, "LayoutPattern")
+      .def_prop_ro("blayout", [](const backend::LayoutPattern& p) { return p.layout.blayout; })
+      .def_prop_ro("slayout", [](const backend::LayoutPattern& p) { return p.layout.slayout; })
+      .def_prop_ro("fractal", [](const backend::LayoutPattern& p) -> std::optional<uint64_t> {
+        if (p.match_fractal) return p.layout.fractal;
+        return std::nullopt;
+      });
+  nb::class_<backend::OneOf>(backend_mod, "LayoutOneOf",
+                             "A flat list of alternative patterns for a single layout slot.")
+      .def_ro("layouts", &backend::OneOf::layouts);
+  nb::class_<backend::SameAs>(backend_mod, "LayoutSameAs").def_ro("slot", &backend::SameAs::slot);
+  nb::class_<backend::TransposeOf>(backend_mod, "LayoutTransposeOf")
+      .def_ro("slot", &backend::TransposeOf::slot);
+  nb::class_<backend::Any>(backend_mod, "LayoutAny").def_ro("reason", &backend::Any::reason);
+
   // ========== Backend abstract base class ==========
   nb::class_<Backend>(backend_mod, "Backend", "Abstract backend base class")
       .def("check_op_support", nb::overload_cast<const std::string&>(&Backend::CheckOpSupport, nb::const_),
@@ -193,6 +217,13 @@ void BindBackend(nb::module_& m) {
            nb::arg("in_device_context") = true)
       .def("get_type_name", &Backend::GetTypeName, "Get backend type name")
       .def("get_arch_family", &Backend::GetArchFamily, "Get the architecture family identifier")
+      .def("has_layout_contract", &Backend::HasLayoutContract, nb::arg("op_name"),
+           "Return whether the operator declares a layout contract.")
+      .def("get_layout_contract", &Backend::GetLayoutContract, nb::arg("call"),
+           nb::arg("assigned_result").none() = nb::none(),
+           "Resolve complete layout signatures for this call and optional assignment type.")
+      .def("get_input_tile_layout", &Backend::GetInputTileLayout, nb::arg("op_name"), nb::arg("input_index"),
+           "Query a fixed input layout independent of call shape.")
       .def("get_registered_op_names", &Backend::GetRegisteredOpNames,
            "Get a sorted snapshot of this backend's registered operator names")
       .def("find_isa_macro_resources", &Backend::FindIsaMacroResources, nb::arg("name"),
@@ -395,16 +426,11 @@ void BindBackend(nb::module_& m) {
   backend_mod.def(
       "get_input_tile_layout",
       [](const std::string& op_name, size_t input_index) -> std::optional<ir::TileLayout> {
-        const auto* spec = backend::BackendConfig::GetBackend()->GetTileLayoutSpec(op_name);
-        if (spec == nullptr || input_index >= spec->input_layouts.size()) {
-          return std::nullopt;
-        }
-        return spec->input_layouts[input_index];
+        return backend::BackendConfig::GetBackend()->GetInputTileLayout(op_name, input_index);
       },
       nb::arg("op_name"), nb::arg("input_index"),
-      "Tile layout the configured backend requires for one input of `op_name`, or None when that "
-      "input is unconstrained. ResolveBackendOpLayouts repairs an operand that disagrees, so an "
-      "operator whose lowering addresses its operands linearly must constrain every tile input. "
+      "Unconditional tile layout the configured backend requires for one input of `op_name`. "
+      "Returns None for unconstrained inputs and for rules that depend on the tile being a matrix. "
       "Throws if the backend type has not been configured.");
 
   backend_mod.def("is_backend_configured", &backend::BackendConfig::IsConfigured,

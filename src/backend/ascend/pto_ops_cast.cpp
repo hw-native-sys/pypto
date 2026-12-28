@@ -21,6 +21,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -419,8 +420,22 @@ void RegisterCastOps(Backend& backend, AscendPtoTarget target) {
       .f_codegen([&backend, target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
         return MakeTcvtCodegenPTO(backend, target, op, codegen);
       })
-      .set_input_layout(0, ir::TileLayout::row_major)
-      .set_output_layout(ir::TileLayout::row_major);
+      .set_layout_contract([target](const LayoutContext& ctx) -> LayoutContract {
+        // With only an input index, A5 cannot rule out a dense DN FP4 cast.
+        if (!ctx.call && target == AscendPtoTarget::kA5) return {{{VecIn(0), OneOf{ND(), DN()}}}};
+        const Any scratch{"TCVT scratch is checked by capacity when used"};
+        if (target == AscendPtoTarget::kA5 && ir::IsDensePackedFp4DnCast(ctx.call)) {
+          return {{{VecIn(0), DN()}, {VecIn(1), scratch}, {VecOut(), DN()}}};
+        }
+        if (target == AscendPtoTarget::kA5 && ir::IsDirectFp4E2M1ToFp8Cast(ctx.call) &&
+            ir::HasDirectFp4ToFp8SourceGeometry(ctx.GetTile(VecIn(0)))) {
+          return {{{VecIn(0), ND()},
+                   {VecIn(1), scratch},
+                   {VecOut(), OneOf{{LayoutPattern::Order(TileLayoutSpec::ND()),
+                                     LayoutPattern::Exact(TileLayoutSpec::NZ())}}}}};
+        }
+        return {{{VecIn(0), ND()}, {VecIn(1), scratch}, {VecOut(), ND()}}};
+      });
 }
 
 }  // namespace pypto::backend

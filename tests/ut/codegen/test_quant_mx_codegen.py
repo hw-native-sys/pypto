@@ -102,6 +102,36 @@ class TestQuantMxCodegen:
         if dtype == pl.FP8E5M2:
             assert "pto.tcvt" in mlir
 
+    @pytest.mark.ptoas_compile
+    def test_raw_dn_source_preserves_tuple_outputs(self, tmp_path):
+        """Only the source needs materialization. Both outputs retain their own extents."""
+
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                src: pl.Tensor[[64, 16], pl.FP32],
+                out_quant: pl.Tensor[[16, 64], pl.INT8],
+                out_exp: pl.Tensor[[16, 32], pl.UINT8],
+            ):
+                src_tile = pl.load(src, [0, 0], [64, 16], target_memory=pl.Mem.Vec)
+                values = pl.tile.transpose_view(src_tile)
+                amax = pl.tile.create([1, 32], pl.FP32)
+                scaling = pl.tile.create([1, 32], pl.FP32)
+                quant, exp = pl.tile.quant_mx_raw(values, amax, scaling, group_axis=1, canonical_axis1=True)
+                pl.store(quant, [0, 0], out_quant)
+                pl.store(exp, [0, 0], out_exp)
+
+        mlir = _generate_mlir(Program)
+        assert mlir.count("pto.ttrans ") == 1
+        operation = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)
+        assert "blayout=col_major" not in operation
+        assert "dtype=i8, rows=16, cols=64" in operation
+        assert "dtype=ui8, rows=16, cols=32, v_row=16, v_col=2" in operation
+        assert mlir.count("pto.tstore ") == 2
+        _assemble_a5(mlir, tmp_path)
+
     def test_fp4_raw_small_tile_codegen(self):
         @pl.program
         class Program:
@@ -389,6 +419,28 @@ class TestQuantMxCodegen:
         cpp = _assemble_a5(mlir, tmp_path)
         enum = {"ocp": "OcpMxFp8E4M3", "nv": "NvMxFp8E4M3"}[algorithm]
         assert f"TQUANT<1, pto::MxQuantAlg::{enum}>" in cpp
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dn,explicit", [(True, True), (True, False), (False, False)])
+    def test_e5m2_groups_logical_row_elements(self, tmp_path, dn, explicit):
+        view = ", pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)" if dn else ""
+        placement = ", target_memory=pl.Mem.Vec" if explicit else ""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[64, 64], pl.FP32{view}], out: pl.Out[pl.Tensor[[64, 64], pl.FP8E5M2]]):
+        t = pl.load(x, [0, 0], [64, 64]{placement})
+        q, _scale = pl.quant_mx(t, group_axis=1, dtype=pl.FP8E5M2)
+        pl.store(q, [0, 0], out)
+""")
+        mlir = _generate_mlir(program)
+        before_max = mlir.split("pto.trowmax ", 1)[0]
+        assert before_max.count("pto.ttrans ") == int(dn)
+        assert "pto.tmov " not in before_max
+        assert "rows=128, cols=32" in before_max
+        assert "float8_e5m2_t" in _assemble_a5(mlir, tmp_path)
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("axis", [0, 1])

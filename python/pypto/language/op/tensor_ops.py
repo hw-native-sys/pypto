@@ -2476,11 +2476,12 @@ def gather(
         (FP16/FP32/INT16/INT32). Indices must address valid source elements;
         negative indexing and bounds checking are unsupported.
         Contiguous ND GM sources use [`pl.tile.mgather`][pypto.language.tile.mgather];
-        static 2D unboxed row-major Vec sources use
+        static 2D unboxed Vec sources use
         [`pl.tile.gather`][pypto.language.tile.gather] with managed packing/scratch.
         On-chip source rows must be 32-byte aligned unless there is only one row.
-        GM operands accept local distributed windows; tile indices must be
-        unboxed row-major Vec. Physical index columns must be positive static
+        GM operands accept local distributed windows. Tile indices must be
+        unboxed Vec. The compiler converts DN source and index matrices in Vec
+        to ND before gathering. Physical index columns must be positive static
         multiples of 16 for FP16/INT16, or 8 for FP32/INT32, including single-row
         tiles. Pad physical storage and use ``set_validshape`` for narrower
         valid regions, which need not be aligned.

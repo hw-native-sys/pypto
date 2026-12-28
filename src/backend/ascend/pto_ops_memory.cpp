@@ -30,6 +30,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -48,6 +49,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -210,6 +212,17 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   INTERNAL_CHECK_SPAN(!shapes_tuple->elements_.empty(), op->span_)
       << "tile.load shapes tuple must have at least one element";
 
+  // Tensor lowering pads its own allocations. Preserve explicit tile shapes
+  // and diagnose an illegal pitch before passing the module to PTOAS.
+  const auto tile = codegen.GetCurrentResultTileType();
+  if (tile && ir::IsFlatVecMatrix(*tile)) {
+    const auto align = ir::DnVecLoadRowAlignment(*tensor_type, tile->shape_);
+    const auto rows = As<ir::ConstInt>(tile->shape_[0]);
+    CHECK_SPAN(!rows || rows->value_ % align == 0, op->span_)
+        << "DN Vec tile.load requires a 32-byte aligned column. Use a physical row count divisible by "
+        << align << " and specify the logical extent with valid_shape";
+  }
+
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!tile_buf.empty(), op->span_) << "tile.load requires assignment target (tile_buf)";
@@ -278,8 +291,8 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
-  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, tensor_view, codegen, tile_buf,
-                           tile_buf_type, valid_shape_tuple->elements_);
+  UseSingletonTransferView(tile, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type,
+                           valid_shape_tuple->elements_);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
   tload_line << tile_buf << " : " << tile_buf_type << ")" << attributes;
@@ -455,6 +468,12 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
 
   auto tensor_type = AsTensorTypeLike(output_tensor->GetType());
   INTERNAL_CHECK_SPAN(tensor_type, op->span_) << "tile.store output_tensor must have TensorType";
+
+  // Direct codegen can bypass ResolveBackendOpLayouts. Never emit an
+  // incompatible TSTORE even when frontend capability checks were disabled.
+  CHECK_SPAN(!ir::FlatVecStoreRepair(*tile_type, *tensor_type), op->span_)
+      << "Vec tile.store requires matching ND/DN layouts. Run ResolveBackendOpLayouts "
+         "or transpose the tile into the destination layout before storing";
 
   const bool nz_destination =
       ir::tensor_view_semantics::GetTensorLayout(*tensor_type) == ir::TensorLayout::NZ;
@@ -921,11 +940,9 @@ static std::string MakeTileAllocCodegenPTO(const CallPtr& op, codegen::CodegenBa
   return "";  // No MLIR emission - pto.alloc_tile generated from MemRefs in TileTypes
 }
 
-// Get or emit a flat offset SSA value for a MakeTuple of indices and shape.
-static std::string GetFlatOffsetSSA(const ir::MakeTuplePtr& indices_tuple,
+// Linearize coordinates ordered from the slowest to the fastest varying axis.
+static std::string GetFlatOffsetSSA(const std::vector<ir::ExprPtr>& indices,
                                     const std::vector<ir::ExprPtr>& shape, codegen::PTOCodegen& codegen) {
-  const auto& indices = indices_tuple->elements_;
-
   int64_t flat_offset = 0;
   bool all_constant = true;
   for (size_t i = 0; i < indices.size() && all_constant; ++i) {
@@ -964,6 +981,18 @@ static std::string GetFlatOffsetSSA(const ir::MakeTuplePtr& indices_tuple,
   return EmitFlatOffsetSSAFromValues(index_ssa, shape, codegen, "flat_offset");
 }
 
+static std::string GetTileElementOffsetSSA(const ir::MakeTuplePtr& indices, const ir::TileTypePtr& tile,
+                                           codegen::PTOCodegen& codegen) {
+  const auto& coords = indices->elements_;
+  const auto& shape = tile->shape_;
+  // DN stores columns contiguously. Use the physical pitch even on a partial tile.
+  if (coords.size() == 2 && ir::IsFlatVecMatrix(*tile) &&
+      ir::tile_view_semantics::GetEffectiveTileView(*tile).blayout == ir::TileLayout::col_major) {
+    return GetFlatOffsetSSA({coords[1], coords[0]}, {shape[1], shape[0]}, codegen);
+  }
+  return GetFlatOffsetSSA(coords, shape, codegen);
+}
+
 // Helper function for tile.read (indices -> flat offset -> pto.tgetval)
 static std::string MakeTileReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
@@ -981,7 +1010,7 @@ static std::string MakeTileReadCodegenPTO(const CallPtr& op, codegen::CodegenBas
   std::string result = codegen.GetCurrentResultTarget();
   std::string scalar_type = codegen.GetTypeString(tile_type->dtype_);
 
-  std::string off = GetFlatOffsetSSA(indices_tuple, tile_type->shape_, codegen);
+  std::string off = GetTileElementOffsetSSA(indices_tuple, tile_type, codegen);
 
   std::ostringstream oss;
   oss << result << " = pto.tgetval ins(" << src << ", " << off;
@@ -1012,7 +1041,7 @@ static std::string MakeTileWriteCodegenPTO(const CallPtr& op, codegen::CodegenBa
   std::string value = codegen.GetExprAsCode(op->args_[2]);
   std::string value_type = codegen.GetExprTypeAnnotation(op->args_[2]);
 
-  std::string off = GetFlatOffsetSSA(indices_tuple, tile_type->shape_, codegen);
+  std::string off = GetTileElementOffsetSSA(indices_tuple, tile_type, codegen);
 
   std::ostringstream oss;
   oss << "pto.tsetval ins(" << off << ", " << value;
@@ -1036,7 +1065,7 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
                                              codegen::PTOCodegen& codegen) {
   const auto& view = type->tensor_view_;
   if (!view || (view->layout != ir::TensorLayout::ND && view->layout != ir::TensorLayout::DN)) {
-    return GetFlatOffsetSSA(indices, type->shape_, codegen);
+    return GetFlatOffsetSSA(indices->elements_, type->shape_, codegen);
   }
   const auto offset = ir::TensorElementOffset(type, indices);
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
@@ -1314,6 +1343,16 @@ static OpSupportResult CheckStoreSupport(const Backend& backend, AscendPtoTarget
   if (!src || !src->GetMemorySpace()) {
     return {OpSupportStatus::Unknown, "tile.store requires a resolved source tile"};
   }
+  if (ir::FlatVecStoreRepair(*src, *dst)) {
+    // Frontend verification precedes layout repair. Defer pairs that can
+    // still be legalized, then check the actual pair again at emission.
+    if (!ir::CanTransposeFlatVec(src->dtype_)) {
+      return {OpSupportStatus::Unsupported, "Vec tile.store cannot convert ND/DN layouts for " +
+                                                src->dtype_.ToString() +
+                                                ". Use a destination matching the source layout"};
+    }
+    return {OpSupportStatus::Unknown, "Vec tile.store requires ND/DN conversion before lowering"};
+  }
   const bool nz = dst->tensor_view_ && dst->tensor_view_->layout == ir::TensorLayout::NZ;
   if (nz &&
       (src->GetMemorySpace() == ir::MemorySpace::Vec || src->GetMemorySpace() == ir::MemorySpace::Mat)) {
@@ -1416,10 +1455,12 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg_spmd_identity_op("tile.get_block_num", &codegen::PTOCodegen::GetSpmdBlockNumArgSSA);
   reg_spmd_identity_op("tile.get_subblock_idx", &codegen::PTOCodegen::GetSpmdSubblockIdxArgSSA);
 
-  reg("tile.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_scalar_access = RegisterWithContract(
+      backend, exclude_ops, VecSlots(1, Any{"Scalar offsets use the effective row or column pitch"}));
+  reg_scalar_access("tile.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileReadCodegenPTO(op, codegen);
   });
-  reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_scalar_access("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileWriteCodegenPTO(op, codegen);
   });
   auto register_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
@@ -1532,6 +1573,8 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.load")) {
     backend.RegisterOp("tile.load")
+        .set_layout_contract(
+            VecSlots(0, Any{"TLOAD selects the tile order from the GM descriptor and target memory"}))
         .f_check_support([&backend](const CallPtr& call) {
           return CheckAscendCachePolicySupport(
               backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
@@ -1542,6 +1585,16 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   }
   if (ShouldRegister(exclude_ops, "tile.store")) {
     backend.RegisterOp("tile.store")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          auto src = ctx.GetTile(VecIn(0));
+          if (src && ctx.call->args_.size() >= 3) {
+            if (auto dst = ir::AsTensorTypeLike(ctx.call->args_[2]->GetType())) {
+              auto layout = ir::FlatVecStoreLayout(*src, *dst);
+              if (layout) return {{{VecIn(0), *layout == ir::TileLayout::row_major ? ND() : DN()}}};
+            }
+          }
+          return {{{VecIn(0), Any{"TSTORE validates vector and boxed transfers against the GM descriptor"}}}};
+        })
         .f_check_support([&backend, pto_target](const CallPtr& call) {
           return CheckStoreSupport(backend, pto_target, call);
         })
@@ -1556,22 +1609,25 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileMscatterCodegenPTO(op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(2, ND(), 0));
   }
 
   if (ShouldRegister(exclude_ops, "tile.mgather")) {
     backend.RegisterOp("tile.mgather")
+        .set_layout_contract(LayoutContract{{{VecIn(1), ND()}, {VecOut(), ND()}}})
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileMgatherCodegenPTO(pto_target, op, codegen);
         });
   }
 
-  reg("tile.alloc", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_allocate = RegisterWithContract(
+      backend, exclude_ops,
+      VecSlots(0, Any{"Allocation creates the requested descriptor without accessing data"}));
+  reg_allocate("tile.alloc", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileAllocCodegenPTO(op, codegen);
   });
 
-  reg("tile.create", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg_allocate("tile.create", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     (void)op;
     (void)codegen_base;
     return std::string("");  // No MLIR emission - tile allocation handled by pto.alloc_tile

@@ -102,5 +102,36 @@ def test_tensor_mul_column_broadcast(case_run):
     case_run.assert_passed()
 
 
+@pl.jit
+def _mul_transpose_view(
+    a: pl.Tensor[[16, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        tile = pl.load(a, [0, 0], [16, 32])
+        view = pl.tile.transpose_view(tile)
+        scale = pl.tile.full([32, 16], pl.FP32, 2.0)
+        product = pl.tile.mul(scale, view)
+        out = pl.store(product, [0, 0], out)
+    return out
+
+
+@st.cases(
+    st.case(
+        _mul_transpose_view,
+        inputs={
+            "a": st.arange(512, dtype=torch.float32, shape=(16, 32)),
+            "out": st.zeros((32, 16), torch.float32),
+        },
+        golden=lambda tensors: 2.0 * tensors["a"].T.contiguous(),
+        rtol=0,
+        atol=0,
+    )
+)
+def test_mul_transpose_view(case_run):
+    # A contiguous copy of the DN operand compiles, but keeps the input order.
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

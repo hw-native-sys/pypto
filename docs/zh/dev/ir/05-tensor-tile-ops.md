@@ -18,9 +18,12 @@
 动态计算。结果为 Tensor，shape 和 valid shape 跟随索引，dtype 跟随源
 （FP16/FP32/INT16/INT32）。索引必须指向源的有效元素，不支持负索引或越界检查。
 仍位于 GM 的连续 ND 源直接下降为 `tile.mgather`，不会把整个源加载进 UB。
-GM 源与索引均可使用本地 `DistributedTensor` 窗口。Tile 索引必须位于 Vec，且为
-无分形的行主序布局；其他内存空间的索引需要先搬移到 Vec，转置/分形索引布局
-会在 codegen 前被拒绝。物理索引列数须为
+GM 源与索引均可使用本地 `DistributedTensor` 窗口。直接加载或切片得到的 DN 张量索引
+都会转换为 ND，在 gather 前去掉仅为存储对齐而补齐的行。
+对于 `pl.abs(pl.slice(x_dn, shape, offsets))` 等计算结果，扁平索引同样按行主序寻址。
+直接作为源传入的 GM 张量仍须为连续 ND。显式 Tile 索引必须位于 Vec 且不带分形。
+编译器按逻辑索引顺序将 DN 矩阵（包括 `tile.transpose_view` 结果）转换为 ND。
+分形索引及其他内存空间的索引会被拒绝。物理索引列数须为
 正的编译期常量：FP16/INT16 源要求为 16 的倍数，FP32/INT32 要求为 8 的倍数，
 从而使索引与输出的物理行均按 32 字节对齐。单行同样受此约束，且会在 flat gather
 入口检查，而不是延迟到 codegen。调用方应补齐物理索引 tensor，再通过
@@ -32,8 +35,8 @@ indices = pl.set_validshape(padded_indices, 1, 8)
 values = pl.gather(src, index=indices)  # Physical [1, 16], valid [1, 8].
 ```
 
-片上源下降为 `tile.gather`，scratch 由编译器管理；源必须为静态二维行主序 Vec，
-每行按 32 字节对齐（单行除外）。带 stride 的片上窗口先物化为紧凑 tile：
+片上源下降为 `tile.gather`，scratch 由编译器管理；源必须为静态二维非分形 Vec，
+每行按 32 字节对齐（单行除外）。将 DN 矩阵物理转置为 ND 即可得到紧凑存储。其他带跨度的窗口需要单独复制。
 浮点使用 `tile.extract`，INT16/INT32 使用保持数值不变的整数 `tile.adds(..., 0)`。
 已证明紧凑的计算结果直接复用，不再复制；存储情况未知时仍进行紧凑物化。
 指定 `dim` 时仍按维索引（二维/三维、任意轴），mask/compare
@@ -160,6 +163,16 @@ A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验
 
 `pl.store(tile, offsets, out, ...)` 和 `pl.tile.store(tile, offsets, out, ...)` 都生成
 `pto.tstore` 并返回 `out`。源 tile 所在的存储区和目标元素类型决定写回方式。
+
+对于非分形 Vec 矩阵，`tile.load` 保留 GM 布局。ND 按行加载，DN 按列加载。
+如果写回、显式 Vec 搬移或逐元素运算需要另一种布局，
+[ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) 会重新排列数据并保留逻辑坐标。
+`tile.transpose_view` 操作本身仍然是零拷贝视图。
+
+对于 DN 非分形 Vec 矩阵，`tile.read(t, [r, c])` 和 `tile.write(t, [r, c], value)` 的元素偏移量为
+`c * 物理行数 + r`。每个物理列的字节数必须是 32 的倍数。张量降级时，编译器会补齐物理行数，保持 GM 读写范围不变。
+显式加载有 10 个有效行的 FP32 矩阵时，可写成 `pl.tile.load(x, [0, 0], [16, 32], valid_shape=[10, 32])`。
+此时相邻两列的起始地址相距 16 个元素，每列只读取 10 个元素。
 
 | 源和量化参数 | Ascend 910（A2/A3） | Ascend 950（A5） |
 | ------------ | ------------------- | ---------------- |

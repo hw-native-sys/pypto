@@ -46,6 +46,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/type.h"
 #include "src/ir/op/quant_mx_workspace.h"
 
@@ -171,8 +172,7 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
   const auto algorithm = CheckQuantAlgorithm(kwargs, kOpName, span);
   if (dtype == DataType::FP8E5M2) {
     CHECK_SPAN(algorithm == "ocp", span) << "The operator " << kOpName << " requires OCP for FP8E5M2";
-    const TileView source_view = tile_view_semantics::GetEffectiveTileView(*src_type);
-    CHECK_SPAN(TileLayoutSpec::From(source_view).IsND(), span)
+    CHECK_SPAN(CanResolveToND(*src_type), span)
         << "The operator " << kOpName << " requires a row-major flat source for FP8E5M2 output";
   }
 
@@ -336,7 +336,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
       << src_type->dtype_.ToString() << "), but got "
       << (scaling_type ? scaling_type->dtype_.ToString() : std::string("<non-tile>"));
 
-  CHECK_SPAN(TileLayoutSpec::From(src_view).IsND(), span)
+  CHECK_SPAN(CanResolveToND(*src_type), span)
       << "The operator " << kOpName << " requires a row-major unboxed src tile";
   const auto geometry = GetMxQuantGeometry(src_type, group_axis, algorithm, canonical_axis1, span);
   CheckRawWorkspaceCapacity(max_type, "max scratch", geometry.amax.required_elements, kOpName, span);

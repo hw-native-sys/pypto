@@ -32,11 +32,15 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type.h"
 #include "src/ir/op/quant_mx_workspace.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
+#include "src/ir/transforms/utils/tile_layout.h"
 
 namespace pypto {
 namespace ir {
@@ -172,10 +176,20 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
   // above infinity, without depending on the hardware float max NaN mode.
   const auto grouped_shape = MxShape(groups, kGroupSize, span);
   const auto flat_shape = MxShape(1, groups, span);
+  // Group consecutive logical columns. A load with no target memory may
+  // still become DN during placement, after this composite has disappeared.
+  ExprPtr ordered = src;
+  if (!src_type->memory_space_ || IsFlatDnVecMatrix(*src_type)) {
+    auto request = MutableCopy(
+        tile_layout::CreateMove(src, MemorySpace::Vec, span,
+                                tile_layout::MoveOrder::From(tile_view_semantics::TileLayoutSpec::ND())));
+    request->attrs_.emplace_back(tile_layout::kLayoutRequest, true);
+    ordered = b.Bind("tq_nd", request, span);
+  }
   const auto source_f32 =
       src_type->dtype_ == DataType::FP32
-          ? src
-          : bind("tq_f32", "tile.cast", {src}, {{"target_type", DataType::FP32}, {"mode", 0}});
+          ? ordered
+          : bind("tq_f32", "tile.cast", {ordered}, {{"target_type", DataType::FP32}, {"mode", 0}});
   const auto grouped = bind("tq_groups", "tile.reshape", {source_f32, grouped_shape});
   const auto bits = alias("tq_bits", grouped, DataType::INT32);
   const auto magnitude = bind("tq_abs_bits", "tile.ands", {bits, i32(0x7FFFFFFF)});

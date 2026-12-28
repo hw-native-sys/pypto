@@ -26,6 +26,7 @@
 #include <tuple>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_capabilities.h"
@@ -33,6 +34,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/cube_operand_types.h"
+#include "pypto/backend/common/layout_contract.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
@@ -76,151 +78,6 @@ using pto_ops_detail::HasStaticValidShape;
 using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
 using pto_ops_detail::MutableTileViewShape;
 using pto_ops_detail::RequireStaticValidShapeForPtoas;
-
-/// Operators whose PTOAS lowering walks every operand and the result as one flat
-/// run of elements. A `col_major` operand reaching such an op is read with the
-/// wrong address arithmetic and silently computes garbage, so
-/// `ResolveBackendOpLayouts` must repair it first (an `[M, 1]` operand through a
-/// `[1, M] row_major` reshape, anything else through a `tile.move`).
-///
-/// Membership is decided per operator family, not per operator: an operator and
-/// its scalar / carry variants address memory identically, so `tile.maximum`,
-/// `tile.maximums`, `tile.minimum` and `tile.minimums` all belong here.
-/// `kLayoutAwareOps` below holds the complement, and
-/// `CheckSimpleOpLayoutClassified` makes every `kSimpleOps` entry name itself in
-/// exactly one of the two -- a new operator cannot join the table unclassified.
-static const std::unordered_set<std::string_view>& RowMajorOps() {
-  static const std::unordered_set<std::string_view> kRowMajorOps = {
-      // Tile x Tile binary ops
-      "tile.add",
-      "tile.and",
-      "tile.fmod",
-      "tile.maximum",
-      "tile.minimum",
-      "tile.mul",
-      "tile.or",
-      "tile.part_add",
-      "tile.part_max",
-      "tile.part_min",
-      "tile.part_mul",
-      "tile.partadd",
-      "tile.partmax",
-      "tile.partmin",
-      "tile.rem",
-      "tile.shl",
-      "tile.shr",
-      "tile.sub",
-      "tile.xor",
-      // Ternary tile ops
-      "tile.addc",
-      "tile.subc",
-      // Unary ops
-      "tile.abs",
-      "tile.exp",
-      "tile.neg",
-      "tile.sqrt",
-      "tile.not",
-      "tile.prelu",
-      "tile.relu",
-      // Ternary ops (Tile x Tile x Tile)
-      "tile.addc",
-      "tile.subc",
-      // Tile x Scalar ops
-      "tile.adds",
-      "tile.ands",
-      "tile.subs",
-      "tile.muls",
-      "tile.divs",
-      "tile.fmods",
-      "tile.maximums",
-      "tile.minimums",
-      "tile.lrelu",
-      "tile.ors",
-      "tile.sels",
-      "tile.shls",
-      "tile.shrs",
-      "tile.xors",
-      // Gather operands and result are linearly addressed.
-      "tile.gatherb",
-      "tile.rems",
-      "tile.ands",
-      "tile.ors",
-      "tile.xors",
-      // Ternary scalar ops (Tile x Scalar x Tile)
-      "tile.addsc",
-      "tile.selc",
-      "tile.subsc",
-  };
-  return kRowMajorOps;
-}
-
-/// The complement of `RowMajorOps()`: operators whose own lowering reads the
-/// operand layout, so rewriting it would change what the operator means.
-///
-/// * the `row_expand` / `col_expand` families broadcast a `[M, 1]` / `[1, N]`
-///   carrier, and a `row_major` carrier instead selects the packed 32-byte
-///   lane-block reading (see `tile.row_expand_add`'s contract);
-/// * the axis reductions and argmin/argmax produce a `col_major` column result;
-/// * matmul / concat / fillpad / move_fp / gather address fractals, windows or
-///   indices rather than a flat run.
-static const std::unordered_set<std::string_view>& LayoutAwareOps() {
-  static const std::unordered_set<std::string_view> kLayoutAwareOps = {
-      // Axis reductions: [M, N] -> [M, 1] / [1, N] column or row results.
-      "tile.row_sum",
-      "tile.row_max",
-      "tile.row_min",
-      "tile.row_prod",
-      "tile.col_max",
-      "tile.col_min",
-      "tile.col_prod",
-      "tile.row_argmax",
-      "tile.row_argmin",
-      "tile.col_argmax",
-      "tile.col_argmin",
-      // Broadcast families: the carrier's layout selects the broadcast rule.
-      "tile.col_expand_mul",
-      "tile.col_expand_add",
-      "tile.col_expand_div",
-      "tile.col_expand_sub",
-      "tile.col_expand_max",
-      "tile.col_expand_min",
-      "tile.col_expand_expdif",
-      "tile.row_expand_div",
-      "tile.row_expand_mul",
-      "tile.row_expand_sub",
-      "tile.row_expand_max",
-      "tile.row_expand_min",
-      "tile.row_expand_expdif",
-      // Padding writes the tile's physical edge.
-      "tile.fillpad",
-      // Fractal / window / index addressed.
-      "tile.concat",
-      "tile.move_fp",
-      "tile.gather",
-  };
-  return kLayoutAwareOps;
-}
-
-/// Fail registration when a `kSimpleOps` entry names neither set. Both readings
-/// of an operand are silent at runtime -- a mis-read `col_major` tile computes
-/// wrong numbers rather than faulting -- so an unclassified operator must not
-/// reach codegen.
-static void CheckSimpleOpLayoutClassified(std::string_view op_name) {
-  const bool row_major = RowMajorOps().count(op_name) > 0;
-  const bool layout_aware = LayoutAwareOps().count(op_name) > 0;
-  INTERNAL_CHECK(row_major != layout_aware)
-      << "Internal error: backend operator '" << op_name << "' is "
-      << (row_major ? "in both RowMajorOps() and LayoutAwareOps()"
-                    : "in neither RowMajorOps() nor LayoutAwareOps()")
-      << ". Every kSimpleOps entry must declare whether its PTOAS lowering addresses its operands "
-         "linearly (RowMajorOps, so ResolveBackendOpLayouts repairs a col_major operand) or reads "
-         "their layout itself (LayoutAwareOps, so the layout is left alone).";
-}
-
-static bool RequiresRowMajorLayout(std::string_view op_name) {
-  CheckSimpleOpLayoutClassified(op_name);
-  return RowMajorOps().count(op_name) > 0;
-}
 
 // Helper function for N-ary operations (unary, binary, ternary, etc.)
 static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t arity, const CallPtr& op,
@@ -1049,89 +906,123 @@ struct SimpleOpEntry {
   const char* op_name;
   const char* pto_op_name;  ///< nullptr uses the shared native specification.
   size_t arity;
+  LayoutContractRule layout;
   std::optional<size_t> i32_operand_idx = std::nullopt;
 };
 
-// clang-format off
-static const SimpleOpEntry kSimpleOps[] = {
+static LayoutContract ReductionLayouts(const LayoutContext& ctx) {
+  return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+           {VecIn(1), Any{"Reduction scratch is checked by capacity"}},
+           {VecOut(), MatrixOrder(ctx, VecOut())}}};
+}
+
+static LayoutContract BroadcastLayouts(const LayoutContext& ctx) {
+  return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+           {VecIn(1), OneOf{ND(), DN()}},
+           {VecIn(2), Any{"Optional row expansion workspace is checked by capacity"}},
+           {VecOut(), MatrixOrder(ctx, VecOut())}}};
+}
+
+void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
+                            const std::unordered_set<std::string>& exclude_ops) {
+  // A5 ignores scratch for index gather, TXOR and TXORS. PTOAS still
+  // requires ND scratch for TREM, TREMS and TPRELU on both targets.
+  const LayoutExpr tmp =
+      pto_target == AscendPtoTarget::kA5 ? LayoutExpr(Any{"A5 does not use this scratch operand"}) : ND();
+  const LayoutContractFunc gather = [tmp](const LayoutContext& ctx) -> LayoutContract {
+    return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))}, {VecIn(1), ND()}, {VecIn(2), tmp}, {VecOut(), ND()}}};
+  };
+  const auto fillpad = VecSlots(1, Any{"TFILLPAD addresses the physical edge of its source view"});
+  const auto move_fp = VecSlots(2, Any{"FIXPIPE uses the destination descriptor"});
+  const auto one_tile = VecSlots(1, ND());
+  const auto two_tiles = VecSlots(2, ND());
+  const auto three_tiles = VecSlots(3, ND());
+  const LayoutContract tile_scalar_tile{{{VecIn(0), ND()}, {VecIn(2), ND()}, {VecOut(), ND()}}};
+  const LayoutContract two_with_tmp{{{VecIn(0), ND()}, {VecIn(1), ND()}, {VecIn(2), tmp}, {VecOut(), ND()}}};
+  const LayoutContract one_with_tmp{{{VecIn(0), ND()}, {VecIn(2), tmp}, {VecOut(), ND()}}};
+
+  // Keep the addressing rule next to the instruction and its arity. The target
+  // audit also checks registrations that never pass through this table.
+  // clang-format off
+  const SimpleOpEntry kSimpleOps[] = {
     // Tile x Tile arithmetic operations
-    {"tile.add",             nullptr,                  2},
-    {"tile.sub",             nullptr,                  2},
-    {"tile.mul",             nullptr,                  2},
+    {"tile.add",               nullptr,                  2, two_tiles},
+    {"tile.sub",               nullptr,                  2, two_tiles},
+    {"tile.mul",               nullptr,                  2, two_tiles},
     // Tile x Tile partial-combine operations
-    {"tile.part_add",        "pto.tpartadd",         2},
-    {"tile.part_mul",        "pto.tpartmul",         2},
-    {"tile.part_max",        "pto.tpartmax",         2},
-    {"tile.part_min",        "pto.tpartmin",         2},
+    {"tile.part_add",          "pto.tpartadd",           2, two_tiles},
+    {"tile.part_mul",          "pto.tpartmul",           2, two_tiles},
+    {"tile.part_max",          "pto.tpartmax",           2, two_tiles},
+    {"tile.part_min",          "pto.tpartmin",           2, two_tiles},
     // Tile x Tile bitwise operations
-    {"tile.and",             "pto.tand",             2},
-    {"tile.or",              "pto.tor",              2},
-    {"tile.xor",             "pto.txor",             3},  // src0, src1, tmp
-    {"tile.shl",             "pto.tshl",             2},
-    {"tile.shr",             "pto.tshr",             2},
+    {"tile.and",               "pto.tand",               2, two_tiles},
+    {"tile.or",                "pto.tor",                2, two_tiles},
+    {"tile.xor",               "pto.txor",               3, two_with_tmp},  // src0, src1, tmp
+    {"tile.shl",               "pto.tshl",               2, two_tiles},
+    {"tile.shr",               "pto.tshr",               2, two_tiles},
     // Tile x Tile comparison/selection operations
-    {"tile.maximum",         nullptr,                  2},
-    {"tile.minimum",         nullptr,                  2},
+    {"tile.maximum",           nullptr,                  2, two_tiles},
+    {"tile.minimum",           nullptr,                  2, two_tiles},
     // Unary operations
-    {"tile.abs",             nullptr,                  1},
-    {"tile.exp",             nullptr,                  1},
-    {"tile.sqrt",            nullptr,                  1},
+    {"tile.abs",               nullptr,                  1, one_tile},
+    {"tile.exp",               nullptr,                  1, one_tile},
+    {"tile.sqrt",              nullptr,                  1, one_tile},
     // tile.rsqrt is registered with a custom codegen handler below (supports 1 or 2 args).
-    {"tile.neg",             nullptr,                  1},
-    {"tile.not",             "pto.tnot",             1},
-    {"tile.relu",            nullptr,                  1},
+    {"tile.neg",               nullptr,                  1, one_tile},
+    {"tile.not",               "pto.tnot",               1, one_tile},
+    {"tile.relu",              nullptr,                  1, one_tile},
     // Ternary operations (tile x tile + carry/select)
-    {"tile.addc",            "pto.taddc",            3},
-    {"tile.subc",            "pto.tsubc",            3},
+    {"tile.addc",              "pto.taddc",              3, three_tiles},
+    {"tile.subc",              "pto.tsubc",              3, three_tiles},
     // Tile x Scalar operations
-    {"tile.adds",            nullptr,                  2},
-    {"tile.subs",            nullptr,                  2},
-    {"tile.muls",            nullptr,                  2},
-    {"tile.divs",            nullptr,                  2},
-    {"tile.ands",            "pto.tands",            2},
-    {"tile.ors",             "pto.tors",             2},
-    {"tile.xors",            "pto.txors",            3},  // src0, scalar, tmp
-    {"tile.shls",            "pto.tshls",            2, 1},
-    {"tile.shrs",            "pto.tshrs",            2, 1},
-    {"tile.maximums",        nullptr,                  2},
-    {"tile.minimums",        nullptr,                  2},
-    {"tile.lrelu",           nullptr,                  2},
+    {"tile.adds",              nullptr,                  2, one_tile},
+    {"tile.subs",              nullptr,                  2, one_tile},
+    {"tile.muls",              nullptr,                  2, one_tile},
+    {"tile.divs",              nullptr,                  2, one_tile},
+    {"tile.ands",              "pto.tands",              2, one_tile},
+    {"tile.ors",               "pto.tors",               2, one_tile},
+    {"tile.xors",              "pto.txors",              3, one_with_tmp},  // src0, scalar, tmp
+    {"tile.shls",              "pto.tshls",              2, one_tile, 1},
+    {"tile.shrs",              "pto.tshrs",              2, one_tile, 1},
+    {"tile.maximums",          nullptr,                  2, one_tile},
+    {"tile.minimums",          nullptr,                  2, one_tile},
+    {"tile.lrelu",             nullptr,                  2, one_tile},
     // Ternary scalar operations (tile x scalar + carry/select)
-    {"tile.addsc",           "pto.taddsc",           3},
-    {"tile.subsc",           "pto.tsubsc",           3},
-    {"tile.selc",            "pto.tselc",            3},
+    {"tile.addsc",             "pto.taddsc",             3, tile_scalar_tile},
+    {"tile.subsc",             "pto.tsubsc",             3, tile_scalar_tile},
+    {"tile.selc",              "pto.tselc",              3, three_tiles},
     // Axis reduction/expansion operations
-    {"tile.row_sum",        nullptr,                2},
-    {"tile.row_max",        nullptr,                2},
-    {"tile.row_min",        nullptr,                2},
-    {"tile.row_prod",       nullptr,                2},
-    {"tile.col_max",         nullptr,                1},
-    {"tile.col_min",         nullptr,                1},
-    {"tile.col_prod",        nullptr,                1},
+    {"tile.row_sum",           nullptr,                  2, ReductionLayouts},
+    {"tile.row_max",           nullptr,                  2, ReductionLayouts},
+    {"tile.row_min",           nullptr,                  2, ReductionLayouts},
+    {"tile.row_prod",          nullptr,                  2, ReductionLayouts},
+    {"tile.col_max",           nullptr,                  1, ReductionLayouts},
+    {"tile.col_min",           nullptr,                  1, ReductionLayouts},
+    {"tile.col_prod",          nullptr,                  1, ReductionLayouts},
     // Argmax/argmin reductions — int32 index output, require a tmp scratch tile.
-    {"tile.row_argmax",      "pto.trowargmax",       2},
-    {"tile.row_argmin",      "pto.trowargmin",       2},
-    {"tile.col_argmax",      "pto.tcolargmax",       2},
-    {"tile.col_argmin",      "pto.tcolargmin",       2},
-    {"tile.col_expand_mul",  nullptr,                2},
-    {"tile.col_expand_add",  nullptr,                2},
-    {"tile.col_expand_div",  nullptr,                2},
-    {"tile.col_expand_sub",  nullptr,                2},
-    {"tile.col_expand_max",  nullptr,                2},
-    {"tile.col_expand_min",  nullptr,                2},
-    {"tile.col_expand_expdif", "pto.tcolexpandexpdif", 2},
-    {"tile.row_expand_div", nullptr,                2},
-    {"tile.row_expand_mul", nullptr,                2},
-    {"tile.row_expand_sub", nullptr,                2},
-    {"tile.row_expand_max", nullptr,                2},
-    {"tile.row_expand_min", nullptr,                2},
-    {"tile.row_expand_expdif", "pto.trowexpandexpdif", 2},
+    {"tile.row_argmax",        "pto.trowargmax",         2, ReductionLayouts},
+    {"tile.row_argmin",        "pto.trowargmin",         2, ReductionLayouts},
+    {"tile.col_argmax",        "pto.tcolargmax",         2, ReductionLayouts},
+    {"tile.col_argmin",        "pto.tcolargmin",         2, ReductionLayouts},
+    {"tile.col_expand_mul",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_add",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_div",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_sub",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_max",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_min",    nullptr,                  2, BroadcastLayouts},
+    {"tile.col_expand_expdif", "pto.tcolexpandexpdif",   2, BroadcastLayouts},
+    {"tile.row_expand_div",    nullptr,                  2, BroadcastLayouts},
+    {"tile.row_expand_mul",    nullptr,                  2, BroadcastLayouts},
+    {"tile.row_expand_sub",    nullptr,                  2, BroadcastLayouts},
+    {"tile.row_expand_max",    nullptr,                  2, BroadcastLayouts},
+    {"tile.row_expand_min",    nullptr,                  2, BroadcastLayouts},
+    {"tile.row_expand_expdif", "pto.trowexpandexpdif",   2, BroadcastLayouts},
     // Padding operations
-    {"tile.fillpad",         "pto.tfillpad",         1},
+    {"tile.fillpad",           "pto.tfillpad",           1, fillpad},
     // Data movement/layout operations
-    {"tile.concat",          "pto.tconcat",          2},
+    {"tile.concat",            "pto.tconcat",            2, two_tiles},
     // tile.move has custom codegen (PTOAS same-handle elision and baked-address validation)
-    {"tile.move_fp",         "pto.tmov.fp",          2},
+    {"tile.move_fp",           "pto.tmov.fp",            2, move_fp},
     // tile.transpose has custom codegen (MakeTileTransposeCodegenPTO): pto.ttrans needs
     // ins(%src, %tmp : tile_type, tile_type) where %tmp is a scratch workspace tile, NOT
     // the axis-index integers that tile.transpose(src, axis0, axis1) carries in the IR.
@@ -1139,19 +1030,17 @@ static const SimpleOpEntry kSimpleOps[] = {
     // shape tuple as args_[3] purely for type deduction, so the generic N-ary lowering
     // would emit the tuple as a PTO operand — not what pto.textract expects.
     // Gather/scatter operations
-    {"tile.gather",          "pto.tgather",          3},
+    {"tile.gather",            "pto.tgather",            3, gather},
     // tile.scatter and tile.scatter_mask are registered with custom codegen
     // handlers below (DPS — dst is `args_[0]`, aliased to the result via
     // set_output_reuses_input(0)).
     // Partial reduction operations
-    {"tile.partadd",         "pto.tpartadd",         2},
-    {"tile.partmax",         "pto.tpartmax",         2},
-    {"tile.partmin",         "pto.tpartmin",         2},
+    {"tile.partadd",           "pto.tpartadd",           2, two_tiles},
+    {"tile.partmax",           "pto.tpartmax",           2, two_tiles},
+    {"tile.partmin",           "pto.tpartmin",           2, two_tiles},
 };
-// clang-format on
+  // clang-format on
 
-void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
-                            const std::unordered_set<std::string>& exclude_ops) {
   // Register simple N-ary ops
   for (const auto& entry : kSimpleOps) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
@@ -1159,6 +1048,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     size_t arity = entry.arity;
     std::optional<size_t> i32_operand_idx = entry.i32_operand_idx;
     auto reg_entry = backend.RegisterOp(entry.op_name);
+    std::visit([&](const auto& layout) { reg_entry.set_layout_contract(layout); }, entry.layout);
     reg_entry.f_codegen([pto_op, arity, i32_operand_idx](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
     });
@@ -1172,12 +1062,6 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         return OpSupportResult{OpSupportStatus::Supported, ""};
       });
     }
-    if (RequiresRowMajorLayout(entry.op_name)) {
-      for (size_t i = 0; i < arity; ++i) {
-        reg_entry.set_input_layout(i, ir::TileLayout::row_major);
-      }
-      reg_entry.set_output_layout(ir::TileLayout::row_major);
-    }
   }
 
   struct RemainderOpEntry {
@@ -1185,24 +1069,23 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     const char* pto_op_name;
     size_t arity;
     const char* precision_attr_kind;
+    const LayoutContract& layout;
   };
-  static constexpr RemainderOpEntry kRemainderOps[] = {
-      {"tile.rem", "pto.trem", 3, "rem_precision"},
-      {"tile.rems", "pto.trems", 3, nullptr},
-      {"tile.fmod", "pto.tfmod", 2, "fmod_precision"},
-      {"tile.fmods", "pto.tfmods", 2, nullptr},
+  const RemainderOpEntry kRemainderOps[] = {
+      {"tile.rem", "pto.trem", 3, "rem_precision", three_tiles},
+      {"tile.rems", "pto.trems", 3, nullptr, tile_scalar_tile},
+      {"tile.fmod", "pto.tfmod", 2, "fmod_precision", two_tiles},
+      {"tile.fmods", "pto.tfmods", 2, nullptr, one_tile},
   };
   for (const auto& entry : kRemainderOps) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
     auto reg_entry = backend.RegisterOp(entry.op_name);
-    reg_entry.f_codegen([pto_target, entry](const CallPtr& op, codegen::CodegenBase& codegen) {
-      return MakeRemainderCodegenPTO(pto_target, entry.pto_op_name, entry.arity, entry.precision_attr_kind,
-                                     op, codegen);
-    });
-    for (size_t i = 0; i < entry.arity; ++i) {
-      reg_entry.set_input_layout(i, ir::TileLayout::row_major);
-    }
-    reg_entry.set_output_layout(ir::TileLayout::row_major);
+    reg_entry.set_layout_contract(entry.layout);
+    reg_entry.f_codegen(
+        [pto_target, name = entry.pto_op_name, arity = entry.arity, precision = entry.precision_attr_kind](
+            const CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeRemainderCodegenPTO(pto_target, name, arity, precision, op, codegen);
+        });
   }
 
   if (ShouldRegister(exclude_ops, "tile.prelu")) {
@@ -1214,10 +1097,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     entry.f_codegen([pto_target](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakePreluCodegenPTO(pto_target, op, codegen);
     });
-    for (size_t i = 0; i < 3; ++i) {
-      entry.set_input_layout(i, ir::TileLayout::row_major);
-    }
-    entry.set_output_layout(ir::TileLayout::row_major);
+    entry.set_layout_contract(three_tiles);
   }
 
   // Register ops with custom codegen logic
@@ -1228,6 +1108,10 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.dequant")) {
     backend.RegisterOp("tile.dequant")
+        .set_layout_contract(LayoutContract{{{VecIn(0), ND()},
+                                             {VecIn(1), OneOf{ND(), DN()}},
+                                             {VecIn(2), SameAs{VecIn(1)}},
+                                             {VecOut(), ND()}}})
         .f_check_support([pto_target](const CallPtr& op) { return CheckDequantSupport(pto_target, op); })
         .f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen) {
           const auto support = AsPto(codegen).GetBackend().CheckOpSupport(op);
@@ -1236,7 +1120,8 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         });
   }
 
-  reg("tile.fillpad_inplace", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  const auto reg_fill = RegisterWithContract(backend, exclude_ops, fillpad);
+  reg_fill("tile.fillpad_inplace", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     CheckArity(op, "pto.tfillpad", 1);
     const auto& result_var = codegen.GetCurrentResultVar();
@@ -1275,17 +1160,14 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     reg_entry.f_codegen([spec, arity](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakePrecisionCodegenPTO(spec.native_op, arity, spec.precision_attribute, op, codegen);
     });
-    for (size_t i = 0; i < arity; ++i) {
-      reg_entry.set_input_layout(i, ir::TileLayout::row_major);
-    }
-    reg_entry.set_output_layout(ir::TileLayout::row_major);
+    reg_entry.set_layout_contract(VecSlots(arity, ND()));
   }
 
   // tile.row_expand_add follows the PTOAS overloads with and without tmp.
-  // Its row-sensitive layout contract is validated by the IR op: the generic
-  // backend layout repair may reshape [M, 1] to [1, M], which changes semantics.
+  // Retain the coefficient's layout, including its packed-lane interpretation.
   if (ShouldRegister(exclude_ops, "tile.row_expand_add")) {
     auto reg_entry = backend.RegisterOp("tile.row_expand_add");
+    reg_entry.set_layout_contract(BroadcastLayouts);
     reg_entry.f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
       const size_t arity = op->args_.size();
       INTERNAL_CHECK_SPAN(arity == 2 || arity == 3, op->span_)
@@ -1294,27 +1176,40 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     });
   }
 
-  reg("tile.quant", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
-        << "Internal error: tile.quant requires src, scale, and an optional offset";
-    const char* quant_type = op->args_.size() == 2 ? "INT8_SYM" : "INT8_ASYM";
-    codegen.Emit("pto.tquant " + GenerateInsOutsClause(op, codegen) + " {quant_type = #pto<quant_type " +
-                 quant_type + ">}");
-    return std::string("");
-  });
+  if (ShouldRegister(exclude_ops, "tile.quant")) {
+    auto reg_entry = backend.RegisterOp("tile.quant");
+    reg_entry.set_layout_contract(
+        LayoutContract{{{VecIn(0), ND()}, {VecIn(1), DN()}, {VecIn(2), SameAs{VecIn(1)}}, {VecOut(), ND()}}});
+    reg_entry.f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen_base) {
+      auto& codegen = AsPto(codegen_base);
+      INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
+          << "Internal error: tile.quant requires src, scale, and an optional offset";
+      const char* quant_type = op->args_.size() == 2 ? "INT8_SYM" : "INT8_ASYM";
+      codegen.Emit("pto.tquant " + GenerateInsOutsClause(op, codegen) + " {quant_type = #pto<quant_type " +
+                   quant_type + ">}");
+      return std::string("");
+    });
+  }
 
-  reg("tile.transpose", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileTransposeCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.transpose")) {
+    backend.RegisterOp("tile.transpose")
+        .set_layout_contract([](const LayoutContext& ctx) -> LayoutContract {
+          return {{{VecIn(0), MatrixOrder(ctx, VecIn(0))},
+                   {VecIn(3), Any{"TTRANS uses a byte workspace"}},
+                   {VecOut(), MatrixOrder(ctx, VecOut())}}};
+        })
+        .f_codegen(MakeTileTransposeCodegenPTO);
+  }
 
-  reg("tile.col_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_expand = RegisterWithContract(
+      backend, exclude_ops, VecSlots(2, Any{"The vector orientation specifies the broadcast axis"}));
+  reg_expand("tile.col_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSingleOperandCodegenPTO({"tile.col_expand", "pto.tcolexpand", 1, ""}, op, codegen);
   });
-  reg("tile.row_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_expand("tile.row_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSingleOperandCodegenPTO({"tile.row_expand", "pto.trowexpand", 1, ""}, op, codegen);
   });
-  reg("tile.fillpad_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  reg_fill("tile.fillpad_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSingleOperandCodegenPTO({"tile.fillpad_expand", "pto.tfillpad", 0, " (src, shape)"}, op,
                                        codegen);
   });
@@ -1329,9 +1224,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeCmpCodegenPTO("pto.tcmp", op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(2, ND()));
   }
 
   // tile.rsqrt accepts 1 arg (basic) or 2 args (high-precision with tmp workspace).
@@ -1352,15 +1245,14 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
           pto_codegen.Emit(code);
           return std::string{};
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(2, ND()));
   }
 
   // tile.col_sum (TCOLSUM): accepts 1 arg (sequential) or 2 args (tile + tmp for binary-tree).
   // PTOAS pairs tmp operand with isBinary attribute; both present or both absent.
   if (ShouldRegister(exclude_ops, "tile.col_sum")) {
     backend.RegisterOp("tile.col_sum")
+        .set_layout_contract(ReductionLayouts)
         .f_alias_rule([pto_target](const CallPtr& call) {
           // A5 binary TCOLSUM reuses the same scratch rows for each vector of columns.
           // If dst overlaps scratch, later vectors can overwrite completed column sums.
@@ -1408,7 +1300,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeFullCodegenPTO(pto_target, GetPtoNativeOpSpec("tile.full").native_op, op, codegen);
         })
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(0, ND()));
   }
 
   // tile.cmps (TCMPS): tile input and output must be row_major per ISA
@@ -1418,33 +1310,38 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeCmpCodegenPTO("pto.tcmps", op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(1, ND()));
   }
 
-  reg("tile.assign", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeAssignCodegenPTO("pto.tassign", op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.assign")) {
+    backend.RegisterOp("tile.assign")
+        .set_layout_contract(VecSlots(1, ND()))
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeAssignCodegenPTO("pto.tassign", op, codegen);
+        });
+  }
   if (ShouldRegister(exclude_ops, "tile.gatherb")) {
     backend.RegisterOp("tile.gatherb")
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeGatherbCodegenPTO(op, codegen);
         })
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(2, ND()));
   }
 
-  reg("tile.ci", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeCiCodegenPTO("pto.tci", op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.ci")) {
+    backend.RegisterOp("tile.ci")
+        .set_layout_contract(LayoutContract{{{VecIn(2), ND()}, {VecOut(), ND()}}})
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeCiCodegenPTO("pto.tci", op, codegen);
+        });
+  }
 
   if (ShouldRegister(exclude_ops, "tile.tri")) {
     backend.RegisterOp("tile.tri")
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTriCodegenPTO(pto_target, op, codegen);
         })
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(0, ND()));
   }
 
   // tile.random (TRANDOM): output must be row_major per ISA
@@ -1453,10 +1350,12 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeRandomCodegenPTO("pto.trandom", op, codegen);
         })
-        .set_output_layout(ir::TileLayout::row_major);
+        .set_layout_contract(VecSlots(0, ND()));
   }
 
-  reg("tile.print", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+  const auto reg_diagnostic = RegisterWithContract(
+      backend, exclude_ops, VecSlots(1, Any{"Diagnostic output uses the supplied tile descriptor"}));
+  reg_diagnostic("tile.print", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakePrintCodegenPTO("pto.tprint", op, codegen);
   });
 

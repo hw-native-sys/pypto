@@ -239,6 +239,7 @@ row-major model:
 | Parent layout | Offset of logical `(r, c)` | View span |
 | ------------- | -------------------------- | --------- |
 | `none_box` row-major dense (Vec / DDR / every `tensor.slice`) | `(r * cols + c) * elem_bytes` | Envelope from the first element to the last, in parent strides |
+| Flat DN Vec matrix | `(c * rows + r) * elem_bytes` | From the first element to the last using the parent column pitch |
 | Accumulator (L0C) — `blayout=col_major`, `slayout=row_major`, `fractal=1024` — **full-row-extent window only** | `c * rows * elem_bytes` | Exactly the `cols * rows * elem_bytes` its box columns occupy, contiguous |
 
 L0C is not row-major dense: it is a grid of 16x16 boxes stored **column of boxes first**,

@@ -466,9 +466,13 @@ RDMA 的 `make_session` 省略 scratch 时，Pass 在构造点插入 `tile.creat
 第五个操作数都引用同一个 tile，两种内存规划器都能在分配 UB 前看到其生命周期。
 URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 session 合并和事件完成。
 
+## DN 存储对齐后的逻辑形状
+
+形状为 `[10, 32]` 的 DN FP32 张量加载到 `[16, 32]` 的 Vec tile 后，只有前十行有效。对逻辑形状相同的输入，二元运算会统一存储形状，即使结果被丢弃也按同一规则处理。将张量 reshape 为 `[5, 64]` 之前，编译器把数据转换为 ND 并提取十个逻辑行，使 reshape 只处理 320 个元素。
+
 ## Transpose 下沉
 
-`tensor.transpose` 下沉为一个 3-arg 的 **`tile.transpose(input, axis1, axis2)`**。PTO 后端的 `pto.ttrans` 指令需要一个 scratch 工作 tile（与源 tile 同 shape/同 dtype），但该 scratch 纯属 codegen 细节，并非语义操作数。[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 是 scratch 物化的**唯一归属**：它为 2D 以及逐页 >2D 的 transpose 统一产出 codegen-ready 的 4-arg 形态（`tile.create` + `tile.transpose(..., tmp)`），且仍在内存分配器之前（scratch 仍能拿到真实 UB 地址）。把 scratch 从高层 op 中移除后，`tensor.transpose` 与 DSL `pl.tile.transpose(tile, axis1, axis2)` 都与语义操作保持 1:1。
+`tensor.transpose` 下沉为 `tile.transpose(input, axis1, axis2)`。对于二维非分形 DN 矩阵，[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 复制其 ND 转置视图，得到独立的转置结果。对于二维 ND 矩阵或高维转置的每一页，该 Pass 在内存分配前为 `pto.ttrans` 创建与源形状相同的临时 tile。下例使用 ND 输入。
 
 ```python
 # 转换前
@@ -483,6 +487,8 @@ y_tile = pl.tile.transpose(x_tile, 0, 1, transpose_tmp)
 ```
 
 ## Scatter Update 下沉
+
+Scatter 操作按逻辑行数计算。在构造掩码或展平索引前，编译器将 DN 矩阵转换为 ND 并裁去为对齐而补的行。例如，将 `[2, 8]` 的 INT32 索引加载到对齐的 `[8, 8]` tile 后，按逻辑行序展平得到 16 个行号。按列散射时，临时行偏移向量按块对齐，有效长度仍为源矩阵行数。
 
 `tensor.scatter_update` / `tile.scatter_update`（整行散射，仅支持 `dim=-2`）下沉为逐元素的 `tile.scatter`（`pto.tscatter`）加上 `tile.sel` 保留混合。硬件 `pto.tscatter` 按扁平目标下标逐元素写入（`dst.flat[idx[k, c]] = src[k, c]`），且其 `dst` 操作数是 **write-only**（未写入的槽位不保留），因此本 pass 自行重建“未命中行保留 `input`”的语义。
 
@@ -528,12 +534,13 @@ flat_idx[k, c] = index.flat[k] * d + c          # d = 特征宽度（= src 列�
 | GM `TensorType` / 本地 `DistributedTensorType` 窗口 | 源保留在 GM，仅在必要时加载索引；生成 `tile.mgather(..., coalesce="elem")`，结果位于 Vec |
 | 片上 `TileType` | 复用已证明紧凑的源，否则先紧凑物化；分配索引同形状的 INT32 scratch；生成 `tile.gather` |
 
-扁平 gather 自行加载操作数：通用桥接逻辑不能把整个 GM 源加载到片上。
-Vec 索引直接复用；生产者下降后，重新检查其内存空间及无分形行主序布局。
+扁平 gather 自行加载索引，GM 源保留在 GM。生产者下降后检查 tile 索引是否位于 Vec 且不带分形。
+非分形 DN 矩阵可以直接交给 `ResolveBackendOpLayouts`。物理转置为 ND 时已得到紧凑存储，
+带跨度的 DN 源无需额外提取。仅在裁剪对齐补行或按轴 gather 计算行偏移前提前转换。
 `tile.gather` 路径显式恢复 scratch 和结果的 valid shape。dtype、shape、对齐和
 索引边界要求见[算子契约](../ir/05-tensor-tile-ops.md)。
 
-带 stride 的源通过 `tile.extract`（浮点）或保持数值不变的整数 `tile.adds(..., 0)`
+其他带 stride 的源通过 `tile.extract`（浮点）或保持数值不变的整数 `tile.adds(..., 0)`
 （INT16/INT32）物化为紧凑 tile；A2/A3 TEXTRACT 无法复制这两种整数类型。
 转换器通过只读 `ConversionContext` 获取前序生产者的紧凑存储证明，信息在一次
 SSA 遍历中收集。已注册的 functional tile 算子若生成独立存储，可证明结果紧凑；

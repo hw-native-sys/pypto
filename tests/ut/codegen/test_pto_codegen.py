@@ -4993,6 +4993,9 @@ def test_pto_codegen_tensor_view_aliases_input_base_ptr():
 
     mlir_code = _generate_mlir(program)
     lines = _get_mlir_lines(mlir_code)
+    assert "blayout=col_major" in _single_line(lines, "pto.tload ")
+    assert "blayout=col_major" in _single_line(lines, "pto.tstore ")
+    assert "pto.ttrans " not in mlir_code
     view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c16_index, %c8_index]")
     assert "strides = [%c1_index, %c16_index]" in view_line
     assert "{layout = #pto.layout<dn>}" in view_line
@@ -5082,7 +5085,7 @@ def test_pto_codegen_tensor_view_default_pipeline_variants():
             viewed: pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)] = (
                 pl.tensor.view(src, layout=pl.TensorLayout.DN)
             )
-            tile = pl.load(viewed, [0, 0], [4, 8])
+            tile = pl.load(viewed, [0, 0], [8, 8], valid_shape=[4, 8])
             return pl.store(tile, [0, 0], out)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -5094,7 +5097,7 @@ def test_pto_codegen_tensor_view_default_pipeline_variants():
             viewed: pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)] = (
                 pl.tensor.view(src, [4, 8], layout=pl.TensorLayout.DN)
             )
-            tile = pl.load(viewed, [0, 0], [4, 8])
+            tile = pl.load(viewed, [0, 0], [8, 8], valid_shape=[4, 8])
             return pl.store(tile, [0, 0], out)
 
     def function_body(mlir: str, name: str) -> str:
@@ -5307,7 +5310,9 @@ def test_pto_codegen_tensor_view_shape_and_layout():
 
     view_call = ir.op.tensor.view(src, [4, 8], layout=ir.TensorLayout.DN)
     view_var = ir.Var("src_view", view_call.type, span)
-    tile_call = ir.op.tile.load(view_var, [0, 0], [4, 8], target_memory=ir.MemorySpace.Vec)
+    tile_call = ir.op.tile.load(
+        view_var, [0, 0], [8, 8], valid_shape=[4, 8], target_memory=ir.MemorySpace.Vec
+    )
     tile_var = ir.Var("tile", tile_call.type, span)
     store_call = ir.op.tile.store(tile_var, [0, 0], out)
     result_var = ir.Var("result", store_call.type, span)
@@ -5324,14 +5329,1094 @@ def test_pto_codegen_tensor_view_shape_and_layout():
     func = ir.Function("kernel", [src, out], [result_var.type], body, span, ir.FunctionType.InCore)
     program = ir.Program([func], "TensorViewShapeLayoutTest", span)
 
-    mlir_code = _generate_mlir(program)
+    with pytest.raises(ValueError, match="Vec tile.store requires matching ND/DN layouts"):
+        _generate_mlir(program)
+
+    mlir_code = _generate_mlir(passes.resolve_backend_op_layouts()(program))
     lines = _get_mlir_lines(mlir_code)
+    assert "blayout=col_major" in _single_line(lines, "pto.tload ")
+    assert "blayout=row_major" in _single_line(lines, "pto.tstore ")
+    assert mlir_code.count("pto.ttrans ") == 1
     view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c4_index, %c8_index]")
     assert "strides = [%c1_index, %c4_index]" in view_line
     assert "{layout = #pto.layout<dn>}" in view_line
 
     view_ssa = view_line.split(" = ", 1)[0].strip()
     assert any(f"pto.partition_view {view_ssa}" in line for line in lines)
+
+
+@pytest.mark.parametrize("dtype", ["INT64", "UINT64"])
+def test_implicit_dn_column_store_needs_no_transpose(dtype):
+    """PTO already represents the default [N, 1] destination as DN, including 64-bit types."""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[16, 1], pl.{dtype}], out: pl.Out[pl.Tensor[[16, 1], pl.{dtype}]]):
+        t = pl.load(x, [0, 0], [16, 1])
+        pl.store(t, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "blayout=col_major" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    assert "pto.ttrans " not in mlir and "pto.tmov " not in mlir
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+@pytest.mark.parametrize("init_dn", [True, False])
+def test_mixed_vec_loop_carry(tmp_path, target, loop_kind, init_dn):
+    """The initializer fixes the order on both the zero-trip and back edges."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    seed, other = ("a", "b") if init_dn else ("b", "a")
+    if loop_kind == "for":
+        header = f"for i, (acc,) in pl.range(n, init_values=({seed},)):"
+        tail = "result = pl.yield_(updated)"
+    else:
+        header = f"for acc, idx in pl.while_(init_values=({seed}, n)):\n            pl.cond(idx > 0)"
+        tail = "result, remaining = pl.yield_(updated, idx - 1)"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 32], pl.FP32],
+        n: pl.Scalar[pl.INDEX],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        a = pl.load(x, [0, 0], [16, 32])
+        b = pl.load(y, [0, 0], [16, 32])
+        {header}
+            updated = pl.tile.add({other}, acc)
+            {tail}
+        pl.store(result, [0, 0], out)
+""")
+    placed = passes.infer_tile_memory_space()(program)
+    kernel = next(iter(placed.functions.values()))
+    assert isinstance(kernel.body, ir.SeqStmts)
+    loop = next(stmt for stmt in kernel.body.stmts if isinstance(stmt, (ir.ForStmt, ir.WhileStmt)))
+    carry = loop.iter_args[0]
+    for value in (carry, loop.body.yield_values[0], loop.return_vars[0]):
+        ir.assert_structural_equal(value.type, carry.initValue.type)
+    mlir = _generate_default_mlir(program)
+    assert "pto.ttrans " in mlir.split("pto.tadd ", 1)[1]
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("expr", "offset", "valid"),
+    [
+        ("pl.tile.add(s, s)", [0, 0], [16, 32]),
+        ("pl.tile.exp(s)", [8, 16], [13, 21]),
+        ("s", [8, 16], [16, 32]),
+        ("pl.tile.slice(s, [16, 32], [0, 0])", [8, 16], [16, 32]),
+    ],
+)
+def test_dn_slice_layout_repair(tmp_path, target, expr, offset, valid):
+    """A subview has the parent pitch even at an aligned, zero-offset origin."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64])
+        s = pl.tile.slice(t, [16, 32], {offset}, valid_shape={valid})
+        value = {expr}
+        pl.store(value, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
+    assert f"%c{offset[1]}_index, %c{offset[0]}_index" in extract
+    assert "rows=64, cols=32" in extract and "rows=32, cols=16" in extract
+    assert mlir.count("pto.ttrans ") == 1
+    assert f"partition_tensor_view<{valid[0]}x{valid[1]}xf32>" in _single_line(
+        _get_mlir_lines(mlir), "pto.tstore "
+    )
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize(
+    ("offset", "source", "valid"),
+    [
+        ([8, 16], "vec", None),
+        ([8, 1], "vec", None),
+        ([1, 8], "vec", None),
+        ([8, 1], "inferred", None),
+        ([1, 8], "inferred", [13, 21]),
+        ([8, 1], "alias", None),
+        ([8, 1], "transpose_view", None),
+    ],
+)
+def test_transposed_dn_slice_preserves_parent_pitch(tmp_path, target, copy, offset, source, valid):
+    # The DN address is (col * 32 + row) * 4. Swapping [8, 1] and [1, 8]
+    # reverses the alignment verdict if the pass assumes ND before placement.
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    expr = "pl.tile.transpose(s, 0, 1)" if copy else "pl.tile.transpose_view(s)"
+    valid_arg = f", valid_shape={valid}" if valid else ""
+    input_type = "pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]"
+    placement = ", target_memory=pl.Mem.Vec" if source == "vec" else ""
+    parent = f"t = pl.load(x, [0, 0], [32, 64]{placement})"
+    if source == "alias":
+        parent = "loaded = pl.load(x, [0, 0], [32, 64])\n        t = loaded"
+    elif source == "transpose_view":
+        input_type = "pl.Tensor[[64, 32], pl.FP32]"
+        parent = "loaded = pl.load(x, [0, 0], [64, 32])\n        t = pl.tile.transpose_view(loaded)"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: {input_type},
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        {parent}
+        s = pl.tile.slice(t, [16, 32], {offset}{valid_arg})
+        value = {expr}
+        pl.store(value, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    needs_extract = copy or offset[0] % 8 != 0
+    assert mlir.count("pto.textract ") == int(needs_extract)
+    origin = f"%c{offset[1]}_index, %c{offset[0]}_index"
+    if needs_extract:
+        extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
+        assert origin in extract
+        assert "rows=64, cols=32" in extract and "rows=32, cols=16" in extract
+    else:
+        assert f"[{origin}] sizes [32, 16]" in mlir
+    rows, cols = valid or [16, 32]
+    assert f"partition_tensor_view<{cols}x{rows}xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("path", ["slice_first", "transpose_first", "nested"])
+def test_dn_slice_write_precedes_unaligned_read(tmp_path, target, path):
+    """A view reads the parent at use time, even through an alias and a narrowed valid shape."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    if path == "transpose_first":
+        window = """
+        rows = pl.tile.transpose_view(t)
+        parent = rows
+        full = pl.tile.slice(parent, [64, 32], [0, 0])
+        view = pl.tile.slice(full, [32, 16], [8, 1], valid_shape=[21, 13])"""
+    elif path == "nested":
+        window = """
+        outer = pl.tile.slice(t, [24, 48], [1, 4])
+        part = pl.tile.slice(outer, [16, 32], [0, 4], valid_shape=[13, 21])
+        view = pl.tile.transpose_view(part)"""
+    else:
+        window = """
+        part = pl.tile.slice(t, [16, 32], [1, 8], valid_shape=[13, 21])
+        view = pl.tile.transpose_view(part)"""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+{window}
+        alias = view
+        pl.tile.write(view, [1, 1], pl.tile.read(t, [0, 0]))
+        pl.store(alias, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    # The scalar write lands at (8 + 1) * 32 + (1 + 1) in the root.
+    assert "%c290_index" in _single_line(lines, "pto.tsetval ")
+    assert "%c8_index, %c1_index" in _single_line(lines, "pto.textract ")
+    assert mlir.index("pto.tsetval ") < mlir.index("pto.textract ")
+    assert "partition_tensor_view<21x13xf32>" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("consumer", ["row", "exp", "transpose_view"])
+def test_dn_row_slice_reads_parent_pitch(tmp_path, target, consumer):
+    """Read a strided row after a scalar write, including a narrowed valid extent."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    expr = {"row": "row", "exp": "pl.exp(row)", "transpose_view": "pl.tile.transpose_view(row)"}[consumer]
+    shape = [32, 1] if consumer == "transpose_view" else [1, 32]
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[{shape}, pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        row = pl.tile.slice(t, [1, 32], [0, 0], valid_shape=[1, 21])
+        pl.tile.write(row, [0, 3], pl.tile.read(row, [0, 1]))
+        value = {expr}
+        pl.store(value, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    # The scalar accesses address columns 1 and 3 in the 32-row DN parent.
+    read = _single_line(_get_mlir_lines(mlir), ", %c32_index : !pto.tile_buf")
+    assert "pto.tgetval " in read and "rows=32, cols=64" in read
+    assert mlir.index("pto.tsetval ins(%c96_index") < mlir.index("scf.for ")
+    assert "to %c21_index" in mlir and re.search(r"arith.muli %\w+, %c32_index", mlir)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    valid = "21x1" if consumer == "transpose_view" else "1x21"
+    assert f"partition_tensor_view<{valid}xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("transpose_first", [False, True])
+def test_strided_column_of_narrow_parent(tmp_path, target, transpose_first):
+    """A column of an ND parent has the same pitch as a row of its DN transpose."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    shape, valid = ([32, 64], [31, 63]) if transpose_first else ([64, 32], [63, 31])
+    view = ", pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)" if transpose_first else ""
+    parent = "pl.tile.transpose_view(t)" if transpose_first else "t"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[{shape}, pl.FP32{view}], out: pl.Out[pl.Tensor[[32, 1], pl.FP32]]):
+        t = pl.load(x, [0, 0], {shape}, valid_shape={valid})
+        rows = {parent}
+        col = pl.tile.slice(rows, [32, 1], [0, 0], valid_shape=[21, 1])
+        pl.store(pl.exp(col), [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "to %c21_index" in mlir and re.search(r"arith.muli %\w+, %c32_index", mlir)
+    assert mlir.index("pto.tgetval ") < mlir.index("pto.tsetval ") < mlir.index("pto.texp ")
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    assert "partition_tensor_view<21x1xf32>" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("offset", [[1, 8], [8, 1]])
+def test_dn_column_slice_checks_parent_alignment(tmp_path, target, offset):
+    """The inferred DN parent makes [1, 8] unaligned and [8, 1] aligned."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64])
+        col = pl.tile.slice(t, [16, 1], {offset})
+        pl.store(pl.exp(col), [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.tmov " not in mlir and "pto.ttrans " not in mlir
+    if offset == [1, 8]:
+        extract = _single_line(_get_mlir_lines(mlir), "pto.textract ")
+        assert "%c8_index, %c1_index" in extract and "rows=1, cols=16" in extract
+    else:
+        assert "pto.textract " not in mlir
+        assert "[%c8_index, %c1_index] sizes [16, 1]" in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("store_dn", [False, True])
+def test_mixed_kernel_narrow_dn_slice_stays_on_aiv(tmp_path, target, store_dn):
+    """A narrowed extract keeps Vec affinity through both physical and view transposes."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    view = ", pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)" if store_dn else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        a: pl.Tensor[[16, 32], pl.FP16],
+        b: pl.Tensor[[32, 32], pl.FP16],
+        x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+        cube_out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32{view}]],
+    ):
+        t = pl.load(x, [0, 0], [32, 64])
+        s = pl.tile.slice(t, [16, 32], [1, 8], valid_shape=[13, 21])
+        lhs = pl.load(a, [0, 0], [16, 32])
+        rhs = pl.load(b, [0, 0], [32, 32])
+        pl.store(pl.tile.matmul(lhs, rhs), [0, 0], cube_out)
+        pl.store(s, [0, 0], out)
+""")
+    lowered = _run_default_passes(program)
+    modules = {
+        func.name: _generate_mlir(ir.Program([func], func.name, lowered.span))
+        for func in lowered.functions.values()
+        if ir.is_incore_type(func.func_type)
+    }
+    aic, aiv = modules["kernel_aic"], modules["kernel_aiv"]
+    assert "pto.tmatmul " in aic and "pto.tmatmul " not in aiv
+    assert "pto.textract " in aiv and "pto.textract " not in aic
+    assert "pto.ttrans " not in aic
+    assert aiv.count("pto.ttrans ") == int(not store_dn)
+    assert "partition_tensor_view<16x32xf32>" in _single_line(_get_mlir_lines(aic), "pto.tstore ")
+    assert "partition_tensor_view<13x21xf32>" in _single_line(_get_mlir_lines(aiv), "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        for name, mlir in modules.items():
+            pto_backend._compile_pto_module(mlir, name, str(tmp_path))
+
+
+@pytest.mark.parametrize("expr", ["pl.add(x, y)", "pl.reshape(x, [5, 64])"])
+def test_discarded_padded_dn_tensor_operation(tmp_path, expr):
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[10, 32], pl.FP32],
+    ):
+        {expr}
+""")
+    mlir = _generate_default_mlir(program)
+    assert "partition_tensor_view<10x32xf32>" in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+def test_padded_dn_tensor_reshape(tmp_path, target):
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+            out: pl.Out[pl.Tensor[[5, 64], pl.FP32]],
+        ):
+            result = pl.reshape(x, [5, 64])
+            out[0:5, 0:64] = result
+
+    mlir = _generate_default_mlir(Program)
+    lines = _get_mlir_lines(mlir)
+    assert "rows=16, cols=32" in _single_line(lines, "pto.tload ")
+    assert mlir.index("pto.ttrans ") < mlir.index("pto.textract ")
+    assert "rows=10, cols=32" in _single_line(lines, "pto.textract ")
+    assert "partition_tensor_view<5x64xf32>" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("rows", [10, 16])
+@pytest.mark.parametrize("other_dn,store_dn", [(True, False), (True, True), (False, False)])
+def test_dn_load_branch_result_preserves_layout(rows, other_dn, store_dn):
+    """Both arms acquire Vec placement during inference, after the join type was built."""
+    dn = ", pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32{dn}],
+        y: pl.Tensor[[16, 32], pl.FP32{dn if other_dn else ""}],
+        flag: pl.Scalar[pl.INDEX],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32{dn if store_dn else ""}]],
+    ):
+        if flag < 1:
+            a = pl.load(x, [0, 0], [16, 32], valid_shape=[{rows}, 32])
+            t = pl.yield_(a)
+        else:
+            b = pl.load(y, [0, 0], [16, 32], valid_shape=[{rows}, 32])
+            t = pl.yield_(b)
+        pl.store(t, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    store = _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    assert f"partition_tensor_view<{rows}x32xf32>" in store
+    assert ("blayout=col_major" if store_dn else "blayout=row_major") in store
+    assert mlir.count("pto.ttrans ") == (0 if store_dn else 1)
+    if not store_dn:
+        # A mixed join converts the DN arm locally. A common DN result stays
+        # column-major until the ND store needs it.
+        assert (mlir.index("pto.ttrans ") > mlir.index("} else {")) == other_dn
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("expr", "op", "rows", "cols"),
+    [
+        ("pl.add(x, y)", "trowexpandadd", 16, 32),
+        ("pl.mul(x, y)", "trowexpandmul", 16, 32),
+        ("pl.row_min(x)", "trowmin", 16, 1),
+        ("pl.row_sum(x)", "trowsum", 16, 1),
+        ("pl.col_max(x)", "tcolmax", 1, 32),
+        ("pl.col_sum(x)", "tcolsum", 1, 32),
+    ],
+)
+def test_dn_matrix_axis_operations(tmp_path, backend_type, expr, op, rows, cols):
+    """Only the matrix changes layout. Coefficients and column results retain their DN axes."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]],
+    ):
+        a = {expr}
+        out[0:{rows}, 0:{cols}] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    operation = _single_line(_get_mlir_lines(mlir), f"pto.{op} ")
+    assert "blayout=row_major" in operation.split(">", 1)[0]
+    if op.startswith("trow"):
+        assert "blayout=col_major" in operation
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("op", "dtype", "args", "a5_accepts_dn"),
+    [
+        ("gather", "INT32", "x, y, tmp", True),
+        ("xor", "INT16", "x, y, tmp", True),
+        ("xors", "INT16", "x, 3, tmp", True),
+        ("sels", "FP32", "mask, x, tmp, 1.0", True),
+        ("sel", "FP32", "mask, x, y, tmp", False),
+        ("rem", "FP32", "x, y, tmp", False),
+        ("rems", "FP32", "x, 3.0, tmp", False),
+        ("prelu", "FP32", "x, y, tmp", False),
+    ],
+)
+def test_dn_workspace_layout(tmp_path, target, op, dtype, args, a5_accepts_dn):
+    """PTOAS can require an ND workspace even if the hardware ignores its contents."""
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    other = "y = pl.load(b, [0, 0], [16, 32], target_memory=pl.Mem.Vec)" if "y" in args else ""
+    mask = "mask = pl.tile.cmps(x, 0.0)" if "mask" in args else ""
+    shape = [96, 16] if op in ("rem", "rems") else [32, 16]
+    scratch_dtype = dtype
+    if op == "prelu":
+        shape, scratch_dtype = [32, 32], "UINT8"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[16, 32], pl.{dtype}],
+        b: pl.Tensor[[16, 32], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[16, 32], pl.{dtype}]],
+    ):
+        x = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        {other}
+        scratch = pl.tile.create({shape}, pl.{scratch_dtype}, target_memory=pl.Mem.Vec)
+        tmp = pl.tile.transpose_view(scratch)
+        {mask}
+        result = pl.tile.{op}({args})
+        pl.store(result, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    keep_dn = target == BackendType.Ascend950 and a5_accepts_dn
+    line = _single_line(_get_mlir_lines(mlir), f"pto.t{op} ")
+    assert ("blayout=col_major" in line) == keep_dn
+    if keep_dn:
+        assert "pto.ttrans " not in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("op", ["concat", "mgather"])
+def test_custom_vec_operand_layout(tmp_path, backend_type, op):
+    """A shared DN operand is materialized once. The GM operand stays in GM."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    concat = op == "concat"
+    expr = "pl.concat(v, v)" if concat else "pl.gather(x, index=v)"
+    width = 32 if concat else 16
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[1024], pl.INT32],
+        idx: pl.Tensor[[16, 32], pl.INT32],
+        out: pl.Out[pl.Tensor[[32, {width}], pl.INT32]],
+    ):
+        t = pl.load(idx, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        v = pl.tile.transpose_view(t)
+        a = {expr}
+        {"pl.store(a, [0, 0], out)" if concat else "out[0:32, 0:16] = a"}
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    line = _single_line(_get_mlir_lines(mlir), "pto.tconcat " if concat else "pto.mgather ")
+    assert "blayout=col_major" not in line
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("rows", [8, 10])
+@pytest.mark.parametrize("sliced", [False, True])
+def test_flat_gather_dn_tensor_indices(tmp_path, rows, sliced):
+    """A padded index load must not widen the gather or output window."""
+    pitch = 16 if sliced else rows
+    index = f"pl.slice(idx, [{rows}, 8], [2, 0])" if sliced else "idx"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32],
+        idx: pl.Tensor[[{pitch}, 8], pl.INT32, pl.TensorView(stride=[1, {pitch}], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    ):
+        a = pl.gather(x, {index})
+        out[0:{rows}, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    gather = _single_line(_get_mlir_lines(mlir), "pto.mgather ")
+    assert f"rows={rows}, cols=8" in gather and "blayout=col_major" not in gather
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("source", ["x", "pl.slice(x, [16, 32], [0, 0])", "pl.slice(x, [10, 32], [2, 0])"])
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+def test_flat_gather_computed_from_dn_matrix(source, backend_type):
+    """A read-only gather can reuse the ND result across index and scratch setup."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[8, 8], pl.INT32],
+        out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+    ):
+        a = pl.gather(pl.abs({source}), idx)
+        out[0:8, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    gather = _single_line(_get_mlir_lines(mlir), "pto.tgather ")
+    assert "rows=16, cols=32" in gather and "blayout=col_major" not in gather
+    assert mlir.count("pto.ttrans ") == 1
+    assert "pto.textract " not in mlir
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "op", "dtype", "result"),
+    [
+        (BackendType.Ascend950, "quant", "FP32", "INT8"),
+        (BackendType.Ascend910, "dequant", "INT16", "FP32"),
+        (BackendType.Ascend950, "dequant", "INT16", "FP32"),
+    ],
+)
+def test_dn_quantization_source(tmp_path, backend_type, op, dtype, result):
+    """Only the source matrix changes layout. The coefficient columns retain their pitch."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 64], pl.{dtype}, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        scale: pl.Tensor[[16, 1], pl.FP32],
+        offset: pl.Tensor[[16, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 64], pl.{result}]],
+    ):
+        a = pl.{op}(x, scale{", offset" if op == "dequant" else ""})
+        out[0:16, 0:64] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    operation = _single_line(_get_mlir_lines(mlir), f"pto.t{op} ")
+    assert "blayout=row_major" in operation.split(">", 1)[0]
+    assert "cols=1," in operation and "blayout=col_major" in operation
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("sliced", [False, True])
+def test_gather_last_dim_dn_matrices(tmp_path, backend_type, sliced):
+    """Both DN loads need aligned storage. The gather must process only ten rows."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    rows = 18 if sliced else 10
+    source = "pl.slice(x, [10, 32], [2, 0])" if sliced else "x"
+    index = "pl.slice(idx, [10, 8], [2, 0])" if sliced else "idx"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[{rows}, 32], pl.FP32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[10, 8], pl.FP32]],
+    ):
+        a = pl.gather({source}, dim={1 if sliced else -1}, index={index})
+        out[0:10, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert mlir.count("pto.ttrans ") == 2
+    assert all("rows=16," in line for line in _find_lines(lines, "pto.tload "))
+    assert "blayout=col_major" not in _single_line(lines, "pto.tgather ")
+    assert "partition_tensor_view<10x8xf32>" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("rows,source", [(1, "x"), (10, "pl.abs(x)")])
+def test_gather_last_dim_dn_prefix(tmp_path, backend_type, rows, source):
+    """A strided row needs a DN load. A computed source can forward its adjacent ND result."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32],
+        out: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    ):
+        a = pl.gather({source}, dim=-1, index=idx)
+        out[0:{rows}, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    assert "blayout=col_major" not in _single_line(_get_mlir_lines(mlir), "pto.tgather ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("rows", [1, 16])
+def test_dn_tile_gather_operands(tmp_path, backend_type, rows):
+    """The index has its own layout. A row result must not inherit the DN source layout."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    index_view = ", pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)" if rows == 16 else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 16], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{rows}, 16], pl.INT32{index_view}],
+        out: pl.Out[pl.Tensor[[{rows}, 16], pl.FP32]],
+    ):
+        src = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        indices = pl.load(idx, [0, 0], [{rows}, 16], target_memory=pl.Mem.Vec)
+        tmp = pl.tile.create([{rows}, 16], pl.INT32)
+        a = pl.tile.gather(src, indices, tmp)
+        pl.store(a, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == (2 if rows == 16 else 1)
+    gather = _single_line(_get_mlir_lines(mlir), "pto.tgather ")
+    assert "blayout=col_major" not in gather
+    assert f"rows={rows}, cols=16" in gather.split("outs(")[1]
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("tensor", [True, False])
+def test_explicit_dn_transpose(tmp_path, backend_type, tensor):
+    """The row-major copy materializes A.T without allocating a TTRANS scratch tile."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        {"" if tensor else "src = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)"}
+        a = {"pl.transpose(x, 0, 1)" if tensor else "pl.tile.transpose(src, 0, 1)"}
+        {"out[0:32, 0:16] = a" if tensor else "pl.store(a, [0, 0], out)"}
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.ttrans " not in mlir
+    move = _single_line(_get_mlir_lines(mlir), "pto.tmov ")
+    assert move.count("rows=32, cols=16") == 2
+    assert "blayout=col_major" not in move
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("cols,pattern", [(2, "P0101"), (2, "P1010"), (4, "P1000")])
+def test_dn_gather_mask_single_column(tmp_path, backend_type, cols, pattern):
+    """One selected column is contiguous in DN, while the equivalent ND rows are too short."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, {cols}], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [16, {cols}], target_memory=pl.Mem.Vec)
+        a = pl.tile.gather_mask(t, mask_pattern=pl.tile.MaskPattern.{pattern})
+        pl.store(a, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert "pto.ttrans " not in mlir
+    assert "rows=1, cols=16" in _single_line(lines, "pto.tmov ")
+    store = _single_line(lines, "pto.tstore ")
+    assert "rows=16, cols=1," in store and "blayout=col_major" in store
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    "expr,cols,transposes",
+    [
+        ("pl.tensor.gather_mask(x, mask_pattern=pl.tile.MaskPattern.P0101)", 16, 1),
+        (
+            "pl.scatter(pl.tensor.gather_mask(x, mask_pattern=pl.tile.MaskPattern.P0101), "
+            "mask_pattern=pl.tile.MaskPattern.P1010, dst=x)",
+            32,
+            2,
+        ),
+        ("pl.scatter(src, mask_pattern=pl.tile.MaskPattern.P0101, dst=x)", 32, 2),
+        ("pl.scatter(x, dim=-1, index=idx, src=src)", 32, 3),
+    ],
+)
+def test_padded_dn_indexed_ops(tmp_path, backend_type, expr, cols, transposes):
+    """FP32 DN loads reserve 16 rows, but only ten rows participate in the operation."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+        src: pl.Tensor[[10, 16], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[10, 16], pl.INT32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[10, {cols}], pl.FP32]],
+    ):
+        a = {expr}
+        out[0:10, 0:{cols}] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == transposes
+    store = _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    assert f"partition_tensor_view<10x{cols}xf32>" in store
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("rows", [2, 8])
+def test_dn_scatter_update_index(tmp_path, backend_type, rows):
+    """Flatten exactly rows * 8 indices after converting the physical 8x8 DN load."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[128, 32], pl.FP32],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        src: pl.Tensor[[{rows * 8}, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 32], pl.FP32]],
+    ):
+        a = pl.scatter_update(x, -2, idx, src)
+        out[0:128, 0:32] = a
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert "dtype=i32, rows=8, cols=8" in _single_line(lines, "pto.ttrans ")
+    assert f"rows={rows * 8}, cols=32" in _single_line(lines, "pto.trowexpandadd ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("compare", [False, True])
+def test_dn_gather_mask_and_compare(tmp_path, backend_type, compare):
+    """Compare produces a pair of ND tiles. Preserve both tuple projections."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    operation = (
+        "a, c = pl.tile.gather_compare(t, pl.const(0.5, pl.FP32), tmp, cmp_mode='gt', out_cols=64, "
+        "count_dtype=pl.INT32)"
+        if compare
+        else "a = pl.tile.gather_mask(t, mask_pattern=pl.tile.MaskPattern.P0101)"
+    )
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 64], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, {64 if compare else 32}], pl.{"INT32" if compare else "FP32"}]],
+        counts: pl.Out[pl.Tensor[[1, 16], pl.INT32]],
+    ):
+        t = pl.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+        {"tmp = pl.tile.create([1, 8192], pl.UINT8)" if compare else ""}
+        {operation}
+        pl.store(a, [0, 0], out)
+        {"pl.store(c, [0, 0], counts)" if compare else ""}
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert mlir.count("pto.ttrans ") == 1
+    assert "blayout=col_major" not in _single_line(lines, "pto.tgather ")
+    assert len(_find_lines(lines, "pto.tstore ")) == (2 if compare else 1)
+    # PTOAS on A5 requires unsigned compare outputs, even for an ND input.
+    if find_ptoas_binary() is not None and (not compare or backend_type == BackendType.Ascend910):
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("mask", [False, True])
+def test_dn_scatter_reuses_converted_destination(tmp_path, backend_type, mask):
+    """The scatter must write into the same ND tile produced by the destination repair."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    operation = (
+        "pl.tile.scatter_mask(dst, src, mask_pattern=pl.tile.MaskPattern.P0101)"
+        if mask
+        else "pl.tile.scatter(dst, src, index)"
+    )
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 16], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[16, 16], pl.INT32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        dst = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        src = pl.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        {"index = pl.load(idx, [0, 0], [16, 16], target_memory=pl.Mem.Vec)" if not mask else ""}
+        a = {operation}
+        pl.store(a, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    scatter = _single_line(lines, "pto.tscatter ")
+    assert "blayout=col_major" not in scatter
+    assert mlir.count("pto.ttrans ") == (2 if mask else 3)
+    dst = scatter.split("outs(", 1)[1].split(" :", 1)[0]
+    assert any(f"outs({dst} :" in line for line in _find_lines(lines, "pto.ttrans "))
+    assert f"ins({dst} :" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+def test_dn_tile_scalar_offsets_use_physical_rows():
+    """Constant and dynamic coordinates use the padded pitch for both reads and writes."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+            row: pl.Scalar[pl.INDEX],
+            col: pl.Scalar[pl.INDEX],
+            out: pl.Out[
+                pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)]
+            ],
+        ):
+            a = pl.tile.load(x, [0, 0], [16, 32], valid_shape=[10, 32])
+            value = pl.tile.read(a, [1, 0])
+            pl.tile.write(a, [0, 1], value)
+            other = pl.tile.read(a, [row, col])
+            pl.tile.write(a, [col, row], other)
+            pl.store(a, [0, 0], out)
+
+    mlir = _generate_default_mlir(Program)
+    assert re.search(r"pto.tgetval ins\(%\w+, %c1_index :", mlir)
+    assert "pto.tsetval ins(%c16_index," in mlir
+    for first, second, op in [("arg3", "arg2", "tgetval"), ("arg2", "arg3", "tsetval")]:
+        product = re.search(rf"(%\w+) = arith.muli %{first}, %c16_index : index", mlir)
+        assert product, mlir
+        offset = re.search(rf"(%\w+) = arith.addi {product[1]}, %{second} : index", mlir)
+        assert offset, mlir
+        assert any(offset[1] in line for line in mlir.splitlines() if f"pto.{op} " in line)
+    assert "pto.ttrans " not in mlir
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("expr", ["pl.abs(x)", "pl.slice(x, [10, 32], [0, 0])", "pl.add(x, y)"])
+def test_dn_tensor_load_pads_only_physical_rows(tmp_path, backend_type, expr):
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[10, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[10, 32], pl.FP32]],
+    ):
+        result = {expr}
+        out[0:10, 0:32] = result
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    load = _single_line(_find_lines(lines, "blayout=col_major"), "pto.tload ")
+    assert "rows=16, cols=32" in load
+    for line in (load, _single_line(lines, "pto.tstore ")):
+        assert "partition_tensor_view<10x32xf32>" in line
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+def test_dn_explicit_tile_load_requires_aligned_rows():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[10, 32], pl.FP32, pl.TensorView(stride=[1, 10], layout=pl.TensorLayout.DN)],
+            out: pl.Out[pl.Tensor[[10, 32], pl.FP32]],
+        ):
+            a = pl.tile.load(x, [0, 0], [10, 32], target_memory=pl.Mem.Vec)
+            pl.store(a, [0, 0], out)
+
+    with pytest.raises(ValueError, match="DN Vec tile.load.*divisible by 8.*valid_shape"):
+        _generate_default_mlir(Program)
+
+
+@pytest.mark.parametrize(("dtype", "pto_type"), [("FP8E4M3FN", "f8E4M3FN"), ("FP8E5M2", "f8E5M2")])
+@pytest.mark.parametrize("to_dn", [False, True])
+def test_fp8_vec_layout_conversion_uses_byte_transpose(tmp_path, dtype, pto_type, to_dn):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    shape = [32, 64] if to_dn else [64, 32]
+    view = ", pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)" if to_dn else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[32, 64], pl.{dtype}], out: pl.Out[pl.Tensor[{shape}, pl.{dtype}{view}]]):
+        a = pl.tile.load(x, [0, 0], [32, 64])
+        pl.store({"a" if to_dn else "pl.tile.transpose_view(a)"}, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert _single_line(lines, "pto.ttrans ").count("dtype=i8,") == 3
+    assert f"dtype={pto_type}," in _single_line(lines, "pto.tstore ")
+    assert "pto.tcvt " not in mlir and "pto.tmov " not in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("layout", "row_stride", "col_stride"),
+    [(pl.TensorLayout.ND, 16, 1), (pl.TensorLayout.DN, 1, 32)],
+)
+def test_pto_codegen_flat_unary_chain(backend_type, layout, row_stride, col_stride):
+    """Only the input and, for a DN destination, the output require a physical transpose."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[16, 32], pl.FP32],
+            out: pl.Out[
+                pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[row_stride, col_stride], layout=layout)]
+            ],
+        ):
+            t = pl.load(x, [0, 0], [16, 32])
+            v = pl.tile.transpose_view(t)
+            b = pl.exp(v)
+            c = pl.sqrt(b)
+            d = pl.abs(c)
+            pl.store(d, [0, 0], out)
+
+    mlir = _generate_default_mlir(Program)
+    expected = ["ttrans", "texp", "tsqrt", "tabs"]
+    if layout == pl.TensorLayout.DN:
+        expected.append("ttrans")
+    assert re.findall(r"pto\.(ttrans|tmov|texp|tsqrt|tabs) ", mlir) == expected
 
 
 def test_gm_slot_buffer_regions_do_not_overlap_across_pipes():

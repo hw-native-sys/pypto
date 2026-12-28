@@ -515,10 +515,11 @@ class TpopTransposeView:
         a: pl.Tensor[[16, 32], pl.FP32],
         output: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
     ) -> pl.Tensor[[32, 16], pl.FP32]:
-        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=4096, base=0x2000)
+        # Four unsplit FP32 slots of 16 * 32 * 4 bytes each.
+        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=8192, base=0x2000)
         v2c_peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="cube_producer")
         pl.aiv_initialize_pipe(
-            dir_mask=3, slot_size=1024, c2v_consumer_buf=c2v_buf, v2c_consumer_buf=v2c_peer
+            dir_mask=3, slot_size=2048, c2v_consumer_buf=c2v_buf, v2c_consumer_buf=v2c_peer
         )
 
         tile_a: pl.Tile[[16, 32], pl.FP32] = pl.load(a, [0, 0], [16, 32])
@@ -527,7 +528,7 @@ class TpopTransposeView:
         # Popped tile: lives in the reserved C2V slot, no general-pool address.
         t: pl.Tile[[16, 32], pl.FP32, pl.MemorySpace.Vec] = pl.tpop_from_aic(split=0)
 
-        # Zero-copy NZ<->ZN reinterpret of the popped tile (DSL-exposed op).
+        # Zero-copy ND -> DN view of the popped tile.
         vt: pl.Tile[[32, 16], pl.FP32, pl.MemorySpace.Vec] = pl.tile.transpose_view(t)
         out: pl.Tile[[32, 16], pl.FP32] = pl.exp(vt)
         pl.tfree_to_aic(t)
@@ -537,10 +538,10 @@ class TpopTransposeView:
 
     @pl.function(type=pl.FunctionType.AIC)
     def cube_producer(self, arg: pl.Tensor[[16, 32], pl.FP32]):
-        v2c_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
+        v2c_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=8192, base=0x1000)
         c2v_peer = pl.import_peer_buffer(name="c2v_slot_buffer", peer_func="vector_consumer")
         pl.aic_initialize_pipe(
-            dir_mask=3, slot_size=1024, c2v_consumer_buf=c2v_peer, v2c_consumer_buf=v2c_buf
+            dir_mask=3, slot_size=2048, c2v_consumer_buf=c2v_peer, v2c_consumer_buf=v2c_buf
         )
         received: pl.Tile[[16, 32], pl.FP32, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
         pl.tpush_to_aiv(received, split=0)
@@ -553,31 +554,21 @@ def test_pto_codegen_transpose_view_over_tpop_lowers_to_treshape():
 
     assert "pto.tpop_from_aic" in consumer, consumer
 
-    # The transpose_view over the MemRef-less popped tile reinterprets the slot in
-    # place via pto.treshape reading the source SSA — NOT a real data-moving
-    # transpose (pto.ttrans) and NOT a fresh, disconnected alloc_tile.
-    assert "pto.treshape" in consumer, "transpose_view over a tpop must lower to pto.treshape:\n" + consumer
-    assert "pto.ttrans" not in consumer, "must not materialise a real transpose:\n" + consumer
+    # Both the user view and the row-major alias for TTRANS must remain
+    # connected to the FIFO, with no separate storage for either alias.
+    pops = [line for line in consumer.splitlines() if "= pto.tpop_from_aic" in line]
+    assert len(pops) == 1, consumer
+    source = pops[0].split("=", 1)[0].strip()
+    views = [line for line in consumer.splitlines() if "pto.treshape" in line]
+    assert len(views) == 2, consumer
+    for line, layout in zip(views, ("col_major", "row_major"), strict=True):
+        assert f"pto.treshape {source} :" in line, line
+        assert f"blayout={layout}" in line.split(" -> ")[1], line
+        source = line.split("=", 1)[0].strip()
 
-    # The view owns no buffer: its result comes from pto.treshape, not a fresh
-    # (disconnected) alloc_tile. The treshape must READ the popped tile's SSA so
-    # the data is connected, and carry its `: src -> dst` type annotation
-    # (the MemRef-less source's type comes from the TileType, not a MemRef).
-    tpop_lines = [ln for ln in consumer.splitlines() if "= pto.tpop_from_aic" in ln]
-    assert len(tpop_lines) == 1, consumer
-    tpop_ssa = tpop_lines[0].split("=", 1)[0].strip()
-    treshape_lines = [ln for ln in consumer.splitlines() if "pto.treshape" in ln]
-    assert treshape_lines, consumer
-    for line in treshape_lines:
-        assert "pto.alloc_tile" not in line, "view must not allocate a buffer:\n" + line
-        assert f"pto.treshape {tpop_ssa}" in line, "treshape must read the popped tile:\n" + line
-        assert " : " in line and " -> " in line, "pto.treshape needs src/dst annotation:\n" + line
-
-    # tfree must follow the consuming op (lifetime extended through the view),
-    # else the FIFO slot is freed before the transpose view is read.
-    assert consumer.find("pto.tfree_from_aic") > consumer.find("pto.treshape") > 0, (
-        "tfree must come after the treshape view:\n" + consumer
-    )
+    # Only the consumer materializes data. It must read the alias before TFREE.
+    assert consumer.count("pto.ttrans ") == 1, consumer
+    assert consumer.index(f"pto.ttrans ins({source},") < consumer.index("pto.tfree_from_aic")
 
 
 @pytest.mark.parametrize("view_op", ["reshape", "reinterpret_view", "transpose_view"])
@@ -657,14 +648,17 @@ def test_tpop_view_replay_compiles(tmp_path, program, planner):
     # Use a supported Acc -> Vec producer for native compilation. The older
     # text-only fixtures push a Mat tile, which PTOAS does not accept as C2V.
     shape = [dim.value for dim in consumer.params[0].type.shape]
+    slot_bytes = shape[0] * shape[1] * 4
     producer_program = pl.parse(f"""
 @pl.program
 class Producer:
     @pl.function(type=pl.FunctionType.AIC)
     def cube_producer(self):
-        local = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=4096)
+        local = pl.reserve_buffer(name="v2c_slot_buffer", size={4 * slot_bytes}, base=4096)
         peer = pl.import_peer_buffer(name="c2v_slot_buffer", peer_func="vector_consumer")
-        pl.aic_initialize_pipe(dir_mask=3, slot_size=1024, c2v_consumer_buf=peer, v2c_consumer_buf=local)
+        pl.aic_initialize_pipe(
+            dir_mask=3, slot_size={slot_bytes}, c2v_consumer_buf=peer, v2c_consumer_buf=local
+        )
         received: pl.Tile[{shape}, pl.FP32, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
         source: pl.Tile[{shape}, pl.FP32, pl.MemorySpace.Acc] = pl.tile.create(
             {shape}, dtype=pl.FP32, target_memory=pl.MemorySpace.Acc
@@ -685,9 +679,20 @@ class Producer:
     assert body.count("pto.tpop_from_aic") == 2, body
     assert body.count("pto.tfree_from_aic") == 2, body
     # Both lanes retain their views; only the replay views need runtime-zero metadata.
-    view_count = 2 if program is TpopReshapeView else 1
+    # For transpose_view the second view presents the same bytes in the
+    # row-major source shape required by TTRANS.
+    view_count = 2
     assert body.count("pto.treshape") == 2 * view_count, body
     assert body.count("pto.set_validshape") == view_count, body
+    if program is TpopTransposeView:
+        active, replay = body.split("} else {")
+        assert active.count("pto.ttrans ") == 1 and "pto.tmov " not in active, body
+        assert active.index("pto.ttrans ") < active.index("pto.texp ") < active.index("pto.tfree_from_aic")
+        assert "pto.ttrans " not in replay and "pto.tstore " not in replay, replay
+        store = next(line for line in active.splitlines() if "pto.tstore " in line)
+        assert "blayout=row_major, slayout=none_box" in store, store
+        output = next(line for line in active.splitlines() if "pto.make_tensor_view %arg1," in line)
+        assert "#pto.layout<nd>" in output, output
     if find_ptoas_binary() is not None:
         pto_backend._compile_pto_module(mlir, "vector_consumer", str(tmp_path), memory_planner=planner)
 

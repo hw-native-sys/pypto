@@ -796,6 +796,39 @@ class TestSliceView:
     """tile.slice is a view op: output shares the input's base Ptr with an
     accumulated byte offset and a smaller view size."""
 
+    def test_dn_slice_matches_transposed_parent_window(self):
+        """Swapping both axes and indices preserves the first and last physical addresses."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
+            ):
+                parent = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+                dn = pl.tile.slice(parent, [16, 32], [8, 1])
+                rows = pl.tile.transpose_view(parent)
+                nd = pl.tile.slice(rows, [32, 16], [1, 8])
+                return dn, nd
+
+        after = passes.init_mem_ref()(Before)
+        body = next(iter(after.functions.values())).body
+        assert isinstance(body, ir.SeqStmts)
+        windows = []
+        for stmt in body.stmts:
+            if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint in ("dn", "nd"):
+                tile = stmt.var.type
+                assert isinstance(tile, ir.TileType) and tile.memref is not None
+                windows.append(tile.memref)
+        assert len(windows) == 2
+        assert windows[0].base_.same_as(windows[1].base_)
+        # The 32 columns each start 32 elements apart. The last touches 16 elements.
+        for window in windows:
+            assert isinstance(window.byte_offset_, ir.ConstInt)
+            assert window.byte_offset_.value == (1 * 32 + 8) * 4
+            assert window.size_ == (31 * 32 + 16) * 4
+
     @pytest.mark.parametrize("row_step", [1, 2])
     def test_tensor_slices_preserve_gm_window_strides(self, row_step):
         @pl.program
