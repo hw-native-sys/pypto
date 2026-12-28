@@ -85,12 +85,15 @@ enum class IRProperty : uint64_t {
   UnrollResolved,                   ///< No ForKind::Unroll survives; produced by UnrollLoops
   AivSplitValid,                    ///< SplitAivScopeStmt regions are structurally valid: no cube compute
                                     ///< or split-axis reduce inside a region, boundary ops only inside one
-  HardSyncallOccupancyValid,        ///< Every hard (FFTS) system.syncall is launched at full occupancy:
-                                    ///< the enclosing pl.spmd fills all physical cores of the barrier's
-                                    ///< core_type (standalone AIV/AIC = 1 block/core; mixed Group launch =
-                                    ///< 1 block/core-group). A partial/over launch deadlocks on device
-                                    ///< (507018) — use mode="soft" for partial occupancy. Verified after
-                                    ///< ExpandMixedKernel (kernel FunctionType resolved).
+  HardSyncallOccupancyValid,        ///< Every hard (FFTS) system.syncall is launched at full occupancy
+                                    ///< with all required participants: the enclosing pl.spmd fills all
+                                    ///< physical cores of the barrier's core_type (standalone single-AIV
+                                    ///< = 1 block/AIV; standalone dual-AIV / AIC / mixed Group = 1
+                                    ///< block/cluster) with sync_start=True, and mixed Groups with hard
+                                    ///< MIX/AIV barriers dispatch both AIV lanes. A partial/over launch
+                                    ///< or missing participant deadlocks on device (507018) — use
+                                    ///< mode="soft" for partial occupancy. Verified after
+                                    ///< SplitVectorKernel (FunctionType and dual_aiv_dispatch finalized).
   IterArgCarryClassified,           ///< Every ForStmt with iter_args in an Orchestration function carries an
                                     ///< ``iter_arg_rebind_<i>`` attr per slot (plus
                                     ///< ``iter_arg_array_size_<i>`` for TaskId array carries), so

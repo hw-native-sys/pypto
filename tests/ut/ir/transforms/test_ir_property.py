@@ -273,8 +273,8 @@ class TestIRPropertySetEnumeration:
         assert [prop.name for prop in ps.to_list()] == self.names_from_str(ps)
 
     def test_pass_declared_properties_enumerate(self):
-        """A pass's declared sets enumerate; ExpandMixedKernel produces HardSyncallOccupancyValid."""
-        p = passes.expand_mixed_kernel()
+        """A pass's declared sets enumerate; SplitVectorKernel produces HardSyncallOccupancyValid."""
+        p = passes.split_vector_kernel()
         produced = p.get_produced_properties()
         assert produced.contains(passes.IRProperty.HardSyncallOccupancyValid)
         for ps in (p.get_required_properties(), produced, p.get_invalidated_properties()):

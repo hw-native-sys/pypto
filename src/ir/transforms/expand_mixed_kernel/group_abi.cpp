@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/call_shape_binding.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -138,6 +139,49 @@ bool NeedsInferredNoSplitDualAivDispatch(const FunctionPtr& func) {
   NoSplitCrossCoreTransportCollector collector;
   collector.VisitStmt(func->body_);
   return collector.UsesNoSplitTransportOnly();
+}
+
+/// Detect an unsplit AIV member that carries a hard vector barrier
+/// (`MIX`/`AIV`). SplitVectorKernel rewrites such members for dual-AIV lane
+/// participation when they belong to a mixed Group; if the same AIV function is
+/// also called outside that Group (e.g. from a standalone SPMD launch), we must
+/// clone a Group-private adapter here so the standalone caller keeps its
+/// original single-AIV function.
+class MixedHardBarrierIsolationCollector : public IRVisitor {
+ public:
+  [[nodiscard]] bool NeedsIsolation() const { return has_hard_vector_barrier_ && !has_split_transport_; }
+
+ protected:
+  void VisitExpr_(const CallPtr& op) override {
+    if (core_affinity::IsHardVectorBarrier(op)) {
+      has_hard_vector_barrier_ = true;
+    }
+    if (op_predicates::IsGmFifoEntryOp(op)) {
+      has_split_transport_ |= op->GetKwarg<int>("split", 0) == 1;
+    } else if (op_predicates::IsTPush(op) || op_predicates::IsTPop(op) || op_predicates::IsTFree(op)) {
+      has_split_transport_ |= op->GetKwarg<int>("split", 0) != 0;
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+
+ private:
+  bool has_hard_vector_barrier_ = false;
+  bool has_split_transport_ = false;
+};
+
+bool NeedsMixedHardBarrierIsolation(const FunctionPtr& func, const KernelCallCounter& call_counter) {
+  if (!func || func->func_type_ != FunctionType::AIV || !func->body_ ||
+      call_counter.Count(func->name_) <= 1 || func->HasAttr(kAttrExternalSource) ||
+      func->requires_runtime_binding_ || func->HasAttr(kAttrDualAivDispatch) ||
+      func->GetAttr<bool>(kAttrSplitAiv, false)) {
+    return false;
+  }
+  if (auto mode = func->GetSplitMode(); mode.has_value() && *mode != SplitMode::None) {
+    return false;
+  }
+  MixedHardBarrierIsolationCollector collector;
+  collector.VisitStmt(func->body_);
+  return collector.NeedsIsolation();
 }
 
 FunctionPtr WithDualAivDispatch(const FunctionPtr& func) {
@@ -803,7 +847,8 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
         !IsCanonicalGroupMemberCall(aic.inner_call, aic.inner_callee, group) ||
         !IsCanonicalGroupMemberCall(aiv.inner_call, aiv.inner_callee, group);
     const bool needs_dual_aiv_dispatch = NeedsInferredNoSplitDualAivDispatch(aiv.inner_callee);
-    if (!needs_abi_normalization && !needs_dual_aiv_dispatch) continue;
+    const bool needs_mixed_barrier_isolation = NeedsMixedHardBarrierIsolation(aiv.inner_callee, call_counter);
+    if (!needs_abi_normalization && !needs_dual_aiv_dispatch && !needs_mixed_barrier_isolation) continue;
 
     if (needs_abi_normalization) {
       CHECK_SPAN(!aic.inner_callee->HasAttr(kAttrExternalSource) &&
@@ -817,16 +862,18 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
              "parameter list.";
     }
 
+    const bool adapt_aic = needs_abi_normalization || (!aic.inner_callee->HasAttr(kAttrExternalSource) &&
+                                                       !aic.inner_callee->requires_runtime_binding_);
     const bool exclusive_pair =
         call_counter.Count(aic.inner_callee->name_) == 1 && call_counter.Count(aiv.inner_callee->name_) == 1;
-    const std::string aic_name = exclusive_pair
+    const std::string aic_name = (!adapt_aic || exclusive_pair)
                                      ? aic.inner_callee->name_
                                      : ReserveAdapterName(group->name_ + "_aic_adapter", used_names);
     const std::string aiv_name = exclusive_pair
                                      ? aiv.inner_callee->name_
                                      : ReserveAdapterName(group->name_ + "_aiv_adapter", used_names);
-    const std::unordered_map<std::string, std::string> peer_renames = {{aic.inner_callee->name_, aic_name},
-                                                                       {aiv.inner_callee->name_, aiv_name}};
+    std::unordered_map<std::string, std::string> peer_renames = {{aiv.inner_callee->name_, aiv_name}};
+    if (adapt_aic) peer_renames.emplace(aic.inner_callee->name_, aic_name);
 
     // First retain every producer return position, including non-parameter
     // results. Only then resolve each consumer argument to the storage supplied
@@ -837,25 +884,28 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
     // Keep call-site metadata diagnostics ahead of body cloning: an invalid
     // no_dep argument must name its canonical-parameter binding failure before
     // a member adapter can report the same value as a missing output carrier.
-    GroupMemberCallRewriter::ValidateMemberAttrs(aic, canonical_arg_indices);
+    if (adapt_aic) GroupMemberCallRewriter::ValidateMemberAttrs(aic, canonical_arg_indices);
     GroupMemberCallRewriter::ValidateMemberAttrs(aiv, canonical_arg_indices);
-    auto normalized_aic = BuildGroupAbiAdapter(program, group, aic, aic_name, peer_renames,
-                                               canonical_arg_indices, output_bindings);
     auto normalized_aiv = BuildGroupAbiAdapter(program, group, aiv, aiv_name, peer_renames,
                                                canonical_arg_indices, output_bindings);
     // Normalize member signatures before rebuilding their call result types.
-    std::unordered_map<std::string, MemberAdapter> callees = {{aic.inner_callee->name_, normalized_aic},
-                                                              {aiv.inner_callee->name_, normalized_aiv}};
+    std::unordered_map<std::string, MemberAdapter> callees = {{aiv.inner_callee->name_, normalized_aiv}};
+    MemberAdapter normalized_aic;
+    if (adapt_aic) {
+      normalized_aic = BuildGroupAbiAdapter(program, group, aic, aic_name, peer_renames,
+                                            canonical_arg_indices, output_bindings);
+      callees.emplace(aic.inner_callee->name_, normalized_aic);
+    }
     auto mutable_group = MutableCopy(group);
     mutable_group->body_ =
         GroupMemberCallRewriter(std::move(callees), group, std::move(canonical_arg_indices))
             .VisitStmt(group->body_);
     if (needs_dual_aiv_dispatch) normalized_aiv.function = WithDualAivDispatch(normalized_aiv.function);
     if (exclusive_pair) {
-      replacements[aic_name] = normalized_aic.function;
+      if (adapt_aic) replacements[aic_name] = normalized_aic.function;
       replacements[aiv_name] = normalized_aiv.function;
     } else {
-      adapters.push_back(normalized_aic.function);
+      if (adapt_aic) adapters.push_back(normalized_aic.function);
       adapters.push_back(normalized_aiv.function);
     }
 

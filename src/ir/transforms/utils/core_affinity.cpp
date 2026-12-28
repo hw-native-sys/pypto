@@ -98,6 +98,11 @@ bool IsPipeBarrier(const CallPtr& call) {
          IsOp(call, "system.bar_fix") || IsOp(call, "system.bar_all");
 }
 
+bool IsHardVectorBarrier(const CallPtr& call) {
+  return IsOp(call, "system.syncall") && call->GetKwarg<std::string>("mode", "hard") == "hard" &&
+         ClassifyCallAffinity(call) != CoreAffinity::CUBE;
+}
+
 bool IsBufferToken(const CallPtr& call) {
   return IsOp(call, "system.get_buf") || IsOp(call, "system.rls_buf");
 }

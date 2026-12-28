@@ -466,8 +466,9 @@ inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
  * (``AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch``). Read by PTO codegen
  * (``PTOCodegen::IsDualAivDispatchFunction`` — subblock-aware emission),
  * orchestration codegen (both-lanes MixedKernel dispatch) and
- * ``VerifyHardSyncallOccupancy`` (a dual-dispatched AIV kernel is a mixed-kernel
- * lane, not a standalone AIV launch). Never stripped — it survives to codegen.
+ * ``VerifyHardSyncallOccupancy`` (standalone dual-AIV launches occupy clusters
+ * rather than single AIV cores, and mixed Groups with hard MIX/AIV barriers
+ * require dual-AIV participation). Never stripped — it survives to codegen.
  *
  * Mode-agnostic on purpose: it states only "both AIV sub-lanes execute this
  * body". The per-op split geometry rides the ``split`` attr / per-op ints, so a

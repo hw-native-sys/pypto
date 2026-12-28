@@ -36,13 +36,14 @@ result = passes.split_vector_kernel()(program)
 | 属性 | 值 |
 | ---- | -- |
 | Required | `SSAForm`、`MixedKernelExpanded` |
-| Produced | `SSAForm`、`VectorKernelSplit`、`NormalizedStmtStructure` |
+| Produced | `SSAForm`、`VectorKernelSplit`、`NormalizedStmtStructure`、`HardSyncallOccupancyValid` |
 | Invalidated | — |
 
 `MixedKernelExpanded` 是上游契约：没有 `FunctionType::InCore` 函数仍混用 Cube 与
 Vector 算子，且 AIC↔AIV 跨核算子已就位。`VectorKernelSplit` 表明拆分 AIV 函数已为
 per-lane 形态（由上游 `LowerAutoVectorSplit` + `ExpandMixedKernel` 达成；本 pass 经
-属性打标分支予以确认）。来源：`include/pypto/ir/transforms/pass_properties.h`、
+属性打标分支予以确认）。`HardSyncallOccupancyValid` 在本 pass 确定最终
+`dual_aiv_dispatch` 几何形态后立即验证一次。来源：`include/pypto/ir/transforms/pass_properties.h`、
 `include/pypto/ir/transforms/ir_property.h`。
 
 ### 分派契约
@@ -54,19 +55,27 @@ per-lane 形态（由上游 `LowerAutoVectorSplit` + `ExpandMixedKernel` 达成�
 ```text
 explicit split_aiv AIV/AIC -> stamp attrs, preserve body
 standalone AIV/AIC with split metadata -> lower standalone split body
-unsplit native C2V AIV -> share initialization, keep payload on AIV0
-unsplit AIV requiring dual dispatch -> build lane-1 handshake replay
+unsplit AIV requiring 910 dual-dispatch FIFO replay -> build lane-1 handshake replay
+unsplit mixed AIV with hard barriers or A5 native C2V setup -> share setup and build AIV1 barrier skeleton, keep payload on AIV0
 other functions -> unchanged
 ```
 
-## 原生 C2V 管道初始化
+## 原生 AIV 参与规则
 
-原生 C2V-only 管道的构造函数会同步两个 AIV，即使 `split=0` 的负载仅由 AIV0
-消费。对于前导语句为 C2V 初始化、没有手写 lane 控制且返回值对应参数的未拆分
-AIV 函数，本 pass 将缓冲区和管道初始化放在公共部分，并设置
-`dual_aiv_dispatch=True`。运行时 lane 条件将 TPOP、计算、写回和 TFREE 限定在
-AIV0；AIV1 完成初始化后返回输出参数。返回独立计算值的程序需要显式
-`split_aiv` 控制。已有显式拆分、双 lane 分派和 V2C 路径保持原有语义。
+在 A5 上，未拆分的 FIFO 负载只由一个 AIV 消费。AIV0 执行传输、计算和写回。
+仅使用 C2V 的原生管道需要两个 AIV 共同初始化，因此本 pass 共享开头的初始化语句，
+并设置 `dual_aiv_dispatch=True`。任一管道 ID 存在 V2C 传输时，初始化本身不会触发双 AIV 分派。
+
+任意未拆分混合 AIC/AIV 组（包括 A5 双向传输和 Ascend910 手写无 FIFO 混合组）中的 `MIX` 或 `AIV`
+硬屏障都需要两个 AIV 参与。AIV0 保留原函数体，使屏障前的计算结果可以在屏障后继续使用；
+AIV1 则执行裁剪后的屏障骨架，保留顶层屏障以及围绕屏障的一致的标量/block 索引 `For`
+（降级为无 `iter_args` 的 `Sequential` 循环）和 `If` 控制流，仅保留传递依赖的纯标量定义和对称的尾部返回。
+软屏障、独立 AIV 启动以及显式声明 `dual_aiv_dispatch`（无论 `True` 或 `False`）的函数保持原样；
+若已启动的混合硬屏障组显式设置了 `dual_aiv_dispatch=False`，将由 `HardSyncallOccupancy` 报错。
+
+位于非一致条件/循环、`while` 循环、含 `break`/`continue` 的循环、提前返回、依赖 lane 的控制流
+（`get_subblock_idx`）或非形参别名返回中的硬屏障会被拒绝。请将屏障移出非一致控制流，改用
+`pl.split_aiv`（`UP_DOWN`/`LEFT_RIGHT`）拆分负载，或编写显式双 lane 控制逻辑。
 
 在 A2/A3 和 A5 上，按行拆分的 GM FIFO 条目（`split=1`）需要两个 AIV lane 参与。
 两个 lane 执行完整函数体会绕过 A2/A3 的空 lane 回放和 A5 原生 C2V 的单 lane 保护。
@@ -117,8 +126,9 @@ lane 1 重放将其 tile `valid_shape` 置零以不产生可见写入，但其�
 `valid_col` 之后的陈旧槽列。无拆分路径**仅加宽列并保留行 `valid_shape`**：subblock 0
 的真实推送携带整列 box，而 subblock 1 的 `valid_shape=[0, 0]` 重放**完全不传输**
 （静态 0 行推送不移动数据），因此它保持真正的 0 行无操作，而非把垃圾行赛入 subblock 0
-的槽。检测开关是 `PTOCodegen::IsDualAivDispatchFunction()`，读取本 pass 的
-`dual_aiv_dispatch` 属性。
+的槽。检测开关是 `PTOCodegen::IsDualAivDispatchFunction()` 并以
+`AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch`（仅 Ascend910）门控，
+从而保证 A5 双 AIV kernel 中的无拆分推送保留其逻辑 valid shape。
 
 ## 示例
 
@@ -208,7 +218,8 @@ Pass SplitVectorKernel();
 inline const PassProperties kSplitVectorKernelProperties{
     .required = {IRProperty::SSAForm, IRProperty::MixedKernelExpanded},
     .produced = {IRProperty::SSAForm, IRProperty::VectorKernelSplit,
-                 IRProperty::NormalizedStmtStructure}};
+                 IRProperty::NormalizedStmtStructure,
+                 IRProperty::HardSyncallOccupancyValid}};
 ```
 
 **Python 绑定**：`python/bindings/modules/passes.cpp`

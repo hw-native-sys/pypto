@@ -28,8 +28,9 @@ codegen -> runtime path on device.
 
 ``CORE_NUM`` is derived from the Ascend910 backend's SoC model (the same core
 description the compiler targets), so the launch always fills the AIV grid the
-codegen assumes. This test targets the a2a3 (910) profile; the 950/a5 AIV
-count differs, so it is parametrized over the a2a3 platforms only.
+codegen assumes. The standalone test targets the a2a3 (910) profile.
+The A5 mixed tests launch one block per available cluster and check the
+output of the native FIFO path after every vector lane reaches the barrier.
 """
 
 import sys
@@ -38,6 +39,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto import backend
 from pypto.ir.pass_manager import OptimizationStrategy
@@ -388,6 +390,104 @@ class TestSyncAll:
         """AIC-only *soft* barrier at partial occupancy: verify out = a @ b."""
         result = test_runner.run(SPMDSyncAllAicSoftTestCase(platform=platform))
         assert result.passed, f"SPMD aic_only soft syncall failed: {result.error}"
+
+
+def _native_mixed_barrier_case(bidirectional: bool, *, loop_nested: bool = False):
+    """One unsplit FIFO payload per cluster, with both vector lanes at the hard barrier."""
+    blocks = _aic_core_count(backend.Backend950.instance())
+    rows = 64 * blocks
+    barrier = pl.KernelType.AIV if bidirectional else pl.KernelType.MIX
+
+    @pl.jit.incore
+    def mixed(
+        a: pl.Tensor[[rows, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[rows, 64], pl.FP32]],
+    ) -> pl.Tensor[[rows, 64], pl.FP32]:
+        if loop_nested:
+            # Uniform 2-step loop across all clusters: AIV1 executes the matched
+            # sequential loop skeleton with two hard barriers while AIV0 runs
+            # the tile/FIFO payload on each iteration.
+            for step in pl.range(2):
+                for block in pl.range(pl.tile.get_block_idx(), blocks, pl.tile.get_block_num()):
+                    row = block * 64
+                    lhs = pl.load(a, [row, 0], [64, 64], target_memory=pl.Mem.Mat)
+                    rhs = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+                    acc = pl.matmul(
+                        pl.move(lhs, target_memory=pl.Mem.Left), pl.move(rhs, target_memory=pl.Mem.Right)
+                    )
+                    value = pl.tile.move(
+                        acc,
+                        target_memory=pl.Mem.Vec,
+                        blayout=pl.TileLayout.row_major,
+                        slayout=pl.TileLayout.none_box,
+                    )
+                    step_bias = pl.cast(pl.cast(step, pl.INT32), pl.FP32)
+                    result = pl.add(value, 1.0 + step_bias)
+                    pl.store(result, [row, 0], out)
+                pl.system.syncall(core_type=barrier)
+        else:
+            # The runtime can expose fewer clusters than the target maximum.
+            for block in pl.range(pl.tile.get_block_idx(), blocks, pl.tile.get_block_num()):
+                row = block * 64
+                if bidirectional:
+                    vec = pl.load(a, [row, 0], [64, 64], target_memory=pl.Mem.Vec)
+                    lhs = pl.move(vec, target_memory=pl.Mem.Mat)
+                else:
+                    lhs = pl.load(a, [row, 0], [64, 64], target_memory=pl.Mem.Mat)
+                rhs = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+                acc = pl.matmul(
+                    pl.move(lhs, target_memory=pl.Mem.Left), pl.move(rhs, target_memory=pl.Mem.Right)
+                )
+                value = pl.tile.move(
+                    acc,
+                    target_memory=pl.Mem.Vec,
+                    blayout=pl.TileLayout.row_major,
+                    slayout=pl.TileLayout.none_box,
+                )
+                result = pl.add(value, 1.0)
+                pl.store(result, [row, 0], out)
+            pl.system.syncall(core_type=barrier)
+        return out
+
+    @pl.jit
+    def main(
+        a: pl.Tensor[[rows, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[rows, 64], pl.FP32]],
+    ) -> pl.Tensor[[rows, 64], pl.FP32]:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
+            out = mixed(a, b, out)
+        return out
+
+    def inputs():
+        a = torch.arange(rows * 64).reshape(rows, 64).remainder(113).half()
+        return {"a": a, "b": torch.eye(64, dtype=torch.float16)}
+
+    case_name = (
+        "hard_mix_loop_nested"
+        if loop_nested
+        else ("hard_aiv_bidirectional" if bidirectional else "hard_mix_c2v")
+    )
+    offset = 2.0 if loop_nested else 1.0
+    return st.case(
+        main,
+        inputs=inputs,
+        golden=lambda tensors: tensors["a"].float() + offset,
+        name=case_name,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _native_mixed_barrier_case(False),
+    _native_mixed_barrier_case(True),
+    _native_mixed_barrier_case(False, loop_nested=True),
+)
+def test_native_mixed_hard_barrier(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
