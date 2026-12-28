@@ -73,6 +73,7 @@ from .window_sources import bind_window_initializers, normalize_window_sources
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from simpler.buffer_export import BufferExport
     from simpler.task_interface import TaskArgs, Tensor
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
@@ -2232,6 +2233,7 @@ class DistributedWorker(Worker):
         self._mpi_tensor_cv = threading.Condition()
         self._mpi_tensors: dict[int, DeviceTensor] = {}
         self._mpi_initializing: set[int] = set()
+        self._mpi_exporting = 0
         self._buffer_owner_id: bytes | None = None
         self._buffer_id_seq = 0
         # One Buffer object per canonical inherited host span, not per copy. Reusing only its
@@ -2553,13 +2555,15 @@ class DistributedWorker(Worker):
         worker_id: int = 0,
         exportable: bool = False,
     ) -> DeviceTensor:
-        """Allocate on a logical chip, with an address-free tensor for MPI."""
+        """Allocate on a logical chip, with an address-free tensor for MPI.
+
+        Pass ``exportable=True`` to allocate onboard VMM storage suitable for
+        :meth:`export_buffer` on either mailbox or Direct MPI transport.
+        """
         if not self._uses_direct_mpi:
             return self._alloc_pointer_tensor(
                 shape, dtype, init=init, worker_id=worker_id, exportable=exportable
             )
-        if exportable:
-            raise NotImplementedError("exportable tensors require the local mailbox path")
         if type(worker_id) is not int or not 0 <= worker_id < self._world_size:
             raise ValueError(
                 f"worker_id must be a logical rank in [0, {self._world_size}), got {worker_id!r}"
@@ -2582,7 +2586,11 @@ class DistributedWorker(Worker):
             self._require_open("alloc_tensor")
             if self._closing:
                 raise RuntimeError("DistributedWorker.alloc_tensor() called while closing")
-            handle = allocate_simpler_buffer(self._w, nbytes, worker_id=target)
+            handle = (
+                allocate_simpler_buffer(self._w, nbytes, worker_id=target, exportable=True)
+                if exportable
+                else allocate_simpler_buffer(self._w, nbytes, worker_id=target)
+            )
             try:
                 tensor = DeviceTensor._from_mpi(shape, dtype, handle, worker_id, self._mpi_tensor_owner)
             except BaseException:
@@ -2625,6 +2633,49 @@ class DistributedWorker(Worker):
                     "MPI device tensor belongs to a different rank: "
                     f"owning logical rank {tensor.worker_id}, got worker_id={worker_id!r}"
                 )
+
+    def export_buffer(self, tensor: DeviceTensor, *, worker_id: int | None = None) -> BufferExport:
+        """Export a live tensor's backing to one trusted consumer.
+
+        Supports both mailbox pointer-backed tensors and Direct MPI tensors
+        allocated on this worker with ``exportable=True``.
+        """
+        if not tensor.is_mpi:
+            return super().export_buffer(tensor, worker_id=0 if worker_id is None else worker_id)
+        with self._mpi_tensor_cv:
+            self._require_open("export_buffer")
+            if self._closing:
+                raise RuntimeError("DistributedWorker.export_buffer() called while closing")
+            if tensor._owner is not self._mpi_tensor_owner:
+                raise ValueError("MPI device tensor belongs to a different DistributedWorker")
+            if tensor.byte_offset != 0:
+                raise ValueError("export_buffer requires the owning allocation, not a view")
+            key = id(tensor.buffer)
+            registered = self._mpi_tensors.get(key)
+            if registered is not None and registered is not tensor:
+                raise ValueError("export_buffer requires the owning allocation, not a view")
+            if worker_id is not None:
+                if type(worker_id) is not int:
+                    raise ValueError(f"worker_id must be an int or None, got {worker_id!r}")
+                if worker_id != tensor.worker_id:
+                    raise ValueError(
+                        "MPI device tensor belongs to a different rank: "
+                        f"owning logical rank {tensor.worker_id}, got worker_id={worker_id!r}"
+                    )
+            if registered is None:
+                raise ValueError("MPI device tensor is not a live allocation of this DistributedWorker")
+            if key in self._mpi_initializing:
+                raise RuntimeError("MPI device tensor is still uploading its initial contents")
+            buffer = tensor.buffer
+            if buffer is None:
+                raise RuntimeError("Direct MPI DeviceTensor has no allocation Buffer")
+            self._mpi_exporting += 1
+        try:
+            return self._w.export_buffer(buffer)
+        finally:
+            with self._mpi_tensor_cv:
+                self._mpi_exporting -= 1
+                self._mpi_tensor_cv.notify_all()
 
     def free_tensor(self, t: DeviceTensor, *, worker_id: int | None = None) -> None:
         """Release an owning tensor and leave borrowed views to their owner."""
@@ -3624,20 +3675,21 @@ class DistributedWorker(Worker):
         with self._dispatch_submit_mu:
             if self._close_complete or self._closing:
                 return
-            self._w.check_exports_retired()
             with self._mpi_tensor_cv:
                 self._closing = True
             first_attempt = not self._closed
-            if first_attempt:
-                with self._dispatch_cv:
-                    self._accepting_dispatches = False
-                    self._dispatch_cv.notify_all()
 
         try:
-            # Stop admitting allocations before waiting. Drop the scheduler
-            # locks, so uploads can finish staging, copying and rollback.
+            # Stop admitting allocations and exports before waiting. Drop the
+            # scheduler locks so in-flight uploads and exports can finish.
             with self._mpi_tensor_cv:
-                self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing)
+                self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing and self._mpi_exporting == 0)
+            with self._dispatch_submit_mu:
+                self._w.check_exports_retired()
+                if first_attempt:
+                    with self._dispatch_cv:
+                        self._accepting_dispatches = False
+                        self._dispatch_cv.notify_all()
             first_error: BaseException | None = None
             if first_attempt:
                 drain_error = self._drain_dispatch_handles(unwinding=unwinding)
@@ -3667,6 +3719,7 @@ class DistributedWorker(Worker):
         finally:
             with self._dispatch_submit_mu, self._mpi_tensor_cv:
                 self._closing = False
+                self._mpi_tensor_cv.notify_all()
 
     def _release_mpi_tensors(self, first_error: BaseException | None) -> BaseException | None:
         with self._mpi_tensor_cv:

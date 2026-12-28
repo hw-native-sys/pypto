@@ -169,7 +169,8 @@ members on the L3 host.
 Code that previously checked `MpiDeviceTensor` can check `tensor.is_mpi`
 instead. Read `tensor.data_ptr` only for a pointer-backed tensor.
 Select `compiled.prepare(l2_transport="mailbox")` when an application needs
-device pointers or exportable allocations. If Direct MPI fails to start, PyPTO
+device pointers. Both transports support `exportable=True` allocations with
+`rt.export_buffer(device)` and `rt.release_export(exported)`. If Direct MPI fails to start, PyPTO
 reports the underlying error and suggests the same mailbox option for local
 execution. For mailbox copies with a device pointer, use a contiguous CPU tensor
 or a host pointer and pass the byte count explicitly.
