@@ -2677,7 +2677,7 @@ def test_put_async_rejects_subbyte_element_type_before_byte_offset_codegen():
         _generate_mlir_a5(P)
 
 
-def _scatter_get_program(dtype=pl.FP32):
+def _urma_get_program(dtype=pl.FP32):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2700,8 +2700,8 @@ def _scatter_get_program(dtype=pl.FP32):
     return P
 
 
-def test_urma_scatter_get_reuses_session_and_destination():
-    mlir = _generate_mlir_a5(_scatter_get_program())
+def test_urma_get_reuses_session_and_destination():
+    mlir = _generate_mlir_a5(_urma_get_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_deferred_get_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
@@ -2720,7 +2720,7 @@ def test_urma_scatter_get_reuses_session_and_destination():
 
 
 @pytest.mark.parametrize("trips", [0, 1, 2])
-def test_scatter_get_pairs_completion_after_pipeline_lowering(trips):
+def test_urma_get_pairs_completion_after_pipeline_lowering(trips):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2743,7 +2743,7 @@ def test_scatter_get_pairs_completion_after_pipeline_lowering(trips):
             _generate_mlir_a5(P)
 
 
-def test_scatter_get_tensor_projections_share_the_submitted_window_view():
+def test_urma_get_tensor_projections_share_the_submitted_window_view():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2771,7 +2771,7 @@ def test_scatter_get_tensor_projections_share_the_submitted_window_view():
 
 
 @pytest.mark.parametrize("elements", [256 << 20, (256 << 20) + 1])
-def test_urma_scatter_get_single_segment_byte_limit(elements):
+def test_urma_get_event_byte_limit(elements):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2790,7 +2790,7 @@ def test_urma_scatter_get_single_segment_byte_limit(elements):
 
 
 @pytest.mark.parametrize("dtype", [pl.FP32, pl.HF8], ids=["fp32", "hf8"])
-def test_urma_scatter_get_compiles_with_a5_runtime(tmp_path, dtype):
+def test_urma_get_compiles_with_a5_runtime(tmp_path, dtype):
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
         pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
     pytest.importorskip("simpler_setup")
@@ -2798,9 +2798,9 @@ def test_urma_scatter_get_compiles_with_a5_runtime(tmp_path, dtype):
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_scatter_get_program(dtype))
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_urma_get_program(dtype))
     files = generate(program, str(tmp_path))
-    source = tmp_path / "scatter_get.cpp"
+    source = tmp_path / "urma_get.cpp"
     source.write_text(files["kernels/aiv/kernel.cpp"])
     assert KernelCompiler("a5").compile_incore(
         str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
@@ -2915,7 +2915,7 @@ def test_urma_get_mix_members_omit_gm_scratch(tmp_path):
         )
 
 
-def _controlled_scatter_program():
+def _controlled_get_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2953,8 +2953,8 @@ def _urma_session_controls(mlir: str) -> list[tuple[int, ...]]:
     return [tuple(constants[arg] for arg in args) for args in controls]
 
 
-def test_controlled_scatter_routes_each_submission_and_wait():
-    mlir = _generate_mlir_a5(_controlled_scatter_program())
+def test_controlled_get_routes_each_submission_and_wait():
+    mlir = _generate_mlir_a5(_controlled_get_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     assert mlir.count("func.call @pypto_urma_select_policy") == 3
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 2
@@ -3155,7 +3155,7 @@ def test_session_config_aliases_and_reset_keep_independent_policies():
     assert mlir.count("func.call @pypto_urma_deferred_get_f32") == 1
 
 
-def _controlled_gather_put_program():
+def _controlled_put_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3183,8 +3183,8 @@ def _controlled_gather_put_program():
     return P
 
 
-def test_controlled_gather_put_routes_each_submission_and_wait():
-    mlir = _generate_mlir_a5(_controlled_gather_put_program())
+def test_controlled_put_routes_each_submission_and_wait():
+    mlir = _generate_mlir_a5(_controlled_put_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     assert mlir.count("func.call @pypto_urma_select_policy") == 3
     assert mlir.count("func.call @pypto_urma_native_put_f32") == 2
@@ -3193,15 +3193,13 @@ def test_controlled_gather_put_routes_each_submission_and_wait():
     assert _urma_session_controls(mlir) == [(1, 1, 4), (2, 2, 2**32 - 1)]
 
 
-def test_controlled_gather_put_adapter_maps_controls_without_rodata_tables():
+def test_controlled_put_adapter_maps_controls_without_rodata_tables():
     from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
     try:
-        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
-            _controlled_gather_put_program()
-        )
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_controlled_put_program())
         func = program.get_function("kernel")
         assert func is not None
         adapter = _generate_urma_transfer_adapter(func)
@@ -3237,7 +3235,7 @@ def _urma_native_event_pairs(
     return submits, waits
 
 
-def test_default_scatter_wait_uses_submitting_session():
+def test_default_get_wait_uses_submitting_session():
     # The two sessions take their contexts from *different* remote windows. They were once
     # both built on `src`'s context, which made them interchangeable: MaterializeAsyncSessions
     # keys reuse on (engine, originating window), so two constructions on one window collapse
@@ -3280,7 +3278,7 @@ def test_default_scatter_wait_uses_submitting_session():
     assert "func.call @pypto_urma_deferred_get_" not in mlir
 
 
-def test_scatter_no_cqe_without_final_still_submits():
+def test_get_no_cqe_without_final_still_submits():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3336,7 +3334,7 @@ class P:
         assert adapter.count(f"pypto_urma_{symbol}_f32(") == 1
 
 
-def _mixed_gather_put_program():
+def _mixed_put_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3403,7 +3401,7 @@ def test_urma_native_calls_stay_before_success_flag_loop(tmp_path):
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     "program_factory",
-    [_controlled_scatter_program, _mixed_gather_put_program, _urma_wait_before_loop_program],
+    [_controlled_get_program, _mixed_put_program, _urma_wait_before_loop_program],
 )
 @pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
 def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory, runtime_name):
@@ -3422,7 +3420,7 @@ def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory, ru
     )
 
 
-def _gather_put_program():
+def _urma_put_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3445,7 +3443,7 @@ def _gather_put_program():
     return P
 
 
-def test_urma_gather_put_emits_its_adapter_and_wrapper():
+def test_urma_put_emits_its_adapter_and_wrapper():
     """The emitted MLIR names a symbol the generated C++ must actually define.
 
     The codegen tests below assert on ``func.call @pypto_urma_deferred_put_f32`` in
@@ -3458,7 +3456,7 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_gather_put_program())
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_urma_put_program())
     func = optimized.get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
@@ -3534,7 +3532,7 @@ def test_urma_public_compile_shares_wqe_scratch(tmp_path, case):
         assert "modes[" not in source
 
 
-def test_urma_gather_put_orders_producer_store_before_submission():
+def test_urma_put_orders_producer_store_before_submission():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3573,7 +3571,7 @@ def test_urma_gather_put_orders_producer_store_before_submission():
         "aliasable_param_write",
     ],
 )
-def test_urma_gather_put_payload_release_placement(scenario):
+def test_urma_put_payload_release_placement(scenario):
     @pl.program
     class Probe:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3781,7 +3779,7 @@ def test_urma_put_loop_keeps_read_only_batch_free_of_payload_fences(cached_write
         )
 
 
-def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
+def test_urma_put_keeps_cache_maintenance_for_scalar_writes():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3803,7 +3801,7 @@ def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
     assert cache < fence < submit, mlir
 
 
-def test_urma_gather_put_keeps_release_when_fence_is_conditional():
+def test_urma_put_keeps_release_when_fence_is_conditional():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3829,14 +3827,13 @@ def test_urma_gather_put_keeps_release_when_fence_is_conditional():
     assert inside_fence < outside_fence < submit, mlir
 
 
-def test_urma_gather_put_reuses_session_and_destination():
+def test_urma_put_reuses_session_and_destination():
     """Two PUTs on one session differ only in peer, and the destination is reused.
 
-    The mirror of the Scatter GET case. The window-bound endpoint is ``dst`` here
-    rather than ``src``, so the viewed pointer the ``pto.addptr`` assertion looks
-    for moves from call argument 5 to argument 4.
+    The remote window is the PUT destination (argument 4), so its pointer
+    must include the view offset computed by ``pto.addptr``.
     """
-    mlir = _generate_mlir_a5(_gather_put_program())
+    mlir = _generate_mlir_a5(_urma_put_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_deferred_put_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
@@ -3855,7 +3852,7 @@ def test_urma_gather_put_reuses_session_and_destination():
 
 
 @pytest.mark.parametrize("elements", [256 << 20, (256 << 20) + 1])
-def test_urma_gather_put_single_segment_byte_limit(elements):
+def test_urma_put_event_byte_limit(elements):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3875,8 +3872,8 @@ def test_urma_gather_put_single_segment_byte_limit(elements):
             _generate_mlir_a5(P)
 
 
-def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
-    n = pl.dynamic("GATHER_PUT_DYNAMIC_SIZE")
+def test_urma_put_dynamic_size_cannot_wrap_before_validation():
+    n = pl.dynamic("URMA_PUT_DYNAMIC_SIZE")
 
     @pl.program
     class P:
@@ -3896,9 +3893,9 @@ def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
     assert mlir.count("arith.minui") == 2
 
 
-def test_urma_gather_put_wait_event_uses_submitting_session():
+def test_urma_put_wait_event_uses_submitting_session():
     """Both waits poll on the issuing AIV. Only the last PUT registers a task completion."""
-    mlir = _generate_mlir_a5(_mixed_gather_put_program())
+    mlir = _generate_mlir_a5(_mixed_put_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     submits, waits = _urma_native_event_pairs(mlir, "put")
     assert len(submits) == 2 and submits[0][0] != submits[1][0]

@@ -1351,7 +1351,7 @@ class {name}:
         )
 
     with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
-        # The Gather payload release is driven by the lowered tile form, so it
+        # The PUT payload release is driven by the lowered tile form, so it
         # appears in the pipeline result but not when the pass runs alone on
         # this tensor-level IR.
         ir.assert_structural_equal(passes.insert_comm_fence()(Before), _expected("Expected", ""))
@@ -1362,7 +1362,7 @@ class {name}:
 @pytest.mark.parametrize(
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
-def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
+def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
     ascend_backend, runtime, default_pass_manager
 ):
     entry_acquire = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
@@ -1707,7 +1707,7 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_gather_put_async_nested_cached_write_in_bypass_stays_conservative(ascend_backend):
+def test_put_async_event_nested_cached_write_in_bypass_stays_conservative(ascend_backend):
     # In standalone unflattened IR, a cached write chained inside the target operand of a
     # DCACHE_BYPASS write must not be downgraded to fence-only before put_async.
     source = """

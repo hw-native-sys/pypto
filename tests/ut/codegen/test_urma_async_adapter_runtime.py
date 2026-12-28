@@ -30,9 +30,9 @@ from pypto.pypto_core import backend
 
 
 @pytest.fixture
-def scatter_get_program():
+def deferred_get_program():
     @pl.program
-    class ScatterGet:
+    class DeferredGet:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
@@ -44,19 +44,19 @@ def scatter_get_program():
             _dst, event = pld.tensor.get_async_event(dst, peer, src, session)
             pld.system.defer_wait_event(event, session)
 
-    return ScatterGet
+    return DeferredGet
 
 
 @pytest.fixture
-def lowered_scatter_get_program(scatter_get_program):
+def lowered_deferred_get_program(deferred_get_program):
     backend.set_backend_type(backend.BackendType.Ascend950)
-    return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(scatter_get_program)
+    return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(deferred_get_program)
 
 
-def test_urma_scatter_adapter_uses_target_scratch_bytes(lowered_scatter_get_program):
+def test_urma_deferred_get_adapter_uses_target_scratch_bytes(lowered_deferred_get_program):
     spec = backend.get_ascend_urma_spec()
     assert spec is not None
-    func = lowered_scatter_get_program.get_function("kernel")
+    func = lowered_deferred_get_program.get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
     assert "__PYPTO_WQE_BYTES__" not in adapter
@@ -64,16 +64,16 @@ def test_urma_scatter_adapter_uses_target_scratch_bytes(lowered_scatter_get_prog
     assert "pypto_urma_deferred_get_f32" in adapter
 
 
-def test_urma_scatter_adapter_requires_urma_spec(lowered_scatter_get_program):
+def test_urma_deferred_get_adapter_requires_urma_spec(lowered_deferred_get_program):
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend910)
-    func = lowered_scatter_get_program.get_function("kernel")
+    func = lowered_deferred_get_program.get_function("kernel")
     assert func is not None
     with pytest.raises(ValueError, match="URMA event transfer adapter requires an Ascend URMA specification"):
         _generate_urma_transfer_adapter(func)
 
 
-def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, monkeypatch):
+def test_generate_urma_deferred_get_wrapper(lowered_deferred_get_program, tmp_path, monkeypatch):
     spec = backend.get_ascend_urma_spec()
     assert spec is not None
 
@@ -82,7 +82,7 @@ def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, mo
         return f"__global__ AICORE void {name}() {{}}"
 
     monkeypatch.setattr(pto_backend, "_compile_pto_module", compile_stub)
-    files = pto_backend.generate(lowered_scatter_get_program, str(tmp_path), skip_ptoas=False)
+    files = pto_backend.generate(lowered_deferred_get_program, str(tmp_path), skip_ptoas=False)
     cpp = files["kernels/aiv/kernel.cpp"]
     assert "__PYPTO_WQE_BYTES__" not in cpp
     assert f"pto::Tile<pto::TileType::Vec, uint8_t, 1, {spec.wqe_scratch_bytes}," in cpp
@@ -90,11 +90,11 @@ def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, mo
     assert 'extern "C" { static __aicore__ void pypto_urma_deferred_get_f32(' in cpp
 
 
-def test_urma_scatter_adapter_compiles_with_host_stubs(lowered_scatter_get_program, tmp_path):
+def test_urma_deferred_get_adapter_compiles_with_host_stubs(lowered_deferred_get_program, tmp_path):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("A C++ compiler is required")
-    func = lowered_scatter_get_program.get_function("kernel")
+    func = lowered_deferred_get_program.get_function("kernel")
     assert func is not None
     # Enable the adapter and instantiate its template through the generated f32 wrapper.
     preamble = """\
@@ -155,7 +155,7 @@ template <typename D, typename S> Request UrmaTget(const D&, const S&, uint8_t*,
 template <typename D, typename S> Request UrmaTput(const D&, const S&, uint8_t*, uint32_t);
 void send_request_entry(AsyncCtx&, Request, pto::comm::AsyncSession&);
 """
-    source = tmp_path / "urma_scatter_adapter.cpp"
+    source = tmp_path / "urma_deferred_get_adapter.cpp"
     source.write_text(preamble + _generate_urma_transfer_adapter(func))
     result = subprocess.run(
         [compiler, "-std=c++17", "-fsyntax-only", str(source)], capture_output=True, text=True, check=False
