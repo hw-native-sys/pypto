@@ -63,6 +63,7 @@ class CacheStats:
     forced_rebuilds: int = 0
     bypasses: int = 0
     last_bypass_reason: str | None = None
+    last_miss_reason: str | None = None
     invalid_entries: int = 0
     storage_errors: int = 0
     generation_builds: int = 0
@@ -112,6 +113,12 @@ def record_bypass(reason: str) -> None:
     with _lock:
         _totals["bypasses"] += 1
         _totals["last_bypass_reason"] = reason
+
+
+def record_miss(reason: str) -> None:
+    """Record the latest cache miss diagnostic atomically."""
+    with _lock:
+        _totals["last_miss_reason"] = reason
 
 
 @contextmanager

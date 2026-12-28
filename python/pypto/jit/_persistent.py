@@ -9,6 +9,7 @@
 
 """JIT request identity, immutable publication and compatible object reuse."""
 
+import json
 import logging
 import os
 import re
@@ -24,18 +25,31 @@ from time import perf_counter_ns
 from typing import Any, cast
 
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
-from pypto._cache_config import CacheConfig, record_bypass, record_stats, time_stage
+from pypto._cache_config import CacheConfig, record_bypass, record_miss, record_stats, time_stage
 from pypto._environment import default_output_root
 from pypto._identity import ContentIdentity, ToolchainIdentity, digest_record, fingerprint_extra_sources
 from pypto.pypto_core import DataType
 
 from ._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind, check_directory
-from ._toolchain import SdkRoot, capture_toolchain
-from .artifact_cache import ArtifactBuild, ArtifactLookup, ArtifactStore, BuildFailure, LookupStatus
+from ._toolchain import SdkRoot, capture_toolchain, get_build_context_digests
+from .artifact_cache import (
+    ArtifactBuild,
+    ArtifactLookup,
+    ArtifactStore,
+    BuildDisposition,
+    BuildFailure,
+    LookupStatus,
+)
 from .cache import CacheKey
 
 logger = logging.getLogger(__name__)
 _MAX_READY_CANDIDATES = 32
+_DIAGNOSTICS_DIR = ".diagnostics"
+_DIAGNOSTICS_SCHEMA = 1
+_MAX_DIAGNOSTICS_BYTES = 64 * 1024
+_SHORT_DIGEST_LEN = 12
+_SEMANTIC_ENV_NAMES = ("locale", "SOURCE_DATE_EPOCH", "PYTHONHASHSEED", "PYTHONOPTIMIZE")
+_TOOLCHAIN_COMPONENTS = ("pypto", "runtime", "pto_isa", "ptoas", "device_toolchain")
 _count_initial_lookup: ContextVar[bool] = ContextVar("jit_count_initial_lookup", default=False)
 
 
@@ -200,6 +214,139 @@ def _event(status: LookupStatus) -> None:
 def _bypass(reason: str) -> None:
     record_bypass(reason)
     logger.info(f"Persistent JIT cache bypass: {reason}")
+
+
+def _short_digest(value: Any) -> str:
+    return digest_record(value)[:_SHORT_DIGEST_LEN]
+
+
+def _diagnostic_fields(
+    identity: ToolchainIdentity,
+    semantic: tuple[str | None, ...],
+    artifact_specialization: str,
+    kind: BuildKind,
+    contract: ArtifactExecutionMode,
+) -> dict[str, str]:
+    """Build a short-digest breakdown of identity fields without raw env values."""
+    fields_map: dict[str, str] = {}
+    for name in _TOOLCHAIN_COMPONENTS:
+        value = getattr(identity, name)
+        fields_map[f"toolchain.{name}"] = (
+            value[:_SHORT_DIGEST_LEN] if isinstance(value, str) else _short_digest(value)
+        )
+    fields_map.update(get_build_context_digests(identity))
+    for name, value in zip(_SEMANTIC_ENV_NAMES, semantic, strict=True):
+        fields_map[f"semantic_environment.{name}"] = _short_digest(value)
+    fields_map["specialization"] = artifact_specialization[:_SHORT_DIGEST_LEN]
+    fields_map["kind"] = _short_digest(kind.value)
+    fields_map["contract"] = _short_digest(contract.value)
+    return fields_map
+
+
+def _diagnostics_path(cache_root: Path, content_digest: str) -> Path | None:
+    if not re.fullmatch(r"[0-9a-f]{64}", content_digest):
+        return None
+    return cache_root / _DIAGNOSTICS_DIR / f"{content_digest}.json"
+
+
+def _read_diagnostics(cache_root: Path, content_digest: str) -> dict[str, str] | None:
+    target = _diagnostics_path(cache_root, content_digest)
+    if target is None:
+        return None
+    try:
+        diag_dir = target.parent
+        if diag_dir.is_symlink() or target.is_symlink():
+            return None
+        with target.open("rb") as stream:
+            raw = stream.read(_MAX_DIAGNOSTICS_BYTES + 1)
+        if len(raw) > _MAX_DIAGNOSTICS_BYTES:
+            return None
+        raw_data: Any = json.loads(raw)
+        if type(raw_data) is not dict:
+            return None
+        data = cast("dict[str, Any]", raw_data)
+        if data.get("schema") != _DIAGNOSTICS_SCHEMA or type(data.get("fields")) is not dict:
+            return None
+        stored = cast("dict[Any, Any]", data["fields"])
+        if any(type(key) is not str or type(value) is not str for key, value in stored.items()):
+            return None
+        return cast("dict[str, str]", stored)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        logger.debug("Persistent JIT diagnostic sidecar read skipped", exc_info=True)
+        return None
+
+
+def _write_diagnostics(
+    cache_root: Path,
+    content_digest: str,
+    fields_map: dict[str, str],
+) -> None:
+    """Best-effort atomic write of a non-authoritative miss-diagnostic sidecar."""
+    target = _diagnostics_path(cache_root, content_digest)
+    if target is None:
+        return
+    tmp_path: Path | None = None
+    try:
+        diag_dir = target.parent
+        if any(ancestor.is_symlink() for ancestor in (*reversed(cache_root.parents), cache_root)):
+            return
+        if diag_dir.is_symlink():
+            return
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        if diag_dir.is_symlink() or not diag_dir.is_dir():
+            return
+        payload = json.dumps(
+            {"schema": _DIAGNOSTICS_SCHEMA, "fields": fields_map},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > _MAX_DIAGNOSTICS_BYTES:
+            return
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".tmp.", suffix=".json", dir=diag_dir, delete=False
+        ) as stream:
+            tmp_path = Path(stream.name)
+            stream.write(payload)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except Exception:
+        logger.debug("Persistent JIT diagnostic sidecar write skipped", exc_info=True)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _diagnose_miss(
+    cache_root: Path,
+    content_digest: str,
+    current_fields: dict[str, str],
+) -> None:
+    """Compare current identity digests against a prior entry's sidecar on miss."""
+    try:
+        stored = _read_diagnostics(cache_root, content_digest)
+        if stored is None:
+            reason = f"no prior diagnostic sidecar for source {content_digest[:_SHORT_DIGEST_LEN]}"
+        else:
+            differing = sorted(
+                name
+                for name in set(current_fields) | set(stored)
+                if current_fields.get(name) != stored.get(name)
+            )
+            if differing:
+                reason = f"differing identity fields: {', '.join(differing)}"
+            else:
+                reason = (
+                    f"key mismatch with identical diagnostic fields for source "
+                    f"{content_digest[:_SHORT_DIGEST_LEN]}"
+                )
+        record_miss(reason)
+        logger.info(f"Persistent JIT cache miss: {reason}")
+    except Exception:
+        logger.debug("Persistent JIT miss diagnostics failed", exc_info=True)
 
 
 @cache
@@ -437,6 +584,12 @@ def resolve_persistent(
         if compiled is not None:
             owner._artifact_objects[compatible] = compiled
             return compiled
+        if initial_status is LookupStatus.MISS:
+            _diagnose_miss(
+                store.root,
+                key.source_digest,
+                _diagnostic_fields(identity, semantic, artifact_specialization, kind, target.contract),
+            )
 
     built_locally = False
 
@@ -468,6 +621,12 @@ def resolve_persistent(
         _bypass(exc.reason)
         return _private_build_value(exc.compiled, effective_dc, built_locally=built_locally)
     with time_stage("lookup_ns"):
+        if not config.readonly and result.disposition is BuildDisposition.PUBLISHED:
+            _write_diagnostics(
+                store.root,
+                key.source_digest,
+                _diagnostic_fields(identity, semantic, artifact_specialization, kind, target.contract),
+            )
         compiled = _finish_persistent_build(
             store, result, initial_status, private_root, effective_dc, built_locally=built_locally
         )

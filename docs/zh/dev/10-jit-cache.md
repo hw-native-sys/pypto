@@ -167,7 +167,7 @@ with_ir = decode.compile(config=RunConfig(cache_config=pypto.CacheConfig(enabled
 | PyPTO | Python 包源码与打包的代码生成模板内容、实际导入扩展的完整 GNU ELF Build-ID、运行中 Python 解释器的版本及 ABI、解析后的可执行文件路径与原生 Build-ID（或内容摘要）。 |
 | Runtime | 干净的源码 checkout 版本或安装构建版本、实际原生扩展 Build-ID、Python 源码及可用的 runtime/PTO-ISA 构建元数据；源码 checkout 有未提交更改时绕过持久缓存。 |
 | PTO-ISA | runtime 的 `pto_isa.pin` 选定的版本；仅编译未命中时获取并校验 checkout。 |
-| PTOAS | 标准 wheel 启动器使用选中的 Python 解释器版本、ABI 缓存标记和原生 Build-ID（或内容摘要），以及该解释器实际选中的 PTOAS wheel 的 `METADATA`/`WHEEL`/`RECORD`、NumPy wheel 记录、原生编译器 Build-ID、启动 `.pth` 文件与探测实际观察到的非标准库启动模块；`ptoas`、`ptodsl`、`TileOps` 和 `SoftOps` 的包来源及搜索路径必须位于该 wheel 内，外部重定向会绕过持久缓存。仅支持 PTOAS→NumPy、NumPy→无依赖，其他声明的依赖会绕过持久缓存。缺少启动或 wheel 证据仍会绕过持久缓存。非 wheel 包装启动器（如 `ptoas.sh` 或其他可执行 shell wrapper）使用启动器的调用路径、解析后路径、文件内容摘要以及经 `check_ptoas_version()` 校验的完整 `ptoas --version` 输出；不可执行、`--version` 执行失败或版本不受支持的启动器会绕过持久缓存，若原地替换底层二进制而未改变 `--version` 输出或启动器脚本，需更新 `PYPTO_CACHE_EPOCH` 或清空缓存。独立 ELF 使用 Build-ID。 |
+| PTOAS | 标准 wheel 启动器使用选中的 Python 解释器版本、ABI 缓存标记和原生 Build-ID（或内容摘要），以及该解释器实际选中的 PTOAS wheel 的 `METADATA`/`WHEEL`/`RECORD`、NumPy wheel 记录、原生编译器 Build-ID、启动 `.pth` 文件与探测实际观察到的非标准库启动模块；`ptoas`、`ptodsl`、`TileOps` 和 `SoftOps` 的包来源及搜索路径必须位于该 wheel 内，外部重定向会绕过持久缓存。仅支持 PTOAS→NumPy、NumPy→无依赖，其他声明的依赖会绕过持久缓存。缺少启动或 wheel 证据仍会绕过持久缓存。非 wheel 包装启动器（如 `ptoas.sh` 或其他可执行 shell wrapper）使用启动器的调用路径、解析后路径、文件内容摘要、经 `check_ptoas_version()` 校验的完整 `ptoas --version` 输出以及 Python 解释器/导入选择覆盖项（`PTOAS_PYTHON`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONUSERBASE`、`PYTHONNOUSERSITE`、`PYTHONSAFEPATH`）；不可执行、`--version` 执行失败或版本不受支持的启动器会绕过持久缓存，若原地替换底层二进制而未改变 `--version` 输出或启动器脚本，需更新 `PYPTO_CACHE_EPOCH` 或清空缓存。独立 ELF 使用 Build-ID。 |
 | 设备及编排工具链 | 选中的编译器路径/版本、调用入口及实际执行的 GCC 驱动的 Build-ID、GCC 辅助程序 Build-ID、CANN 安装构建版本及链接器 Build-ID；无法识别编译器 wrapper、实际执行的 GCC 驱动或 CCEC 编译器或设备链接器为非 ELF 启动脚本，或缺少 CANN 构建版本时绕过持久缓存。CCEC 编译器和设备链接器必须是可执行的 ELF 文件；没有 Build-ID 的 ELF 文件使用内容摘要。 |
 
 原生文件缺少可用 Build-ID 时回退到内容哈希。Build-ID 从小型 ELF note 读取，不读取
@@ -194,13 +194,17 @@ Python 根目录和原生扩展位置来自实际导入结果，支持 `pip inst
 没有更新版本标识，应设置新的 `PYPTO_CACHE_EPOCH` 或清空缓存。进程内安装文件应保持
 不变，替换后重启进程。
 应用的额外源码仍逐请求重新读取。
-进程内 memo 和持久化身份承担不同职责：`cwd` 或 `PATH` 变化会重新发现工具，
-相对路径对应的编译器元数据也会重新解析。若最终识别出的工具和依赖相同，磁盘缓存
-身份保持不变；仅向 `PATH` 添加一个未使用的绝对目录不会使缓存失效。
-实际选中的路径/构建仍参与身份，因此切换或移动工具可能导致未命中。
-加载器、解释器等其他环境覆盖仍保守地参与 build key。
-当 `LD_LIBRARY_PATH` 包含相对路径或空条目（以 `:` 或 `;` 分隔）时，执行目录 `cwd`
-也参与身份；仅包含绝对路径时，`chdir` 不会因此使缓存失效。build 策略下的编译器
+进程内 memo 和持久化身份承担不同职责：`cwd`、`PATH` 或工具选择环境变量
+（`ASCEND_HOME_PATH`、`PTOAS_ROOT`、`PTOAS_PYTHON`、`PYTHONPATH`、`PYTHONHOME`、
+`PYTHONUSERBASE`、`PYTHONNOUSERSITE`、`PYTHONSAFEPATH` 以及 `CCACHE_*` wrapper
+覆盖项）变化会重新发现工具，相对路径对应的编译器元数据也会重新解析。它们的原始
+取值不进入 build identity：若最终识别出的工具和依赖相同，磁盘缓存身份保持不变。
+实际选中的路径/构建仍参与身份，因此切换或移动工具可能导致未命中。策略与执行期
+覆盖项（`PYPTO_CACHE_IDENTITY`、`PYPTO_CACHE_EPOCH`、平台、runtime 名称、
+sanitizer、incore 选项、`PYTHONOPTIMIZE` 以及规范化后的 `LD_LIBRARY_PATH`）仍保留在
+build key 中。未设置或空字符串 `LD_LIBRARY_PATH` 不引入搜索目录，也不会捕获 `cwd`；
+仅当非空的 `LD_LIBRARY_PATH` 包含相对路径或空条目（以 `:` 或 `;` 分隔）时，执行目录
+`cwd` 才参与身份，仅包含绝对路径时，`chdir` 不会因此使缓存失效。build 策略下的编译器
 发现以 `KernelCompiler.project_root` 解析可执行文件、GCC 辅助程序和 wrapper 配置，
 并在该目录运行编译器探测，与实际二进制编译保持一致。
 `PYPTO_CACHE_IDENTITY` 和 `PYPTO_CACHE_EPOCH` 继续提供独立命名空间。
@@ -260,12 +264,18 @@ warmup 及 callable 恢复，不包含进程启动、初始 import、张量创�
 | `forced_rebuilds` | 诊断或显式输出要求强制编译的请求，与是否开启持久缓存无关。 |
 | `bypasses` | 已开启持久缓存，但标识或打包不可用、源码变化导致的回退。 |
 | `last_bypass_reason` | 最近一次已开启缓存的旁路原因；尚未发生时为 `None`。 |
+| `last_miss_reason` | 最近一次持久缓存未命中的字段级短摘要差异诊断；尚未发生时为 `None`。 |
+
+可写发布完成后，存储会以尽力而为方式在 `<cache_root>/.diagnostics/<source_digest>.json`
+原子写入非权威诊断 sidecar，仅保存各字段短摘要（绝不保存原始环境变量值）。持久缓存
+未命中时（包括只读模式），解析器读取 sidecar 并比对当前请求字段，输出差异字段名并
+更新 `last_miss_reason`。缓存命中不读写 sidecar，sidecar I/O 失败不会导致查找或构建失败。
 
 未开启缓存和强制重编不增加 `bypasses`。这些计数并非互斥：未开启持久缓存的诊断请求
 同时增加 `disabled_requests` 和 `forced_rebuilds`。初始查找每请求计数一次，锁内复查
 不增加请求数。未命中后遇到不支持的打包输入，还会增加一次旁路计数。无效条目与存储
 错误为额外事件；存储错误根据结构化状态统计，不依赖诊断文字。构建计数反映实际阶段，
-耗时不包含设备执行。比较数值字段的快照差值得到区间统计；`last_bypass_reason` 是累计上下文。
+耗时不包含设备执行。比较数值字段的快照差值得到区间统计；`last_bypass_reason` 和 `last_miss_reason` 是累计上下文。
 
 ```bash
 python -m pypto.jit warm --module my_kernels --config warmup.json
