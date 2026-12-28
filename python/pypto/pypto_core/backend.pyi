@@ -185,11 +185,6 @@ class AscendUrmaSpec:
     """Ascend URMA scratch requirements."""
 
     @property
-    def scatter_scratch_bytes(self) -> int:
-        """Legacy GM descriptor capacity, unused for contiguous transfers."""
-        ...
-
-    @property
     def wqe_scratch_bytes(self) -> int:
         """Size of the Vec tile used to stage WQEs per physical session."""
         ...

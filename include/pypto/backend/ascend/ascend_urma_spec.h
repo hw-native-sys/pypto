@@ -16,12 +16,7 @@
 
 namespace pypto::backend {
 
-/// Legacy descriptor parameter retained for backends consuming older IR.
-inline constexpr char kUrmaScatterScratchParam[] = "__urma_scatter_scratch";
-
 struct AscendUrmaSpec {
-  /// Legacy GM descriptor capacity. Contiguous transfers do not allocate it.
-  int64_t scatter_scratch_bytes = 0;
   /// Vec storage in bytes per physical session for ISA WQE staging.
   int64_t wqe_scratch_bytes = 0;
 };

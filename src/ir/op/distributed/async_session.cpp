@@ -61,26 +61,29 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
   comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp, /*allow_rdma=*/true);
   const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
-  CHECK(args.size() == 1 || args.size() == 2) << kMakeSessionOp << " requires (comm_ctx[, scratch])";
+  // Only the materialization pass supplies URMA storage, after queue merging.
+  CHECK(args.size() == 1 || (rdma && args.size() == 2))
+      << kMakeSessionOp
+      << (rdma ? " RDMA requires (comm_ctx[, scratch])"
+               : " requires exactly 1 public positional argument (comm_ctx). URMA scratch is "
+                 "compiler-managed.");
   CHECK(args[0]) << kMakeSessionOp << " requires a communication context";
   if (args.size() == 2) {
-    const auto bytes = rdma ? kRdmaScratchBytes : kUrmaWqeScratchBytes;
-    const auto* engine = rdma ? "RDMA" : "URMA";
     const auto scratch = args[1] ? As<TileType>(args[1]->GetType()) : nullptr;
     CHECK(scratch && scratch->dtype_ == DataType::UINT8 && scratch->shape_.size() == 2 &&
           (!scratch->GetMemorySpace() || scratch->GetMemorySpace() == MemorySpace::Vec))
-        << kMakeSessionOp << " " << engine << " scratch must be a UINT8 Vec tile [1, " << bytes << "]";
+        << kMakeSessionOp << " RDMA scratch must be a UINT8 Vec tile [1, 512]";
     for (size_t i = 0; i < 2; ++i) {
       const auto dim = As<ConstInt>(scratch->shape_[i]);
-      CHECK(dim && dim->value_ == (i == 0 ? 1 : bytes))
-          << kMakeSessionOp << " " << engine << " scratch must have static shape [1, " << bytes << "]";
+      CHECK(dim && dim->value_ == (i == 0 ? 1 : kRdmaScratchBytes))
+          << kMakeSessionOp << " RDMA scratch must have static shape [1, 512]";
     }
     // An explicit RDMA tile.create may still have unresolved memory space.
-    // InjectGMPipeBuffer rechecks its Vec placement after InferTileMemorySpace.
+    // MaterializeAsyncSessions checks its placement after InferTileMemorySpace.
     CHECK(!scratch->tile_view_ || (scratch->tile_view_->blayout == TileLayout::row_major &&
                                    scratch->tile_view_->slayout == TileLayout::none_box &&
                                    scratch->tile_view_->compact == CompactMode::null))
-        << kMakeSessionOp << " " << engine << " scratch requires flat row-major layout";
+        << kMakeSessionOp << " RDMA scratch requires flat row-major layout";
   }
   CheckHandle<CommCtxType>(kMakeSessionOp, "a CommCtx", args[0], "pld.system.get_comm_ctx");
   return GetAsyncSessionType();

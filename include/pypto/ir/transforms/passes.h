@@ -282,6 +282,8 @@ Pass MaterializeCommDomainScopes();
  * A second stage stamps each submission's completion mode and gives an event-only
  * ``pld.system.wait_event`` the session its transfer was issued on. Each physical
  * URMA queue with tile submissions gets a private Vec tile for WQE staging.
+ * Each RDMA constructor binds its explicit Vec tile or receives a new one.
+ * All Tile PUTs and GETs reference their physical session's tile.
  */
 Pass MaterializeAsyncSessions();
 

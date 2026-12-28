@@ -238,7 +238,7 @@ Submission still owns defer registration; AICPU owns completion progress.
 
 Both endpoints must be contiguous, same-dtype registered windows in one RDMA-only
 DEVICE domain. QP 0 is used; positive byte counts must be 64-byte aligned and at
-most INT32_MAX. `ConvertTensorToTileOps` creates a row-major UINT8 Vec tile of static shape
+most INT32_MAX. `MaterializeAsyncSessions` creates a row-major UINT8 Vec tile of static shape
 `[1, 512]` immediately before each RDMA constructor that omits scratch. Explicit
 scratch must be the direct result of `pl.tile.create` with the same dtype, shape,
 layout and memory space. `MaterializeAsyncSessions` rejects slices, extracts and

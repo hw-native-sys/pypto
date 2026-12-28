@@ -9,7 +9,7 @@ The pass specializes functions by URMA domain layout when necessary. In each InC
 | Stage | What it does | Why the order matters |
 | ----- | ------------ | --------------------- |
 | 1. Deduplicate | Reuse the dominating session for each proven URMA workspace in the same AIV scope | Preserve each post's remote context, address and offset. |
-| 2. Bind | Stamps each submission's completion mode, and gives an event-only `wait_event` the session that submitted its transfer | Runs last so a binding names the session that survived stage 1, never one just removed. |
+| 2. Bind | Bind UB scratch, stamp completion modes and supply the submitting session to event-only waits | Runs last so a binding names the session that survived stage 1, never one just removed. |
 
 Before merging, the pass checks that each scratch operand of `pld.system.make_session`
 is defined directly by `tile.create`. A slice can turn into a separate `tile.extract`
@@ -24,11 +24,16 @@ Configuration never disqualifies an otherwise eligible URMA session.
 Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's event is consumed by `pld.system.defer_wait_event`, which is how the Ascend backend chooses between an ISA submission with an in-kernel wait and Simpler task completion. It is classified with the same walk `AsyncHandleProvenance` uses, so the pass and that property cannot disagree about which consumer owns an event.
 
 After merging, the pass resolves each Tile PUT or GET through aliases and policy views.
-It creates a `[1, 2048]` UINT8 Vec tile at the surviving URMA constructor and passes
-the same tile to every post on that physical queue. The explicit use keeps staged
-WQEs live through the last post, including a batch that spans a loop or a policy
-change. Unused sessions need no tile. Independent queues with overlapping lifetimes
-receive separate storage.
+The fifth operand references the physical session's UINT8 Vec tile, keeping it live
+through the last submission. A compiler-created `tile.create` immediately precedes
+its constructor in the same branch or loop.
+
+- **A3 RDMA** requires an InCore constructor. The pass checks the Vec placement of
+  explicit scratch or creates a `[1, 512]` tile for each constructor that omits it.
+  The native builder needs this storage even when the result is discarded.
+- **A5 URMA** receives a `[1, 2048]` tile per physical queue with Tile submissions.
+  The queue retains staged WQEs across loops and policy changes. Unused constructors
+  need no tile. Independent live queues receive separate storage.
 
 ## Contract and limits
 

@@ -856,7 +856,8 @@ def materialize_async_sessions() -> Pass:
     group can share a visible ``pld.system.make_session`` result on the same AIV.
     Without HOST bindings, reuse requires the same originating window. Configured
     URMA sessions share a queue with a warning and keep their own policies. RDMA sessions
-    stay separate. URMA tile posts share WQE scratch per physical session.
+    stay separate and bind explicit or compiler-allocated Vec scratch. Tile PUTs
+    and GETs reference the scratch of their physical RDMA or URMA session.
 
     Branches and loops may reuse outer sessions. Sessions created inside stay
     local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both

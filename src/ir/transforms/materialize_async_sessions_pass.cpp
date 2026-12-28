@@ -77,8 +77,8 @@
  *     and a policy view at each original site that needs independent settings.
  *  2. ``SessionConsumerBinder`` stamps each submission's completion mode and gives an
  *     event-only ``wait_event`` the session its transfer was issued on. It runs last so a
- *     binding names the session that survived stage 1. For each physical URMA queue with
- *     tile submissions it binds one UB tile to the constructor and to every post.
+ *     binding names the session that survived stage 1. RDMA constructors and physical
+ *     URMA queues with tile submissions each bind one UB tile through their last post.
  *
  * Naming an inline ``make_session`` operand is *not* one of those steps. A session is
  * mutable state shared by reference, so an operand that is not a ``Var`` cannot be referred
@@ -140,6 +140,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
 #include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
@@ -177,15 +178,15 @@ struct SessionSite {
   size_t group;
 };
 
-bool IsUrmaSession(const CallPtr& call) {
-  constexpr int urma = static_cast<int>(CommEngine::kURMA);
-  return IsOp(call, "pld.system.make_session") && call->GetKwarg<int>("engine", urma) == urma;
+bool IsRdmaSession(const CallPtr& call) {
+  return IsOp(call, "pld.system.make_session") &&
+         call->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA);
 }
 
 /// Validate constructor scratch and record where a new owner can take the queue.
 class SessionMergeAnalysis : public IRVisitor {
  public:
-  SessionMergeAnalysis(SessionOrigins& origins, UrmaWorkspaces& workspaces, const std::string& function,
+  SessionMergeAnalysis(SessionOrigins& origins, UrmaWorkspaces& workspaces, const Function& function,
                        AsyncHandleDefinitions& definitions)
       : origins_(origins), workspaces_(workspaces), function_(function), definitions_(definitions) {}
 
@@ -193,9 +194,10 @@ class SessionMergeAnalysis : public IRVisitor {
   std::unordered_set<const Stmt*> loops_with_barriers;
   std::unordered_set<const Stmt*> overwritten_configs;
   bool has_domains = false;
+  bool has_implicit_rdma = false;
 
   bool IsConfigured(const VarPtr& session) const { return configured_.count(session.get()) != 0; }
-  const std::string& FunctionName() const { return function_; }
+  const std::string& FunctionName() const { return function_.name_; }
 
   void VisitStmt(const StmtPtr& stmt) override {
     // A barrier late in a loop can invalidate the first use on its next
@@ -265,19 +267,33 @@ class SessionMergeAnalysis : public IRVisitor {
         pending_.erase(handle.get());
       }
     }
-    if (IsOp(op, "pld.system.make_session") && op->args_.size() == 2) {
-      // CanonicalizeTileSlice can turn one slice into a separate extract at
-      // each use. Only a direct allocation keeps the constructor's UB live
-      // through the last submission. Do not follow scratch aliases here.
-      const auto scratch = AsVarLike(op->args_[1]);
-      CHECK_SPAN(scratch && tile_creates_.count(scratch.get()), op->span_)
-          << "pld.system.make_session scratch must come directly from pl.tile.create. "
-             "Omit scratch to let the compiler allocate it.";
-    }
+    if (IsOp(op, "pld.system.make_session")) CheckScratch(op);
     IRVisitor::VisitExpr_(op);
   }
 
  private:
+  void CheckScratch(const CallPtr& op) {
+    const bool rdma = IsRdmaSession(op);
+    if (rdma) {
+      CHECK_SPAN(IsInCoreType(function_.func_type_), op->span_) << "RDMA sessions require InCore execution";
+      has_implicit_rdma |= op->args_.size() == 1;
+    }
+    if (op->args_.size() != 2) return;
+    // CanonicalizeTileSlice can turn one slice into a separate extract at
+    // each use. Only a direct allocation keeps the constructor's UB live
+    // through the last submission. Do not follow scratch aliases here.
+    const auto scratch = AsVarLike(op->args_[1]);
+    CHECK_SPAN(scratch && tile_creates_.count(scratch.get()), op->span_)
+        << "pld.system.make_session scratch must come directly from pl.tile.create. "
+           "Omit scratch to let the compiler allocate it.";
+    if (rdma) {
+      // The normal pipeline has resolved the placement of explicit tiles by now.
+      const auto tile = As<TileType>(scratch->GetType());
+      CHECK_SPAN(tile && tile->GetMemorySpace() == MemorySpace::Vec, op->span_)
+          << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
+    }
+  }
+
   void ObserveOpaqueCall() {
     // An unknown callee may read the handle, including on the next iteration.
     ++policy_reads_;
@@ -288,7 +304,7 @@ class SessionMergeAnalysis : public IRVisitor {
     // A3 RDMA sessions own separate scratch and never claim an URMA queue.
     if (!IsUrmaSession(call)) return;
     auto window = origins_.Of(call);
-    const size_t group = window ? workspaces_.ClassOf(function_, window.get()) : 0;
+    const size_t group = window ? workspaces_.ClassOf(FunctionName(), window.get()) : 0;
     has_domains = has_domains || group != 0;
     sites.emplace(stmt, SessionSite{result, window.get(), group});
     if (!result || !group) ++barriers_;
@@ -296,7 +312,7 @@ class SessionMergeAnalysis : public IRVisitor {
 
   SessionOrigins& origins_;
   UrmaWorkspaces& workspaces_;
-  const std::string& function_;
+  const Function& function_;
   AsyncHandleDefinitions& definitions_;
   struct PendingConfig {
     size_t index;
@@ -515,46 +531,68 @@ class SessionMaterializer : public IRMutator {
   const SessionMergeAnalysis& analysis_;
 };
 
-// Discover workspace uses on the final physical queues, after deduplication.
-// The constructor must bind the very same tile used by every submission, even
-// through aliases and policy views. Key by SSA identity, not by Call pointer.
-class UrmaWqeScratch : public IRMutator {
+// Resolve scratch on the final physical sessions. A post identifies its
+// owner by SSA identity, even through aliases or URMA policy views.
+class SessionScratch : public IRMutator {
  public:
   ExprPtr ForSession(const AsyncHandleDefinitions::Definition& physical, const Span& span) {
     const auto builder = As<Call>(physical.value);
-    if (!IsUrmaSession(builder)) return nullptr;
-    if (builder->args_.size() == 2) return builder->args_[1];  // Already materialized.
+    if (!IsOp(builder, "pld.system.make_session")) return nullptr;
+    // An explicit RDMA allocation or a previously materialized session.
+    if (builder->args_.size() == 2) return builder->args_[1];
     const auto owner = AsVarLike(physical.identity);
-    INTERNAL_CHECK_SPAN(owner, span) << "URMA submission requires a physical session variable";
+    INTERNAL_CHECK_SPAN(owner, span) << "Async submission requires a physical session variable";
     auto [it, inserted] = allocations_.try_emplace(owner.get());
-    if (inserted) {
-      const auto& loc = builder->span_;
-      auto dim = [&](int64_t n) { return std::make_shared<ConstInt>(n, DataType::INDEX, loc); };
-      auto shape = tile_conversion_utils::MakeShapeTuple({dim(1), dim(kUrmaWqeScratchBytes)}, loc);
-      auto create = OpRegistry::GetInstance().Create(
-          "tile.create", {shape}, {{"dtype", DataType::UINT8}, {"target_memory", MemorySpace::Vec}}, loc);
-      auto tile = std::make_shared<Var>("urma_wqe_scratch", create->GetType(), loc);
-      it->second = std::make_shared<AssignStmt>(tile, create, loc);
-    }
+    if (inserted) it->second = Allocate(builder);
     return it->second->var_;
   }
 
-  StmtPtr Bind(const StmtPtr& body) { return allocations_.empty() ? body : VisitStmt(body); }
+  StmtPtr Bind(const StmtPtr& body, bool has_implicit_rdma) {
+    return allocations_.empty() && !has_implicit_rdma ? body : VisitStmt(body);
+  }
 
  private:
+  static AssignStmtPtr Allocate(const CallPtr& builder) {
+    const auto& loc = builder->span_;
+    const bool rdma = IsRdmaSession(builder);
+    const auto bytes = rdma ? kRdmaScratchBytes : kUrmaWqeScratchBytes;
+    auto dim = [&](int64_t n) { return std::make_shared<ConstInt>(n, DataType::INDEX, loc); };
+    auto shape = tile_conversion_utils::MakeShapeTuple({dim(1), dim(bytes)}, loc);
+    auto create = OpRegistry::GetInstance().Create(
+        "tile.create", {shape}, {{"dtype", DataType::UINT8}, {"target_memory", MemorySpace::Vec}}, loc);
+    auto tile = std::make_shared<Var>(rdma ? "rdma_scratch" : "urma_wqe_scratch", create->GetType(), loc);
+    return std::make_shared<AssignStmt>(tile, create, loc);
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    const auto it = allocations_.find(op->var_.get());
-    if (it == allocations_.end()) return op;
-    // Keep allocation and construction in the same branch or loop. A zero-trip
-    // path must not acquire a queue or extend another session's UB lifetime.
-    const auto call = As<Call>(op->value_);
-    INTERNAL_CHECK_SPAN(IsUrmaSession(call) && call->args_.size() == 1, op->span_)
-        << "Expected an unbound URMA session constructor";
+    return BindConstructor(op, As<Call>(op->value_), op->var_.get());
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    return BindConstructor(op, As<Call>(op->expr_), nullptr);
+  }
+
+  StmtPtr BindConstructor(const StmtPtr& stmt, const CallPtr& call, const Var* owner) const {
+    if (!IsOp(call, "pld.system.make_session") || call->args_.size() != 1) return stmt;
+    const auto it = allocations_.find(owner);
+    // RDMA reads metadata during construction, even when the handle is
+    // discarded. URMA only needs WQE storage when a transfer uses the queue.
+    if (it == allocations_.end() && !IsRdmaSession(call)) return stmt;
+    auto allocation = it == allocations_.end() ? Allocate(call) : it->second;
     auto builder = MutableCopy(call);
-    builder->args_.push_back(it->second->var_);
-    auto bind = MutableCopy(op);
-    bind->value_ = builder;
-    return SeqStmts::Flatten({it->second, bind}, op->span_);
+    builder->args_.push_back(allocation->var_);
+    // Keep allocation and construction together in the original branch or loop.
+    StmtPtr bound;
+    if (auto assign = As<AssignStmt>(stmt)) {
+      auto updated = MutableCopy(assign);
+      updated->value_ = std::move(builder);
+      bound = updated;
+    } else {
+      auto updated = MutableCopy(As<EvalStmt>(stmt));
+      updated->expr_ = std::move(builder);
+      bound = updated;
+    }
+    return SeqStmts::Flatten({allocation, bound}, stmt->span_);
   }
 
   std::unordered_map<const Var*, AssignStmtPtr> allocations_;
@@ -588,7 +626,9 @@ class SessionConsumerBinder : public IRMutator {
   SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred)
       : definitions_(body), deferred_(deferred) {}
 
-  StmtPtr Bind(const StmtPtr& body) { return scratch_.Bind(VisitStmt(body)); }
+  StmtPtr Bind(const StmtPtr& body, bool has_implicit_rdma) {
+    return scratch_.Bind(VisitStmt(body), has_implicit_rdma);
+  }
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -667,7 +707,7 @@ class SessionConsumerBinder : public IRMutator {
                                   call->kwargs_, call->attrs_, call->GetType(), call->span_);
   }
 
-  UrmaWqeScratch scratch_;
+  SessionScratch scratch_;
   const Var* current_lhs_ = nullptr;
   AsyncHandleDefinitions definitions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
@@ -722,7 +762,7 @@ Pass MaterializeAsyncSessions() {
       SessionOrigins origins(&definitions,
                              [&aliases](const ExprPtr& arg) { return aliases.ResolveCtx(arg); });
 
-      SessionMergeAnalysis collector(origins, workspaces, func->name_, definitions);
+      SessionMergeAnalysis collector(origins, workspaces, *func, definitions);
       collector.VisitStmt(body);
       std::unordered_map<const Var*, VarPtr> subst;
       SessionMaterializer materializer(&subst, collector);
@@ -732,7 +772,7 @@ Pass MaterializeAsyncSessions() {
       // Stage 2: bind consumers to the sessions that survived stage 1.
       if (has_submissions) {
         SessionConsumerBinder consumers(body, deferred);
-        body = consumers.Bind(body);
+        body = consumers.Bind(body, collector.has_implicit_rdma);
       }
 
       if (body.get() == func->body_.get()) continue;

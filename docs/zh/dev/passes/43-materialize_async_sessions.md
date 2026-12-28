@@ -9,7 +9,7 @@ Pass 按需根据 URMA 通信域布局特化函数。在每个 InCore 函数体�
 | 阶段 | 作用 | 顺序的意义 |
 | ---- | ---- | ---------- |
 | 1. 去重（Deduplicate） | 在同一 AIV 作用域中，对已确认共享 URMA 工作区的窗口复用支配后续调用的 session | 保留每笔提交的远端上下文、地址与偏移。 |
-| 2. 绑定（Bind） | 为每个提交标记完成模式，并为仅带事件的 `wait_event` 补上提交该传输的 session | 放在最后，绑定才会指向阶段 1 之后存活的 session，而不是刚被删除的那个。 |
+| 2. 绑定（Bind） | 绑定 UB scratch，标记完成模式，并为仅带事件的 `wait_event` 补上提交该传输的 session | 放在最后，绑定才会指向阶段 1 之后存活的 session，而不是刚被删除的那个。 |
 
 合并前，Pass 检查 `pld.system.make_session` 的 scratch 操作数是否由 `tile.create` 直接定义。
 切片可能在每个使用点分别转换为 `tile.extract`，导致内存规划器过早复用构造时绑定的 UB。
@@ -21,10 +21,15 @@ Pass 按需根据 URMA 通信域布局特化函数。在每个 InCore 函数体�
 
 阶段 2 的完成模式（`"wait"` 或 `"defer"`）记录传输的 event 是否由 `pld.system.defer_wait_event` 消费，Ascend 后端据此选择 ISA 提交并在核内等待，或由 Simpler 处理任务完成。其判定复用 `AsyncHandleProvenance` 的同一次遍历，因此 Pass 与该属性不会对"哪个消费者拥有该 event"产生分歧。
 
-合并后，Pass 沿别名和策略视图追溯每个 Tile PUT 或 GET 的物理队列，在保留的 URMA 构造点
-创建一个 `[1, 2048]` UINT8 Vec tile，并将同一个 tile 传给该队列的每次提交。
-显式使用让暂存 WQE 的空间一直保留到最后一次提交，覆盖跨循环或策略切换的批次。
-未用于传输的 session 无需分配 tile。生命周期重叠的独立队列使用各自的存储空间。
+合并后，Pass 沿别名和策略视图追溯每个 Tile PUT 或 GET 的物理 session。
+第五个操作数引用该 session 的 UINT8 Vec tile，将其保留到最后一次提交。
+编译器插入的 `tile.create` 紧邻构造点之前，保留在原分支或循环中。
+
+- **A3 RDMA** 要求在 InCore 函数内构造 session。Pass 检查显式 scratch 的 Vec 放置，
+  或为每个省略 scratch 的构造点创建一个 `[1, 512]` tile。即使丢弃结果，原生构造函数也需要这块存储。
+- **A5 URMA** 为每个有 Tile 提交的物理队列分配一个 `[1, 2048]` tile。
+  队列跨循环和策略切换保留暂存的 WQE。未提交传输的构造点无需分配 tile。
+  生命周期重叠的独立队列使用各自的存储空间。
 
 ## 契约与边界
 

@@ -330,7 +330,6 @@ void BindBackend(nb::module_& m) {
 
   using backend::AscendUrmaSpec;
   nb::class_<AscendUrmaSpec>(backend_mod, "AscendUrmaSpec", "Ascend URMA scratch requirements")
-      .def_ro("scatter_scratch_bytes", &AscendUrmaSpec::scatter_scratch_bytes)
       .def_ro("wqe_scratch_bytes", &AscendUrmaSpec::wqe_scratch_bytes);
   backend_mod.def(
       "get_ascend_urma_spec",

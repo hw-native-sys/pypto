@@ -2851,7 +2851,7 @@ def test_urma_ub_scratch_preserves_explicit_submit_output(tmp_path):
     assert len(fetch.return_types) == 1
     files = generate(program, str(tmp_path), skip_ptoas=True)
     orch = files["orchestration/chip.cpp"]
-    assert "urma_scatter_scratch" not in orch
+    assert orch.count(".add_output(") == 2, orch
     assert "add_output(ext_dst)" in orch, orch
     assert "add_input(ext_dst)" in orch, orch
 
@@ -2895,7 +2895,8 @@ def test_urma_get_mix_members_omit_gm_scratch(tmp_path):
     for name in ("cube", "vector", "group"):
         func = program.get_function(name)
         assert func is not None
-        assert "__urma_scatter_scratch" not in [p.name_hint for p in func.params]
+        # Only the two endpoints and peer are user data. Contexts are a suffix.
+        assert len([p for p in func.params if not isinstance(p.type, ir.CommCtxType)]) == 3
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
         pytest.skip("Requires PTOAS, CANN and PTO-ISA to compile MIX wrappers")
     pytest.importorskip("simpler_setup")
@@ -3518,7 +3519,7 @@ def test_urma_public_compile_shares_wqe_scratch(tmp_path, case):
     backend.reset_for_testing()
     compiled = ir.compile(P, output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
     orch = (compiled.output_dir / "orchestration/main.cpp").read_text()
-    assert "urma_scatter_scratch" not in orch
+    assert ".add_output(" not in orch, orch
     source = (compiled.output_dir / "kernels/aiv/transfer.cpp").read_text()
     assert "GatherSegment" not in source
     assert "pypto_urma_deferred_put_f32(" in source

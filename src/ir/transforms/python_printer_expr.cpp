@@ -500,8 +500,10 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   const bool dimension_call = orchestration_function_ && IsOp(op, "tensor.dim");
   // Only the private dump format can restore a compiler-generated empty launch.
   const bool empty_launch = IsOp(op, "system.task_dummy") && op->HasAttr(kAttrEmptySpmdLaunch);
-  // Physical async transfers carry compiler-only operands and have no DSL spelling.
-  if (!IsTileEventTransfer(op) && !storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
+  // Physical transfers and URMA sessions with a compiler-supplied WQE tile
+  // have no public DSL spelling. RDMA accepts an explicit scratch tile.
+  const bool internal_async = IsTileEventTransfer(op) || (op->args_.size() == 2 && IsUrmaSession(op));
+  if (!internal_async && !storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
       !empty_launch &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);

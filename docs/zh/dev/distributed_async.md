@@ -201,7 +201,7 @@ PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚�
 
 两端必须是同一 RDMA-only DEVICE 域中的注册窗口，dtype 相同且物理连续。
 默认 QP 0；请求正长度、64 字节对齐，且不大于 INT32_MAX。
-省略 scratch 时，`ConvertTensorToTileOps` 在每个 RDMA 构造点前创建一个
+省略 scratch 时，`MaterializeAsyncSessions` 在每个 RDMA 构造点前创建一个
 静态形状为 `[1, 512]` 的行主序 UINT8 Vec tile。显式传入的 scratch 必须是
 `pl.tile.create` 的直接结果，并满足相同的 dtype、形状、布局和内存空间要求。
 `MaterializeAsyncSessions` 在合并前拒绝切片、`tile.extract` 的结果和别名。

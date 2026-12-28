@@ -43,7 +43,6 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -83,26 +82,6 @@ struct ScratchSpec {
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
                                op_predicates::IsTilePipeInitializer};
-
-class RdmaScratchChecker : public IRVisitor {
- public:
-  explicit RdmaScratchChecker(const FunctionPtr& func) : incore_(IsInCoreType(func->func_type_)) {}
-
- private:
-  void VisitExpr_(const CallPtr& op) override {
-    // TensorToTile already bound the UB workspace. Its final placement
-    // becomes available after InferTileMemorySpace.
-    if (IsOp(op, "pld.system.make_session") &&
-        op->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
-      CHECK_SPAN(incore_, op->span_) << "RDMA sessions require InCore execution";
-      const auto scratch = op->args_.size() == 2 ? As<TileType>(op->args_[1]->GetType()) : nullptr;
-      CHECK_SPAN(scratch && scratch->GetMemorySpace() == MemorySpace::Vec, op->span_)
-          << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
-    }
-    IRVisitor::VisitExpr_(op);
-  }
-  bool incore_;
-};
 
 class ScratchUseFinder : public IRVisitor {
  public:
@@ -162,8 +141,7 @@ void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
   }
 }
 
-// Keep all old writable indices stable, including for URMA. CommCtx arguments
-// are a separately materialized suffix and must stay at the end.
+// Keep writable indices stable and leave the trailing CommCtx arguments last.
 struct ScratchBinding {
   VarPtr param;
   std::ptrdiff_t position;
@@ -386,17 +364,15 @@ Pass InjectGMPipeBuffer() {
     if (!backend::BackendConfig::IsConfigured()) {
       return program;
     }
+    const auto* backend = PassContext::CurrentBackend();
+    const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
+    if (!cc || !cc->requires_gm_pipe_buffer) return program;
     std::vector<FunctionPtr> functions;
     functions.reserve(program->functions_.size());
     for (const auto& [gvar, func] : program->functions_) {
       functions.push_back(func);
     }
-    const auto* backend = PassContext::CurrentBackend();
-    const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
-    for (const auto& func : functions) {
-      if (func->body_) RdmaScratchChecker(func).VisitStmt(func->body_);
-    }
-    if (!cc || !cc->requires_gm_pipe_buffer || !InjectScratchInPlace(functions, kPipeScratch)) return program;
+    if (!InjectScratchInPlace(functions, kPipeScratch)) return program;
     return std::make_shared<Program>(functions, program->name_, program->span_);
   };
 

@@ -16,14 +16,12 @@ codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量�
 按 `(pipe id, direction)` 分配互不重叠的 GM 区域，从而让 PTO codegen 可以独立映射
 每条 frontend pipe。
 
-A5 URMA 在 [session 专用的 UB 存储区](43-materialize_async_sessions.md) 中暂存 WQE，无需为每个任务传递描述符张量。
+A3 RDMA 和 A5 URMA 的 UB tile 由 [MaterializeAsyncSessions](43-materialize_async_sessions.md)
+统一管理，两者都无需为每个任务传递 GM 描述符张量。
 
 GM pipe 工作区作为最后一个 `Out` 参数插入，位于末尾的通信上下文之前。非 void 函数在原有返回值之后
 返回工作区参数本身。调用者只提取原先使用的结果。例如，`Submit` 的结果从 `(out, tid)` 变为
 `(out, scratch, tid)`，调用者读取第 0 和第 2 项。void 函数保持原状。
-
-对于 A3 RDMA，本 Pass 检查 session 是否在 InCore 函数中构造，以及
-`ConvertTensorToTileOps` 已绑定的 UB tile 是否最终分配在 Vec 空间。
 
 **前置要求**：
 

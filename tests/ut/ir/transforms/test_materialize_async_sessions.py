@@ -65,6 +65,44 @@ def test_reuses_same_context_session_in_a_straight_line_region():
     ir.assert_structural_equal(passes.materialize_async_sessions()(after), after)
 
 
+def test_unused_rdma_constructors_still_need_metadata_storage():
+    # Native RDMA construction reads metadata before the first submission.
+    # This also applies to an EvalStmt with no SSA handle to look up later.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+            ctx = pld.system.get_comm_ctx(window)
+            _unused = pld.system.make_session(ctx, engine=pld.CommEngine.RDMA)
+            pld.system.make_session(ctx, engine=pld.CommEngine.RDMA)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+            ctx = pld.system.get_comm_ctx(window)
+            first = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            _unused = pld.system.make_session(ctx, first, engine=pld.CommEngine.RDMA)
+            second = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            pld.system.make_session(ctx, second, engine=pld.CommEngine.RDMA)
+
+    after = passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(passes.materialize_async_sessions()(after), after)
+
+
+def test_discarded_rdma_constructor_requires_incore():
+    @pl.program
+    class Before:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+            ctx = pld.get_comm_ctx(window)
+            pld.system.make_session(ctx, engine=pld.CommEngine.RDMA)
+
+    with pytest.raises(ValueError, match="RDMA sessions require InCore"):
+        passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
+
+
 def test_explicit_rdma_sessions_keep_their_scratch_and_construction_sites():
     @pl.program
     class Before:

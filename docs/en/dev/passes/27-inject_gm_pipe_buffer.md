@@ -16,16 +16,13 @@ are codegen responsibilities: codegen sizes bidirectional `dir_mask=3` pipes as 
 workspace, and otherwise allocates disjoint GM regions per `(pipe id, direction)` so PTO codegen can map
 each explicit frontend pipe independently.
 
-A5 URMA uses [session-local UB storage](43-materialize_async_sessions.md) for WQEs and
-requires no per-dispatch descriptor tensor.
+[MaterializeAsyncSessions](43-materialize_async_sessions.md) manages the UB tiles
+for A3 RDMA and A5 URMA. Neither requires a per-dispatch GM descriptor tensor.
 
 The GM pipe workspace becomes the last `Out` parameter, before trailing communication contexts.
 Non-void functions append the workspace parameter itself to their returns. Callers project
 only the results they used before. For example, a `Submit` returning `(out, tid)` now returns
 `(out, scratch, tid)`, and the caller reads slots 0 and 2. Void functions stay void.
-
-For A3 RDMA, the pass checks that the session runs in an InCore function and that
-its UB tile resolves to Vec. `ConvertTensorToTileOps` already bound that tile.
 
 **Requirements**:
 
