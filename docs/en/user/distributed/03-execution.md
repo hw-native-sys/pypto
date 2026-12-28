@@ -122,6 +122,8 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | Dynamically register a compatible program after worker initialization. |
 | `rt.unregister_program(compiled)` | Drain dispatches, release program-scoped persistent domains, and unregister callables. Returns `False` if not registered. |
 | `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Atomically register `new_compiled` reusing `old_compiled`'s pre-fork intermediate frames, optionally unregistering `old_compiled`. |
+| `rt.fork_shm_layout_signature(compiled)` | Return canonical sorted `(name, shape, dtype)` signature of a program's pre-fork `FORK_SHM` scratch tensors. |
+| `rt.is_fork_shm_layout_compatible(donor, candidate)` | Return `True` if `candidate` has no `FORK_SHM` scratch tensors or matches live `donor`'s canonical layout signature. |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate an owned resident tensor. `init` copies from the host once. |
 | `rt.free_tensor(tensor)` | Release an owned resident tensor. |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged H2D copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_host_ptr + src_offset` into `dst_dev_ptr + dst_offset`. `dst_offset + nbytes` must fit the device allocation. A host `torch.Tensor` source only needs to be CPU-contiguous and may be created after `prepare()`. |
@@ -444,7 +446,10 @@ and `rt.unregister_program(compiled_a)`:
   A program with host intermediates must pass
   `reuse_base_tensors_from=donor` (or use `replace_program`) where `donor` is a
   currently registered program with matching intermediate tensor keys, shapes,
-  and dtypes. Otherwise registration raises `RuntimeError`.
+  and dtypes. Call `rt.fork_shm_layout_signature(compiled)` or
+  `rt.is_fork_shm_layout_compatible(donor, candidate)` to preflight compatibility;
+  on mismatch, registration raises `RuntimeError` with per-key diffs while
+  leaving live frames intact.
 - **Single- vs multi-program dispatch:** having two or more live programs puts
   the worker in multi-program mode, where the `rt(*args)` shortcut is ambiguous
   and raises `TypeError` — dispatch explicitly via `rt.run(...)`. Unregistering

@@ -96,6 +96,8 @@ with compiled.prepare() as rt:
 | `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | 在 worker 初始化之后动态注册兼容程序。 |
 | `rt.unregister_program(compiled)` | 排空派发、释放该程序作用域内的持久域并注销 callable；未注册时返回 `False`。 |
 | `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 原子地注册 `new_compiled` 并复用 `old_compiled` 的 fork 前中间张量帧，可选注销 `old_compiled`。 |
+| `rt.fork_shm_layout_signature(compiled)` | 返回程序 fork 前 `FORK_SHM` 临时张量的规范排序 `(name, shape, dtype)` 签名。 |
+| `rt.is_fork_shm_layout_compatible(donor, candidate)` | 若 `candidate` 无 `FORK_SHM` 临时张量或与存活 `donor` 的规范布局签名一致，返回 `True`。 |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | 分配自有的设备驻留张量。`init` 从 Host 拷贝一次。 |
 | `rt.free_tensor(tensor)` | 释放自有的设备驻留张量。 |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | 显式 staged H2D 拷贝。`dst_offset` 和 `src_offset` 用于子区间传输：从 `src_host_ptr + src_offset` 拷贝到 `dst_dev_ptr + dst_offset`。`dst_offset + nbytes` 必须落在 device 分配内。host `torch.Tensor` 源只需为 CPU 连续张量，可在 `prepare()` 后创建。 |
@@ -373,8 +375,10 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
   `FORK_SHM` host 中间张量。不含 host 中间张量的程序可直接注册。
   含 host 中间张量的程序必须通过
   `reuse_base_tensors_from=donor`（或使用 `replace_program`）指定一个当前仍在
-  注册表中且中间张量键名、形状、dtype 完全匹配的基准程序，否则会抛出
-  `RuntimeError`。
+  注册表中且中间张量键名、形状、dtype 完全匹配的基准程序。可通过
+  `rt.fork_shm_layout_signature(compiled)` 或
+  `rt.is_fork_shm_layout_compatible(donor, candidate)` 预检兼容性；不匹配时会
+  抛出包含逐键差异的 `RuntimeError`，且不会改动线上帧。
 - **单程序与多程序模式切换**：当同时存在两个及以上已注册程序时，worker 进入多程序
   模式，此时 `rt(*args)` 快捷调用含义不明确会抛出 `TypeError`，必须显式调用
   `rt.run(...)`。注销到仅剩一个程序后，`rt(*args)` 会恢复可用并指向剩余程序；

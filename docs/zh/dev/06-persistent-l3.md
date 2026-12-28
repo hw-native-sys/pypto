@@ -74,7 +74,12 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 - **Fork 前 `FORK_SHM` 复用（`reuse_base_tensors_from`）**：子进程无法访问
   `init()` 之后新创建的 host 共享内存。没有 HOST 临时张量的程序可直接注册。
   否则必须传入一个仍在注册表中的 `reuse_base_tensors_from` 基准程序，且其
-  探测出的中间张量在键名、形状与 dtype 上完全一致。新程序会复用基准程序的两份
+  探测出的中间张量在键名、形状与 dtype 上完全一致。可调用
+  `fork_shm_layout_signature(compiled)` 查询程序规范排序后的
+  `(name, shape, dtype)` 签名（已注册程序直接读取记录布局，不会重复调用分配器），
+  或调用 `is_fork_shm_layout_compatible(donor, candidate)` 在热替换前预检兼容性。
+  布局不匹配时，注册会立即失败并报出逐键差异（新增、缺失或变化的
+  `(shape, dtype)`），且不会改动线上帧或 `_states`。新程序会复用基准程序的两份
   worker 全局 `_DispatchFrame` 槽位，即使之后注销基准程序，这些槽位依然有效。
 - **单调 `domain_prefix` 隔离与回收**：每个使用内部通信域的动态注册程序都会获
   得严格递增的 `p{k}:` 前缀，确保其保留的 `CommDomain` 不会与历史程序或外部域
@@ -82,7 +87,9 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
   `abandoned` frame 时立即拒绝），在底层运行时暴露 `self._w.live_domains` 时按
   非空 `domain_prefix` 精准释放该程序保留的内部通信域（不影响外部 `CommDomain`；
   未提供 `live_domains` 时回退到 `self._w._live_domains`，两者均未提供时跳过此步
-  并由 `close()` 统一回收），随后注销全部 callable 句柄。若清理过程发生部分失败，未完成释放的域与句柄
+  并由 `close()` 统一回收），注销全部 callable 句柄，并同步清除该程序参数在
+  `_bound_host_views` 与 `_validated_shards` 中的缓存项（同时从
+  `_ready_domain_prefixes` 移除其 `domain_prefix`）。若清理过程发生部分失败，未完成释放的域与句柄
   会保留在状态中以便重试。
 - `replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)`
   在 worker 派发锁内原子地完成注册与可选注销，并始终同步维护 `_multi_program`

@@ -21,8 +21,16 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from pypto.ir import DistributedConfig
+from pypto.ir.param_info import ParamInfo
+from pypto.pypto_core import DataType
+from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import distributed_runner
-from pypto.runtime.distributed_runner import DistributedWorker, _ChipCallables
+from pypto.runtime.distributed_runner import (
+    DistributedWorker,
+    _BoundHostView,
+    _ChipCallables,
+    _ValidatedShards,
+)
 
 
 class _DummyDomainHandle:
@@ -100,12 +108,17 @@ class _PinnedSimplerWorker(_LegacySimplerWorker):
         self._live_domains: dict[str, _DummyDomainHandle] = {}
 
 
-def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
+def _make_compiled(
+    name: str,
+    *,
+    num_sub_workers: int = 1,
+    param_infos: list[ParamInfo] | None = None,
+) -> MagicMock:
     prog = MagicMock(name=f"Compiled_{name}")
     prog.platform = "a2a3sim"
     prog.output_dir = Path(f"/tmp/fake_{name}")
     prog._distributed_config = DistributedConfig(device_ids=[0, 1], num_sub_workers=num_sub_workers)
-    prog._get_metadata.return_value = ([], [], [])
+    prog._get_metadata.return_value = (list(param_infos or []), [], [])
     return prog
 
 
@@ -723,6 +736,337 @@ def test_register_program_preserves_calendar_and_pgo_opt_out(
         assert chip_cids["shared_chip"].disable_pgo is True
         assert chip_cids["hbg_chip"].disable_pgo is True
         assert chip_cids["plain_chip"].disable_pgo is False
+    finally:
+        dw.close()
+
+
+def _fake_param(name: str) -> ParamInfo:
+    return ParamInfo(name=name, shape=[4], dtype=DataType.FP32, direction=ParamDirection.InOut)
+
+
+def _seed_descriptor_caches(dw: DistributedWorker, compiled: Any) -> list[tuple[int, int]]:
+    """Populate both _bound_host_views and _validated_shards for every param & slot of *compiled*."""
+    keys: list[tuple[int, int]] = []
+    for info in dw._states[compiled]["param_infos"]:
+        for frame in dw._dispatch_frames:
+            key = (frame.slot_id, id(info))
+            dw._bound_host_views[key] = _BoundHostView(
+                info,
+                MagicMock(),
+                (0, 16, 0, torch.Size([4]), (1,), torch.float32),
+                MagicMock(),
+            )
+            dw._validated_shards[key] = _ValidatedShards(info, MagicMock(), ((0, 100),), (MagicMock(),))
+            keys.append(key)
+    return keys
+
+
+def test_fork_shm_layout_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    p0 = _make_compiled("p0")
+    p_unreg = _make_compiled("p_unreg")
+    p_empty = _make_compiled("p_empty")
+    p_bad = _make_compiled("p_bad")
+    calls: dict[str, int] = {"p0": 0, "p_unreg": 0}
+
+    def alloc_p0(tensors: dict[str, Any]) -> None:
+        calls["p0"] += 1
+        tensors["b"] = torch.zeros((2, 3), dtype=torch.float16)
+        tensors["a"] = torch.zeros((4,), dtype=torch.int32)
+
+    def alloc_unreg(tensors: dict[str, Any]) -> None:
+        calls["p_unreg"] += 1
+        tensors["z"] = torch.zeros((1,), dtype=torch.float32)
+        tensors["a"] = torch.zeros((2,), dtype=torch.int64)
+
+    def alloc_bad(tensors: dict[str, Any]) -> None:
+        tensors["not_a_tensor"] = "bad_value"
+
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {p0.output_dir: alloc_p0, p_unreg.output_dir: alloc_unreg, p_bad.output_dir: alloc_bad},
+        {},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        # __init__ probes p0 once per dispatch frame (2 slots);
+        # querying the live donor must not re-invoke alloc_fn.
+        assert calls["p0"] == 2
+        expected_p0 = (("a", (4,), torch.int32), ("b", (2, 3), torch.float16))
+        assert dw.fork_shm_layout_signature(p0) == expected_p0
+        assert calls["p0"] == 2
+
+        # Unregistered program probes via _load_orch_entry into a fresh temp dict
+        # and returns the sorted canonical order.
+        expected_unreg = (("a", (2,), torch.int64), ("z", (1,), torch.float32))
+        assert dw.fork_shm_layout_signature(p_unreg) == expected_unreg
+        assert calls["p_unreg"] == 1
+
+        # Missing alloc_fn produces an empty signature.
+        assert dw.fork_shm_layout_signature(p_empty) == ()
+
+        # Non-tensor layout entry raises a contextual TypeError naming the key and actual type.
+        with pytest.raises(TypeError, match="not_a_tensor.*str"):
+            dw.fork_shm_layout_signature(p_bad)
+    finally:
+        dw.close()
+
+
+def test_is_fork_shm_layout_compatible(monkeypatch: pytest.MonkeyPatch) -> None:
+    p_donor = _make_compiled("donor")
+    p_same = _make_compiled("same")
+    p_empty = _make_compiled("empty")
+    p_added = _make_compiled("added")
+    p_removed = _make_compiled("removed")
+    p_reshaped = _make_compiled("reshaped")
+    p_retyped = _make_compiled("retyped")
+    p_unreg_donor = _make_compiled("unreg_donor")
+
+    def alloc_donor(tensors: dict[str, Any]) -> None:
+        tensors["k1"] = torch.zeros((2,), dtype=torch.int32)
+        tensors["k2"] = torch.zeros((3, 4), dtype=torch.float16)
+
+    def alloc_same_reordered(tensors: dict[str, Any]) -> None:
+        tensors["k2"] = torch.zeros((3, 4), dtype=torch.float16)
+        tensors["k1"] = torch.zeros((2,), dtype=torch.int32)
+
+    def alloc_added(tensors: dict[str, Any]) -> None:
+        alloc_donor(tensors)
+        tensors["k3"] = torch.zeros((5,), dtype=torch.uint8)
+
+    def alloc_removed(tensors: dict[str, Any]) -> None:
+        tensors["k1"] = torch.zeros((2,), dtype=torch.int32)
+
+    def alloc_reshaped(tensors: dict[str, Any]) -> None:
+        tensors["k1"] = torch.zeros((4,), dtype=torch.int32)
+        tensors["k2"] = torch.zeros((3, 4), dtype=torch.float16)
+
+    def alloc_retyped(tensors: dict[str, Any]) -> None:
+        tensors["k1"] = torch.zeros((2,), dtype=torch.int32)
+        tensors["k2"] = torch.zeros((3, 4), dtype=torch.float32)
+
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {
+            p_donor.output_dir: alloc_donor,
+            p_same.output_dir: alloc_same_reordered,
+            p_added.output_dir: alloc_added,
+            p_removed.output_dir: alloc_removed,
+            p_reshaped.output_dir: alloc_reshaped,
+            p_retyped.output_dir: alloc_retyped,
+            p_unreg_donor.output_dir: alloc_donor,
+        },
+        {},
+    )
+
+    dw = DistributedWorker([p_donor])
+    try:
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_same) is True
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_empty) is True
+        assert dw.is_fork_shm_layout_compatible(p_unreg_donor, p_empty) is True
+
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_added) is False
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_removed) is False
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_reshaped) is False
+        assert dw.is_fork_shm_layout_compatible(p_donor, p_retyped) is False
+        assert dw.is_fork_shm_layout_compatible(p_unreg_donor, p_same) is False
+
+        dw._states[p_donor]["_unregistering"] = True
+        try:
+            assert dw.is_fork_shm_layout_compatible(p_donor, p_same) is False
+            assert dw.is_fork_shm_layout_compatible(p_donor, p_empty) is True
+        finally:
+            dw._states[p_donor].pop("_unregistering", None)
+    finally:
+        dw.close()
+
+
+def test_replace_program_mismatch_diffs_preserve_live_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    p0 = _make_compiled("p0")
+    p_added = _make_compiled("p_added")
+    p_removed = _make_compiled("p_removed")
+    p_reshaped = _make_compiled("p_reshaped")
+    p_retyped = _make_compiled("p_retyped")
+    p_unreg_donor = _make_compiled("p_unreg_donor")
+
+    def alloc_base(tensors: dict[str, Any]) -> None:
+        tensors["a"] = torch.zeros((2,), dtype=torch.int32)
+        tensors["b"] = torch.zeros((4,), dtype=torch.float16)
+
+    def alloc_added(tensors: dict[str, Any]) -> None:
+        alloc_base(tensors)
+        tensors["extra"] = torch.zeros((8,), dtype=torch.float32)
+
+    def alloc_removed(tensors: dict[str, Any]) -> None:
+        tensors["a"] = torch.zeros((2,), dtype=torch.int32)
+
+    def alloc_reshaped(tensors: dict[str, Any]) -> None:
+        tensors["a"] = torch.zeros((6,), dtype=torch.int32)
+        tensors["b"] = torch.zeros((4,), dtype=torch.float16)
+
+    def alloc_retyped(tensors: dict[str, Any]) -> None:
+        tensors["a"] = torch.zeros((2,), dtype=torch.int32)
+        tensors["b"] = torch.zeros((4,), dtype=torch.float32)
+
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {
+            p0.output_dir: alloc_base,
+            p_added.output_dir: alloc_added,
+            p_removed.output_dir: alloc_removed,
+            p_reshaped.output_dir: alloc_reshaped,
+            p_retyped.output_dir: alloc_retyped,
+        },
+        {},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        orig_frames = dw._states[p0]["base_tensor_frames"]
+        orig_layout = dw._states[p0]["base_tensor_layout"]
+        orig_registered = len(dummy_w.registered)
+
+        with pytest.raises(RuntimeError, match=r"added 'extra': got \(\(8,\), torch\.float32\)"):
+            dw.replace_program(p0, p_added, unregister_old=True)
+
+        with pytest.raises(RuntimeError, match=r"removed 'b': expected \(\(4,\), torch\.float16\)"):
+            dw.replace_program(p0, p_removed, unregister_old=True)
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"'a': expected \(\(2,\), torch\.int32\), got \(\(6,\), torch\.int32\)",
+        ):
+            dw.replace_program(p0, p_reshaped, unregister_old=True)
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"'b': expected \(\(4,\), torch\.float16\), got \(\(4,\), torch\.float32\)",
+        ):
+            dw.replace_program(p0, p_retyped, unregister_old=True)
+
+        with pytest.raises(RuntimeError, match="not registered"):
+            dw.replace_program(p_unreg_donor, p_added, unregister_old=True)
+
+        dw._states[p0]["_unregistering"] = True
+        try:
+            with pytest.raises(RuntimeError, match="incomplete unregister"):
+                dw.register_program(p_added, reuse_base_tensors_from=p0)
+        finally:
+            dw._states[p0].pop("_unregistering", None)
+
+        assert list(dw._states.keys()) == [p0]
+        assert dw._states[p0]["base_tensor_frames"] is orig_frames
+        assert dw._states[p0]["base_tensor_layout"] is orig_layout
+        assert len(dummy_w.registered) == orig_registered
+        assert dummy_w.unregistered == []
+    finally:
+        dw.close()
+
+
+def test_unregister_and_replace_evict_descriptor_caches_synchronously(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0", param_infos=[_fake_param("x0")])
+    p1 = _make_compiled("p1", param_infos=[_fake_param("x1")])
+    p2 = _make_compiled("p2", param_infos=[_fake_param("x2")])
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, {}, {})
+
+    dw = DistributedWorker([p0, p1])
+    try:
+        keys_p0 = _seed_descriptor_caches(dw, p0)
+        keys_p1 = _seed_descriptor_caches(dw, p1)
+        assert set(dw._bound_host_views) == set(keys_p0 + keys_p1)
+        assert set(dw._validated_shards) == set(keys_p0 + keys_p1)
+
+        # Direct unregister evicts both caches for p0 only; p1 stays intact.
+        assert dw.unregister_program(p0) is True
+        assert set(dw._bound_host_views) == set(keys_p1)
+        assert set(dw._validated_shards) == set(keys_p1)
+
+        # replace_program(..., unregister_old=True) evicts p1's entries while keeping p2's intact.
+        dw.replace_program(p1, p2, unregister_old=True)
+        assert not dw._bound_host_views
+        assert not dw._validated_shards
+
+        keys_p2 = _seed_descriptor_caches(dw, p2)
+        assert set(dw._bound_host_views) == set(keys_p2)
+        assert set(dw._validated_shards) == set(keys_p2)
+    finally:
+        dw.close()
+
+
+def test_repeated_replace_and_rollback_cycles_leave_no_stale_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def alloc_common(tensors: dict[str, Any]) -> None:
+        tensors["scratch"] = torch.zeros((2,), dtype=torch.int32)
+
+    def alloc_bad(tensors: dict[str, Any]) -> None:
+        tensors["scratch"] = torch.zeros((8,), dtype=torch.int32)
+
+    programs = [_make_compiled(f"v{i}", param_infos=[_fake_param(f"arg_{i}")]) for i in range(4)]
+    bad_candidate = _make_compiled("bad", param_infos=[_fake_param("arg_bad")])
+    alloc_map: dict[Path, Callable[..., Any]] = {p.output_dir: alloc_common for p in programs}
+    alloc_map[bad_candidate.output_dir] = alloc_bad
+    entry_attrs = {p.output_dir: {"_has_internal_domains": True} for p in programs}
+    entry_attrs[bad_candidate.output_dir] = {"_has_internal_domains": True}
+    sub_map = {p.output_dir: {"sub0": lambda args: None} for p in programs}
+    sub_map[bad_candidate.output_dir] = {"sub0": lambda args: None}
+
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, alloc_map, sub_map, entry_attrs_map=entry_attrs)
+
+    dw = DistributedWorker([programs[0]], persistent=True)
+    try:
+        current = programs[0]
+        seen_prefixes: set[str] = set()
+        for next_prog in (*programs[1:], programs[0]):
+            old_prefix = dw._states[current]["domain_prefix"]
+            seen_prefixes.add(old_prefix)
+            dw._ready_domain_prefixes.add(old_prefix)
+            old_keys = _seed_descriptor_caches(dw, current)
+            assert set(dw._bound_host_views) == set(old_keys)
+            assert set(dw._validated_shards) == set(old_keys)
+
+            # A failing candidate must leave the live program, caches, and ready prefix untouched.
+            with pytest.raises(
+                RuntimeError,
+                match=r"'scratch': expected \(\(2,\), torch\.int32\), got \(\(8,\), torch\.int32\)",
+            ):
+                dw.replace_program(current, bad_candidate, unregister_old=True)
+            assert list(dw._states) == [current]
+            assert old_prefix in dw._ready_domain_prefixes
+            assert set(dw._bound_host_views) == set(old_keys)
+            assert set(dw._validated_shards) == set(old_keys)
+
+            # Successful replacement retires old handles, prefix, and both descriptor caches.
+            dw.replace_program(current, next_prog, unregister_old=True)
+            assert list(dw._states) == [next_prog]
+            assert old_prefix not in dw._ready_domain_prefixes
+            assert not dw._bound_host_views
+            assert not dw._validated_shards
+            current = next_prog
+
+        # Every replacement cycle minted a distinct prefix and reclaimed every retired callable handle.
+        seen_prefixes.add(dw._states[current]["domain_prefix"])
+        assert len(seen_prefixes) == len(programs) + 1
+        live_handles = {
+            h.id
+            for state in dw._states.values()
+            for cid_map in (state["chip_cids"], state["sub_ids"])
+            for h in cid_map.values()
+        }
+        assert len(live_handles) == 2
+        assert len(dummy_w.registered) - len(dummy_w.unregistered) == 2
+        assert dw._multi_program is False
+        assert dw._compiled is current
     finally:
         dw.close()
 
