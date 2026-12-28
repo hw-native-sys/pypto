@@ -38,6 +38,38 @@ AIC 用 MTE1 发出请求，选中的 AIV 在 MTE2 等待，完成 MTE3 写回�
 示例在 AIC 侧为 AIV1 的本地编号加 16。若与 FIFO 共用同一执行块，手动事件须避开
 FIFO 已占用的编号。核内多条流水复用同一个存储槽位时，参见下节的缓冲区令牌。
 
+## A5 SSBUF 控制 FIFO
+
+在显式 AIC 和 AIV 函数中用 `pl.system` 交换 `UINT32` 控制字，无需 GM 控制张量。
+需要支持 `pto.initialize_ctrl_pipe` 的 PTOAS 和支持 `CtrlPipeConfig` 的 PTO-ISA。
+两端必须使用相同的静态配置。
+
+```python
+# 两端都在消息循环前初始化
+pl.system.initialize_ctrl_pipe(
+    dir_mask=4, slot_num=2, flag_base=0, ssbuf_base=256, aiv_mask=3, merge="or"
+)
+pl.system.initialize_ctrl_pipe(dir_mask=8, slot_num=2, flag_base=2, ssbuf_base=272, id=1)
+
+# AIV
+pl.system.ctrl_push(local_vote)  # pl.Scalar[pl.UINT32]
+decision = pl.system.ctrl_pop(id=1)
+pl.system.ctrl_free(id=1)
+
+# AIC
+vote = pl.system.ctrl_pop()
+pl.system.ctrl_push(vote, id=1)
+pl.system.ctrl_free()
+```
+
+方向 4 从 AIV 发送到 AIC。`aiv_mask` 取 1、2、3 分别选择 AIV0、AIV1、两路。
+单路用 `merge="none"` 保留原值，`"or"` 和 `"and"` 对非零谓词归约并返回 0 或 1。
+方向 8 从 AIC 广播原值，使用 `merge="none"`。未参与的 AIV 读到 0。
+
+从 `flag_base` 开始预留两个事件号，`ssbuf_base` 是 4 字节对齐的字节偏移。
+双路 V2C 每槽占 8 字节，其余每槽占 4 字节。分配时避开运行时保留区域。
+每次推送后，各参与的消费端都要配对执行一次 pop 和一次 free。两端应跳过相同的消息。
+
 ## A5 manual buffer tokens
 
 A5 手动缓冲区令牌为同一核内不同流水的操作建立执行顺序。访问可复用槽位前调用

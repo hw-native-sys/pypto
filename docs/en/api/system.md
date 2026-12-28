@@ -41,6 +41,40 @@ The example adds 16 to AIV1's local IDs on the AIC side. When sharing a
 block with a FIFO, reserve manual event IDs outside the FIFO's allocation.
 For multiple pipes reusing a slot on one core, see buffer tokens below.
 
+## A5 SSBUF control FIFOs
+
+Use `pl.system` in explicit AIC and AIV functions to exchange a `UINT32`
+without a GM control tensor. This requires PTOAS with `pto.initialize_ctrl_pipe`
+and PTO-ISA with `CtrlPipeConfig`. Both endpoints must use the same static settings.
+
+```python
+# In both the AIC and the AIV function, before the message loop
+pl.system.initialize_ctrl_pipe(
+    dir_mask=4, slot_num=2, flag_base=0, ssbuf_base=256, aiv_mask=3, merge="or"
+)
+pl.system.initialize_ctrl_pipe(dir_mask=8, slot_num=2, flag_base=2, ssbuf_base=272, id=1)
+
+# AIV
+pl.system.ctrl_push(local_vote)  # pl.Scalar[pl.UINT32]
+decision = pl.system.ctrl_pop(id=1)
+pl.system.ctrl_free(id=1)
+
+# AIC
+vote = pl.system.ctrl_pop()
+pl.system.ctrl_push(vote, id=1)
+pl.system.ctrl_free()
+```
+
+Direction 4 sends AIV votes to the AIC. Select AIV0, AIV1 or both with
+`aiv_mask` 1, 2 or 3. Use `merge="none"` for a single raw word, or `"or"`
+and `"and"` for nonzero predicates. Direction 8 broadcasts the raw AIC word
+with `merge="none"`. An inactive AIV reads zero.
+
+Reserve two events from `flag_base` and a 4-byte aligned SSBUF byte range.
+Each slot occupies 8 bytes for two V2C producers and 4 bytes otherwise.
+Keep the range clear of runtime allocations. Pair each push with a pop and
+a free on every participating reader. Skip the same messages on both sides.
+
 ## A5 manual buffer tokens
 
 Use `pl.system.get_buf(buf_id, pipe=...)` before accessing a reusable slot and

@@ -427,6 +427,60 @@ def _intra_block_event_id(event_id: int | Expr) -> int | Expr:
     return event_id
 
 
+def initialize_ctrl_pipe(  # noqa: PLR0913
+    *,
+    dir_mask: int,
+    slot_num: int,
+    flag_base: int,
+    ssbuf_base: int,
+    aiv_mask: int = 3,
+    merge: str = "none",
+    id: int = 0,
+    span: Span | None = None,
+) -> Call:
+    """Declare one endpoint of an A5 SSBUF scalar FIFO outside the message loop.
+
+    Use identical settings on both endpoints. Direction 4 sends AIV to AIC,
+    direction 8 broadcasts AIC to AIV. The low two bits of aiv_mask select
+    AIV0 and AIV1. A raw V2C message requires one producer. Select "or" or
+    "and" to reduce nonzero predicates from both producers. Reserve two flags
+    starting at flag_base and 4 bytes per slot (8 for dual-producer V2C).
+    """
+    kwargs = {
+        "id": id,
+        "dir_mask": dir_mask,
+        "slot_num": slot_num,
+        "flag_base": flag_base,
+        "ssbuf_base": ssbuf_base,
+        "aiv_mask": aiv_mask,
+        "merge": merge,
+    }
+    return _ir_core.create_op_call(
+        "system.initialize_ctrl_pipe", [], kwargs, _get_span_or_capture(span, frame_offset=2)
+    )
+
+
+def ctrl_push(value: Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Publish a UINT32 control word to the selected SSBUF pipe."""
+    return _ir_core.create_op_call(
+        "system.ctrl_push", [value], {"id": id}, _get_span_or_capture(span, frame_offset=2)
+    )
+
+
+def ctrl_pop(*, id: int = 0, span: Span | None = None) -> Call:
+    """Acquire a UINT32 control word. Release its slot with ctrl_free."""
+    return _ir_core.create_op_call(
+        "system.ctrl_pop", [], {"id": id}, _get_span_or_capture(span, frame_offset=2)
+    )
+
+
+def ctrl_free(*, id: int = 0, span: Span | None = None) -> Call:
+    """Return the oldest acquired control slot to the producer."""
+    return _ir_core.create_op_call(
+        "system.ctrl_free", [], {"id": id}, _get_span_or_capture(span, frame_offset=2)
+    )
+
+
 def set_intra_block(
     event_id: int | Expr,
     *,
