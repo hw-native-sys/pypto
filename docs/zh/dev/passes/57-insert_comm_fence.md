@@ -81,7 +81,7 @@ wait(signal) → wait(GET) → syncall → remote_load → cacheinvalid() → te
 A2/A3 和 A5 的 TNOTIFY 均自行发布信号行，不会增加载荷发布需求，也不会清除此前的待发布写入。
 
 | 到达屏障时的写入状态 | `syncall` 前的发布要求 |
-| -------------------- | ------------------------- |
+| -------------------- | ---------------------- |
 | 没有写入，或所有写入均已发布 | 无 |
 | DMA、FIXPIPE 或 `DCACHE_BYPASS` 标量写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
 | 经缓存的标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |

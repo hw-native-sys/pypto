@@ -101,7 +101,7 @@ stores. On A2/A3 and A5, TNOTIFY publishes its own signal line. It adds no paylo
 release requirement and leaves earlier pending writes intact.
 
 | Writes reaching the barrier | Release required before `syncall` |
-| --------------------------- | ------------------------------------ |
+| --------------------------- | --------------------------------- |
 | None, or all writes already published | None |
 | DMA, FIXPIPE, or `DCACHE_BYPASS` scalar stores, including pushes to a GM-backed pipe | `system.fence()` |
 | Cached scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
