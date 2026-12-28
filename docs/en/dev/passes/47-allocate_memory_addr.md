@@ -326,12 +326,17 @@ class MyBackend : public Backend {
 
 ## Capacity verification
 
-Before writeback, `PlanWithPyPTO` checks the full footprint against the
-backend limit, including unbound slots and buffers with symbolic offsets.
-`DSA_RP` enforces capacity in each space's problem and checks the solution.
-After writeback, the `AllocatedMemoryAddr` property verifier checks the
-high-water mark (`addr + size`) of statically addressed tiles. The verifier
-and `PlanWithPyPTO` share the reservation diagnostic below via `ReservedBytesNote`.
+Both planners count the aligned maximum reservation end even when a space
+has no tiles. A reservation ending exactly at the limit fits. `PlanWithPyPTO`
+checks the full footprint, including private tiles, unbound slots and symbolic
+offsets. `AllocateMemoryAddr` rejects oversized reservations before building
+`DSA_RP` problems. The solver enforces capacity in each space and the allocator
+checks the solution.
+
+The standalone `AllocatedMemoryAddr` verifier checks the larger of the reservation
+end and the highest static tile end (`addr + size`). It reports one capacity
+diagnostic per overflowing space. Tile addresses already include the reserved
+prefix. An unknown limit skips the capacity check.
 
 Because `system.reserve_buffer` reserves a leading window that every tile is then allocated *above*, its bytes are counted in the high-water mark but are **not** a MemRef — they are invisible in the per-tile accounting an author can inspect. When the overflowing space is the one that pays for a reserve buffer, the diagnostic therefore names that window explicitly. It is stated as the allocation **floor** (`reserved_end_by_space`, the aligned max-END tiles are placed above) rather than as "bytes the buffers occupy": an explicitly based buffer or an alignment gap makes the floor exceed the summed buffer sizes, and the floor is what the overflow was charged.
 
@@ -343,6 +348,13 @@ optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or s
 tile that crosses the cube/vector boundary
 ```
 
-The ring is `slot_size x slot_num` bytes, built by `BuildAutomaticPipeSetup` (`src/ir/transforms/utils/cross_core_pipe.cpp`) — `slot_size` is the FULL tile the consuming core pops, and `slot_num` defaults to `kDefaultAutoPipeSlotNum` (2, in every direction). That policy number is deliberately kept out of the message so it cannot go stale; the byte count it reports is read from the same `ResolveReserveBufferBases` result the allocator used as its floor. The ring lives in the **consuming** core's memory — Mat/L1 for V2C (`pl.aic_gather`), Vec/UB for C2V (`pl.aiv_shard`) — so the note is emitted only for the space that `GetReserveBufferMemorySpace` maps the function to. Two things are scoped deliberately: a Vec overflow in a function whose reserve buffer is in Mat gets the bare message, and the `pl.cross_core_slot` remediation is appended only when a buffer is actually one of the pipe rings. That is an **exact** name match, not a suffix test: `BuildPipeBufferName` is re-applied to this function's own kernel name (`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`), because `pl.reserve_buffer` takes an arbitrary name and a hand-authored `scratch_v2c_slot_buffer` must not be pointed at a knob that cannot resize it. A hand-authored `pl.reserve_buffer` still gets its bytes attributed, but is not pointed at a knob that cannot shrink it.
+The ring built by `BuildAutomaticPipeSetup` reserves `slot_size × local_depth`
+bytes for full popped tiles. The local depth defaults to `slot_num` (default 2).
+An explicit `local_slot_num` overrides it, so the diagnostic suggests reducing
+`local_slot_num` while keeping the transport depth. The consumer pays for the
+ring in Mat/L1 for V2C (`pl.aic_gather`) or Vec/UB for C2V (`pl.aiv_shard`).
+Only the affected space gets the reservation note. The depth hint requires
+an exact match with `BuildPipeBufferName` for the kernel, so a hand-authored
+`scratch_v2c_slot_buffer` gets byte attribution without a depth hint.
 
 The ring depth is deliberately **not** auto-capped to fit: depth is the cross-core pipelining depth, so silently shrinking it would turn a loud compile error into a quiet throughput regression.

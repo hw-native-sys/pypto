@@ -283,10 +283,14 @@ class MyBackend : public Backend {
 
 ## 容量校验
 
-写回前，`PlanWithPyPTO` 将完整占用量与后端容量上限比较，计入未绑定的槽位
-和含符号偏移量的缓冲区。`DSA_RP` 在各空间的问题中施加容量约束并验证求解结果。
-写回后，`AllocatedMemoryAddr` 属性校验器检查静态地址 Tile 的高水位
-（`addr + size`）。校验器和 `PlanWithPyPTO` 通过 `ReservedBytesNote` 共用下述预留区诊断。
+即使某个空间没有 Tile，两种规划器也会计入对齐后的最大预留末地址。预留末地址
+恰好等于上限时允许分配。`PlanWithPyPTO` 检查完整占用量，计入私有 Tile、未绑定的
+槽位和符号偏移量。`AllocateMemoryAddr` 在构建 `DSA_RP` 问题之前拒绝超出容量的
+预留区。求解器在各空间中施加容量约束，分配器验证求解结果。
+
+独立运行的 `AllocatedMemoryAddr` 属性校验器检查预留末地址与静态 Tile 最大末地址
+（`addr + size`）中的较大值，每个溢出空间只报告一次容量诊断。Tile 地址已包含
+前导预留区。容量上限未知时跳过容量检查。
 
 由于 `system.reserve_buffer` 预留的是一段前导窗口、其后所有 tile 才依次分配，这些字节会计入高水位，但它们**不是** MemRef——在作者能查看的逐 tile 账目中完全不可见。因此当溢出的空间正是为某个 reserve buffer 付费的那个空间时，诊断会显式指出这段窗口。它表述为分配**下界**（`reserved_end_by_space`，即 tile 被放置于其上的对齐后最大末地址），而非“这些 buffer 占用的字节数”：显式指定 base 的 buffer 或对齐空隙都会让下界超过各 buffer 大小之和，而计入本次溢出的正是这个下界。
 
@@ -298,6 +302,12 @@ optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or s
 tile that crosses the cube/vector boundary
 ```
 
-该 ring 大小为 `slot_size x slot_num` 字节，由 `BuildAutomaticPipeSetup`（`src/ir/transforms/utils/cross_core_pipe.cpp`）构建——`slot_size` 是消费方弹出的**完整** tile，`slot_num` 默认取 `kDefaultAutoPipeSlotNum`（每个方向均为 2）。该策略数值刻意不写入诊断信息以免过期；信息中报告的字节数直接取自分配器用作下界的同一个 `ResolveReserveBufferBases` 结果。该 ring 位于**消费侧**核的内存中——V2C（`pl.aic_gather`）为 Mat/L1，C2V（`pl.aiv_shard`）为 Vec/UB——因此该提示只会针对 `GetReserveBufferMemorySpace` 为该函数映射到的空间发出。有两处刻意做了限定：若某函数的 reserve buffer 在 Mat 而溢出发生在 Vec，则只给出基础信息；而 `pl.cross_core_slot` 这条修复建议仅在该 buffer 确实是流水 ring 时才追加。这是**精确**名称匹配而非后缀判断：会用本函数自身的 kernel 名重新调用 `BuildPipeBufferName`（`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`），因为 `pl.reserve_buffer` 接受任意名称，手写的 `scratch_v2c_slot_buffer` 不应被指向一个无法调整它的旋钮。手写的 `pl.reserve_buffer` 仍会得到字节归因，但不会被指向一个无法缩小它的旋钮。
+由 `BuildAutomaticPipeSetup` 构建的环形缓冲区（ring）为完整弹出 Tile 预留
+`slot_size × local_depth` 字节。本地深度默认取 `slot_num`（默认 2）。显式指定
+`local_slot_num` 时，该值覆盖默认本地深度，因此诊断建议保留传输深度并降低
+`local_slot_num`。预留区位于消费侧内存中，V2C（`pl.aic_gather`）使用 Mat/L1，
+C2V（`pl.aiv_shard`）使用 Vec/UB。只有受影响的空间会收到预留区说明。深度提示
+要求名称与该内核的 `BuildPipeBufferName` 结果精确匹配，因此手写的
+`scratch_v2c_slot_buffer` 只会得到字节归因。
 
 ring 深度刻意**不**自动收缩以适配容量：深度就是跨核流水的深度，静默调小会把一个显式的编译错误变成一次无声的吞吐回退。
