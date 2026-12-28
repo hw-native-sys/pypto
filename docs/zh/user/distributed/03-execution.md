@@ -118,7 +118,7 @@ with compiled.prepare() as rt:
 使用连续的 CPU 张量。使用继承的 Host 张量、生成的内部通信域、外部窗口来源或依赖、SubWorker
 或 SDMA 时走 mailbox，返回带设备指针的张量。
 原先用 `MpiDeviceTensor` 判断类型的调用方可改用 `tensor.is_mpi`。只有指针型张量提供 `tensor.data_ptr`。
-需要设备指针或可导出分配时，使用 `compiled.prepare(l2_transport="mailbox")`。
+需要设备指针时，使用 `compiled.prepare(l2_transport="mailbox")`。两条传输路径都支持 `exportable=True` 分配及 `rt.export_buffer(device)`、`rt.release_export(exported)`。
 如果 Direct MPI 启动失败，PyPTO 会报告底层错误，并提示可显式选择 mailbox 进行本机执行。
 mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量或 Host 指针，并显式指定字节数。
 

@@ -5776,6 +5776,253 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
         worker._require_mpi_tensor(tensor)
 
 
+def test_mpi_exportable_allocation_export_and_release_preserve_owner(patched_setup):
+    backend = patched_setup["worker"]
+    backend._pypto_uses_direct_mpi = True
+    handle = _FakeBuffer(0, 256)
+    lease = object()
+    backend.alloc_child_tensor.return_value = handle
+    backend.export_buffer.return_value = lease
+    program = _fake_compiled([], [])
+    program._distributed_config = DistributedConfig(device_ids=[5, 7])
+    runtime = DistributedWorker(program)
+
+    tensor = runtime.alloc_tensor((64,), torch.float32, worker_id=1, exportable=True)
+    assert type(tensor) is DeviceTensor and tensor.is_mpi
+    assert tensor.worker_id == 1 and tensor.buffer is handle
+    assert backend.alloc_child_tensor.call_args.args[0] == 1
+    assert backend.alloc_child_tensor.call_args.kwargs == {"exportable": True}
+
+    exported = runtime.export_buffer(tensor)
+    assert exported is lease
+    backend.export_buffer.assert_called_once_with(handle)
+
+    assert runtime.export_buffer(tensor, worker_id=1) is lease
+    assert backend.export_buffer.call_count == 2
+    assert backend.export_buffer.call_args.args == (handle,)
+
+    backend.check_exports_retired.side_effect = RuntimeError("external exports")
+    with pytest.raises(RuntimeError, match="external exports"):
+        runtime.close()
+    assert not runtime._closed and id(handle) in runtime._mpi_tensors
+    backend.free.assert_not_called()
+    backend.close.assert_not_called()
+
+    runtime.release_export(exported)
+    backend.release_export.assert_called_once_with(exported)
+    backend.check_exports_retired.side_effect = None
+    runtime.close()
+    assert runtime._closed
+    backend.free.assert_called_once_with(handle)
+    backend.close.assert_called_once()
+
+
+def test_mpi_export_buffer_rejects_invalid_state_and_inputs(monkeypatch):
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._closing = False
+    worker._uses_direct_mpi = True
+    worker._world_size = 2
+    worker._rank_to_worker = (3, 7)
+    backend = MagicMock()
+    worker._w = backend
+    worker._mpi_tensor_owner = object()
+    worker._mpi_tensor_cv = threading.Condition()
+    worker._mpi_initializing = set()
+    worker._mpi_exporting = 0
+    worker._mpi_tensors = {}
+    handle = SimpleNamespace(base=0, nbytes=16)
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner.allocate_simpler_buffer",
+        MagicMock(return_value=handle),
+    )
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", MagicMock())
+
+    tensor = worker.alloc_tensor((4,), torch.float32, worker_id=1, exportable=True)
+    with pytest.raises(ValueError, match="worker_id must be an int or None, got True"):
+        worker.export_buffer(tensor, worker_id=True)
+    with pytest.raises(ValueError, match="worker_id must be an int or None, got False"):
+        worker.export_buffer(tensor, worker_id=False)
+    with pytest.raises(ValueError, match="owning logical rank 1, got worker_id=0"):
+        worker.export_buffer(tensor, worker_id=0)
+
+    foreign = DeviceTensor._from_mpi((4,), torch.float32, handle, 1, object())
+    with pytest.raises(ValueError, match="different DistributedWorker"):
+        worker.export_buffer(foreign)
+
+    offset_view = DeviceTensor._from_mpi((2,), torch.float32, handle, 1, worker._mpi_tensor_owner)
+    object.__setattr__(offset_view, "byte_offset", 8)
+    with pytest.raises(ValueError, match="not a view"):
+        worker.export_buffer(offset_view)
+
+    alias_view = DeviceTensor._from_mpi((4,), torch.float32, handle, 1, worker._mpi_tensor_owner)
+    with pytest.raises(ValueError, match="not a view"):
+        worker.export_buffer(alias_view)
+
+    worker._mpi_initializing.add(id(handle))
+    with pytest.raises(RuntimeError, match="still uploading"):
+        worker.export_buffer(tensor)
+    worker._mpi_initializing.clear()
+
+    worker._closing = True
+    with pytest.raises(RuntimeError, match="while closing"):
+        worker.export_buffer(tensor)
+    worker._closing = False
+
+    worker._closed = True
+    with pytest.raises(RuntimeError, match="after close"):
+        worker.export_buffer(tensor)
+    worker._closed = False
+
+    worker.free_tensor(tensor)
+    with pytest.raises(ValueError, match="not a live allocation"):
+        worker.export_buffer(tensor)
+
+    backend.export_buffer.assert_not_called()
+
+
+def test_mpi_export_buffer_releases_lock_before_backend_call(monkeypatch):
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._closing = False
+    worker._uses_direct_mpi = True
+    worker._world_size = 1
+    worker._rank_to_worker = (0,)
+    worker._mpi_tensor_owner = object()
+    worker._mpi_tensor_cv = threading.Condition()
+    worker._mpi_initializing = set()
+    worker._mpi_exporting = 0
+    worker._mpi_tensors = {}
+    handle = SimpleNamespace(base=0, nbytes=16)
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner.allocate_simpler_buffer",
+        MagicMock(return_value=handle),
+    )
+
+    lock_acquired_from_other_thread = False
+
+    def fake_export(buf):
+        nonlocal lock_acquired_from_other_thread
+        assert buf is handle
+
+        def probe():
+            nonlocal lock_acquired_from_other_thread
+            acquired = worker._mpi_tensor_cv.acquire(blocking=False)
+            if acquired:
+                worker._mpi_tensor_cv.release()
+            lock_acquired_from_other_thread = acquired
+
+        probe_thread = threading.Thread(target=probe)
+        probe_thread.start()
+        probe_thread.join(timeout=5)
+        return "lease"
+
+    worker._w = SimpleNamespace(export_buffer=fake_export)
+    tensor = worker.alloc_tensor((4,), torch.float32, worker_id=0, exportable=True)
+    assert worker.export_buffer(tensor) == "lease"
+    assert lock_acquired_from_other_thread is True
+
+
+def test_mpi_export_buffer_and_close_race_waits_and_keeps_worker_open(patched_setup, monkeypatch):
+    backend = patched_setup["worker"]
+    backend._pypto_uses_direct_mpi = True
+    handles = [_FakeBuffer(0, 16), _FakeBuffer(0, 16)]
+    backend.alloc_child_tensor.side_effect = lambda worker_id, *_args, **_kwargs: handles[worker_id]
+    release = MagicMock()
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
+    program = _fake_compiled([], [])
+    program._distributed_config = DistributedConfig(device_ids=[0, 1])
+    rt = DistributedWorker(program)
+    t0 = rt.alloc_tensor((4,), torch.float32, worker_id=0, exportable=True)
+    t1 = rt.alloc_tensor((4,), torch.float32, worker_id=1, exportable=True)
+
+    # Case A: export_buffer wins _closing=False and blocks inside backend.export_buffer;
+    # close() must wait for export to finish, then check_exports_retired() rejects it,
+    # leaving the worker open, _closing reset, and all tensors intact.
+    export_entered = threading.Event()
+    finish_export = threading.Event()
+    close_waiting = threading.Event()
+    active_lease = False
+    wait_for = rt._mpi_tensor_cv.wait_for
+
+    def fake_export(buf):
+        nonlocal active_lease
+        assert buf is handles[0]
+        export_entered.set()
+        assert finish_export.wait(timeout=5)
+        active_lease = True
+        return "lease"
+
+    def wait_for_export(predicate):
+        close_waiting.set()
+        return wait_for(predicate)
+
+    def fake_check_exports_retired():
+        if active_lease:
+            raise RuntimeError("active export lease")
+
+    backend.export_buffer.side_effect = fake_export
+    backend.check_exports_retired.side_effect = fake_check_exports_retired
+    monkeypatch.setattr(rt._mpi_tensor_cv, "wait_for", wait_for_export)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        export_future = pool.submit(rt.export_buffer, t0)
+        try:
+            assert export_entered.wait(timeout=5)
+            close_future = pool.submit(rt.close)
+            assert close_waiting.wait(timeout=5)
+            assert rt._closing is True
+            assert rt._mpi_exporting == 1
+            assert not close_future.done()
+            backend.check_exports_retired.assert_not_called()
+            release.assert_not_called()
+            backend.close.assert_not_called()
+        finally:
+            finish_export.set()
+
+        assert export_future.result(timeout=5) == "lease"
+        with pytest.raises(RuntimeError, match="active export lease"):
+            close_future.result(timeout=5)
+
+    assert rt._mpi_exporting == 0
+    assert rt._closed is False
+    assert rt._closing is False
+    assert rt._accepting_dispatches is True
+    assert id(handles[0]) in rt._mpi_tensors
+    assert id(handles[1]) in rt._mpi_tensors
+    release.assert_not_called()
+    backend.close.assert_not_called()
+
+    # After the lease retires, Case B: close() sets _closing=True first while draining
+    # an in-flight upload; concurrent export_buffer() must reject without calling backend.
+    active_lease = False
+    backend.export_buffer.reset_mock()
+    upload_key = id(handles[1])
+    rt._mpi_initializing.add(upload_key)
+    close_waiting.clear()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        close_future = pool.submit(rt.close)
+        try:
+            assert close_waiting.wait(timeout=5)
+            with pytest.raises(RuntimeError, match="while closing"):
+                rt.export_buffer(t0)
+            backend.export_buffer.assert_not_called()
+        finally:
+            with rt._mpi_tensor_cv:
+                rt._mpi_initializing.discard(upload_key)
+                rt._mpi_tensor_cv.notify_all()
+        close_future.result(timeout=5)
+
+    assert rt._closed is True
+    assert rt._closing is False
+    assert rt._mpi_exporting == 0
+    assert release.call_count == 2
+    assert {call.args[1] for call in release.call_args_list} == set(handles)
+    backend.close.assert_called_once()
+    assert t1.buffer is handles[1]
+
+
 @pytest.mark.parametrize("upload", [True, False], ids=["upload", "readback"])
 def test_mpi_copy_keeps_temporary_host_tensor_alive(patched_setup, monkeypatch, upload):
     native = patched_setup["worker"]
