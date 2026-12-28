@@ -116,9 +116,13 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::string ChipSubmitExpr(const std::string& name, const std::string& args,
                                            const std::string& rank, const std::string& options = "") const;
 
-  /// Build a zero-copy CPU view expression for a HOST read or assemble operand.
-  [[nodiscard]] std::string HostTensorView(const std::string& name, const DataType& dtype,
-                                           bool write = false);
+  /// Use same-width integer storage for formats outside Simpler's Host element API.
+  [[nodiscard]] std::string HostStorage(const std::string& tensor, const DataType& dtype);
+  [[nodiscard]] std::string DecodeHostData(const std::string& value, const DataType& dtype,
+                                           bool sequence = false);
+
+  [[nodiscard]] std::string HostCopyValue(const std::string& value, const DataType& source,
+                                          const DataType& target);
 
   /// Resolve a dispatch call's ``worker=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
@@ -222,8 +226,7 @@ class DistributedCodegen : public CodegenBase {
                                            const std::string& prefix);
   [[nodiscard]] std::string WindowDType(const DataType& dtype);
   [[nodiscard]] std::string ModulePreamble() const;
-  std::string MappedHostView(const std::string& descriptor, const DataType& dtype, bool write);
-  std::string ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor = "");
+  void CheckHostRead(const ir::ExprPtr& tensor) const;
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
@@ -362,8 +365,8 @@ class DistributedCodegen : public CodegenBase {
   // Per-function state
   ir::FunctionPtr current_func_;
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
-  std::string host_view_var_;
   bool has_capacity_guard_ = false;
+  bool needs_host_conversion_ = false;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;

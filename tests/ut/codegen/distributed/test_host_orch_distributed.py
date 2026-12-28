@@ -146,11 +146,9 @@ def test_host_orch_reads_cpu_input_metadata():
                 _step = token + 1
 
     code = _lower(Prog, convert_to_ssa=True)
-    assert '__host_view(tensors["lengths__ssa_v0"], torch.int32)[(1, 2)].item()' in code
+    assert 'orch.get_tensor_data(tensors["lengths__ssa_v0"], (1, 2))' in code
     compile(code, "<host_orch>", "exec")
-    assert code.count("ImportRegistry(ImportContext(") == 1
-    assert "tag = TensorArgType.OUTPUT_EXISTING if write else TensorArgType.INPUT" in code
-    assert "MappedArg(backing, t.byte_offset, t.shapes, t.strides, t.dtype, tag)" in code
+    assert "ImportRegistry" not in code and "torch" not in code
     assert "pypto.runtime" not in code and "simpler_setup" not in code
 
 
@@ -167,7 +165,7 @@ def test_host_orch_rejects_scalar_read_from_writable_tensor():
         _lower(Prog, convert_to_ssa=True)
 
 
-def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
+def test_host_orch_tensor_assemble_uses_orchestrator_access():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -178,10 +176,8 @@ def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert (
-        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[3:3 + 4, 7:7 + 16] = '
-        '__host_view(tensors["tmp__ssa_v0"], torch.float32)[0:4, 0:16]' in code
-    ), code
+    assert "with orch.host_view(" in code and "__copy_source[__copy_index]" in code
+    assert "orch.set_tensor_data(__copy_target, (3 + __copy_index[0], 7 + __copy_index[1])," in code
     assert re.search(r'tensors\["out__ssa_v1"\] = tensors\["out__ssa_v0"\]', code), code
     assert "tensor.assemble(" not in code
     compile(code, "<host_orch>", "exec")
@@ -198,10 +194,7 @@ def test_host_orch_tensor_assemble_right_aligns_lower_rank_source():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert (
-        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[1:1 + 1, 3:3 + 4, 7:7 + 16] = '
-        '__host_view(tensors["tmp__ssa_v0"], torch.float32)[0:4, 0:16]' in code
-    ), code
+    assert "orch.set_tensor_data(__copy_target, (1, 3 + __copy_index[0], 7 + __copy_index[1])," in code
     compile(code, "<host_orch>", "exec")
 
 
@@ -217,10 +210,8 @@ def test_host_orch_tensor_assemble_uses_source_valid_shape():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert (
-        '__host_view(tensors["out__ssa_v0"], torch.float32, write=True)[2:2 + 3, 5:5 + 9] = '
-        '__host_view(tensors["narrowed__ssa_v0"], torch.float32)[0:3, 0:9]' in code
-    ), code
+    assert 'with orch.host_view(tensors["narrowed__ssa_v0"]) as __copy_source:' in code
+    assert "__product(__range(3), __range(9))" in code
     compile(code, "<host_orch>", "exec")
 
 
@@ -3541,17 +3532,70 @@ def _host_spmd_source(program, *, host_read=False):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             assert node.col_offset == 0
     assert "make_tensor_arg" not in source and "pypto.runtime" not in source
-    assert ("torch" in source) == host_read
+    assert "ImportRegistry" not in source
+    assert ("orch.host_view(" in source or "orch.get_tensor_data(" in source) == host_read
     return source
 
 
-def test_host_spmd_per_rank_scalars(monkeypatch):
+@pytest.mark.parametrize(
+    ("dtype", "out_dtype"),
+    [("FP32", "FP32"), ("FP16", "FP16"), ("BF16", "BF16"), ("BF16", "FP32"), ("FP32", "FP16")],
+)
+def test_host_access_strided_assemble(host_orch_worker, dtype, out_dtype):
+    """Use a HOST read to place only the valid rectangle in a strided output."""
+    import torch  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, src: pl.Tensor[[2, 3], pl.{dtype}], positions: pl.Tensor[[2], pl.INT32],
+             out: pl.Out[pl.Tensor[[2, 4, 5], pl.{out_dtype}]]):
+        start = pl.read(positions, [1])
+        valid = pl.slice(src, [2, 3], [0, 0], valid_shape=[2, 2])
+        out = pl.assemble(out, valid, [1, 1, start])
+        return out
+""")
+    code = _lower(program, convert_to_ssa=True)
+    assert "ImportRegistry" not in code and "frombuffer" not in code
+    namespace = {}
+    exec(code, namespace)
+    dtypes = {
+        "FP32": (torch.float32, DataType.FLOAT32),
+        "FP16": (torch.float16, DataType.FLOAT16),
+        "BF16": (torch.bfloat16, DataType.BFLOAT16),
+    }
+    torch_dtype, wire_dtype = dtypes[dtype]
+    out_torch_dtype, out_wire_dtype = dtypes[out_dtype]
+    src = torch.arange(12, dtype=torch_dtype).share_memory_()
+    dst = torch.full((2, 4, 10), -1, dtype=out_torch_dtype).share_memory_()
+    positions = host_orch_worker.create_buffer(8)
+    tensors = {
+        "src__ssa_v0": host_orch_worker.make_tensor_arg(src, (2, 6), wire_dtype)[:, 1::2],
+        "out__ssa_v0": host_orch_worker.make_tensor_arg(dst, tuple(dst.shape), out_wire_dtype)[:, :, 1::2],
+        "positions__ssa_v0": positions.tensor((2,), DataType.INT32),
+    }
+
+    def graph(orch, args, cfg):
+        namespace["host"](orch, args, cfg, tensors=tensors, callables={}, sub_ids={}, _keep=[], world_size=1)
+
+    entry = host_orch_worker.register(graph, kind="orch")
+    for start in (0, 3):
+        dst.fill_(-1)
+        with positions.host_view() as data:
+            data.cast("B").cast("i")[1] = start
+        host_orch_worker.run(entry)
+        expected = torch.full_like(dst, -1)
+        expected[1, 1:3, 1 + 2 * start : 1 + 2 * (start + 2) : 2] = src.reshape(2, 6)[:, 1:5:2]
+        assert torch.equal(dst, expected)
+    host_orch_worker.release_buffer(positions)
+
+
+def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
     """Exercise actual Simpler expansion with strided metadata, aliases and non-affine arithmetic."""
     from unittest.mock import Mock  # noqa: PLC0415
 
     import torch  # noqa: PLC0415
-
-    buffer = pytest.importorskip("simpler.buffer")
     from simpler.callable_identity import CallableHandle  # noqa: PLC0415
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
     from simpler.task_interface import DataType  # noqa: PLC0415
@@ -3583,57 +3627,54 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
     source = _host_spmd_source(Program, host_read=True)
     assert source.count("orch.submit_next_level_group(") == 1
     assert source.count(" = GroupTaskArgs()") == 1
-    assert source.count(" = __host_view(") == 1
-    assert source.count(".tolist()") == 1
-    assert ".host_imports" not in source
+    assert source.count("with orch.host_view(") == 1
+    assert "[:3].tolist()" in source
+    assert "orch.get_tensor_data(" in source
+    assert "torch" not in source
     monkeypatch.setitem(sys.modules, "pypto.runtime", None)
     namespace = {}
     exec(source, namespace)
-    storage = torch.tensor([-1, 64, -1, 256, -1, 129], dtype=torch.int32).share_memory_()
+    storage = torch.full((8,), -1, dtype=torch.int32).share_memory_()
+    full = host_orch_worker.make_tensor_arg(storage, (8,), DataType.INT32)
     sink = Mock()
-    orch = Orchestrator(sink)
-    backing = buffer.wrap_fork_inherited(
-        storage.data_ptr(),
-        storage.nbytes,
-        buffer.mint_owner_instance_id(),
-        1,
-        access=buffer.AccessMode.READWRITE,
-        backend_kind=buffer.BackendKind.FORK_SHM,
-    )
-    try:
-        for target, values, base, view in [
-            (orch, [64, 256, 129], 3, storage[1::2]),
-            (orch, [0, 8, 512], 5, storage[:3]),
-            (Orchestrator(sink), [32, 128, 7], 9, storage[:3]),
-        ]:
-            view.copy_(torch.tensor(values))
-            wire = backing.tensor(
-                shapes=(3,),
-                strides=view.stride(),
-                dtype=DataType.INT32,
-                byte_offset=view.data_ptr() - storage.data_ptr(),
-            )
-            sink.reset_mock()
-            namespace["host"](
-                target,
-                None,
-                None,
-                tensors={"counts__ssa_v0": wire, "base__ssa_v0": base},
-                callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
-                sub_ids={},
-                _keep=[],
-                world_size=4,
-            )
-            sink.submit_next_level_group.assert_called_once()
-            _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
-            assert targets == [2, 0, 3]
-            assert [m.tensor_count() for m in members] == [0, 0, 0]
-            assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == [
-                [v, (v + 127) // 128, (r + 1) % 3, base + 8 * r, values[0], values[2 - r]]
-                for r, v in enumerate(values)
-            ]
-    finally:
-        backing.close()
+    submit = Orchestrator(sink).submit_next_level_group
+
+    def graph(orch, args, config):
+        # Only the CHIP submission is intercepted. Storage and permissions
+        # belong to the live Worker running this callback.
+        target = SimpleNamespace(
+            host_view=orch.host_view,
+            get_tensor_data=orch.get_tensor_data,
+            submit_next_level_group=submit,
+        )
+        namespace["host"](
+            target,
+            args,
+            config,
+            tensors={"counts__ssa_v0": wire, "base__ssa_v0": base},
+            callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
+            sub_ids={},
+            _keep=[],
+            world_size=4,
+        )
+
+    entry = host_orch_worker.register(graph, kind="orch")
+    for values, base, view, wire in [
+        ([64, 256, 129], 3, storage[1:7:2], full[1::2]),
+        ([0, 8, 512], 5, storage[:3], full[:3]),
+        ([32, 128, 7], 9, storage[:3], full[:3]),
+    ]:
+        view.copy_(torch.tensor(values))
+        sink.reset_mock()
+        host_orch_worker.run(entry)
+        sink.submit_next_level_group.assert_called_once()
+        _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
+        assert targets == [2, 0, 3]
+        assert [m.tensor_count() for m in members] == [0, 0, 0]
+        assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == [
+            [v, (v + 127) // 128, (r + 1) % 3, base + 8 * r, values[0], values[2 - r]]
+            for r, v in enumerate(values)
+        ]
 
 
 def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):

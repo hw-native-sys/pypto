@@ -72,6 +72,9 @@ bool IsHostTensorBinding(const ir::TypePtr& type) {
   return ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type);
 }
 
+// These are the formats Simpler exposes directly as Python numbers.
+bool IsNativeHostDType(const DataType& dtype) { return dtype.IsInt() || dtype == DataType::FP32; }
+
 std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
   return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
 }
@@ -385,25 +388,41 @@ std::string DistributedCodegen::ImportAs(const std::string& name) const {
   return name == local ? name : name + " as " + local;
 }
 
-std::string DistributedCodegen::HostTensorView(const std::string& name, const DataType& dtype, bool write) {
-  return MappedHostView("tensors[" + QuotePythonString(name) + "]", dtype, write);
+std::string DistributedCodegen::HostStorage(const std::string& tensor, const DataType& dtype) {
+  if (IsNativeHostDType(dtype)) return tensor;
+  // Simpler checks the same byte grant for this view. Keep the element width,
+  // offset and strides so an FP16/BF16 copy also preserves NaN payloads.
+  const auto storage = BindEnumMember("DataType", "UINT" + std::to_string(dtype.GetByte() * 8), "_DTYPE_");
+  return tensor + ".buffer.tensor(" + tensor + ".shapes, " + storage + ", strides=" + tensor +
+         ".strides, byte_offset=" + tensor + ".byte_offset)";
 }
 
-std::string DistributedCodegen::MappedHostView(const std::string& descriptor, const DataType& dtype,
-                                               bool write) {
-  if (host_view_var_.empty()) {
-    host_view_var_ = "__host_view";
-    while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports")) {
-      host_view_var_ += "_";
-    }
-    local_names_.insert(host_view_var_);
-    local_names_.insert(host_view_var_ + "_imports");
+std::string DistributedCodegen::DecodeHostData(const std::string& value, const DataType& dtype,
+                                               bool sequence) {
+  if (IsNativeHostDType(dtype)) return value;
+  // Only convert the selected scalar or rank prefix. No Torch tensor owns or
+  // aliases a Simpler mapping.
+  needs_host_conversion_ = true;
+  const auto torch = LocalImportName("torch");
+  return torch + ".tensor(" + value + ", dtype=" + torch + ".uint" + std::to_string(dtype.GetByte() * 8) +
+         ").view(" + torch + "." + DataTypeToPythonDType(dtype) + (sequence ? ").tolist()" : ").item()");
+}
+
+std::string DistributedCodegen::HostCopyValue(const std::string& value, const DataType& source,
+                                              const DataType& target) {
+  if (source == target) return value;
+  // Preserve the element conversion performed by a HOST slice assignment.
+  needs_host_conversion_ = true;
+  const auto torch = LocalImportName("torch");
+  auto converted = torch + ".tensor(" + DecodeHostData(value, source) + ", dtype=" + torch + "." +
+                   DataTypeToPythonDType(target) + ")";
+  if (!IsNativeHostDType(target)) {
+    converted += ".view(" + torch + ".uint" + std::to_string(target.GetByte() * 8) + ")";
   }
-  return host_view_var_ + "(" + descriptor + ", " + LocalImportName("torch") + "." +
-         DataTypeToPythonDType(dtype) + (write ? ", write=True)" : ")");
+  return converted + ".item()";
 }
 
-std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor) {
+void DistributedCodegen::CheckHostRead(const ir::ExprPtr& tensor) const {
   const auto& params = current_func_->params_;
   const auto it = std::find(params.begin(), params.end(), tensor);
   const auto type = ir::As<ir::TensorType>(tensor->GetType());
@@ -411,14 +430,12 @@ std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, cons
                  current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
              tensor->span_)
       << "HOST tensor.read requires a read-only entry tensor";
-  if (descriptor.empty()) return HostTensorView((*it)->name_hint_, type->dtype_);
-  return MappedHostView(descriptor, type->dtype_, false);
 }
 
 void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
-  host_view_var_.clear();
   if (!func->body_) return;
   has_capacity_guard_ = false;
+  needs_host_conversion_ = false;
   spmd_helpers_.Clear();
   spmd_helpers_.SetIndentLevel(emitter_.GetIndentLevel());
   CodeEmitter prefix;
@@ -430,51 +447,9 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
     emitter_.EmitLine("from simpler.task_interface import " + ImportAs("TensorArgType"));
   }
   emitter_.AppendRaw(spmd_helpers_.GetCode());
-  // Dynamic dimensions retain their source names after SSA and can shadow
-  // builtins used by window guards (min) and CPU views (sum, zip).
-  if (has_internal_domains_ || has_capacity_guard_ || !host_view_var_.empty()) {
-    RequireImport("builtins");
-  }
-  if (host_view_var_.empty()) {
-    emitter_.AppendRaw(prefix.GetCode());
-    return;
-  }
-
-  // The registry caches the backing by identity. Apply the current descriptor's
-  // offset and strides on every access, including aliases in nested loops.
-  const auto registry = host_view_var_ + "_imports";
-  const auto builtins = LocalImportName("builtins");
-  RequireImport("contextlib", {"closing"});
-  RequireImport("torch");
-  RequireImport("simpler.task_interface", {"AddressSpace", "TensorArgType"});
-  RequireImport("simpler.buffer", {"BufferCapability", "ImportContext", "ImportRegistry", "MappedArg"});
-  RequireImport("simpler.comm_endpoints", {"HOST_CPU"});
-  emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
-                    LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
-                    "))) as " + registry + ":");
-  emitter_.EmitLine("    def " + host_view_var_ + "(t, dtype, *, write=False):");
-  emitter_.EmitLine("        if t.buffer.address_space != " + LocalImportName("AddressSpace") + ".HOST:");
-  emitter_.EmitLine("            raise " + builtins +
-                    ".ValueError('CPU data access requires a HOST tensor')");
-  emitter_.EmitLine("        backing = " + registry + ".materialize(t.buffer)");
-  const auto capability = LocalImportName("BufferCapability");
-  emitter_.EmitLine("        access = " + capability + ".DIRECT_STORE if write else " + capability +
-                    ".DIRECT_LOAD");
-  emitter_.EmitLine("        " + registry + ".require(backing.identity, access)");
-  const auto tag = LocalImportName("TensorArgType");
-  emitter_.EmitLine("        tag = " + tag + ".OUTPUT_EXISTING if write else " + tag + ".INPUT");
-  emitter_.EmitLine("        mapped = " + LocalImportName("MappedArg") +
-                    "(backing, t.byte_offset, t.shapes, t.strides, t.dtype, tag)");
-  emitter_.EmitLine("        span = 1 + " + builtins + ".sum((n - 1) * s for n, s in " + builtins +
-                    ".zip(mapped.shapes, mapped.strides))");
-  emitter_.EmitLine("        return " + LocalImportName("torch") +
-                    ".frombuffer(mapped.buffer, dtype=dtype, count=span).as_strided(");
-  emitter_.EmitLine("            mapped.shapes, mapped.strides)");
-  emitter_.EmitLine("");
-  std::istringstream body(prefix.GetCode());
-  for (std::string line; std::getline(body, line);) {
-    emitter_.AppendRaw(line.empty() ? "\n" : "    " + line + "\n");
-  }
+  if (needs_host_conversion_) RequireImport("torch");
+  if (has_internal_domains_ || has_capacity_guard_) RequireImport("builtins");
+  emitter_.AppendRaw(prefix.GetCode());
 }
 
 std::string DistributedCodegen::DomainRanksExpr(const std::string& domain) const {
@@ -1527,8 +1502,12 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   if (ir::IsOp(op, "tensor.read")) {
     const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
     INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
-    current_expr_value_ =
-        ReadOnlyHostView(op->args_.at(0)) + "[" + FormatShapeTuple(indices->elements_) + "].item()";
+    const auto& tensor = op->args_.at(0);
+    CheckHostRead(tensor);
+    const auto dtype = ir::As<ir::TensorType>(tensor->GetType())->dtype_;
+    const auto storage = HostStorage("tensors[" + QuotePythonString(GetExprAsCode(tensor)) + "]", dtype);
+    current_expr_value_ = DecodeHostData(
+        "orch.get_tensor_data(" + storage + ", " + FormatShapeTuple(indices->elements_) + ")", dtype);
     return;
   }
 

@@ -247,6 +247,16 @@ def default_pass_manager():
     return PassManager.get_strategy(OptimizationStrategy.Default)
 
 
+@pytest.fixture
+def host_orch_worker():
+    """Run generated HOST entries on a real Simpler Worker with no device children."""
+    simpler = pytest.importorskip("simpler")
+    spec = simpler.WorkerSpec(3, children=[simpler.WorkerSpec(kind="sub")])
+    with simpler.Worker(spec, transport="mailbox") as worker:
+        worker.init()
+        yield worker
+
+
 @pytest.fixture(autouse=True)
 def _reset_backend_singleton():
     """Reset the process-global backend singleton around every unit test.

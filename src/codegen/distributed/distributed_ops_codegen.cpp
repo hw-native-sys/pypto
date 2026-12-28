@@ -338,35 +338,38 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
   CHECK_SPAN(source_rank <= target_rank, op->span_)
       << "tensor.assemble in a HOST orchestrator requires source rank not to exceed target rank";
 
-  const std::vector<ExprPtr> source_valid_shape = ir::GetValidShape(source_type);
-  const size_t leading_target_rank = target_rank - source_rank;
-  std::ostringstream target_indices;
-  std::ostringstream source_indices;
+  // Simpler owns the mapping and validates each write against the callback's
+  // grants. Copy only the valid source region, right-aligned with the target.
+  const auto index = dist_codegen.LocalImportName("__copy_index");
+  const auto product = dist_codegen.LocalImportName("__product");
+  const auto range = dist_codegen.LocalImportName("__range");
+  const auto target = dist_codegen.LocalImportName("__copy_target");
+  const auto source = dist_codegen.LocalImportName("__copy_source");
+  const auto prefix = target_rank - source_rank;
+  std::ostringstream coordinates;
+  coordinates << "(";
   for (size_t i = 0; i < target_rank; ++i) {
-    if (i > 0) {
-      target_indices << ", ";
-    }
-    const std::string offset_i = codegen.GetExprAsCode(offset_tuple->elements_[i]);
-    const std::string extent_i =
-        i < leading_target_rank ? "1" : codegen.GetExprAsCode(source_valid_shape[i - leading_target_rank]);
-    auto offset_const = As<ConstInt>(offset_tuple->elements_[i]);
-    if (offset_const && offset_const->value_ == 0) {
-      target_indices << "0:" << extent_i;
-    } else {
-      target_indices << offset_i << ":" << offset_i << " + " << extent_i;
-    }
+    if (i) coordinates << ", ";
+    coordinates << codegen.GetExprAsCode(offset_tuple->elements_[i]);
+    if (i >= prefix) coordinates << " + " << index << "[" << (i - prefix) << "]";
   }
-  for (size_t i = 0; i < source_rank; ++i) {
-    if (i > 0) {
-      source_indices << ", ";
-    }
-    source_indices << "0:" << codegen.GetExprAsCode(source_valid_shape[i]);
+  coordinates << (target_rank == 1 ? ",)" : ")");
+  const auto shape = ir::GetValidShape(source_type);
+  std::ostringstream ranges;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i) ranges << ", ";
+    ranges << range << "(" << codegen.GetExprAsCode(shape[i]) << ")";
   }
-
-  const auto target = dist_codegen.HostTensorView(target_name, target_type->dtype_, /*write=*/true);
-  std::string source = dist_codegen.HostTensorView(source_name, source_type->dtype_);
-  if (source_rank > 0) source += "[" + source_indices.str() + "]";
-  codegen.Emit(target + "[" + target_indices.str() + "] = " + source);
+  codegen.Emit("from itertools import product as " + product);
+  codegen.Emit("from builtins import range as " + range);
+  const auto storage = dist_codegen.HostStorage("tensors[\"" + source_name + "\"]", source_type->dtype_);
+  codegen.Emit(target + " = " +
+               dist_codegen.HostStorage("tensors[\"" + target_name + "\"]", target_type->dtype_));
+  codegen.Emit("with orch.host_view(" + storage + ") as " + source + ":");
+  codegen.Emit("    for " + index + " in " + product + "(" + ranges.str() + "):");
+  const auto value = source + "[" + index + "]";
+  codegen.Emit("        orch.set_tensor_data(" + target + ", " + coordinates.str() + ", " +
+               dist_codegen.HostCopyValue(value, source_type->dtype_, target_type->dtype_) + ")");
   if (lhs != target_name) {
     codegen.Emit("tensors[\"" + lhs + "\"] = tensors[\"" + target_name + "\"]");
   }

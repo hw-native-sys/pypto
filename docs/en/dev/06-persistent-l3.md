@@ -29,14 +29,16 @@ records each use against the current Run, including cache hits.
 
 ## HOST buffer reuse
 
-When a generated HOST entry accesses tensor data on the CPU, it uses one
-Simpler `ImportRegistry` per invocation. The entry and its SPMD helpers share
-the mapping for each buffer. Each access checks permissions and uses the
-current view's offset, shape and strides.
+Generated HOST entries use the active Simpler orchestration callback to
+access CPU data. The Worker uses its own buffers directly and can reuse
+imported storage across Runs while the same backing remains registered.
+Each access checks the current permissions and uses the tensor's byte
+offset, shape and strides. The entry keeps no mapping table or scalar
+values between Runs.
 
-The entry closes the registry on return or exception. The next call starts
-with a fresh registry, even for fork-inherited buffers and workers prepared
-with `persistent=True`.
+Reuse the same Worker, for example through `prepare()`, to benefit from
+this reuse. The `persistent` option controls communication domains and
+is independent of HOST tensor access.
 
 ## Window contents
 
@@ -226,8 +228,10 @@ For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
 For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
 worker 1. A shared scalar occupies one slot in each member's argument list.
 For a per-rank scalar the helper passes an ordered list or tuple to the same
-API. It maps read-only HOST inputs for `pl.read` using the current descriptor.
-A direct rank lookup in a one-dimensional input reads the group prefix once.
+API. The helper uses `orch.get_tensor_data` for individual `pl.read` calls
+on read-only HOST inputs. For a direct rank lookup in a one-dimensional
+input, it opens a read-only `orch.host_view`, reads just the group prefix
+and releases the view before submission.
 Dynamic scalar calculations share a single loop over logical ranks. Tensor
 bindings and submission stay outside that loop.
 
