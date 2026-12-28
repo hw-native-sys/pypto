@@ -101,6 +101,62 @@ class DeclaredReadCollector : public VarUseCollector {
   }
 };
 
+// A loop seeded with tile.create may carry a written value on later trips.
+// Distinguish carries used only as current-slot destinations from those whose
+// payload is observed, including through branch yields or the loop result.
+class CarryReadCollector : public DeclaredReadCollector {
+ public:
+  std::set<VarPtr> Collect(const StmtPtr& body) {
+    VisitStmt(body);
+    // Loop yields can form cycles. Enqueue each value only on its first read.
+    std::vector<VarPtr> pending(used_vars.begin(), used_vars.end());
+    while (!pending.empty()) {
+      const auto var = pending.back();
+      pending.pop_back();
+      const auto it = sources_.find(var);
+      if (it == sources_.end()) continue;
+      for (const auto& source : it->second) {
+        if (used_vars.insert(source).second) pending.push_back(source);
+      }
+    }
+    return std::move(used_vars);
+  }
+
+ private:
+  std::map<VarPtr, std::vector<VarPtr>> sources_;
+
+  void VisitStmt_(const AssignStmtPtr& op) override { VisitExpr(op->value_); }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    VisitExpr(op->condition_);
+    VisitArm(op->then_body_, op->return_vars_);
+    if (op->HasElse()) VisitArm(op->else_body_, op->return_vars_);
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (const auto loop = As<WhileStmt>(op)) VisitExpr(loop->condition_);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      VisitExpr(arg->initValue_);
+      if (i < op->return_vars_.size()) sources_[op->return_vars_[i]].push_back(arg);
+    }
+    VisitArm(op->body_, op->iter_args_);
+  }
+
+  template <typename T>
+  void VisitArm(const ControlFlowBodyPtr& body, const std::vector<T>& results) {
+    VisitStmt(body->stmts_);
+    for (size_t i = 0; i < body->yield_values_.size(); ++i) {
+      const auto& value = body->yield_values_[i];
+      if (const auto source = AsVarLike(value); source && i < results.size()) {
+        sources_[results[i]].push_back(source);
+      } else {
+        VisitExpr(value);
+      }
+    }
+  }
+};
+
 /**
  * @brief Full IR tree walker for lifetime analysis.
  *
@@ -142,6 +198,7 @@ class LifetimeAnalyzer : public IRVisitor {
     }
 
     tuple_results_ = BufferTupleResults(func_body);
+    function_body_ = func_body;
     // Phase 1: Walk IR tree
     if (func_body) {
       VisitStmt(func_body);
@@ -314,23 +371,25 @@ class LifetimeAnalyzer : public IRVisitor {
       const auto& rv = op->return_vars_[i];
       auto tile_type = As<TileType>(rv->GetType());
       if (!tile_type || !tile_type->memref_.has_value()) continue;
-      auto yield_carrier = [&](const ControlFlowBodyPtr& yield) -> VarPtr {
+      auto yield_value = [&](const ControlFlowBodyPtr& yield) -> VarPtr {
         if (!yield || i >= yield->yield_values_.size()) return nullptr;
-        return ResolveStorageCarrier(AsVarLike(yield->yield_values_[i]));
+        return AsVarLike(yield->yield_values_[i]);
       };
-      auto then_carrier = yield_carrier(then_yield);
-      auto else_carrier = yield_carrier(else_yield);
+      const auto then_value = yield_value(then_yield);
+      const auto else_value = yield_value(else_yield);
       TrackDeclaredJoin(rv, then_start, initial_shift);
-      // A payload from either arm must survive until the join's last use,
-      // even when the other arm only forwards a handle to the same slot.
-      if (declared_joins_.count(rv) && SharesAddress(then_carrier, tile_type) &&
-          SharesAddress(else_carrier, tile_type) && IsHandle(else_carrier)) {
-        if (IsHandle(then_carrier)) {
+      // Test the yielded values before resolving storage. A loop result can
+      // share its initializer's slot without sharing its handle semantics.
+      if (declared_joins_.count(rv) && SharesAddress(then_value, tile_type) &&
+          SharesAddress(else_value, tile_type) && IsHandle(else_value)) {
+        if (IsHandle(then_value)) {
           handle_joins_.insert(rv);
         } else if (guard) {
           guarded_payloads_.emplace(rv, *guard);
         }
       }
+      const auto then_carrier = ResolveStorageCarrier(then_value);
+      const auto else_carrier = ResolveStorageCarrier(else_value);
       if (then_carrier && then_carrier == else_carrier) {
         // Both arms forward existing storage. Preserve that owner without
         // granting the outside value a branch-local sharing exemption.
@@ -402,6 +461,8 @@ class LifetimeAnalyzer : public IRVisitor {
     size_t first_inner_loop;
   };
   std::map<VarPtr, Carry> declared_carries_;
+  StmtPtr function_body_;
+  std::optional<std::set<VarPtr>> carry_reads_;
   struct DeclaredUse {
     int point;
     std::optional<size_t> loop;
@@ -625,15 +686,15 @@ class LifetimeAnalyzer : public IRVisitor {
   }
 
   void RecordDeclaredUse(const VarPtr& var, int point, bool current_slot = false) {
-    auto owner = DeclaredOrigin(var);
-    const auto carry = declared_carries_.find(owner);
-    if (carry != declared_carries_.end()) owner = carry->second.owner;
+    const auto origin = DeclaredOrigin(var);
+    const auto carry = declared_carries_.find(origin);
+    const auto owner = carry == declared_carries_.end() ? origin : carry->second.owner;
     if (!owner) return;
     const auto tile = GetTileTypeWithMemRef(owner->GetType());
     if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
     // A created handle has no initial payload to preserve when forwarded
     // or updated. A direct consumer of the old destination still needs it.
-    if (current_slot && (IsHandle(owner) || ForwardsHandleOnThisPath(owner))) return;
+    if (current_slot && (IsHandle(var) || ForwardsHandleOnThisPath(origin))) return;
     const auto join = declared_joins_.find(owner);
     const auto def = var_def_order_.find(owner);
     if (def == var_def_order_.end() && join == declared_joins_.end()) return;
@@ -677,9 +738,14 @@ class LifetimeAnalyzer : public IRVisitor {
     return !stages.empty() && stages.back() != guard->second.stage;
   }
 
-  bool IsHandle(const VarPtr& source) const {
-    const auto owner = DeclaredOrigin(source);
-    return handle_joins_.count(owner) || IsOp(DeclaredDefinitionCall(owner), "tile.create");
+  bool IsHandle(const VarPtr& source) {
+    const auto origin = DeclaredOrigin(source);
+    const auto carry = declared_carries_.find(origin);
+    const auto owner = carry == declared_carries_.end() ? origin : carry->second.owner;
+    if (!handle_joins_.count(owner) && !IsOp(DeclaredDefinitionCall(owner), "tile.create")) return false;
+    if (carry == declared_carries_.end()) return true;
+    if (!carry_reads_) carry_reads_ = CarryReadCollector().Collect(function_body_);
+    return !carry_reads_->count(origin);
   }
 
   static bool SharesAddress(const VarPtr& source, const TileTypePtr& result) {

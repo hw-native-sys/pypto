@@ -2370,6 +2370,69 @@ class Stages:
         with pytest.raises(ValueError, match=r"current.*update.*same slot.*ping"):
             TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
 
+    def test_stage_guard_preserves_loop_result(self, ascend_backend, planner, buffer_ir):
+        # Stage 1 sees the last load from the loop, even though the loop
+        # result shares the slot of its empty initializer.
+        source = """
+@pl.program
+class AfterLoop:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP32], b: pl.Tensor[[8, 32], pl.FP32],
+             i: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):
+        h: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = (
+            pl.tile.create([8, 32], pl.FP32, target_memory=pl.Mem.Vec)
+        )
+        for k, (state,) in pl.range(2, init_values=(h,)):
+            loaded: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0, 0], [8, 32])
+            prior = pl.yield_(loaded)
+        if i % 2 == 0:
+            fresh: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0, 0], [8, 32])
+            current = pl.yield_(fresh)
+        else:
+            current = pl.yield_(prior)
+        if i % 2 == 1:
+            update: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(b, [0, 0], [8, 32])
+            pl.store(update, [0, 0], out)
+            result = pl.yield_(current)
+        else:
+            result = pl.yield_(current)
+        pl.store(result, [0, 0], out)
+"""
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+            with pytest.raises(ValueError, match=r"current.*update.*same slot.*ping"):
+                _run_full_pipeline(pl.parse_program(source), "AllocateMemoryAddr")
+
+    def test_stage_guard_preserves_loop_carry(self, ascend_backend, planner, buffer_ir):
+        # For i = 0 the second iteration must return the first iteration's load.
+        source = """
+@pl.program
+class InsideLoop:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP32], b: pl.Tensor[[8, 32], pl.FP32],
+             i: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):
+        h: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = (
+            pl.tile.create([8, 32], pl.FP32, target_memory=pl.Mem.Vec)
+        )
+        for k, (state,) in pl.range(2, init_values=(h,)):
+            step = k + i
+            if step % 2 == 0:
+                fresh: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0, 0], [8, 32])
+                current = pl.yield_(fresh)
+            else:
+                current = pl.yield_(state)
+            if step % 2 == 1:
+                update: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(b, [0, 0], [8, 32])
+                pl.store(update, [0, 0], out)
+                result = pl.yield_(current)
+            else:
+                result = pl.yield_(current)
+            final = pl.yield_(result)
+        pl.store(final, [0, 0], out)
+"""
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+            with pytest.raises(ValueError, match=r"current.*update.*same slot.*ping"):
+                _run_full_pipeline(pl.parse_program(source), "AllocateMemoryAddr")
+
     def test_mixed_handle_join_preserves_payload(self, ascend_backend, planner, buffer_ir):
         source = """
 @pl.program

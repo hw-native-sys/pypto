@@ -243,7 +243,10 @@ that value. A branch result is a handle only if both arms forward handles.
 If either arm yields a written value, the planner preserves it through later
 yields wherever that arm can reach them. For example, if stage 0 writes
 a value and all other stages forward a handle, a branch guarded by stage 1
-of the same index can safely forward the handle.
+of the same index can safely forward the handle. A loop initialized with
+`tile.create` can still return data. A read through the loop result or a
+later iteration keeps the carried payload live, even if both stages use
+the initializer's slot.
 `tile.fillpad_inplace` preserves the valid elements, so both
 the input and result keep the original producer live. Filling a narrower
 view can overwrite valid elements of its parent and still counts as a write.
