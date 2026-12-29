@@ -2893,161 +2893,67 @@ def test_indexed_all_to_all_v_accepts_local_receive_counts(local):
 
 
 # ---------------------------------------------------------------------------
-# pld.tensor.put_async / get_async (V1 asynchronous URMA transfer)
+# Session-based Tensor PUT and GET
 # ---------------------------------------------------------------------------
-
-
-def test_put_async_returns_dst_type():
-    """Positive: the async result aliases dst, so its type is dst's type."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-
-    call = dist_tensor_ops.put_async(dst, peer, src, span=span)
-    ir.assert_structural_equal(call.type, dst.type)
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
 @pytest.mark.parametrize("surface", ["raw", "ir", "dsl"])
-@pytest.mark.parametrize("region", [False, True])
-def test_async_transfer_accepts_plain_local_tensor(op_name, surface, region):
+def test_async_transfer_accepts_plain_local_tensor(op_name, surface):
     """Local tensors are accepted through every API and preserve dst's type."""
     span = ir.Span.unknown()
     local = _make_tensor_var("local", [16, 64], DataType.FP16, span)
     remote = _make_distributed_tensor_var("remote", [16, 64], DataType.FP16, span)
     dst, src = (remote, local) if op_name == "put_async" else (local, remote)
-    kwargs = dict(dst_offsets=[1, 0], src_offsets=[2, 0], shape=[1, 64]) if region else {}
+    session = dist_system_ops.make_session(dist_system_ops.get_comm_ctx(remote))
     if surface == "raw":
-        args: list[ir.Expr] = [dst, ir.ConstInt(1, DataType.INT32, span), src]
-        args.extend(_make_shape_tuple(values, span) for values in kwargs.values())
-        call = ir.create_op_call(f"pld.tensor.{op_name}", args, {"engine": int(ir.CommEngine.URMA)}, span)
+        args = [dst, ir.ConstInt(1, DataType.INT32, span), src, session]
+        call = ir.create_op_call(f"pld.tensor.{op_name}", args, {}, span)
     elif surface == "ir":
-        call = getattr(dist_tensor_ops, op_name)(dst, 1, src, **kwargs)
+        call = getattr(dist_tensor_ops, op_name)(dst, 1, src, session)
     else:
         local_wrapper = Tensor(expr=local)
         remote_wrapper = DistributedTensor(expr=remote)
         dst_wrapper, src_wrapper = (
             (remote_wrapper, local_wrapper) if op_name == "put_async" else (local_wrapper, remote_wrapper)
         )
-        result = getattr(dsl_tensor_ops, op_name)(dst_wrapper, 1, src_wrapper, **kwargs)
+        result, event = getattr(dsl_tensor_ops, op_name)(
+            dst_wrapper, 1, src_wrapper, AsyncSession(expr=session)
+        )
         assert isinstance(result, DistributedTensor) == (op_name == "put_async")
-        call = result.unwrap()
-    ir.assert_structural_equal(call.type, dst.type)
+        assert isinstance(event, AsyncEvent)
+        alias, completion = result.unwrap(), event.unwrap()
+        assert isinstance(alias, ir.TupleGetItemExpr) and isinstance(completion, ir.TupleGetItemExpr)
+        assert alias.tuple is completion.tuple
+        call = alias.tuple
+    assert isinstance(call.type, ir.TupleType)
+    ir.assert_structural_equal(call.type.types[0], dst.type)
+    assert isinstance(call.type.types[1], ir.AsyncEventType)
 
 
-def test_async_transfer_requires_urma_engine():
-    """V1 rejects every engine value other than CommEngine.URMA by name."""
+@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
+def test_async_transfer_rejects_implicit_completion(op_name):
+    """Neither the three-argument form nor the old six-argument region form can submit work."""
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-
-    with pytest.raises(ValueError, match="CommEngine.URMA"):
-        ir.create_op_call("pld.tensor.put_async", [dst, peer, src], {"engine": 0}, span)
-    with pytest.raises(ValueError, match="CommEngine.URMA"):
-        ir.create_op_call("pld.tensor.get_async", [dst, peer, src], {"engine": 2}, span)
-
-
-def test_put_async_requires_region_args_together():
-    """The three region arguments are an all-or-nothing group."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-
-    with pytest.raises(ValueError, match="must be provided together"):
-        dist_tensor_ops.put_async(dst, peer, src, dst_offsets=[0, 0], span=span)
-
-
-def test_put_async_rejects_noncontiguous_subregion():
-    """A narrower innermost extent leaves gaps between rows; V1 rejects it."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    dst_offsets = _make_shape_tuple([0, 0], span)
-    src_offsets = _make_shape_tuple([0, 0], span)
-    narrow = _make_shape_tuple([2, 32], span)
-
-    with pytest.raises(ValueError, match="subregion is not contiguous"):
-        ir.create_op_call(
-            "pld.tensor.put_async",
-            [dst, peer, src, dst_offsets, src_offsets, narrow],
-            {"engine": int(ir.CommEngine.URMA)},
-            span,
-        )
-
-
-def test_get_async_rejects_plain_tensor_src():
-    """The source of an async GET must be a window-bound DistributedTensor."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
-
-    with pytest.raises(ValueError, match="window-bound"):
-        ir.create_op_call("pld.tensor.get_async", [dst, peer, src], {"engine": int(ir.CommEngine.URMA)}, span)
-
-
-def test_put_async_rejects_partial_inner_dimension():
-    """Rank-3+ subregions must span every dimension after the leading one."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [2, 4, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [2, 4, 64], DataType.FP16, span)
-    offsets = _make_shape_tuple([0, 0, 0], span)
-    partial = _make_shape_tuple([2, 1, 64], span)
-
-    with pytest.raises(ValueError, match="subregion is not contiguous"):
-        ir.create_op_call(
-            "pld.tensor.put_async",
-            [dst, peer, src, offsets, offsets, partial],
-            {"engine": int(ir.CommEngine.URMA)},
-            span,
-        )
-
-
-def test_get_async_rejects_partial_inner_dimension():
-    """The GET mirror has the same rank-3+ contiguity rule."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [2, 4, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [2, 4, 64], DataType.FP16, span)
-    offsets = _make_shape_tuple([0, 0, 0], span)
-    partial = _make_shape_tuple([2, 1, 64], span)
-
-    with pytest.raises(ValueError, match="subregion is not contiguous"):
-        ir.create_op_call(
-            "pld.tensor.get_async",
-            [dst, peer, src, offsets, offsets, partial],
-            {"engine": int(ir.CommEngine.URMA)},
-            span,
-        )
-
-
-def test_put_async_accepts_leading_dimension_subregion():
-    """A partial leading dimension is still one contiguous flattened range."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [2, 4, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [2, 4, 64], DataType.FP16, span)
-    dst_offsets = _make_shape_tuple([1, 0, 0], span)
-    src_offsets = _make_shape_tuple([0, 0, 0], span)
-    one_plane = _make_shape_tuple([1, 4, 64], span)
-
-    call = ir.create_op_call(
-        "pld.tensor.put_async",
-        [dst, peer, src, dst_offsets, src_offsets, one_plane],
-        {"engine": int(ir.CommEngine.URMA)},
-        span,
-    )
-    ir.assert_structural_equal(call.type, dst.type)
+    peer = ir.ConstInt(1, DataType.INT32, span)
+    offsets = _make_shape_tuple([0, 0], span)
+    shape = _make_shape_tuple([1, 64], span)
+    for args in ([dst, peer, src], [dst, peer, src, offsets, offsets, shape]):
+        with pytest.raises(ValueError, match="session"):
+            ir.create_op_call(f"pld.tensor.{op_name}", args, {"engine": int(ir.CommEngine.URMA)}, span)
+    builder = getattr(dist_tensor_ops, op_name)
+    with pytest.raises(TypeError, match="session"):
+        builder(dst, 1, src)
+    with pytest.raises(TypeError, match="dst_offsets"):
+        builder(dst, 1, src, _make_session(span), dst_offsets=[0, 0], src_offsets=[0, 0], shape=[1, 64])
+    assert not hasattr(dist_tensor_ops, f"{op_name}_event")
 
 
 @pytest.mark.parametrize("tensor_type", [ir.TensorType, ir.DistributedTensorType])
 def test_put_async_rejects_non_dense_endpoint_view(tensor_type):
-    """A strided view is not one contiguous GM range; V1 has no packing."""
+    """Transfers require a contiguous GM range."""
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [2, 64], DataType.FP16, span)
     peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
@@ -3061,7 +2967,7 @@ def test_put_async_rejects_non_dense_endpoint_view(tensor_type):
     )
 
     with pytest.raises(ValueError, match="not dense"):
-        ir.create_op_call("pld.tensor.put_async", [dst, peer, src], {"engine": int(ir.CommEngine.URMA)}, span)
+        dist_tensor_ops.put_async(dst, peer, src, _make_session(span), span=span)
 
 
 @pytest.mark.parametrize("tensor_type", [ir.TensorType, ir.DistributedTensorType])
@@ -3079,7 +2985,7 @@ def test_put_async_rejects_non_nd_implicit_layout(tensor_type):
     )
 
     with pytest.raises(ValueError, match="row-major ND"):
-        ir.create_op_call("pld.tensor.put_async", [dst, peer, src], {"engine": int(ir.CommEngine.URMA)}, span)
+        dist_tensor_ops.put_async(dst, peer, src, _make_session(span), span=span)
 
 
 def test_put_async_rejects_non_integer_peer():
@@ -3090,90 +2996,7 @@ def test_put_async_rejects_non_integer_peer():
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
 
     with pytest.raises(ValueError, match="integer rank index"):
-        ir.create_op_call("pld.tensor.put_async", [dst, peer, src], {"engine": int(ir.CommEngine.URMA)}, span)
-
-
-def test_put_async_rejects_non_integer_offsets():
-    """Offsets become address coordinates; a float must not pass as one."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    float_offsets = ir.MakeTuple(
-        [ir.ConstFloat(0.0, DataType.FP32, span), ir.ConstInt(0, DataType.INT64, span)], span
-    )
-    offsets = _make_shape_tuple([0, 0], span)
-    shape = _make_shape_tuple([16, 64], span)
-
-    with pytest.raises(ValueError, match="integer or index"):
-        ir.create_op_call(
-            "pld.tensor.put_async",
-            [dst, peer, src, float_offsets, offsets, shape],
-            {"engine": int(ir.CommEngine.URMA)},
-            span,
-        )
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-@pytest.mark.parametrize(
-    "tensor_shape, offsets, transfer_shape",
-    [
-        ([16, 64], [3, 8], [1, 32]),
-        ([2, 4, 64], [1, 1, 0], [1, 2, 64]),
-        ([2, 4, 64], [1, 2, 8], [1, 1, 32]),
-        ([2, 4, 64], [1, 2, 8], [1, 1, 1]),
-        ([64], [8], [32]),
-    ],
-)
-def test_async_transfer_accepts_contiguous_singleton_prefix(op_name, tensor_shape, offsets, transfer_shape):
-    """Singleton outer dimensions never cross their physical strides."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", tensor_shape, DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", tensor_shape, DataType.FP16, span)
-
-    call = getattr(dist_tensor_ops, op_name)(
-        dst, 0, src, dst_offsets=offsets, src_offsets=offsets, shape=transfer_shape, span=span
-    )
-    assert call.type is dst.type
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-@pytest.mark.parametrize(
-    "dst_shape, src_shape, transfer_shape",
-    [
-        ([16, 64], [16, 64], [2, 32]),
-        ([2, 4, 64], [2, 4, 64], [2, 1, 64]),
-        ([2, 4, 64], [2, 4, 64], [1, 2, 32]),
-        ([2, 2, 64], [2, 4, 64], [2, 2, 64]),
-        ([2, 4, 64], [2, 2, 64], [2, 2, 64]),
-    ],
-)
-def test_async_transfer_rejects_gaps_on_either_endpoint(op_name, dst_shape, src_shape, transfer_shape):
-    """A region must be contiguous under both endpoints' physical row strides."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", dst_shape, DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", src_shape, DataType.FP16, span)
-    offsets = [0] * len(transfer_shape)
-
-    with pytest.raises(ValueError, match="subregion is not contiguous"):
-        getattr(dist_tensor_ops, op_name)(
-            dst, 0, src, dst_offsets=offsets, src_offsets=offsets, shape=transfer_shape, span=span
-        )
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-def test_async_transfer_dynamic_extent_requires_full_inner_dimension(op_name):
-    """A runtime row count cannot be assumed to be one to allow narrow rows."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    rows = ir.Var("rows", ir.ScalarType(DataType.INDEX), span)
-    builder = getattr(dist_tensor_ops, op_name)
-
-    call = builder(dst, 0, src, dst_offsets=[0, 0], src_offsets=[0, 0], shape=[rows, 64], span=span)
-    assert call.type is dst.type
-    with pytest.raises(ValueError, match="subregion is not contiguous"):
-        builder(dst, 0, src, dst_offsets=[0, 0], src_offsets=[0, 0], shape=[rows, 32], span=span)
+        dist_tensor_ops.put_async(dst, peer, src, _make_session(span), span=span)
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
@@ -3188,14 +3011,19 @@ def test_async_transfer_rejects_negative_peer(op_name, surface):
         if surface == "raw":
             ir.create_op_call(
                 f"pld.tensor.{op_name}",
-                [dst, ir.ConstInt(-1, DataType.INT32, span), src],
-                {"engine": int(ir.CommEngine.URMA)},
+                [dst, ir.ConstInt(-1, DataType.INT32, span), src, _make_session(span)],
+                {},
                 span,
             )
         elif surface == "ir":
-            getattr(dist_tensor_ops, op_name)(dst, -1, src, span=span)
+            getattr(dist_tensor_ops, op_name)(dst, -1, src, _make_session(span), span=span)
         else:
-            getattr(dsl_tensor_ops, op_name)(DistributedTensor(expr=dst), -1, DistributedTensor(expr=src))
+            getattr(dsl_tensor_ops, op_name)(
+                DistributedTensor(expr=dst),
+                -1,
+                DistributedTensor(expr=src),
+                AsyncSession(expr=_make_session(span)),
+            )
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
@@ -3204,53 +3032,13 @@ def test_async_transfer_accepts_nonnegative_constant_peer(op_name, peer_value):
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    call = getattr(dist_tensor_ops, op_name)(dst, peer_value, src, span=span)
+    call = getattr(dist_tensor_ops, op_name)(dst, peer_value, src, _make_session(span), span=span)
     assert call.args[1].value == peer_value
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-@pytest.mark.parametrize("surface", ["ir", "dsl"])
-@pytest.mark.parametrize("engine", [1.9, True, "1", 1, None, _ir.AtomicType.Add])
-def test_async_transfer_rejects_engine_coercion(op_name, surface, engine):
-    """Values convertible to integer 1 must not silently select URMA."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-
-    with pytest.raises(TypeError, match="engine must be CommEngine.URMA"):
-        if surface == "ir":
-            getattr(dist_tensor_ops, op_name)(dst, 0, src, engine=engine, span=span)
-        else:
-            getattr(dsl_tensor_ops, op_name)(
-                DistributedTensor(expr=dst), 0, DistributedTensor(expr=src), engine=engine
-            )
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-def test_async_transfer_declares_dst_src_effects(op_name):
-    """The registration declares dst ReadWrite and src Read."""
-    full = f"pld.tensor.{op_name}"
-    assert ir.op_has_declared_arg_effect(full, 0)
-    assert ir.op_has_declared_arg_effect(full, 2)
-    assert ir.get_op_arg_effect(full, 0) == ir.ArgEffect.ReadWrite
-    assert ir.get_op_arg_effect(full, 2) == ir.ArgEffect.Read
-
-
-@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-def test_async_transfer_engine_rejection_names_sdma_rdma(op_name):
-    """The engine error names the unavailable engines, not just the value."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-
-    with pytest.raises(ValueError, match="SDMA/RDMA"):
-        ir.create_op_call(f"pld.tensor.{op_name}", [dst, peer, src], {"engine": 0}, span)
 
 
 @pytest.mark.parametrize(
     "name",
-    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
+    ["pld.tensor.get_async", "pld.tensor.put_async", "pld.tile.get_async", "pld.tile.put_async"],
 )
 def test_async_transfer_result_alias_and_effects(name):
     assert _ir.get_op_output_arity(name) == 2
@@ -3264,7 +3052,7 @@ def test_async_transfer_result_alias_and_effects(name):
 
 @pytest.mark.parametrize("direction", ["put", "get"])
 def test_tensor_event_has_no_scratch_operand(direction):
-    name = f"pld.tensor.{direction}_async_event"
+    name = f"pld.tensor.{direction}_async"
     assert ir.get_op_argument_count(name) == 4
     tile = f"pld.tile.{direction}_async"
     assert ir.get_op_argument_count(tile) == 5
@@ -3277,7 +3065,7 @@ def test_tensor_event_has_no_scratch_operand(direction):
     with pytest.raises(ValueError, match="dst, peer, src, session"):
         ir.create_op_call(name, [dst, ir.ConstInt(1, DataType.INT32, span), src, session, scratch], {}, span)
     with pytest.raises(TypeError):
-        getattr(dist_tensor_ops, f"{direction}_async_event")(dst, 1, src, session, _scratch=scratch)
+        getattr(dist_tensor_ops, f"{direction}_async")(dst, 1, src, session, _scratch=scratch)
 
 
 def test_explicit_get_ir_operand_contracts():
@@ -3289,19 +3077,19 @@ def test_explicit_get_ir_operand_contracts():
     assert isinstance(session.type, ir.AsyncSessionType)
     with pytest.raises(ValueError, match="CommCtx"):
         dist_system_ops.make_session(dst)
-    with pytest.raises(TypeError, match="engine must be CommEngine"):
+    with pytest.raises(TypeError, match="CommEngine.URMA"):
         dist_system_ops.make_session(ctx, engine=cast(Any, 1))
     with pytest.raises(ValueError, match="non-negative"):
-        dist_tensor_ops.get_async_event(dst, -1, src, session=session)
+        dist_tensor_ops.get_async(dst, -1, src, session=session)
     with pytest.raises(ValueError, match="DistributedTensor"):
-        dist_tensor_ops.get_async_event(dst, 0, dst, session=session)
+        dist_tensor_ops.get_async(dst, 0, dst, session=session)
     with pytest.raises(ValueError, match="shape"):
-        dist_tensor_ops.get_async_event(
+        dist_tensor_ops.get_async(
             _make_tensor_var("short", [16], DataType.FP16, span), 0, src, session=session
         )
     with pytest.raises(ValueError, match="AsyncSession"):
-        dist_tensor_ops.get_async_event(dst, 0, src, ctx)
-    result = dist_tensor_ops.get_async_event(dst, 0, src, session)
+        dist_tensor_ops.get_async(dst, 0, src, ctx)
+    result = dist_tensor_ops.get_async(dst, 0, src, session)
     ir.assert_structural_equal(ir.TupleGetItemExpr(result, 0, span).type, dst.type)
     event = ir.TupleGetItemExpr(result, 1, span)
     assert isinstance(event.type, ir.AsyncEventType)
@@ -3312,34 +3100,20 @@ def test_explicit_get_ir_operand_contracts():
         dist_system_ops.defer_wait_event(event, ctx)
 
 
-def test_get_async_requires_region_args_together():
-    """GET mirrors PUT: the three region arguments are all-or-nothing."""
-    span = ir.Span.unknown()
-    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-
-    with pytest.raises(ValueError, match="must be provided together"):
-        dist_tensor_ops.get_async(dst, peer, src, dst_offsets=[0, 0], span=span)
-
-
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
 @pytest.mark.parametrize("plain_local", [False, True])
 @pytest.mark.parametrize(
-    "dst_shape, src_shape, dst_dtype, src_dtype, region, match",
+    "dst_shape, src_shape, dst_dtype, src_dtype, match",
     [
-        ([16, 64], [16, 64], DataType.FP16, DataType.FP32, None, "same element type"),
-        ([16, 64], [16, 64, 1], DataType.FP16, DataType.FP16, None, "rank"),
-        ([16, 64], [8, 64], DataType.FP16, DataType.FP16, None, "same static shape"),
-        ([16, 64], [16, 64], DataType.FP16, DataType.FP16, ([-1, 0], [0, 0], [1, 64]), "non-negative"),
-        ([16, 64], [16, 64], DataType.FP16, DataType.FP16, ([15, 0], [0, 0], [2, 64]), "exceeds dst shape"),
-        ([16, 64], [16, 64], DataType.FP16, DataType.FP16, ([0, 0], [0, 0], [0, 64]), "must be positive"),
+        ([16, 64], [16, 64], DataType.FP16, DataType.FP32, "same element type"),
+        ([16, 64], [16, 64, 1], DataType.FP16, DataType.FP16, "rank"),
+        ([16, 64], [8, 64], DataType.FP16, DataType.FP16, "same static shape"),
+        ([0, 64], [0, 64], DataType.FP16, DataType.FP16, "must be positive"),
     ],
 )
-def test_async_transfer_rejects_invalid_shape_or_region(
-    op_name, plain_local, dst_shape, src_shape, dst_dtype, src_dtype, region, match
+def test_async_transfer_rejects_invalid_shape_or_dtype(
+    op_name, plain_local, dst_shape, src_shape, dst_dtype, src_dtype, match
 ):
-    """Dtype/rank/full-slice shape and static-region bounds share the transfer validators."""
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", dst_shape, dst_dtype, span)
     src = _make_distributed_tensor_var("src", src_shape, src_dtype, span)
@@ -3349,24 +3123,8 @@ def test_async_transfer_rejects_invalid_shape_or_region(
         else:
             dst = _make_tensor_var("dst", dst_shape, dst_dtype, span)
     peer = ir.Var("peer", ir.ScalarType(DataType.INT32), span)
-    args: list[ir.Expr] = [dst, peer, src]
-    if region is not None:
-        dst_offsets, src_offsets, transfer_shape = region
-        args.extend(
-            [
-                _make_shape_tuple(dst_offsets, span),
-                _make_shape_tuple(src_offsets, span),
-                _make_shape_tuple(transfer_shape, span),
-            ]
-        )
-
     with pytest.raises(ValueError, match=match):
-        ir.create_op_call(
-            f"pld.tensor.{op_name}",
-            args,
-            {"engine": int(ir.CommEngine.URMA)},
-            span,
-        )
+        getattr(dist_tensor_ops, op_name)(dst, peer, src, _make_session(span), span=span)
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
@@ -3380,15 +3138,14 @@ def test_async_transfer_rejects_unknown_atomic_kwarg(op_name):
     with pytest.raises(ValueError, match="Unknown kwarg 'atomic'"):
         ir.create_op_call(
             f"pld.tensor.{op_name}",
-            [dst, peer, src],
-            {"engine": int(ir.CommEngine.URMA), "atomic": 1},
+            [dst, peer, src, _make_session(span)],
+            {"atomic": 1},
             span,
         )
 
 
 # ---------------------------------------------------------------------------
-# pld.system.make_session / pld.tensor.put_async_event / pld.system.wait_event
-# (V2 explicit session + event surface)
+# pld.system.make_session / pld.tensor.put_async / pld.system.wait_event
 # ---------------------------------------------------------------------------
 
 
@@ -3414,8 +3171,7 @@ def test_make_session_requires_comm_ctx():
         ir.create_op_call("pld.system.make_session", [target], {"engine": int(ir.CommEngine.URMA)}, span)
 
 
-def test_make_session_requires_urma_engine():
-    """V2 pins the engine exactly as V1 does: URMA only, rejected by name."""
+def test_make_session_rejects_default_engine():
     span = ir.Span.unknown()
     target = _make_distributed_tensor_var("win", [16, 64], DataType.FP16, span)
     ctx = ir.create_op_call("pld.system.get_comm_ctx", [target], {}, span)
@@ -3436,29 +3192,30 @@ def test_make_session_rejects_the_old_peer_operand():
         )
 
 
-def test_tensor_put_async_event_rejects_negative_peer():
+def test_tensor_put_async_rejects_negative_peer():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="non-negative"):
-        dist_tensor_ops.put_async_event(dst, -1, src, _make_session(span), span=span)
+        dist_tensor_ops.put_async(dst, -1, src, _make_session(span), span=span)
 
 
-def test_make_session_rejects_non_enum_engine_in_builder():
+@pytest.mark.parametrize("engine", [1.9, True, "1", 1, None, _ir.AtomicType.Add])
+def test_make_session_rejects_non_enum_engine_in_builder(engine):
     span = ir.Span.unknown()
     target = _make_distributed_tensor_var("win", [16, 64], DataType.FP16, span)
     ctx = ir.create_op_call("pld.system.get_comm_ctx", [target], {}, span)
     with pytest.raises(TypeError, match="CommEngine.URMA"):
-        dist_system_ops.make_session(ctx, engine=cast(Any, 1), span=span)
+        dist_system_ops.make_session(ctx, engine=engine, span=span)
 
 
-def test_tensor_put_async_event_returns_dst_alias_and_event():
+def test_tensor_put_async_returns_dst_alias_and_event():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
 
-    call = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
+    call = dist_tensor_ops.put_async(dst, 1, src, session, span=span)
     assert isinstance(call.type, ir.TupleType)
     assert call.type.types[0] is dst.type
     assert isinstance(call.type.types[1], ir.AsyncEventType)
@@ -3466,7 +3223,7 @@ def test_tensor_put_async_event_returns_dst_alias_and_event():
 
 @pytest.mark.parametrize(
     "operation",
-    ["pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+    ["pld.tensor.put_async", "pld.tensor.get_async"],
 )
 def test_event_transfer_requires_session_handle(operation):
     """The session operand must be a handle even when the peer is a valid rank."""
@@ -3480,7 +3237,7 @@ def test_event_transfer_requires_session_handle(operation):
 
 @pytest.mark.parametrize(
     "operation",
-    ["pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+    ["pld.tensor.put_async", "pld.tensor.get_async"],
 )
 def test_event_transfer_rejects_engine_kwarg(operation):
     """Engine selection belongs to make_session on both transfer paths."""
@@ -3488,7 +3245,7 @@ def test_event_transfer_rejects_engine_kwarg(operation):
     session = _make_session(span)
     remote = _make_distributed_tensor_var("remote", [16, 64], DataType.FP16, span)
     local = _make_tensor_var("local", [16, 64], DataType.FP16, span)
-    dst, src = (remote, local) if operation == "pld.tensor.put_async_event" else (local, remote)
+    dst, src = (remote, local) if operation == "pld.tensor.put_async" else (local, remote)
     with pytest.raises(ValueError, match="Unknown kwarg 'engine'"):
         ir.create_op_call(
             operation,
@@ -3556,50 +3313,50 @@ def test_tensor_event_rejects_raw_submission_controls(direction, control):
     dst, src = (remote, local) if direction == "put" else (local, remote)
     with pytest.raises(ValueError, match=f"Unknown kwarg '{control}'"):
         ir.create_op_call(
-            f"pld.tensor.{direction}_async_event",
+            f"pld.tensor.{direction}_async",
             [dst, ir.ConstInt(1, DataType.INT32, span), src, _make_session(span)],
             {control: 1},
             span,
         )
 
 
-def test_tensor_put_async_event_requires_peer_on_submission():
+def test_tensor_put_async_requires_peer_on_submission():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="dst, peer, src, session"):
-        ir.create_op_call("pld.tensor.put_async_event", [dst, src, _make_session(span)], {}, span)
+        ir.create_op_call("pld.tensor.put_async", [dst, src, _make_session(span)], {}, span)
 
 
-def test_tensor_put_async_event_requires_distributed_destination():
+def test_tensor_put_async_requires_distributed_destination():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="DistributedTensor"):
         ir.create_op_call(
-            "pld.tensor.put_async_event", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
+            "pld.tensor.put_async", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
         )
 
 
-def test_tensor_put_async_event_accepts_ordinary_gm_source():
+def test_tensor_put_async_accepts_ordinary_gm_source():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
-    call = dist_tensor_ops.put_async_event(dst, 1, src, _make_session(span), span=span)
+    call = dist_tensor_ops.put_async(dst, 1, src, _make_session(span), span=span)
     assert call.args[2] is src
     assert isinstance(call.type, ir.TupleType)
     assert call.type.types[0] == dst.type
 
 
-def test_tensor_put_async_event_rejects_dtype_mismatch():
+def test_tensor_put_async_rejects_dtype_mismatch():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP32, span)
     with pytest.raises(ValueError, match="same element type"):
         ir.create_op_call(
-            "pld.tensor.put_async_event", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
+            "pld.tensor.put_async", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
         )
 
 
@@ -3608,7 +3365,7 @@ def test_wait_event_returns_bool():
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    result = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
+    result = dist_tensor_ops.put_async(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
     call = dist_system_ops.wait_event(event, session, span=span)
@@ -3622,14 +3379,14 @@ def test_wait_event_rejects_swapped_operands():
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    result = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
+    result = dist_tensor_ops.put_async(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
     with pytest.raises(ValueError, match="AsyncEvent"):
         ir.create_op_call("pld.system.wait_event", [session, event], {}, span)
 
 
-def test_v2_session_surface_roundtrips_through_printer():
+def test_session_surface_roundtrips_through_printer():
     """Printed IR re-parses to a structurally identical program.
 
     Covers the DSL surface end to end: ``pld.system.make_session`` carries an
@@ -3647,19 +3404,19 @@ def test_v2_session_surface_roundtrips_through_printer():
         ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
-            _out, evt = pld.tensor.put_async_event(dst, 1, src, session)
+            _out, evt = pld.tensor.put_async(dst, 1, src, session)
             pld.system.wait_event(evt, session)
 
     printed = str(Program)
     assert "pld.system.make_session" in printed
-    assert "pld.tensor.put_async_event" in printed
+    assert "pld.tensor.put_async" in printed
     assert "pld.system.wait_event" in printed
 
     reparsed = pl.parse_program(printed)
     ir.assert_structural_equal(reparsed, Program)
 
 
-def test_v2_dsl_wrappers_return_handle_types():
+def test_dsl_wrappers_return_handle_types():
     """The DSL layer returns AsyncSession / AsyncEvent wrappers, not raw Calls.
 
     Exercised through the DSL wrappers directly rather than inside a
@@ -3675,7 +3432,7 @@ def test_v2_dsl_wrappers_return_handle_types():
 
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    out, event = dsl_dist_tensor.put_async_event(
+    out, event = dsl_dist_tensor.put_async(
         DistributedTensor(expr=dst), 1, DistributedTensor(expr=src), session
     )
     assert isinstance(event, AsyncEvent)
@@ -3690,7 +3447,7 @@ def test_v2_dsl_wrappers_return_handle_types():
     assert isinstance(done.unwrap().type, ir.ScalarType)
 
 
-def test_v2_dsl_make_session_rejects_non_enum_engine():
+def test_dsl_make_session_rejects_non_enum_engine():
     """The DSL wrapper validates the engine before the IR builder sees it."""
     span = ir.Span.unknown()
     target = _make_distributed_tensor_var("win", [16, 64], DataType.FP16, span)
@@ -3757,9 +3514,8 @@ def test_shared_comm_engine_is_checked_by_each_operation():
     signal = _make_distributed_tensor_var("signal", [2, 1], DataType.INT32, span)
     with pytest.raises(ValueError, match="CommEngine.CCU_SCHED"):
         dist_tensor_ops.allgather(data, target, signal, engine=pld.CommEngine.URMA)
-    local = _make_tensor_var("local", [1, 256], DataType.BF16, span)
     with pytest.raises(ValueError, match="CommEngine.URMA"):
-        dist_tensor_ops.put_async(data, 0, local, engine=pld.CommEngine.CCU_SCHED)
+        dist_system_ops.make_session(dist_system_ops.get_comm_ctx(data), engine=pld.CommEngine.CCU_SCHED)
 
 
 def test_allgather_rejects_unknown_ir_engine():

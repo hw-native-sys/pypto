@@ -130,8 +130,7 @@ def test_deferred_symbols_are_namespace_qualified(monkeypatch: pytest.MonkeyPatc
     """A deferred pld symbol must not exempt a same-named API in another namespace."""
     monkeypatch.setitem(coverage.DEFERRED, "pld.tensor.get_async", "test deferral")
     assert coverage.is_deferred("pld.tensor.get_async")
-    assert not coverage.is_deferred("pld.tensor.put_async_event")
-    assert not coverage.is_deferred("pld.tensor.get_async_event")
+    assert not coverage.is_deferred("pld.tensor.put_async")
     assert not coverage.is_deferred("pld.get_async")
     assert not coverage.is_deferred("pl.get_async")
     assert not coverage.is_deferred("pld.tensor.get")

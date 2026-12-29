@@ -31,7 +31,7 @@ inline bool IsUrmaSession(const CallPtr& call) {
 
 template <typename Op>
 inline bool IsTensorEventTransfer(const Op& op) {
-  return IsOp(op, "pld.tensor.put_async_event") || IsOp(op, "pld.tensor.get_async_event");
+  return IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tensor.get_async");
 }
 
 template <typename Op>
@@ -41,12 +41,12 @@ inline bool IsTileEventTransfer(const Op& op) {
 
 template <typename Op>
 inline bool IsAsyncTransferPut(const Op& op) {
-  return IsOp(op, "pld.tensor.put_async_event") || IsOp(op, "pld.tile.put_async");
+  return IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tile.put_async");
 }
 
 template <typename Op>
 inline bool IsAsyncTransferGet(const Op& op) {
-  return IsOp(op, "pld.tensor.get_async_event") || IsOp(op, "pld.tile.get_async");
+  return IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async");
 }
 
 template <typename Op>

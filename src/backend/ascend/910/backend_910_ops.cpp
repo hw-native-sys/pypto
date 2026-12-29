@@ -29,7 +29,7 @@ namespace backend {
 static const bool kOpsRegistered = [] {
   RegisterSelectOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
   RegisterCastOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
-  // These device instructions and URMA transfers require the A5 profile.
+  // These device instructions and URMA session controls require the A5 profile.
   RegisterPTOOps(Backend910::Instance(), AscendPtoTarget::kA2A3,
                  {"tile.matmul_mx",
                   "tile.matmul_mx_acc",
@@ -50,9 +50,7 @@ static const bool kOpsRegistered = [] {
                   "tile.mark_remote_written",
                   "pld.system.session_view",
                   "pld.system.set_session_config",
-                  "pld.system.wait_event",
-                  "pld.tensor.put_async",
-                  "pld.tensor.get_async"});
+                  "pld.system.wait_event"});
   RegisterAscendFrontendOpSupport(Backend910::Instance());
   return true;
 }();

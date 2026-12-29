@@ -2989,8 +2989,8 @@ void OpConversionRegistry::RegisterDistributedOps() {
       return ConversionResult(OpRegistry::GetInstance().CreateInternal(tile_op, args, kwargs, span));
     };
   };
-  RegisterCustom("pld.tensor.put_async_event", event_transfer("pld.tile.put_async"));
-  RegisterCustom("pld.tensor.get_async_event", event_transfer("pld.tile.get_async"));
+  RegisterCustom("pld.tensor.put_async", event_transfer("pld.tile.put_async"));
+  RegisterCustom("pld.tensor.get_async", event_transfer("pld.tile.get_async"));
 
   // pld.tensor.put -> tile.create(stage) + pld.tile.put(dst, peer, src, stage).
   // Stage shape is [rows, cols] with rows = product(leading dims), cols =

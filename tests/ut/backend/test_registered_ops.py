@@ -18,7 +18,7 @@ def test_backend_inventory_is_a_snapshot_including_legacy_entries(target):
     selected = backend.get_backend_instance(target)
     names = selected.get_registered_op_names()
     assert names == sorted(set(names))
-    for frontend in ("pld.tensor.get_async_event", "pld.tensor.put_async_event"):
+    for frontend in ("pld.tensor.get_async", "pld.tensor.put_async"):
         assert ir.is_op_registered(frontend)
         assert frontend not in names
     # The backend still contains historical spellings with no current IR
@@ -63,8 +63,6 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "pld.system.session_view",
             "pld.system.set_session_config",
             "pld.system.wait_event",
-            "pld.tensor.put_async",
-            "pld.tensor.get_async",
             "tile.tget_scale_addr",
             "tile.tquant_mx_raw",
             "tile.tmov_x2zz",

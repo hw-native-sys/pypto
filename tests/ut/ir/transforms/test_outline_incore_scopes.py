@@ -1258,8 +1258,7 @@ class Expected:
         """``put_async`` writes ``dst`` through arg 0 (ReadWrite) and reads ``src``.
 
         A captured destination is a write *and* a read, so it becomes ``InOut``;
-        ``src`` stays ``In``. This is the dependency carrier the V1 completion
-        model relies on. The structural comparison also pins the outlined body
+        ``src`` stays ``In``. The structural comparison also pins the outlined body
         and the caller's argument binding — a direction-only check would still
         pass if the pass dropped or rewrote ``put_async``.
         """
@@ -1274,7 +1273,9 @@ class Expected:
                 peer: pl.Scalar[pl.INT32],
             ):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                    session = pld.system.make_session(pld.get_comm_ctx(dst))
+                    _out, event = pld.tensor.put_async(dst, peer, src, session)
+                    pld.system.defer_wait_event(event)
 
         @pl.program
         class Expected:
@@ -1285,7 +1286,9 @@ class Expected:
                 peer: pl.Scalar[pl.INT32],
                 dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
             ):
-                _out = pld.tensor.put_async(dst, peer, src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                _out, event = pld.tensor.put_async(dst, peer, src, session)
+                pld.system.defer_wait_event(event)
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(

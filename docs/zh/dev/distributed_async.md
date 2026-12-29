@@ -1,28 +1,28 @@
 # 异步传输校验（Async Transfer Validation）
 
-`pld.tensor.put_async` 和 `pld.tensor.get_async` 在 A5 后端下降为按 dtype 后缀命名的
-外部 helper 调用（`pypto_urma_{put,get}_async_<dtype>`）。helper 会同时校验两端张量的
-范围与通信窗口，通过 IR `engines` 字段申请 URMA workspace，并复用现有运行时入口提交；
-它从不轮询。完成由所属任务拥有：提交时会注册该请求的完成条件，因此后续以目标为
-输入的任务要等传输完成后才会被释放。
-远端端点（`put_async.dst` 或 `get_async.src`）必须是窗口绑定的 `DistributedTensor`。
-本地端点（`put_async.src` 或 `get_async.dst`）可以是普通 `Tensor`，也可以是另一通信域的
-`DistributedTensor`。两端都必须采用稠密行主序（dense row-major）布局。
-调用方需提供 URMA 可访问的内存；该接口不会自动注册 MR 或引入暂存。
-结果保留 `dst` 的类型并与其共用存储；算子返回不代表传输完成。
+`pld.tensor.put_async(dst, peer, src, session)` 写入对端的 `dst`。
+`pld.tensor.get_async(dst, peer, src, session)` 读取对端的 `src`。
+两者都必须传入会话（session），并返回 `(dst_alias, event)`。
+别名沿用目标的类型并共享其存储。提交成功时传输可能尚未完成。
 
-adapter 符号与 C++ 元素类型复用公共 dtype 转换。
+使用远端窗口的上下文创建会话，在 `pld.system.make_session` 上选择引擎
+（默认使用 A5 URMA，也可指定 A3 RDMA）。`peer` 必须是整数或 index 标量，编译器会拒绝负的常量 rank。
+传输子区域时，先用 `pl.tensor.view` 构造连续视图。传输接口使用整个视图，不接收偏移、形状或引擎参数。
 
-- Python builder 要求 `engine=pld.CommEngine.URMA`（也是默认值）。
-  整数、浮点数、布尔值、字符串及其他枚举在整数转换前即被拒绝。
-  原始 IR 将 engine 存储为整数 `1`。
-- `peer` 必须是整数/index 标量。负的常量 rank 会被拒绝；
-  该检查不保证通信域内运行时 rank 的边界合法。
-- `dst_offsets`、`src_offsets` 和 `shape` 必须一起提供。区域在两端都必须连续：
-  跳过传输形状开头已知等于一的维度，再要求第一个非单元素维度之后的各维取满。
-  动态长度可能大于一，因此不能跳过。
-  所以 `[16, 64]` 中的 `[1, 32]` 和 `[2, 4, 64]` 中的 `[1, 2, 64]` 连续，
-  而对应的 `[2, 32]` 和 `[2, 1, 64]` 不连续。
+如果由后续任务使用目标数据，请显式将事件交给发起任务。下面的示例复用一个会话，向每个对端写入一行。
+
+```python
+ctx = pld.get_comm_ctx(data)
+s = pld.system.make_session(ctx)
+row = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
+for peer in pl.range(pld.nranks(ctx)):
+    if peer != my_rank:
+        _, sent = pld.tensor.put_async(row, peer, row, s)
+        pld.system.defer_wait_event(sent)
+```
+
+发起任务退役前须保持源数据不变，之后依赖它的任务才可以复用源缓冲区。
+接收方读取该行之前仍需跨 rank 同步。
 
 ## A5 URMA 显式会话的连续 GET 与 PUT
 
@@ -31,8 +31,6 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 显式步长在非单例维度上必须是静态的，且与紧密排列一致。对于形状为 `[1, 32]` 的视图，
 `[32, 1]` 和 `[64, 1]` 均合法。形状改为 `[2, 32]` 时，后者会产生行间空隙，因此被拒绝。
 
-`pld.tensor.get_async_event(dst, peer, src, session)` 读取对端的 `src`。
-`pld.tensor.put_async_event(dst, peer, src, session)` 写入对端的 `dst`。
 远端区间须完整落在该 peer 的注册内存区中。本地端点可以是普通 GM 或其他通信域的窗口。
 
 [MaterializeAsyncSessions](passes/43-materialize_async_sessions.md) 为每个实际发起传输的物理 session
@@ -95,41 +93,9 @@ PUT 和 GET 以引用传递 session，不在每次提交时重复写入策略。
 适配器在提交前检查字节数、peer 和远端窗口范围，并向任务报告无效请求。
 调用方须确保两端区间位于各自的 Tensor 视图内，且本地区间不超出分配范围。
 
-## 由任务负责完成的 Tensor PUT 和 GET
+更大的数据须拆分成不超过 256 MiB 的连续视图，并分别处理每个可等待事件。
 
-| 维度 | 当前支持 | 尚未支持 |
-| ---- | -------- | -------- |
-| 算子 | `pld.tensor.put_async` / `get_async` | PTOAS 原生异步算子 |
-| 引擎 | 仅 URMA（`pld.CommEngine.URMA`）；SDMA/RDMA 按名称拒绝 | URMA / SDMA / RDMA 选择 |
-| 目标 | A5（Ascend 950）InCore/AIV body | helper ABI 移植后的其他目标 |
-| 载荷 | 每次调用一个连续区域；运行时在内部拆分超过 256 MiB 的传输 | 多 SGE / scatter-gather 列表 |
-| 完成 | 所属 AIV task（正常完成 + 已注册的异步条件）；producer `InOut` → consumer `In` | 显式 event、`wait`/`test`、按请求释放 |
-| 注册 | 远端为窗口绑定的 `DistributedTensor`；本地可为普通 `Tensor` 或属于另一通信域 | 自动 MR 注册 / 隐式暂存 |
-| 源生命周期 | 调用方在传输 task 退役前不得覆盖 `src` | 运行时管理生命周期 |
-| 远端可见性 | 接收方仍需现有的跨 rank notify/wait 协议 | 完成序的远端消费 |
-
-**使用模式。** 传输必须在拥有目的地的 InCore body 中执行。目的地是 producer 的
-`InOut` 输出，后续 task 以 `In` 消费：
-
-```python
-data = pl.store(row, [my_rank, 0], data)
-for peer in pl.range(nranks):
-    if peer != my_rank:
-        pld.tensor.put_async(
-            data,
-            peer=peer,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, 0],
-            shape=[1, SIZE],
-            engine=pld.CommEngine.URMA,
-        )
-return data
-```
-
-算子返回**不**代表字节已经移动。消费者对 `data` 的 `In` 依赖才是排序点；
-在该 task 退役前不得覆盖 `src`。生产者任务可以在提交前后执行其他计算，但在传输未完成前不得覆盖 `src`。远端消费者仍需要现有的跨 rank notify/wait
-协议：本地 task 完成只排序发起方，不排序对端的读取。
+### 工作区和窗口校验
 
 **ABI 说明。** `CommContext` 为 1104 字节，包含四个工作区引擎（workspace engine）槽位：
 SDMA、URMA、RDMA、CCU。CCU 槽位扩展了此前的 1088 字节布局，rank 和 window 的偏移保持不变。
@@ -141,19 +107,9 @@ URMA workspace，并要求通信域申请 `workspace_engines=("urma",)`。
 
 **失败诊断。** 容量按 `分配 >= 窗口视图 >= 传输区域` 传递地约束。窗口具化时，
 其连续布局字节数（`product(shape) * dtype_bytes`）必须不超过分配的逻辑大小；即使程序只访问前缀，
-过大的视图也会被拒绝。槽位的物理 cache-line 对齐填充不能通过视图访问。verifier
-还拒绝非窗口的远端端点、非连续区域、缺少 offset/shape 参数、负的常量 peer、非法 engine，
-以及不满足其端点视图的传输区域。符号化的视图或槽位大小在 host 执行 window 声明时检查，早于其消费者。
-生成的 helper 在运行时拒绝非法 peer（`peer < 0`、`peer >= nranks` 或
-`peer == rankId`）、越界的端点或窗口字节范围、为零/未对齐的字节数以及缺失的
-workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
-
-**兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
-ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
-校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。对于 `pld.tensor.put_async`
-和 `pld.tensor.get_async`，由任务负责完成传输。使用显式 session 的
-`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 会返回事件，
-发起传输的 AIV 可以等待该事件，也可以将完成责任移交给任务。多 SGE 传输仍属于后续工作。
+过大的视图也会被拒绝。槽位的物理 cache-line 对齐填充不能通过视图访问。
+主机在执行窗口声明时检查符号大小。URMA 适配器拒绝越界的 peer、本 rank 作为 peer，以及超出窗口的远端区间。
+调用方必须确保动态视图坐标落在各自的父张量范围内。
 
 ## URMA session 复用
 
@@ -169,17 +125,16 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 
-本期只开放显式 `make_session`、Tensor PUT/GET 与 `defer_wait_event`。
-V1 Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待后续。
-原有 URMA Tensor API 保留，默认 engine 仍为 URMA。
+创建会话时指定 `pld.CommEngine.RDMA`。A3 RDMA 每次传输都必须调用
+`defer_wait_event`，不支持核内 `wait_event`。
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-pair = pld.tensor.get_async_event(dst, peer, src, s)
+pair = pld.tensor.get_async(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-PUT 使用 `pld.tensor.put_async_event(dst, peer, src, s)`；两方向都返回
+PUT 使用 `pld.tensor.put_async(dst, peer, src, s)`；两方向都返回
 `(dst_alias, event)`。支持 tuple 解包、直接取 `pair[1]` 和 defer 时省略 session。
 每个 event 必须恰好 defer 一次；显式传入的 session 必须匹配生产者。
 提交 helper 复用调用方 session，检查容量并登记一次完成条件；defer 的 codegen
@@ -215,7 +170,6 @@ Tensor 事件接口不接收 scratch。转换后的 `pld.tile.put_async` 和 `pl
 传输长度按完整 `shape` 计算。FP32 的 `[1,64]` 视图即使设置
 `valid_shape=[1,16]` 也会传输 256 B。支持物理连续的动态 `[1,n]` 单行视图，
 拒绝行间有空隙的视图。
-V1 Tensor 接口和核内 `wait_event` 仍仅支持 URMA。
 
 二进制缓存和生成源码旁的 `.o`/`.so` 按 SDK 实际编译选项区分。相同 commit、相同
 产物目录先开启再关闭 RDMA 时，仍会重新编译并拒绝不支持的内核，旧 `.o` 不能绕过。

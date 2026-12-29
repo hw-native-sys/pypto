@@ -452,9 +452,9 @@ def test_merges_unconfigured_sessions_without_warning(capfd):
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            after, e1 = pld.tensor.get_async_event(dst, 1, src, first)
+            after, e1 = pld.tensor.get_async(dst, 1, src, first)
             pld.system.wait_event(e1)
-            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
+            _later, e2 = pld.tensor.get_async(after, 1, src, second)
             pld.system.wait_event(e2)
 
     @pl.program
@@ -463,9 +463,9 @@ def test_merges_unconfigured_sessions_without_warning(capfd):
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
-            after, e1 = pld.tensor.get_async_event(dst, 1, src, first)
+            after, e1 = pld.tensor.get_async(dst, 1, src, first)
             pld.system.wait_event(e1)
-            _later, e2 = pld.tensor.get_async_event(after, 1, src, first)
+            _later, e2 = pld.tensor.get_async(after, 1, src, first)
             pld.system.wait_event(e2)
 
     after = passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
@@ -494,11 +494,11 @@ class P:
         {"" if optimized else "alias.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)"}
         {"" if optimized else "session.set_config(batch_size=8)"}
         pld.system.set_session_config(alias, batch_size=2)
-        _, first = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=session)
+        _, first = pld.tensor.{direction}_async({dst}, 1, {src}, session=session)
         {"" if optimized else "session.set_config(batch_size=16)"}
         pld.system.wait_event(first, alias)
         alias.set_config()
-        _, second = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=alias)
+        _, second = pld.tensor.{direction}_async({dst}, 1, {src}, session=alias)
         pld.system.wait_event(second, session)
 """)
 
@@ -521,13 +521,13 @@ class P:
         s = pld.system.make_session(ctx)
         s.set_config(batch_size=8)
         if n > 1:
-            _, first = pld.tensor.put_async_event(window, 1, local, s)
+            _, first = pld.tensor.put_async(window, 1, local, s)
             pld.system.wait_event(first, s)
         s.set_config(batch_size=4)
         for i in pl.range(n):
             {"" if optimized else "s.set_config(batch_size=3)"}
             s.set_config(batch_size=2)
-        _, last = pld.tensor.put_async_event(window, 1, local, s)
+        _, last = pld.tensor.put_async(window, 1, local, s)
         pld.system.wait_event(last, s)
 """)
 
@@ -558,8 +558,8 @@ class P:
         {constructors}
         writer = {configured}
         writer.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
-        _, e1 = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=first)
-        _, e2 = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=second)
+        _, e1 = pld.tensor.{direction}_async({dst}, 1, {src}, session=first)
+        _, e2 = pld.tensor.{direction}_async({dst}, 1, {src}, session=second)
         pld.system.wait_event(e1, first)
         pld.system.wait_event(e2, second)
 """)
@@ -592,7 +592,7 @@ class P:
         first = pld.system.make_session(ctx)
         second = pld.system.make_session(ctx)
         first.set_config({config})
-        _, event = pld.tensor.put_async_event(window, 1, local, session=second)
+        _, event = pld.tensor.put_async(window, 1, local, session=second)
         pld.system.{completion}(event, second)
 """)
     merged = _lower(program)
@@ -652,8 +652,8 @@ def test_inline_session_is_named_and_then_merged():
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            first = pld.tensor.get_async_event(dst, 1, src, session)
-            second = pld.tensor.get_async_event(dst, 1, src, pld.system.make_session(ctx))
+            first = pld.tensor.get_async(dst, 1, src, session)
+            second = pld.tensor.get_async(dst, 1, src, pld.system.make_session(ctx))
             pair_alias = first
             event = pair_alias[1]
             alias = event
@@ -670,8 +670,8 @@ def test_inline_session_is_named_and_then_merged():
             # consistently, so a single `session` here cannot match two distinct sessions
             # in the output -- the sharing is asserted, not just the count.
             session = pld.system.make_session(ctx)
-            first = pld.tensor.get_async_event(dst, 1, src, session)
-            second = pld.tensor.get_async_event(dst, 1, src, session)
+            first = pld.tensor.get_async(dst, 1, src, session)
+            second = pld.tensor.get_async(dst, 1, src, session)
             pair_alias = first
             event = pair_alias[1]
             alias = event
@@ -706,7 +706,7 @@ def test_a_wait_on_the_wrong_same_key_session_is_reported_before_the_merge():
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            _a, event = pld.tensor.get_async_event(dst, 1, src, first)
+            _a, event = pld.tensor.get_async(dst, 1, src, first)
             pld.system.wait_event(event, second)
 
     with pytest.raises(pypto.Error, match="same session that submitted the transfer"):
@@ -725,7 +725,7 @@ class P:
         ctx = pld.get_comm_ctx(window)
         first = pld.system.make_session(ctx)
         second = pld.system.make_session(ctx)
-        _, event = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=first)
+        _, event = pld.tensor.{direction}_async({dst}, 1, {src}, session=first)
         pld.system.wait_event(event, second)
 """)
     with pytest.raises(pypto.Error, match="same session that submitted the transfer"):
@@ -738,7 +738,7 @@ def test_tensor_wait_infers_submitting_session():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
+            _, event = pld.tensor.get_async(dst, 1, src, session=session)
             pld.system.wait_event(event)
 
     @pl.program
@@ -746,7 +746,7 @@ def test_tensor_wait_infers_submitting_session():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
+            _, event = pld.tensor.get_async(dst, 1, src, session=session)
             pld.system.wait_event(event, session)
 
     ir.assert_structural_equal(_unstamped(_lower(Before)), _unstamped(_lower_prefix(Expected)))
@@ -765,7 +765,7 @@ class P:
         first = pld.system.make_session(ctx)
         second = pld.system.make_session(ctx)
         alias = second
-        _, event = pld.tensor.put_async_event(window, 1, src, session=first)
+        _, event = pld.tensor.put_async(window, 1, src, session=first)
         pending = event
         pld.system.{completion}(pending, alias)
 """)

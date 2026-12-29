@@ -118,8 +118,12 @@ def read_pair(
 def peer_get(
     src: pld.DistributedTensor[[1, 64], pl.UINT8], dest: pl.InOut[pl.Tensor[[1, 64], pl.UINT8]]
 ) -> pl.Tensor[[1, 64], pl.UINT8]:
-    peer = 1 - pld.rank(pld.get_comm_ctx(src))
-    return pld.tensor.get_async(dest, peer, src)
+    ctx = pld.get_comm_ctx(src)
+    peer = 1 - pld.rank(ctx)
+    session = pld.system.make_session(ctx)
+    dest, event = pld.tensor.get_async(dest, peer, src, session)
+    pld.system.defer_wait_event(event)
+    return dest
 
 
 @pl.jit

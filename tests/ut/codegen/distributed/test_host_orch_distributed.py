@@ -3004,7 +3004,9 @@ def test_host_peer_mte_through_chip_call(use_urma):
             out: pl.Out[pld.DistributedTensor[[1, 64], pl.FP32]],
         ):
             if use_urma:
-                pld.tensor.get_async(out, 1, x)
+                session = pld.system.make_session(pld.get_comm_ctx(x))
+                _, event = pld.tensor.get_async(out, 1, x, session)
+                pld.system.defer_wait_event(event)
             pld.tensor.get(out, 1, x)
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -3166,8 +3168,6 @@ def _primitive_engine_program(
 ):
     mte_source = memory_source if same_domain else ("device" if memory_source == "host" else "host")
     async_get = async_op == "get"
-    get_async_event = async_op == "get_async_event"
-    put_async_event = async_op == "put_async_event"
     session_only = async_op == "make_session"
     use_rank_peer = local_peer and rank_count != 1
     async_peer = 0 if rank_count == 1 else 1
@@ -3195,25 +3195,20 @@ def _primitive_engine_program(
             if enable_engines:
                 if session_only:
                     _session = pld.system.make_session(ctx)
-                elif put_async_event:
-                    session = pld.system.make_session(ctx)
-                    _, event = pld.tensor.put_async_event(async_window, async_peer, mte_window, session)
-                    pld.system.defer_wait_event(event, session)
-                elif get_async_event:
-                    session = pld.system.make_session(ctx)
-                    mte_window, event = pld.tensor.get_async_event(
-                        mte_window, async_peer, async_window, session
-                    )
-                    pld.system.defer_wait_event(event, session)
-                elif async_get:
-                    if window_local:
-                        mte_window = pld.tensor.get_async(mte_window, async_peer, async_window)
-                    else:
-                        local = pld.tensor.get_async(local, async_peer, async_window)
-                elif window_local:
-                    pld.tensor.put_async(async_window, async_peer, mte_window)
                 else:
-                    pld.tensor.put_async(async_window, async_peer, local)
+                    session = pld.system.make_session(ctx)
+                    if async_get:
+                        if window_local:
+                            mte_window, event = pld.tensor.get_async(
+                                mte_window, async_peer, async_window, session
+                            )
+                        else:
+                            local, event = pld.tensor.get_async(local, async_peer, async_window, session)
+                    elif window_local:
+                        _, event = pld.tensor.put_async(async_window, async_peer, mte_window, session)
+                    else:
+                        _, event = pld.tensor.put_async(async_window, async_peer, local, session)
+                    pld.system.defer_wait_event(event, session)
                 if mte_get:
                     pld.tensor.get(local, peer, mte_window)
                 elif mte_put:
@@ -3298,7 +3293,7 @@ def test_primitive_remote_engines_different_domains(mte_op, async_op):
     assert code.count("orch.get_or_allocate_domain(") == 2
 
 
-@pytest.mark.parametrize("async_op", ["get", "put", "get_async_event", "put_async_event"])
+@pytest.mark.parametrize("async_op", ["get", "put"])
 @pytest.mark.parametrize("same_domain", [False, True])
 def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
     # The async local operand is also the MTE remote operand. Only the async
@@ -3315,7 +3310,7 @@ def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_get_async_event_requires_urma_only_on_source(tmp_path):
+def test_get_async_requires_urma_only_on_source(tmp_path):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -3333,9 +3328,9 @@ def test_get_async_event_requires_urma_only_on_source(tmp_path):
             ctx = pld.get_comm_ctx(src)
             peer = 1 - pld.rank(ctx)
             session = pld.system.make_session(ctx)
-            after, event = pld.tensor.get_async_event(dst, peer, src, session)
+            after, event = pld.tensor.get_async(dst, peer, src, session)
             pld.system.defer_wait_event(event)
-            external, external_event = pld.tensor.get_async_event(external_dst, peer, src, session)
+            external, external_event = pld.tensor.get_async(external_dst, peer, src, session)
             pld.system.defer_wait_event(external_event)
             pld.system.notify(signal, peer=peer, offsets=[0], value=1, op=pld.NotifyOp.Set)
             return after, external, signal

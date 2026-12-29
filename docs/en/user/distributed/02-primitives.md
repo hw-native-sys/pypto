@@ -16,7 +16,7 @@ lower-level primitives only when building a custom protocol.
 | `WaitCmp` | `Eq`, `Ge` | Wait predicate. `Eq`: block until signal slot equals expected value. `Ge`: block until signal slot >= expected value. |
 | `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | Reduction operator for collective operations. Support is per-operation: `allreduce` accepts all four; `reduce_scatter` accepts all four on the InCore rail, while the HOST builtin rail currently lowers only `Sum`. |
 | `AtomicType` | `None_`, `Add` | Remote-store combine mode. `None_`: plain store. `Add`: atomically accumulate into peer's destination — requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination, and a `bf16` destination requires the Ascend910 (A2/A3) profile. |
-| `pld.CommEngine` | `URMA` | Compile-time engine selector for the async transfer ops' `engine=` kwarg. `URMA` is the only variant today. Those ops are not covered by this chapter yet — see [Distributed Operators](../../dev/distributed_ops.md) for their current status. |
+| `pld.CommEngine` | `URMA`, `RDMA`, `Default`, `CCU_SCHED`, `CCU_MS` | Select `URMA` or `RDMA` on `make_session`. The other engines select the `allgather` implementation. |
 | `DistributedTensor` | — | A tensor view bound to a comm-domain window buffer. Every collective and RMA op requires this type on the window side. |
 | `pld.CommCtx` | — | Communication context handle. Produced by `get_comm_ctx()`; consumed by `rank()` and `nranks()`. |
 
@@ -257,20 +257,28 @@ dispatches between the two on the operand you pass.
 
 ## Asynchronous GET and PUT on A5
 
-Migrate explicit Tile submissions to `pld.tensor.put_async_event` or `pld.tensor.get_async_event`. Keep the session and peer. Move `cqe_policy`, `submit_mode` and `batch_size` from each Tensor transfer to `session.set_config(...)`. The task-owned `pld.tensor.put_async` and `pld.tensor.get_async` APIs are unchanged.
+Both operations require a session and return a destination alias and an event.
+Create the session from the **remote window** (GET source or PUT destination).
+Pass `engine=` to `make_session`. To transfer a subregion, use dense `pl.tensor.view`
+operands in place of `dst_offsets`, `src_offsets` and `shape`.
 
-Use a session from the **remote window**. For GET, move the old `engine=` argument to
-`make_session` and pass `session=s` explicitly, even for the default URMA engine.
+For GET, wait on the issuing AIV before using the fetched data.
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
-dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+dst, fetched = pld.tensor.get_async(dst, peer, window, session=s)
 ok = pld.system.wait_event(fetched)
 ```
 
-For PUT, use `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`
-and complete `sent` on the issuing AIV.
-Each call returns an alias of the destination and a pending event. Both views must be dense
+For PUT, explicitly defer completion to the issuing task if the source can stay
+unchanged until task retirement.
+
+```python
+window, sent = pld.tensor.put_async(window, peer, src, session=s)
+pld.system.defer_wait_event(sent)
+```
+
+Both views must be dense
 with the same shape and dtype. Explicit strides must be static and dense on non-singleton axes.
 A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`.
 The local endpoint can be ordinary GM. On one AIV, reuse one session across peers
@@ -284,7 +292,7 @@ and explicitly share one session across all remote windows of the same domain.
 
 Complete each waitable event once in the same branch and loop iteration. Check the boolean from
 `pld.system.wait_event(event)` before using the GET result or reusing the PUT source.
-For implicit default submissions, `pld.system.defer_wait_event(event)` assigns completion to the task.
+Use `pld.system.defer_wait_event(event)` only if no path to the submission has configured the session.
 In that case, keep the buffers live until task retirement. Synchronize ranks before
 the receiver reads a PUT.
 
@@ -299,12 +307,12 @@ session.set_config(
     cqe_policy=pld.UrmaCqePolicy.NoCqe,
     submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
 )
-pld.tensor.get_async_event(left, peer, window, session)
+pld.tensor.get_async(left, peer, window, session)
 session.set_config(
     cqe_policy=pld.UrmaCqePolicy.Final,
     submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
 )
-_, final = pld.tensor.get_async_event(right, peer, window, session)
+_, final = pld.tensor.get_async(right, peer, window, session)
 ready = pld.system.wait_event(final)
 ```
 
@@ -316,12 +324,12 @@ session.set_config(
     cqe_policy=pld.UrmaCqePolicy.NoCqe,
     submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
 )
-pld.tensor.put_async_event(left, peer, first_src, session)
+pld.tensor.put_async(left, peer, first_src, session)
 session.set_config(
     cqe_policy=pld.UrmaCqePolicy.Final,
     submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
 )
-_, final = pld.tensor.put_async_event(right, peer, last_src, session)
+_, final = pld.tensor.put_async(right, peer, last_src, session)
 ready = pld.system.wait_event(final)
 ```
 
@@ -507,9 +515,9 @@ Slices, extracted tiles and aliases are unsupported.
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-pair = pld.tensor.get_async_event(dst, peer, src, s)
+pair = pld.tensor.get_async(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-Use `pld.tensor.put_async_event` for PUT. See [RDMA semantics and setup](../../dev/distributed_async.md#a3-rdma-sessions-and-events)
+Use `pld.tensor.put_async` for PUT. See [RDMA semantics and setup](../../dev/distributed_async.md#a3-rdma-sessions-and-events)
 for endpoint requirements, scratch lifetime, supported completion and hardware acceptance.

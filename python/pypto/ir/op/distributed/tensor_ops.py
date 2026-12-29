@@ -283,66 +283,7 @@ def get(
     return _ir_core.create_op_call("pld.tensor.get", args, attrs, actual_span)
 
 
-def _normalize_async_engine(engine: object, op_name: str) -> int:
-    """Validate the enum before conversion can erase an invalid input's type."""
-    if not isinstance(engine, CommEngine):
-        raise TypeError(f"{op_name} engine must be CommEngine.URMA, got {engine!r} ({type(engine).__name__})")
-    return int(engine)
-
-
 def put_async(
-    dst: Expr,
-    peer: int | Expr,
-    src: Expr,
-    dst_offsets: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    src_offsets: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    *,
-    engine: CommEngine = CommEngine.URMA,
-    span: Span | None = None,
-) -> Call:
-    """Build a ``pld.tensor.put_async(dst, peer, src)`` Call.
-
-    Asynchronous cross-rank write: issue a URMA transfer of the local ``src``
-    into the ``peer`` rank's slice of ``dst``. The call returns ``dst`` (the
-    result aliases argument 0); returning does **not** mean the transfer has
-    completed. Completion is owned by the enclosing task and carried by the
-    producer ``InOut`` -> consumer ``In`` dependency.
-
-    ``dst`` is a window-bound DistributedTensor; local ``src`` may be a
-    plain Tensor or a DistributedTensor from another communication domain.
-
-    ``engine`` is a compile-time kwarg; V1 accepts :attr:`CommEngine.URMA` only
-    and rejects any other engine. With no offsets/shape this transfers the full
-    local ``src`` into the full peer ``dst`` slice. Supplying ``dst_offsets``,
-    ``src_offsets`` and ``shape`` narrows the transfer to matching subregions;
-    all three must be provided together. After any leading singleton transfer
-    dimensions, every dimension after the first non-singleton must be full,
-    so the region is one contiguous flattened GM range. A constant ``peer``
-    must be non-negative; ``engine`` must be a :class:`CommEngine` member.
-    """
-    engine_value = _normalize_async_engine(engine, "pld.tensor.put_async")
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    args: list[Expr] = [dst, peer_expr, src]
-    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
-    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
-        raise ValueError("pld.tensor.put_async dst_offsets, src_offsets, and shape must be provided together")
-    if has_region:
-        assert dst_offsets is not None
-        assert src_offsets is not None
-        assert shape is not None
-        args.extend(
-            [
-                _to_make_tuple(dst_offsets, actual_span),
-                _to_make_tuple(src_offsets, actual_span),
-                _to_make_tuple(shape, actual_span),
-            ]
-        )
-    return _ir_core.create_op_call("pld.tensor.put_async", args, {"engine": engine_value}, actual_span)
-
-
-def put_async_event(
     dst: Expr,
     peer: int | Expr,
     src: Expr,
@@ -361,8 +302,8 @@ def put_async_event(
         peer: Rank receiving the transfer.
         src: Local GM source with the same shape and dtype as dst.
         session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
-            Use session.set_config(...) for URMA controls. Only implicit default submissions can
-            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+            Use session.set_config(...) for URMA controls. Defer completion only if no setter
+            has run. Leave NoCqe events unconsumed and wait on a covering Final.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -371,10 +312,10 @@ def put_async_event(
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
     args = [dst, peer_expr, src, session]
-    return _ir_core.create_op_call("pld.tensor.put_async_event", args, {}, actual_span)
+    return _ir_core.create_op_call("pld.tensor.put_async", args, {}, actual_span)
 
 
-def get_async_event(
+def get_async(
     dst: Expr,
     peer: int | Expr,
     src: Expr,
@@ -394,8 +335,8 @@ def get_async_event(
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
         session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
-            Use session.set_config(...) for URMA controls. Only implicit default submissions can
-            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+            Use session.set_config(...) for URMA controls. Defer completion only if no setter
+            has run. Leave NoCqe events unconsumed and wait on a covering Final.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -404,59 +345,7 @@ def get_async_event(
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
     args = [dst, peer_expr, src, session]
-    return _ir_core.create_op_call("pld.tensor.get_async_event", args, {}, actual_span)
-
-
-def get_async(
-    dst: Expr,
-    peer: int | Expr,
-    src: Expr,
-    dst_offsets: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    src_offsets: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
-    *,
-    engine: CommEngine = CommEngine.URMA,
-    span: Span | None = None,
-) -> Call:
-    """Build a ``pld.tensor.get_async(dst, peer, src)`` Call.
-
-    Asynchronous cross-rank read: issue a URMA transfer of the ``peer`` rank's
-    slice of ``src`` into the local ``dst``. The call returns ``dst`` (the
-    result aliases argument 0); returning does **not** mean the data has
-    arrived. Completion is owned by the enclosing task and carried by the
-    producer ``InOut`` -> consumer ``In`` dependency.
-
-    ``src`` is a window-bound DistributedTensor; local ``dst`` may be a
-    plain Tensor or a DistributedTensor from another communication domain.
-
-    ``engine`` is a compile-time kwarg; V1 accepts :attr:`CommEngine.URMA` only
-    and rejects any other engine. With no offsets/shape this reads the full
-    peer ``src`` slice into the full local ``dst``. Supplying ``dst_offsets``,
-    ``src_offsets`` and ``shape`` narrows the transfer to matching subregions;
-    all three must be provided together. After any leading singleton transfer
-    dimensions, every dimension after the first non-singleton must be full,
-    so the region is one contiguous flattened GM range. A constant ``peer``
-    must be non-negative; ``engine`` must be a :class:`CommEngine` member.
-    """
-    engine_value = _normalize_async_engine(engine, "pld.tensor.get_async")
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    args: list[Expr] = [dst, peer_expr, src]
-    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
-    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
-        raise ValueError("pld.tensor.get_async dst_offsets, src_offsets, and shape must be provided together")
-    if has_region:
-        assert dst_offsets is not None
-        assert src_offsets is not None
-        assert shape is not None
-        args.extend(
-            [
-                _to_make_tuple(dst_offsets, actual_span),
-                _to_make_tuple(src_offsets, actual_span),
-                _to_make_tuple(shape, actual_span),
-            ]
-        )
-    return _ir_core.create_op_call("pld.tensor.get_async", args, {"engine": engine_value}, actual_span)
+    return _ir_core.create_op_call("pld.tensor.get_async", args, {}, actual_span)
 
 
 @overload
@@ -808,10 +697,8 @@ __all__ = [
     "broadcast",
     "get",
     "get_async",
-    "get_async_event",
     "put",
     "put_async",
-    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

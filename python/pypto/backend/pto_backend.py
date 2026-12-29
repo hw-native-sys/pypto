@@ -576,142 +576,6 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_submit(
 #endif
 """
 
-_URMA_TRANSFER_ADAPTER_TEMPLATE = """\
-// --- URMA async transfer adapter ---
-// V1 completion is owned by the enclosing task: the helpers below only submit
-// the request and register its completion condition. They never poll or wait,
-// and returning does not mean the transfer has completed.
-//
-// ABI: pypto codegen emits
-//   func.call @pypto_urma_{put,get}_async_<dtype>(
-//       raw_args, comm_ctx, dst_base, src_base,
-//       dst_byte_offset, src_byte_offset, nbytes, peer,
-//       dst_extent, src_extent)
-// The C++ definitions below use the same argument order. The local endpoint may
-// be a plain tensor; the remote address is resolved through the peer MR.
-// ``dst_extent``/``src_extent`` are each endpoint tensor view's byte span
-// (including any stride gaps). The window check alone cannot bound a dynamic
-// subregion to the tensor that owns it: the window holds every registered
-// buffer, so a runtime offset past one tensor but inside the window would
-// otherwise overwrite a neighbour. Static subregions are already bounded by
-// the IR verifier; these extents carry the same bound to runtime.
-template <typename T, bool kPut>
-static __aicore__ void pypto_urma_transfer_impl(
-    __gm__ int64_t* raw_args,
-    __gm__ int64_t* comm_ctx_raw,
-    __gm__ T* dst_base,
-    __gm__ T* src_base,
-    int64_t dst_off,
-    int64_t src_off,
-    int64_t nbytes,
-    int64_t peer,
-    int64_t dst_extent,
-    int64_t src_extent)
-{
-  if (raw_args == nullptr) {
-#if defined(__CPU_SIM)
-    __builtin_trap();
-#else
-    trap();
-#endif
-    return;
-  }
-
-  AsyncCtx ctx = get_async_ctx(raw_args);
-
-  if (comm_ctx_raw == nullptr || dst_base == nullptr || src_base == nullptr ||
-      dst_off < 0 || src_off < 0 || nbytes <= 0 ||
-      dst_extent <= 0 || src_extent <= 0 ||
-      nbytes % static_cast<int64_t>(sizeof(T)) != 0) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-
-  __gm__ CommContext* comm = reinterpret_cast<__gm__ CommContext*>(comm_ctx_raw);
-  const uint64_t workspace_addr =
-      comm_workspace<CommWorkspaceKind::URMA>(*comm).addr;
-  if (workspace_addr == 0 || peer < 0 ||
-      static_cast<uint64_t>(peer) >= static_cast<uint64_t>(comm->rankNum) ||
-      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
-      comm->windowsIn[comm->rankId] == 0) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-
-  auto* workspace = reinterpret_cast<__gm__ uint8_t*>(workspace_addr);
-  const int64_t elems = static_cast<int64_t>(nbytes) / static_cast<int64_t>(sizeof(T));
-  // Address arithmetic stays in integers until every range is validated: a
-  // typed pointer formed past the end of an allocation is already undefined
-  // behavior, even if the next line would reject it. Bounds are checked with
-  // subtraction, not by adding nbytes, so an offset near the top of the
-  // address space cannot wrap the sum. The tensor extent is measured from the
-  // endpoint view's base, so the view-relative offset is the one to compare;
-  // `remote_off` is measured from the window base and is only for the window
-  // check and peer address.
-  constexpr uint64_t kMaxAddress = ~static_cast<uint64_t>(0);
-  const uint64_t bytes = static_cast<uint64_t>(nbytes);
-  const uint64_t local_off = static_cast<uint64_t>(kPut ? src_off : dst_off);
-  const uint64_t local_extent = static_cast<uint64_t>(kPut ? src_extent : dst_extent);
-  const uint64_t remote_view_off = static_cast<uint64_t>(kPut ? dst_off : src_off);
-  const uint64_t remote_extent = static_cast<uint64_t>(kPut ? dst_extent : src_extent);
-  const uint64_t local_base_abs =
-      reinterpret_cast<uint64_t>(kPut ? src_base : dst_base);
-  const uint64_t remote_base_abs =
-      reinterpret_cast<uint64_t>(kPut ? dst_base : src_base);
-  const uint64_t local_window = comm->windowsIn[comm->rankId];
-  // The local endpoint may be outside the remote endpoint's communication window.
-  if (local_off > local_extent || bytes > local_extent - local_off ||
-      remote_view_off > remote_extent || bytes > remote_extent - remote_view_off ||
-      local_off > kMaxAddress - local_base_abs ||
-      remote_view_off > kMaxAddress - remote_base_abs) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-  const uint64_t local_abs = local_base_abs + local_off;
-  const uint64_t remote_abs = remote_base_abs + remote_view_off;
-  if (remote_abs < local_window) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-  const uint64_t remote_off = remote_abs - local_window;
-  if (remote_off > comm->winSize || bytes > comm->winSize - remote_off) {
-    pypto_urma_fail(ctx, static_cast<int32_t>(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID));
-    return;
-  }
-  __gm__ T* local = reinterpret_cast<__gm__ T*>(local_abs);
-  __gm__ T* remote = simpler::urma::peer_mr_ptr<T>(
-      workspace, static_cast<uint32_t>(peer), remote_off);
-
-  using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
-  using FlatStride =
-      pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
-  using Flat = pto::GlobalTensor<T, FlatShape, FlatStride>;
-  const auto shape = FlatShape(1, 1, 1, 1, elems);
-  const auto stride = FlatStride(elems, elems, elems, elems, 1);
-  Flat dst_tensor(kPut ? remote : local, shape, stride);
-  Flat src_tensor(kPut ? local : remote, shape, stride);
-
-  // TPUT reads a local source, and a TGET may read a peer source that was
-  // populated from a local store before the cross-rank handshake. In both
-  // directions the preceding local stores must be visible before submission.
-  pipe_barrier(PIPE_ALL);
-  const bool submitted =
-      kPut ? send_request_entry(
-                 ctx, UrmaTput(dst_tensor, src_tensor, workspace,
-                               static_cast<uint32_t>(peer)))
-           : send_request_entry(
-                 ctx, UrmaTget(dst_tensor, src_tensor, workspace,
-                               static_cast<uint32_t>(peer)));
-  if (!submitted) {
-    // The submission path already published the failing chunk's error code;
-    // flush the registered conditions so the scheduler observes them.
-    pto2::detail::defer_flush(ctx);
-  }
-}
-
-__PYPTO_URMA_WRAPPERS__
-"""
-
 
 def _const_int_from_shape_expr(expr: object) -> int | None:
     if isinstance(expr, _ir_core.ConstInt):
@@ -986,8 +850,6 @@ def _get_fixed_subblock_id(
 _REG_SATURATION_OPS = frozenset({_ir_core.get_op("reg.convert").name})
 _TILE_CAST_OP = _ir_core.get_op("tile.cast").name
 _BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
-_URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
-_URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_EVENT_GET_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_EVENT_PUT_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
@@ -1093,10 +955,10 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and op.args:
                 name = ir_op.name
-                if name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_EVENT_OPS}:
+                if name in _URMA_EVENT_OPS:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
-                        native = name in _URMA_EVENT_OPS and op.attrs.get("completion_mode") == "wait"
+                        native = op.attrs.get("completion_mode") == "wait"
                         self.pairs.add((name, endpoint.dtype, native))
             super().visit_call(op)
 
@@ -1120,48 +982,23 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         parts.append(generate_rdma_adapter(*rdma_functions))
     if any(_function_uses_ops(func, frozenset({_URMA_SESSION_OP})) for func in functions):
         parts.append(_URMA_SESSION_ADAPTER)
-    wrappers: list[str] = []
     event_wrappers: list[str] = []
     for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
-        suffix = _codegen_core.data_type_to_mlir(dtype)
-        if name in _URMA_EVENT_OPS:
-            suffix = suffix.removeprefix("!pto.")
-        if suffix.startswith("!pto.") or suffix in {"index", "i1"}:
+        suffix = _codegen_core.data_type_to_mlir(dtype).removeprefix("!pto.")
+        if suffix in {"index", "i1"}:
             raise ValueError(f"{name} does not support element type {suffix!r}")
         cpp_type = dtype.to_c_type_string()
-        if name in _URMA_EVENT_OPS:
-            result = "pto::comm::AsyncEvent" if native else "void"
-            put = name == _URMA_EVENT_PUT_OP
-            direction = "put" if put else "get"
-            symbol = f"pypto_urma_{'native' if native else 'deferred'}_{direction}_{suffix}"
-            helper = f"pypto_urma_submit<{str(put).lower()}, {str(native).lower()}>"
-            event_wrappers.append(
-                f'extern "C" {{ static __aicore__ {result} {symbol}(\n'
-                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
-                f"    PyptoUrmaScratch /* keep UB live */, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
-                "    int64_t bytes, int64_t peer) {\n"
-                f"  {'return ' if native else ''}{helper}(args, comm, session, dst, src, bytes, peer);\n}} }}"
-            )
-            continue
-        is_put = name == _URMA_PUT_ASYNC_OP
-        op = "put" if is_put else "get"
-        k_put = "true" if is_put else "false"
-        wrappers.append(
-            'extern "C" {\n'
-            f"static __aicore__ void pypto_urma_{op}_async_{suffix}(\n"
-            "    __gm__ int64_t* raw_args, __gm__ int64_t* comm_ctx_raw,\n"
-            f"    __gm__ {cpp_type}* dst_base, __gm__ {cpp_type}* src_base,\n"
-            "    int64_t dst_off, int64_t src_off, int64_t nbytes, int64_t peer,\n"
-            "    int64_t dst_extent, int64_t src_extent) {\n"
-            f"  pypto_urma_transfer_impl<{cpp_type}, {k_put}>(\n"
-            "      raw_args, comm_ctx_raw, dst_base, src_base, dst_off, src_off, nbytes, peer,\n"
-            "      dst_extent, src_extent);\n"
-            "}\n"
-            '} // extern "C"'
-        )
-    if wrappers:
-        parts.append(
-            _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
+        result = "pto::comm::AsyncEvent" if native else "void"
+        put = name == _URMA_EVENT_PUT_OP
+        direction = "put" if put else "get"
+        symbol = f"pypto_urma_{'native' if native else 'deferred'}_{direction}_{suffix}"
+        helper = f"pypto_urma_submit<{str(put).lower()}, {str(native).lower()}>"
+        event_wrappers.append(
+            f'extern "C" {{ static __aicore__ {result} {symbol}(\n'
+            "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
+            f"    PyptoUrmaScratch /* keep UB live */, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
+            "    int64_t bytes, int64_t peer) {\n"
+            f"  {'return ' if native else ''}{helper}(args, comm, session, dst, src, bytes, peer);\n}} }}"
         )
     if event_wrappers:
         spec = _backend_core.get_ascend_urma_spec()

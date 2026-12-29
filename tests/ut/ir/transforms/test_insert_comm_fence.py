@@ -1225,7 +1225,7 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
         @pl.function(type=pl.FunctionType.AIV)
         def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            event = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            event = pld.tensor.put_async(remote, 1, local, session)[1]
             alias = event
             pld.system.wait_event(alias)
 
@@ -1239,10 +1239,10 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
             out: pl.Out[pl.Tensor[[1], pl.FP32]],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            first_put = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            sent = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            first_get = pld.tensor.get_async_event(other_dst, 1, remote, session)[1]
-            fetched = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+            first_put = pld.tensor.put_async(remote, 1, local, session)[1]
+            sent = pld.tensor.put_async(remote, 1, local, session)[1]
+            first_get = pld.tensor.get_async(other_dst, 1, remote, session)[1]
+            fetched = pld.tensor.get_async(dst, 1, remote, session)[1]
             pld.system.wait_event(first_get, session)
             pld.system.wait_event(first_put, session)
             pld.system.wait_event(fetched, session)
@@ -1254,7 +1254,7 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
         @pl.function(type=pl.FunctionType.AIV)
         def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            event = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            event = pld.tensor.put_async(remote, 1, local, session)[1]
             alias = event
             pld.system.wait_event(alias)
 
@@ -1268,10 +1268,10 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
             out: pl.Out[pl.Tensor[[1], pl.FP32]],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            first_put = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            sent = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            first_get = pld.tensor.get_async_event(other_dst, 1, remote, session)[1]
-            fetched = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+            first_put = pld.tensor.put_async(remote, 1, local, session)[1]
+            sent = pld.tensor.put_async(remote, 1, local, session)[1]
+            first_get = pld.tensor.get_async(other_dst, 1, remote, session)[1]
+            fetched = pld.tensor.get_async(dst, 1, remote, session)[1]
             pld.system.wait_event(first_get, session)
             pld.system.wait_event(first_put, session)
             pld.system.wait_event(fetched, session)
@@ -1324,12 +1324,12 @@ class {name}:
                  remote: pld.DistributedTensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[32], pl.FP32]],
                  value: pl.Scalar[pl.FP32]):
         session = pld.system.make_session(pld.get_comm_ctx(remote))
-        g1 = pld.tensor.get_async_event(first, 1, remote, session)[1]
+        g1 = pld.tensor.get_async(first, 1, remote, session)[1]
         pld.system.wait_event(g1)
 {middle}
-{put_release}        p = pld.tensor.put_async_event(remote, 1, first, session)[1]
+{put_release}        p = pld.tensor.put_async(remote, 1, first, session)[1]
         pld.system.wait_event(p)
-        g2 = pld.tensor.get_async_event(second, 1, remote, session)[1]
+        g2 = pld.tensor.get_async(second, 1, remote, session)[1]
         pld.system.wait_event(g2)
 {final}
 """
@@ -1362,9 +1362,7 @@ class {name}:
 @pytest.mark.parametrize(
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
-def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
-    ascend_backend, runtime, default_pass_manager
-):
+def test_put_async_after_dcache_bypass_write_uses_fence_only(ascend_backend, runtime, default_pass_manager):
     entry_acquire = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
 
     @pl.program
@@ -1378,7 +1376,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1391,7 +1389,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1405,7 +1403,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(other, [0], value)
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1419,7 +1417,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.write(other, [0], value)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1434,7 +1432,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             pl.write(other, [0], value)
             pl.system.fence()
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1446,8 +1444,8 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev0 = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            ev1 = pld.tensor.put_async_event(remote, 2, local, session)[1]
+            ev0 = pld.tensor.put_async(remote, 1, local, session)[1]
+            ev1 = pld.tensor.put_async(remote, 2, local, session)[1]
             pld.system.wait_event(ev0, session)
             pld.system.wait_event(ev1, session)
 
@@ -1460,7 +1458,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local_win, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local_win, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local_win, session)[1]
             pld.system.wait_event(ev, session)
 
     @pl.program
@@ -1475,7 +1473,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1488,7 +1486,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1506,7 +1504,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.cacheinvalid()
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1524,7 +1522,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             pl.write(other, [0], value)
             pl.system.cacheinvalid()
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1543,7 +1541,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.cacheinvalid()
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1556,8 +1554,8 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            ev0 = pld.tensor.put_async_event(remote, 1, local, session)[1]
-            ev1 = pld.tensor.put_async_event(remote, 2, local, session)[1]
+            ev0 = pld.tensor.put_async(remote, 1, local, session)[1]
+            ev1 = pld.tensor.put_async(remote, 2, local, session)[1]
             pld.system.wait_event(ev0, session)
             pld.system.wait_event(ev1, session)
 
@@ -1571,7 +1569,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local_win, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            ev = pld.tensor.put_async_event(remote, 1, local_win, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local_win, session)[1]
             pld.system.wait_event(ev, session)
 
     with passes.PassContext([], runtime=runtime):
@@ -1591,7 +1589,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             old = pl.read(local, [0])
             pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
             pl.write(out, [0], pl.read(local, [0]))
 
@@ -1613,9 +1611,9 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             old = pl.read(local, [0])
             pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev_put = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev_put = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev_put, session)
-            ev_get = pld.tensor.get_async_event(local, 1, remote, session)[1]
+            ev_get = pld.tensor.get_async(local, 1, remote, session)[1]
             pld.system.wait_event(ev_get, session)
             pl.write(out, [0], pl.read(local, [0]))
 
@@ -1630,7 +1628,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             old = pl.read(local, [0])
             pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev = pld.tensor.put_async(remote, 1, local, session)[1]
             pld.system.wait_event(ev, session)
             pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pl.write(out, [0], pl.read(local, [0]))
@@ -1673,7 +1671,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             old = pl.read(local, [0])
             pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
-            ev_get = pld.tensor.get_async_event(local, 1, remote, session)[1]
+            ev_get = pld.tensor.get_async(local, 1, remote, session)[1]
             pld.system.wait_event(ev_get, session)
             pl.write(out, [0], pl.read(local, [0]))
 
@@ -1696,7 +1694,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
         ):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             old = pl.read(local, [0])
-            ev_get = pld.tensor.get_async_event(other, 1, remote, session)[1]
+            ev_get = pld.tensor.get_async(other, 1, remote, session)[1]
             pld.system.wait_event(ev_get, session)
             pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
@@ -1707,7 +1705,7 @@ def test_put_async_event_after_dcache_bypass_write_uses_fence_only(
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_put_async_event_nested_cached_write_in_bypass_stays_conservative(ascend_backend):
+def test_put_async_nested_cached_write_in_bypass_stays_conservative(ascend_backend):
     # In standalone unflattened IR, a cached write chained inside the target operand of a
     # DCACHE_BYPASS write must not be downgraded to fence-only before put_async.
     source = """
@@ -1722,7 +1720,7 @@ class {name}:
     ):
         session = pld.system.make_session(pld.get_comm_ctx(remote))
         pl.write(pl.write(local, [1], value), [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
-{release}        _put_res = pld.tensor.put_async_event(remote, 1, local, session)
+{release}        _put_res = pld.tensor.put_async(remote, 1, local, session)
 """
     Before = pl.parse_program(source.format(name="Before", release=""))
     Expected = pl.parse_program(
@@ -1756,12 +1754,12 @@ class {name}:
              other: pl.InOut[pl.Tensor[[32], pl.INT32]], n: pl.Scalar[pl.INT32]):
         session = pld.system.make_session(pld.get_comm_ctx(remote))
         {loop}:
-{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+{inside}            pair = pld.tensor.put_async(remote, 1, local, session)
             pld.system.wait_event(pair[1])
             if n > 1:
                 pl.write(other, [0], 0)
                 {exit_stmt}
-{after}        last = pld.tensor.put_async_event(remote, 1, local, session)
+{after}        last = pld.tensor.put_async(remote, 1, local, session)
         pld.system.wait_event(last[1])
 """
     release = "pl.system.cacheinvalid()\npl.system.fence()\n"
@@ -1794,9 +1792,9 @@ class {name}:
         session = pld.system.make_session(pld.get_comm_ctx(remote))
         pl.write(local, [0], n{policy})
 {entry}        for i in pl.range({bound}):
-            pair = pld.tensor.put_async_event(remote, 1, local, session)
+            pair = pld.tensor.put_async(remote, 1, local, session)
             pld.system.wait_event(pair[1])
-{after}        last = pld.tensor.put_async_event(remote, 1, local, session)
+{after}        last = pld.tensor.put_async(remote, 1, local, session)
         pld.system.wait_event(last[1])
 """
     policy = ", cache=pl.CachePolicy.DCACHE_BYPASS" if bypass else ""
@@ -1828,10 +1826,10 @@ class {name}:
 {entry}        for i in pl.range(n):
             while pl.read(local, [0]) > 0:
                 if i > 0:
-                    pair = pld.tensor.put_async_event(remote, 1, local, session)
+                    pair = pld.tensor.put_async(remote, 1, local, session)
                     pld.system.wait_event(pair[1])
                 break
-        last = pld.tensor.put_async_event(remote, 1, local, session)
+        last = pld.tensor.put_async(remote, 1, local, session)
         pld.system.wait_event(last[1])
 """
     before = pl.parse_program(source.format(name="Before", entry=""))
@@ -1854,7 +1852,7 @@ class {name}:
         pl.write(local, [0], n)
         for i in pl.range(15):
             pl.write(local, [1], n, cache=pl.CachePolicy.DCACHE_BYPASS)
-{inside}            pair = pld.tensor.put_async_event(remote, 1, local, session)
+{inside}            pair = pld.tensor.put_async(remote, 1, local, session)
             pld.system.wait_event(pair[1])
 """
     before = pl.parse_program(source.format(name="Before", inside=""))
@@ -1880,7 +1878,7 @@ def test_async_put_loop_reuses_explicit_release():
             for _i in pl.range(15):
                 pl.system.cacheinvalid()
                 pl.system.fence()
-                pair = pld.tensor.put_async_event(remote, 1, local, session)
+                pair = pld.tensor.put_async(remote, 1, local, session)
                 pld.system.wait_event(pair[1])
 
     _assert_comm_equal(Before, Before)
@@ -1898,12 +1896,12 @@ class {name}:
         session = pld.system.make_session(pld.get_comm_ctx(remote))
         for i in pl.range(n):
             for j in pl.range(3):
-{inside}                pair = pld.tensor.put_async_event(remote, 1, local, session)
+{inside}                pair = pld.tensor.put_async(remote, 1, local, session)
                 pld.system.wait_event(pair[1])
                 pl.write(local, [0], n, cache=pl.CachePolicy.DCACHE_BYPASS)
-{outside}            tail = pld.tensor.put_async_event(remote, 1, local, session)
+{outside}            tail = pld.tensor.put_async(remote, 1, local, session)
             pld.system.wait_event(tail[1])
-        last = pld.tensor.put_async_event(remote, 1, local, session)
+        last = pld.tensor.put_async(remote, 1, local, session)
         pld.system.wait_event(last[1])
 """
     before = pl.parse_program(source.format(name="Before", inside="", outside=""))
@@ -1937,7 +1935,7 @@ class {name}:
     def exchange(self, dst: pl.Tensor[[32], pl.INT32], remote: pld.DistributedTensor[[32], pl.INT32],
                  out: pl.Out[pl.Tensor[[1024], pl.INT32]], n: pl.Scalar[pl.INT32], skip: pl.Scalar[pl.INT32]):
         session = pld.system.make_session(pld.get_comm_ctx(remote))
-        event = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+        event = pld.tensor.get_async(dst, 1, remote, session)[1]
         pld.system.wait_event(event)
 {loop}
 """
@@ -1965,7 +1963,7 @@ def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, defa
             for i in pl.range(n):
                 pl.write(out, [i], pl.read(dst, [0]))
                 if i > 0:
-                    event = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+                    event = pld.tensor.get_async(dst, 1, remote, session)[1]
                     pld.system.wait_event(event)
             pl.write(out, [0], pl.read(dst, [0]))
 
@@ -1984,7 +1982,7 @@ def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, defa
                 pl.system.cacheinvalid()
                 pl.write(out, [i], pl.read(dst, [0]))
                 if i > 0:
-                    event = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+                    event = pld.tensor.get_async(dst, 1, remote, session)[1]
                     pld.system.wait_event(event)
             pl.system.cacheinvalid()
             pl.write(out, [0], pl.read(dst, [0]))
@@ -2005,7 +2003,7 @@ def test_get_acquire_before_cached_branch_result():
             use_dst: pl.Scalar[pl.BOOL],
         ) -> pl.Scalar[pl.INT32]:
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            event = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+            event = pld.tensor.get_async(dst, 1, remote, session)[1]
             pld.system.wait_event(event)
             if use_dst:
                 result = pl.yield_(pl.read(dst, [0]))
@@ -2023,7 +2021,7 @@ def test_get_acquire_before_cached_branch_result():
             use_dst: pl.Scalar[pl.BOOL],
         ) -> pl.Scalar[pl.INT32]:
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            event = pld.tensor.get_async_event(dst, 1, remote, session)[1]
+            event = pld.tensor.get_async(dst, 1, remote, session)[1]
             pld.system.wait_event(event)
             if use_dst:
                 pl.system.cacheinvalid()
@@ -2051,7 +2049,7 @@ def test_cached_while_condition_acquires_on_continue_and_fallthrough():
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
             while pl.read(dst, [0]) > 0:
-                event = pld.tensor.get_async_event(dst, 1, src, session)[1]
+                event = pld.tensor.get_async(dst, 1, src, session)[1]
                 pld.system.wait_event(event)
                 if skip:
                     continue
@@ -2067,7 +2065,7 @@ def test_cached_while_condition_acquires_on_continue_and_fallthrough():
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
             while pl.read(dst, [0]) > 0:
-                event = pld.tensor.get_async_event(dst, 1, src, session)[1]
+                event = pld.tensor.get_async(dst, 1, src, session)[1]
                 pld.system.wait_event(event)
                 if skip:
                     pl.system.cacheinvalid()
@@ -2088,12 +2086,12 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
             self, dst: pl.Tensor[[32], pl.INT32], src: pld.DistributedTensor[[32], pl.INT32]
         ) -> pl.Scalar[pl.INT32]:
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            first = pld.tensor.get_async_event(dst, 1, src, session)[1]
+            first = pld.tensor.get_async(dst, 1, src, session)[1]
             pld.system.wait_event(first)
             for (value,) in pl.while_(init_values=(pl.read(dst, [0]),)):
                 pl.cond(value > 0)
                 for _, (inner,) in pl.range(2, init_values=(value,)):
-                    event = pld.tensor.get_async_event(dst, 1, src, session)[1]
+                    event = pld.tensor.get_async(dst, 1, src, session)[1]
                     pld.system.wait_event(event)
                     next_value = pl.yield_(inner - 1)
                 result = pl.yield_(next_value)
@@ -2106,13 +2104,13 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
             self, dst: pl.Tensor[[32], pl.INT32], src: pld.DistributedTensor[[32], pl.INT32]
         ) -> pl.Scalar[pl.INT32]:
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            first = pld.tensor.get_async_event(dst, 1, src, session)[1]
+            first = pld.tensor.get_async(dst, 1, src, session)[1]
             pld.system.wait_event(first)
             pl.system.cacheinvalid()
             for (value,) in pl.while_(init_values=(pl.read(dst, [0]),)):
                 pl.cond(value > 0)
                 for _, (inner,) in pl.range(2, init_values=(value,)):
-                    event = pld.tensor.get_async_event(dst, 1, src, session)[1]
+                    event = pld.tensor.get_async(dst, 1, src, session)[1]
                     pld.system.wait_event(event)
                     next_value = pl.yield_(inner - 1)
                 result = pl.yield_(next_value)
@@ -3331,8 +3329,8 @@ def test_syncall_ignores_async_get_and_put_submissions():
         @pl.function(type=pl.FunctionType.AIV)
         def main(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
-            ev_get = pld.tensor.get_async_event(local, 1, remote, session)[1]
-            ev_put = pld.tensor.put_async_event(remote, 1, local, session)[1]
+            ev_get = pld.tensor.get_async(local, 1, remote, session)[1]
+            ev_put = pld.tensor.put_async(remote, 1, local, session)[1]
             pl.system.syncall(core_type=pl.KernelType.AIV)
             pld.system.wait_event(ev_get, session)
             pld.system.wait_event(ev_put, session)

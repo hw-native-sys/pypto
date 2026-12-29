@@ -304,20 +304,8 @@ inline std::vector<ExprPtr> ValidateRegionArgs(const std::vector<ExprPtr>& args,
 }
 
 // ============================================================================
-// Async URMA transfer contract (pld.tensor.put_async / get_async)
+// Session-based asynchronous transfers
 // ============================================================================
-
-// Destination-only legacy ops retain their URMA contract. Session/event ops
-// opt into RDMA explicitly; there is no engine fallback.
-inline void ValidateAsyncEngine(const Kwargs& kwargs, const std::string& op_name, bool allow_rdma = false) {
-  const int engine = GetRequiredKwarg<int>(kwargs, "engine", op_name);
-  CHECK(engine == static_cast<int>(CommEngine::kURMA) ||
-        (allow_rdma && engine == static_cast<int>(CommEngine::kRDMA)))
-      << op_name
-      << (allow_rdma ? " supports engine=CommEngine.URMA or CommEngine.RDMA, got "
-                     : " supports only engine=CommEngine.URMA; SDMA/RDMA are not available, got ")
-      << engine;
-}
 
 // The peer rank selects an address; a floating-point scalar must not become a
 // rank coordinate. Only integer and index scalars are accepted.
@@ -332,53 +320,7 @@ inline void ValidateAsyncPeer(const ExprPtr& peer, const std::string& op_name) {
   }
 }
 
-// Leading singleton transfer dimensions never advance their physical strides.
-// After the first dimension that may contain multiple elements, every inner
-// dimension must be full to avoid gaps. Thus [1, 2, 64] inside [2, 4, 64] is
-// contiguous, while [2, 1, 64] is not. A dynamic extent may exceed one, so only
-// statically proven singleton dimensions can be skipped.
-inline void ValidateAsyncContiguousTransfer(const std::vector<ExprPtr>& transfer_shape,
-                                            const std::vector<ExprPtr>& global_shape,
-                                            const std::string& op_name) {
-  size_t first = 0;
-  while (first < transfer_shape.size()) {
-    auto extent = As<ConstInt>(transfer_shape[first]);
-    if (!extent || extent->value_ != 1) break;
-    ++first;
-  }
-  if (first == transfer_shape.size()) return;
-  for (size_t i = first + 1; i < transfer_shape.size(); ++i) {
-    CHECK_SPAN(AreExprsEqual(transfer_shape[i], global_shape[i]), transfer_shape[i]->span_)
-        << op_name << " subregion is not contiguous: dimension " << i
-        << " must span its full extent when an outer dimension may contain multiple elements";
-  }
-}
-
-// Offsets and shape are address coordinates. ValidateRegionArgs only validates a
-// coordinate when it is a ConstInt, so a floating-point scalar would slip
-// through and become a byte address later. V1 accepts integers and index
-// scalars only.
-inline void ValidateAsyncIntegerCoordinate(const ExprPtr& expr, const std::string& op_name,
-                                           const char* role) {
-  if (As<ConstInt>(expr)) return;
-  auto scalar = As<ScalarType>(expr->GetType());
-  CHECK(scalar && (scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX))
-      << op_name << " " << role << " must be an integer or index scalar, got " << expr->GetType()->TypeName();
-}
-
-inline void ValidateAsyncIntegerRegionArgs(const std::vector<ExprPtr>& args, size_t region_arg_base,
-                                           const std::string& op_name) {
-  static constexpr const char* kRoles[3] = {"dst_offsets", "src_offsets", "shape"};
-  for (size_t k = 0; k < 3; ++k) {
-    auto tuple = As<MakeTuple>(args[region_arg_base + k]);
-    CHECK(tuple) << op_name << " " << kRoles[k] << " must be a tuple";
-    for (const auto& element : tuple->elements_) {
-      ValidateAsyncIntegerCoordinate(element, op_name, kRoles[k]);
-    }
-  }
-}
-
-// V1 transfers one dense GM range and provides no packing or staging, so an
+// Async transfers move one dense GM range without packing or staging, so an
 // endpoint view must itself be dense row-major. An empty stride is the dense
 // default. Singleton dimensions do not move the address and may retain their
 // parent's stride; every other dimension must match the dense suffix extent.
@@ -492,29 +434,6 @@ inline void ValidateAtomicAddDtype(int atomic_value, const DataType& dtype, cons
       << " with atomic=AtomicType.Add requires an fp32/bf16/fp16/int32/int16/int8 dtype (hardware "
          "atomic-add dtypes), but got "
       << dtype.ToString();
-}
-
-// All async GET forms have the same local and remote GM endpoint contract.
-inline void ValidateGetEndpoints(const std::vector<ExprPtr>& args, const std::string& op_name,
-                                 bool require_same_shape) {
-  for (size_t i = 0; i < args.size(); ++i) {
-    CHECK(args[i]) << op_name << " positional argument #" << i << " must not be null";
-  }
-  auto dst_type = AsTensorTypeLike(args[0]->GetType());
-  CHECK(dst_type) << op_name << " dst must be a Tensor, got " << args[0]->GetType()->TypeName();
-  ValidateAsyncPeer(args[1], op_name);
-  auto src_type = As<DistributedTensorType>(args[2]->GetType());
-  CHECK(src_type) << op_name << " src must be a DistributedTensor (window-bound), got "
-                  << args[2]->GetType()->TypeName();
-  CHECK(dst_type->dtype_ == src_type->dtype_)
-      << op_name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
-      << " vs src " << args[2]->GetType()->TypeName();
-
-  // No packing or staging is provided, so both physical views must be dense row-major.
-  ValidateAsyncEndpointView(dst_type, op_name, "dst");
-  ValidateAsyncEndpointView(src_type, op_name, "src");
-
-  ValidateTransferShapeContract(dst_type->shape_, src_type->shape_, op_name, require_same_shape);
 }
 
 }  // namespace comm_op

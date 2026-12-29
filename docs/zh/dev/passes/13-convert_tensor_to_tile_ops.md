@@ -457,7 +457,7 @@ c_tile = pl.tile.matmul_acc(acc_tile, a_mat, b_mat)
 
 ## 带 session 的异步传输
 
-`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 分别转换为内部算子
+`pld.tensor.put_async` 和 `pld.tensor.get_async` 分别转换为内部算子
 `pld.tile.put_async` 和 `pld.tile.get_async`。两端保持在 GM，目标别名、event、
 session 和提交控制参数均保持不变。
 

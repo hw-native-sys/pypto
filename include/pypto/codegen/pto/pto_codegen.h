@@ -748,11 +748,11 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief SSA name of the synthetic raw dispatch-args pointer parameter.
    *
-   * Functions containing ``pld.system.defer_wait`` or an async URMA transfer
-   * (``pld.tensor.put_async`` / ``get_async``) receive one hidden
+   * Functions containing ``pld.system.defer_wait``, a communication session
+   * or an async PUT/GET receive one hidden
    * ``!pto.ptr<i64>`` parameter after dynamic dimensions and before other
    * runtime-owned parameters. The kernel wrapper forwards its ``args`` pointer
-   * through this slot so deferred-completion and URMA-transfer lowering can
+   * through this slot so deferred-completion and session lowering can
    * reach the runtime's per-task AsyncCtx. Returns empty otherwise.
    */
   [[nodiscard]] std::string GetDeferredCompletionRawArgsSSA() const;
@@ -767,21 +767,6 @@ class PTOCodegen : public CodegenBase {
    * @return Stable adapter symbol name.
    */
   std::string RegisterDeferredCompletionAdapter();
-
-  /**
-   * @brief Register the module-level URMA async transfer adapter.
-   *
-   * ``pld.tensor.put_async`` / ``get_async`` lowering calls this when it emits
-   * a helper call. The symbol is dtype-suffixed
-   * (``pypto_urma_put_async_f32`` / ``pypto_urma_get_async_f32``) because the
-   * external helper takes typed base pointers. The declaration is emitted once
-   * at module scope and implemented by the generated C++ kernel wrapper.
-   *
-   * @param is_put True for the put helper, false for get.
-   * @param dtype Element data type of the transfer.
-   * @return The adapter symbol to call.
-   */
-  std::string RegisterUrmaTransferAdapter(bool is_put, DataType dtype);
 
   /// Declare a wrapper-defined URMA helper once per emitted module.
   void RegisterUrmaAdapter(const std::string& symbol, const std::string& signature);

@@ -527,8 +527,8 @@ A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底�
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(act))
-sent_act = pld.tensor.put_async_event(act, peer, local_act, session=s)[1]
-sent_scale = pld.tensor.put_async_event(scale, peer, local_scale, session=s)[1]
+sent_act = pld.tensor.put_async(act, peer, local_act, session=s)[1]
+sent_scale = pld.tensor.put_async(scale, peer, local_scale, session=s)[1]
 ok_act = pld.system.wait_event(sent_act)
 ok_scale = pld.system.wait_event(sent_scale)
 if ok_act and ok_scale:

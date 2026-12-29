@@ -11,8 +11,8 @@ a `TupleType`.
 Every output is an element of the `TupleType` that `f_deduce_type` returns.
 A fresh tile output is allocated by the compiler. An operation that updates
 an existing GM tensor declares the corresponding tuple element and input with
-`set_tuple_result_alias(result, arg)`. For both `pld.tensor.get_async_event` and
-`pld.tensor.put_async_event`, element 0 aliases the destination and element 1 is a fresh event.
+`set_tuple_result_alias(result, arg)`. For both `pld.tensor.get_async` and
+`pld.tensor.put_async`, element 0 aliases the destination and element 1 is a fresh event.
 
 See [Operator System](05-operators.md) for the general registration API and
 [Types and Examples](02-types.md#tupletype) for `TupleType` itself.

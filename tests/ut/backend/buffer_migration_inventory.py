@@ -411,8 +411,6 @@ MIGRATION_FAMILIES = (
             "pld.tile.put_async",
             "pld.system.defer_wait_event",
             "pld.system.wait_event",
-            "pld.tensor.get_async",
-            "pld.tensor.put_async",
             "pld.tile.remote_load",
             "pld.tile.remote_store",
             "pld.system.notify",
@@ -423,14 +421,12 @@ MIGRATION_FAMILIES = (
             "pld.system.nranks",
         ),
         # Explicit sessions/defer have an A3 RDMA emitter and an A5 URMA
-        # emitter. Native wait and the V1 transfer callbacks remain A5-only.
+        # emitter. Native wait and session configuration remain A5-only.
         a5_only=frozenset(
             {
                 "pld.system.session_view",
                 "pld.system.set_session_config",
                 "pld.system.wait_event",
-                "pld.tensor.get_async",
-                "pld.tensor.put_async",
             }
         ),
     ),

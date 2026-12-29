@@ -1,33 +1,32 @@
 # Async transfer validation
 
-`pld.tensor.put_async` and `pld.tensor.get_async` lower on the A5 backend to a
-dtype-suffixed external helper call (`pypto_urma_{put,get}_async_<dtype>`). The
-helper validates the request against both endpoint tensor extents and the
-communication window, requests the URMA workspace from the IR `engines` field,
-and submits through the existing runtime entry point; it never polls.
-Completion is owned by the enclosing task: submission registers the request's
-completion condition, so a later task that consumes the destination as an input
-is released only after the transfer retires. The remote endpoint (`put_async.dst`
-or `get_async.src`) must be a window-bound `DistributedTensor`. The local endpoint
-(`put_async.src` or `get_async.dst`) accepts a plain `Tensor` or a
-`DistributedTensor` from another communication domain. Both endpoints must be
-dense row-major. The caller supplies memory accessible to URMA; this API adds no
-automatic MR registration or staging. The result preserves the type and storage
-of `dst`; returning from the op does not imply completion.
+`pld.tensor.put_async(dst, peer, src, session)` writes the peer's `dst`.
+`pld.tensor.get_async(dst, peer, src, session)` reads the peer's `src`.
+Both require a session and return `(dst_alias, event)`. The alias shares the
+destination's type and storage. Submission alone does not establish completion.
 
-Adapter symbols and C++ element types reuse the shared dtype conversions.
+Create the session from the remote window's context. Select the engine on
+`pld.system.make_session` (A5 URMA by default, or A3 RDMA). Pass an integer
+or index scalar for `peer`. The compiler rejects negative constant ranks.
+Use dense `pl.tensor.view` operands to select a subregion. The transfer takes
+the entire view and accepts no offsets, shape or engine arguments.
 
-- Python builders require `engine=pld.CommEngine.URMA` (also the default).
-  Integers, floats, booleans, strings, and unrelated enums are rejected before
-  integer conversion. Raw IR stores the engine as integer `1`.
-- `peer` must be an integer/index scalar. Negative constant ranks are rejected;
-  this check does not establish runtime rank bounds for a communication domain.
-- `dst_offsets`, `src_offsets`, and `shape` must be supplied together. A region
-  must be contiguous on both endpoints: skip leading transfer dimensions known
-  to equal one, then require every dimension after the first non-singleton to
-  span its full extent. Dynamic extents may exceed one and are not skipped.
-  Thus `[1, 32]` inside `[16, 64]` and `[1, 2, 64]` inside `[2, 4, 64]` are
-  contiguous, but `[2, 32]` and `[2, 1, 64]`, respectively, are not.
+To let a dependent task consume the destination, explicitly hand the event to
+the issuing task. For example, a PUT of one row to each peer can reuse one session.
+
+```python
+ctx = pld.get_comm_ctx(data)
+s = pld.system.make_session(ctx)
+row = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
+for peer in pl.range(pld.nranks(ctx)):
+    if peer != my_rank:
+        _, sent = pld.tensor.put_async(row, peer, row, s)
+        pld.system.defer_wait_event(sent)
+```
+
+Keep the source unchanged until the issuing task retires. A dependent task can
+then reuse it. The receiving rank still needs a cross-rank handshake before
+reading the incoming row.
 
 ## Contiguous GET and PUT with an explicit A5 URMA session
 
@@ -37,8 +36,6 @@ shapes and dtypes. Lowering uses their offsets directly. Explicit strides must b
 on non-singleton axes. A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`. A `[2, 32]` view
 rejects the latter because it leaves a gap between rows.
 
-`pld.tensor.get_async_event(dst, peer, src, session)` reads the peer's `src`.
-`pld.tensor.put_async_event(dst, peer, src, session)` writes the peer's `dst`.
 The remote range must fit the memory region registered for that peer.
 The local endpoint can be ordinary GM or a window in another domain.
 
@@ -115,46 +112,10 @@ invalid fixed sizes. The adapter checks the byte count, peer and remote window
 range before posting and reports invalid requests to the task. Callers must keep
 both ranges inside their tensor views and the local allocation.
 
-## Task-owned Tensor PUT and GET
+Split larger payloads into dense views of at most 256 MiB and complete each
+waitable event separately.
 
-| Dimension | Current support | Not yet supported |
-| --------- | --------------- | ----------------- |
-| Ops | `pld.tensor.put_async` / `get_async` | native PTOAS async ops |
-| Engine | URMA only (`pld.CommEngine.URMA`); SDMA/RDMA rejected by name | URMA / SDMA / RDMA selection |
-| Target | A5 (Ascend 950) InCore/AIV body | additional targets once the helper ABI is ported |
-| Payload | one contiguous region per call; the runtime splits transfers above 256 MiB internally | multi-SGE / scatter-gather lists |
-| Completion | enclosing AIV task (normal done + registered async conditions); producer `InOut` → consumer `In` | explicit events, `wait`/`test`, per-request release |
-| Registration | remote endpoint is window-bound; local endpoint may be a plain `Tensor` or belong to another domain | automatic MR registration / implicit staging |
-| Source lifetime | caller must not overwrite `src` until the transfer task retires | runtime-managed lifetime |
-| Remote visibility | receiver still needs the existing cross-rank notify/wait protocol | completion-ordered remote consumption |
-
-**Usage pattern.** The transfer runs in the InCore body that owns the
-destination. The destination is the producer's `InOut` output, and a later
-task consumes it as `In`:
-
-```python
-data = pl.store(row, [my_rank, 0], data)
-for peer in pl.range(nranks):
-    if peer != my_rank:
-        pld.tensor.put_async(
-            data,
-            peer=peer,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, 0],
-            shape=[1, SIZE],
-            engine=pld.CommEngine.URMA,
-        )
-return data
-```
-
-Returning from the op does **not** mean the bytes have moved. The consumer's
-`In` dependency on `data` is the ordering point, and `src` must not be
-overwritten until that task retires. Other compute in the producer task may
-run before or after the submission, but it must not overwrite `src` while the
-transfer is outstanding. A remote consumer still needs the
-existing cross-rank notify/wait protocol: local task completion orders the
-issuer, not the peer's reads.
+### Workspace and window validation
 
 **ABI note.** `CommContext` is 1104 bytes with four workspace engine slots
 (SDMA, URMA, RDMA, CCU). The CCU slot extends the previous 1088-byte layout
@@ -170,23 +131,10 @@ a single allocation used by both primitive families is rejected.
 materialized, its dense byte size (`product(shape) * dtype_bytes`) must fit the
 allocation's logical size; an oversized view is rejected even if the program
 only accesses a prefix. The physical cache-line padding of a slot is not
-addressable through a view. The verifier also rejects a non-window remote endpoint, a
-non-contiguous region, a missing offset/shape argument, a negative constant
-peer, an invalid engine, and a transfer region that does not fit its endpoint
-view. A symbolic view or slot size is checked on the host when the window declaration
-executes, before its consumers. The generated helper rejects at runtime an invalid peer
-(`peer < 0`, `peer >= nranks`, or `peer == rankId`), an out-of-range endpoint
-or window byte range, a zero/unaligned byte count, and a missing workspace. All
-failures are loud; there is no silent SDMA/RDMA fallback.
-
-**Compatibility.** The return type (`dst`) and completion guarantee are stable.
-Capacity validation adds no generated-kernel ABI change; symbolic view/slot
-sizes are checked in host orchestration. Static window declarations are now
-validated at compile time, so an existing program whose window view exceeds its
-backing allocation is rejected instead of compiling. The task owns completion for
-`pld.tensor.put_async` and `pld.tensor.get_async`. The explicit-session operations
-`pld.tensor.put_async_event` and `pld.tensor.get_async_event` return an event that the issuing
-AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
+addressable through a view. The host checks symbolic sizes when the window
+declaration executes. The URMA adapter rejects an out-of-range peer, the local
+rank as peer, and a remote range outside the window. Callers must keep dynamic
+view coordinates within their parent tensors.
 
 ## URMA session reuse
 
@@ -202,17 +150,16 @@ For example, configure two handles on the same queue with `Defer` thresholds of 
 
 ## A3 RDMA sessions and events
 
-This release exposes explicit `make_session`, Tensor PUT/GET, and `defer_wait_event` only.
-V1 Tensor RDMA, implicit session creation/reuse and RDMA native `wait_event` are follow-up work.
-Existing URMA Tensor APIs and the default URMA engine are preserved.
+Select `pld.CommEngine.RDMA` when creating the session. A3 RDMA requires
+`defer_wait_event` for every transfer and does not support in-kernel `wait_event`.
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-pair = pld.tensor.get_async_event(dst, peer, src, s)
+pair = pld.tensor.get_async(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-PUT uses `pld.tensor.put_async_event(dst, peer, src, s)`. Both directions return
+PUT uses `pld.tensor.put_async(dst, peer, src, s)`. Both directions return
 `(dst_alias, event)`. Tuple unpacking, direct `pair[1]` and omitted completion
 sessions are supported. Each event must be deferred exactly once; an explicit
 completion session must match its producer. The submission helper reuses that
@@ -256,7 +203,6 @@ schedules tasks.
 Transfer length uses the full `shape`. A `[1,64]` FP32 view with
 `valid_shape=[1,16]` still transfers 256 B. Dense symbolic single-row views
 `[1,n]` are supported. Views with gaps between rows are rejected.
-The V1 Tensor operations and native `wait_event` remain URMA-only.
 
 Binary cache entries and generated sidecars distinguish the effective SDK compile
 options. Switching RDMA ON to OFF therefore recompiles and rejects unsupported

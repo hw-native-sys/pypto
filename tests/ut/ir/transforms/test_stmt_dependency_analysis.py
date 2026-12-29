@@ -194,7 +194,7 @@ class TestStmtDependencyGraph:
                 cond: pl.Scalar[pl.BOOL],
             ):
                 session = pld.system.make_session(pld.get_comm_ctx(src))
-                out, event = pld.tensor.get_async_event(dst, 1, src, session=session)
+                out, event = pld.tensor.get_async(dst, 1, src, session=session)
                 _first = pl.tile.load(src, [0], [16])
                 _second = pl.tile.load(src, [0], [16])
                 if cond:

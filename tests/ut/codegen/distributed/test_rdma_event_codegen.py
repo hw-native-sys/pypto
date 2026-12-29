@@ -35,7 +35,7 @@ def _program_source(direction="get", completion="defer", extra="", form="unpack"
         "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)" if explicit_scratch else ""
     )
     operand = "scratch, " if explicit_scratch else ""
-    call = f"pld.tensor.{direction}_async_event(dst, peer, src, session)"
+    call = f"pld.tensor.{direction}_async(dst, peer, src, session)"
     if completion == "wait":
         submit = f"dst, event = {call}\n        ok = pld.system.wait_event(event, session)"
     elif form == "unpack":
@@ -136,7 +136,7 @@ def test_materialize_async_sessions_binds_scratch_after_op_conversion(engine, ex
     text = _program_source(
         explicit_scratch=explicit_scratch,
         extra="alias = session\n"
-        "        pair = pld.tensor.put_async_event(src, peer, dst, session=alias)\n"
+        "        pair = pld.tensor.put_async(src, peer, dst, session=alias)\n"
         "        pld.system.defer_wait_event(pair[1], session)",
     ).replace("pld.CommEngine.RDMA", f"pld.CommEngine.{engine}")
     before = passes.flatten_call_expr()(passes.convert_to_ssa()(pl.parse_program(text)))
@@ -147,7 +147,7 @@ def test_materialize_async_sessions_binds_scratch_after_op_conversion(engine, ex
     (constructor,) = _calls(converted, "pld.system.make_session")
     assert len(constructor.args) == (2 if explicit_scratch else 1)
     for direction in ("get", "put"):
-        assert not _calls(converted, f"pld.tensor.{direction}_async_event")
+        assert not _calls(converted, f"pld.tensor.{direction}_async")
         (transfer,) = _calls(converted, f"pld.tile.{direction}_async")
         assert len(transfer.args) == 4
     after = passes.materialize_async_sessions()(passes.materialize_comm_domain_scopes()(converted))
@@ -170,7 +170,7 @@ def test_rdma_independent_sessions_get_distinct_scratch(planner, pass_verificati
     text = _program_source(
         explicit_scratch=False,
         extra="other = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)\n"
-        "        later = pld.tensor.get_async_event(dst, peer, src, other)\n"
+        "        later = pld.tensor.get_async(dst, peer, src, other)\n"
         "        pld.system.defer_wait_event(later[1])",
     )
     with passes.PassContext(pass_verification_instruments, memory_planner=planner):
@@ -197,7 +197,7 @@ def test_rdma_branch_local_session_keeps_workspace_in_branch():
         ):
             if peer > 0:
                 session = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-                pair = pld.tensor.get_async_event(dst, peer, src, session)
+                pair = pld.tensor.get_async(dst, peer, src, session)
                 pld.system.defer_wait_event(pair[1])
 
     before = passes.flatten_call_expr()(passes.convert_to_ssa()(P))
@@ -226,7 +226,7 @@ def test_urma_merged_sessions_share_planned_ub(planner):
     text = _program_source(
         explicit_scratch=False,
         extra="other = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA)\n"
-        "        later = pld.tensor.get_async_event(dst, peer, src, other)\n"
+        "        later = pld.tensor.get_async(dst, peer, src, other)\n"
         "        pld.system.defer_wait_event(later[1])",
     ).replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA")
     with passes.PassContext([], memory_planner=planner):
@@ -265,14 +265,14 @@ def test_urma_live_queues_get_independent_wqe_tiles(planner, pass_verification_i
             first.set_config(
                 cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
             )
-            pld.tensor.put_async_event(dst, 1, local, first)
+            pld.tensor.put_async(dst, 1, local, first)
             second = pld.system.make_session(pld.get_comm_ctx(src))
-            read = pld.tensor.get_async_event(buf, 1, src, second)[1]
+            read = pld.tensor.get_async(buf, 1, src, second)[1]
             pld.system.wait_event(read, second)
             first.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            done = pld.tensor.put_async_event(dst, 1, local, first)[1]
+            done = pld.tensor.put_async(dst, 1, local, first)[1]
             pld.system.wait_event(done, first)
 
     with passes.PassContext(pass_verification_instruments, memory_planner=planner):
@@ -356,7 +356,7 @@ def test_v1_tensor_rejects_rdma(direction):
     text = (
         _program_source(direction)
         .replace(
-            f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
+            f"pld.tensor.{direction}_async(dst, peer, src, session)",
             f"pld.tensor.{direction}_async(dst, peer, src, engine=pld.CommEngine.RDMA)",
         )
         .replace("dst, event =", "dst =")
@@ -394,8 +394,8 @@ def test_rdma_rejects_plain_local_tensor(direction, local):
 @pytest.mark.parametrize("direction", ["get", "put"])
 def test_tensor_event_accepts_keyword_rdma_session(direction):
     text = _program_source(direction).replace(
-        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
-        f"pld.tensor.{direction}_async_event(dst, peer, src, session=session)",
+        f"pld.tensor.{direction}_async(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async(dst, peer, src, session=session)",
     )
     if direction == "put":
         text = text.replace("get_comm_ctx(src)", "get_comm_ctx(dst)")
@@ -415,7 +415,7 @@ def test_rdma_rejects_wrong_explicit_session():
 
 def test_rdma_reuses_explicit_session():
     text = _program_source(
-        extra="dst, later = pld.tensor.get_async_event(dst, peer, src, session)\n"
+        extra="dst, later = pld.tensor.get_async(dst, peer, src, session)\n"
         "        pld.system.defer_wait_event(later)"
     )
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
@@ -437,8 +437,8 @@ def test_rdma_contiguous_window_view_preserves_offset(direction):
         "        session = pld.system.make_session",
     )
     text = text.replace(
-        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
-        f"pld.tensor.{direction}_async_event(target, peer, source, session)",
+        f"pld.tensor.{direction}_async(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async(target, peer, source, session)",
     )
     text = text.replace("dst, event =", "target, event =")
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
@@ -461,7 +461,7 @@ def test_rdma_constructor_without_transfers_compiles(tmp_path, discard_result, p
         pytest.skip("PTOAS is required for session constructor compilation")
     text = (
         _program_source(explicit_scratch=False)
-        .replace("dst, event = pld.tensor.get_async_event(dst, peer, src, session)", "")
+        .replace("dst, event = pld.tensor.get_async(dst, peer, src, session)", "")
         .replace("pld.system.defer_wait_event(event, session)", "")
     )
     if discard_result:
@@ -501,8 +501,8 @@ def test_rdma_dynamic_view_requires_dense_non_singleton_rows(direction, rows):
         f"        source = pl.tensor.view(src, [{rows}, count], offsets=[0, 0])\n"
         "        session = pld.system.make_session",
     ).replace(
-        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
-        f"pld.tensor.{direction}_async_event(target, peer, source, session)",
+        f"pld.tensor.{direction}_async(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async(target, peer, source, session)",
     )
     text = text.replace("dst, event =", "target, event =")
     strategy = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -529,7 +529,7 @@ def test_rdma_native_adapter_ptoas(tmp_path, direction, planner, explicit_scratc
     extra = ""
     if len(directions) == 2:
         extra = (
-            "second = pld.tensor.put_async_event(dst, peer, src, session)\n"
+            "second = pld.tensor.put_async(dst, peer, src, session)\n"
             "        pld.system.defer_wait_event(second[1])"
         )
     with passes.PassContext([], memory_planner=planner):
@@ -582,7 +582,7 @@ class Mixed:
         out[0:16, 0:16] = acc
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tensor.get_async_event(dst, 1, src, session)
+        pair = pld.tensor.get_async(dst, 1, src, session)
         pld.system.defer_wait_event(pair[1], session)
 """)
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)

@@ -7,11 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""L3 distributed st: asynchronous URMA put/get — task-dependency completion.
+"""L3 distributed tests for session-based URMA PUT and GET.
 
-V1 completion is owned by the enclosing task: returning from ``put_async`` /
-``get_async`` does not mean the data has moved. A later task consumes the
-destination as ``In``, and that task dependency is the ordering point.
+The exchange kernels explicitly hand each event to the task with
+``defer_wait_event``. The destination becomes ready for dependent tasks when
+the issuing task retires.
 
 One exchange covers both directions. Each rank fills its own row in ``src`` and
 ``data``, pushes the ``data`` row into every peer (PUT), overwrites its local
@@ -113,17 +113,12 @@ def _build_urma_exchange(n_ranks: int):
         nranks = pld.nranks(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.put_async(
-                    data,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[my_rank, 0],
-                    src_offsets=[my_rank, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                pld.system.defer_wait_event(event)
         return data
 
     @pl.jit.incore
@@ -182,22 +177,18 @@ def _build_urma_exchange(n_ranks: int):
         signal: pld.DistributedTensor[[n_ranks, 1], pl.INT32],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(recv)
+        ctx = pld.get_comm_ctx(src)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
         own = pl.load(src, [my_rank, 0], [1, SIZE])
         recv = pl.store(own, [my_rank, 0], recv)
+        session = pld.system.make_session(ctx)
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.get_async(
-                    recv,
-                    peer=peer,
-                    src=src,
-                    dst_offsets=[peer, 0],
-                    src_offsets=[peer, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                local = pl.tensor.view(recv, [1, SIZE], offsets=[peer, 0])
+                remote = pl.tensor.view(src, [1, SIZE], offsets=[peer, 0])
+                event = pld.tensor.get_async(local, peer, remote, session)[1]
+                pld.system.defer_wait_event(event)
         return recv
 
     @pl.jit.incore
@@ -292,17 +283,12 @@ def _build_put_get_no_handshake(n_ranks: int):
         nranks = pld.nranks(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.put_async(
-                    data,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[my_rank, 0],
-                    src_offsets=[my_rank, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                pld.system.defer_wait_event(event)
         return data
 
     @pl.jit.incore
@@ -310,22 +296,18 @@ def _build_put_get_no_handshake(n_ranks: int):
         data: pld.DistributedTensor[[n_ranks, SIZE], pl.FP32],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(recv)
+        ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
         own = pl.load(data, [my_rank, 0], [1, SIZE])
         recv = pl.store(own, [my_rank, 0], recv)
+        session = pld.system.make_session(ctx)
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.get_async(
-                    recv,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[peer, 0],
-                    src_offsets=[peer, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                local = pl.tensor.view(recv, [1, SIZE], offsets=[peer, 0])
+                remote = pl.tensor.view(data, [1, SIZE], offsets=[peer, 0])
+                event = pld.tensor.get_async(local, peer, remote, session)[1]
+                pld.system.defer_wait_event(event)
         return recv
 
     @pl.jit.incore
@@ -400,17 +382,12 @@ def _build_put_only_typed(n_ranks: int, dtype):
         nranks = pld.nranks(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.put_async(
-                    data,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[my_rank, 0],
-                    src_offsets=[my_rank, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                pld.system.defer_wait_event(event)
         return data
 
     @pl.jit.incore
@@ -501,15 +478,10 @@ def _build_bad_peer(n_ranks: int):
         my_rank = pld.rank(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
-        pld.tensor.put_async(
-            data,
-            peer=pld.nranks(ctx),
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, 0],
-            shape=[1, SIZE],
-            engine=pld.CommEngine.URMA,
-        )
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
+        event = pld.tensor.put_async(payload, pld.nranks(ctx), payload, session)[1]
+        pld.system.defer_wait_event(event)
         return data
 
     @pl.jit
@@ -566,54 +538,6 @@ def _build_undersized_window(n_ranks: int):
     return host_orch
 
 
-def _build_out_of_range(n_ranks: int):
-    """A PUT whose runtime column offset lands past the tensor's own extent."""
-
-    @pl.jit.incore
-    def publish(
-        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(data)
-        my_rank = pld.rank(ctx)
-        nranks = pld.nranks(ctx)
-        row = pl.load(inp, [my_rank, 0], [1, SIZE])
-        data = pl.store(row, [my_rank, 0], data)
-        # nranks * SIZE is one full row past the last valid column.
-        col = nranks * SIZE
-        pld.tensor.put_async(
-            data,
-            peer=1 - my_rank,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[0, col],
-            shape=[1, SIZE],
-            engine=pld.CommEngine.URMA,
-        )
-        return data
-
-    @pl.jit
-    def chip_orch(
-        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> None:
-        publish(inp, data)
-
-    @pl.jit.host
-    def host_orch(
-        inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
-        outputs: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
-        data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
-        for r in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], data, outputs[r], device=r)
-        return outputs
-
-    return host_orch
-
-
 def _invalid_chip_orch(n_ranks: int, publish):
     """Wrap a single publish kernel as the chip orchestrator."""
 
@@ -645,32 +569,6 @@ def _invalid_host_orch(n_ranks: int, chip_orch):
     return host_orch
 
 
-def _build_self_peer(n_ranks: int):
-    """A PUT whose peer is the issuing rank."""
-
-    @pl.jit.incore
-    def publish(
-        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(data)
-        my_rank = pld.rank(ctx)
-        row = pl.load(inp, [my_rank, 0], [1, SIZE])
-        data = pl.store(row, [my_rank, 0], data)
-        pld.tensor.put_async(
-            data,
-            peer=my_rank,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, 0],
-            shape=[1, SIZE],
-            engine=pld.CommEngine.URMA,
-        )
-        return data
-
-    return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
-
-
 def _build_event_self_peer(n_ranks: int, *, use_get: bool):
     """Both explicit Tensor transfers must reject the issuing rank as peer.
 
@@ -690,9 +588,9 @@ def _build_event_self_peer(n_ranks: int, *, use_get: bool):
         src = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         if use_get:
-            _after, event = pld.tensor.get_async_event(dst, my_rank, src, session)
+            _after, event = pld.tensor.get_async(dst, my_rank, src, session)
         else:
-            _after, event = pld.tensor.put_async_event(dst, my_rank, src, session)
+            _after, event = pld.tensor.put_async(dst, my_rank, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -717,7 +615,7 @@ def _build_event_session_reuse(n_ranks: int):
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         for peer_offset in pl.range(1, 3):
             peer = (rank + peer_offset) % n_ranks
-            _after, event = pld.tensor.put_async_event(dst, peer, src, duplicate)
+            _after, event = pld.tensor.put_async(dst, peer, src, duplicate)
             pld.system.defer_wait_event(event, duplicate)
         return data
 
@@ -791,13 +689,13 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         native.set_config(cqe_policy=pld.UrmaCqePolicy.Final)
         get_dst = pl.tensor.view(data, [1, SIZE], offsets=[scratch_row, 0])
         get_src = pl.tensor.view(data, [1, SIZE], offsets=[peer, 0])
-        _fetched, fetch_event = pld.tensor.get_async_event(get_dst, peer, get_src, native)
+        _fetched, fetch_event = pld.tensor.get_async(get_dst, peer, get_src, native)
         _fetch_ok = pld.system.wait_event(fetch_event)
 
         # The payload under test: a deferred PUT with the untouched default policy.
         src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
-        _after, event = pld.tensor.put_async_event(dst, peer, src, session)
+        _after, event = pld.tensor.put_async(dst, peer, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -860,43 +758,11 @@ def _build_zero_length(n_ranks: int):
         my_rank = pld.rank(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
-        zero = my_rank - my_rank
-        pld.tensor.put_async(
-            data,
-            peer=1 - my_rank,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, 0],
-            shape=[1, zero],
-            engine=pld.CommEngine.URMA,
-        )
-        return data
-
-    return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
-
-
-def _build_negative_offset(n_ranks: int):
-    """A PUT with a negative runtime column offset on the odd rank."""
-
-    @pl.jit.incore
-    def publish(
-        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(data)
-        my_rank = pld.rank(ctx)
-        row = pl.load(inp, [my_rank, 0], [1, SIZE])
-        data = pl.store(row, [my_rank, 0], data)
-        col = 0 - my_rank
-        pld.tensor.put_async(
-            data,
-            peer=1 - my_rank,
-            src=data,
-            dst_offsets=[my_rank, 0],
-            src_offsets=[my_rank, col],
-            shape=[1, HALF],
-            engine=pld.CommEngine.URMA,
-        )
+        zero = pld.nranks(ctx) - n_ranks
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, zero], offsets=[my_rank, 0])
+        event = pld.tensor.put_async(payload, 1 - my_rank, payload, session)[1]
+        pld.system.defer_wait_event(event)
         return data
 
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
@@ -994,22 +860,18 @@ def _build_get_only(n_ranks: int):
         signal: pld.DistributedTensor[[n_ranks, 1], pl.INT32],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(recv)
+        ctx = pld.get_comm_ctx(src)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
         own = pl.load(src, [my_rank, 0], [1, SIZE])
         recv = pl.store(own, [my_rank, 0], recv)
+        session = pld.system.make_session(ctx)
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.get_async(
-                    recv,
-                    peer=peer,
-                    src=src,
-                    dst_offsets=[peer, 0],
-                    src_offsets=[peer, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                local = pl.tensor.view(recv, [1, SIZE], offsets=[peer, 0])
+                remote = pl.tensor.view(src, [1, SIZE], offsets=[peer, 0])
+                event = pld.tensor.get_async(local, peer, remote, session)[1]
+                pld.system.defer_wait_event(event)
         return recv
 
     @pl.jit.incore
@@ -1058,9 +920,7 @@ def _build_get_only(n_ranks: int):
 def _build_dynamic_subregion(n_ranks: int):
     """PUT a half-row whose column offset is a runtime value.
 
-    Each rank writes its own row's upper half at a column derived from its
-    rank, so the offset is not a compile-time constant and the runtime
-    per-dimension guard has to accept it.
+    Each rank selects a dense view starting at the column given by its rank.
     """
 
     @pl.jit.incore
@@ -1074,17 +934,12 @@ def _build_dynamic_subregion(n_ranks: int):
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
         col = my_rank
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, HALF], offsets=[my_rank, col])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.put_async(
-                    data,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[my_rank, col],
-                    src_offsets=[my_rank, col],
-                    shape=[1, HALF],
-                    engine=pld.CommEngine.URMA,
-                )
+                event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                pld.system.defer_wait_event(event)
         return data
 
     @pl.jit.incore
@@ -1176,18 +1031,13 @@ def _build_burst(n_ranks: int, repeats: int = 8):
         nranks = pld.nranks(ctx)
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         data = pl.store(row, [my_rank, 0], data)
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         for _ in pl.range(repeats):
             for peer in pl.range(nranks):
                 if peer != my_rank:
-                    pld.tensor.put_async(
-                        data,
-                        peer=peer,
-                        src=data,
-                        dst_offsets=[my_rank, 0],
-                        src_offsets=[my_rank, 0],
-                        shape=[1, SIZE],
-                        engine=pld.CommEngine.URMA,
-                    )
+                    event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                    pld.system.defer_wait_event(event)
         return data
 
     @pl.jit.incore
@@ -1537,13 +1387,6 @@ class TestL3UrmaAsync:
         """A runtime peer equal to the domain's rank count is rejected."""
         _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-    @pytest.mark.multi_card(2)
-    @pytest.mark.stages("compile")
-    @st.cases(st.case(functools.partial(_build_out_of_range, 2), name="urma_out_of_range_p2"))
-    def test_out_of_range_region_fails_loudly(self, case_run, test_config, capfd):
-        """A runtime subregion past the tensor's own extent is rejected."""
-        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
-
     @st.cases(
         *[
             pytest.param(
@@ -1593,9 +1436,7 @@ class TestL3UrmaAsync:
     def test_dynamic_subregion(self, case_run):
         """A half-row transferred at a runtime column offset.
 
-        The offset is `rank`, so the runtime per-dimension guard sees a value
-        that is not a compile-time constant. Only the transferred half of each
-        row is written; the rest of the window stays zero.
+        Only the half-row selected by the view is written to each peer.
         """
         case_run.assert_passed()
 
@@ -1638,13 +1479,6 @@ class TestL3UrmaAsync:
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
-    @st.cases(st.case(functools.partial(_build_self_peer, 2), name="urma_self_peer_p2"))
-    def test_self_peer_fails_loudly(self, case_run, test_config, capfd):
-        """A PUT addressed to the issuing rank is rejected."""
-        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
-
-    @pytest.mark.multi_card(2)
-    @pytest.mark.stages("compile")
     @st.cases(
         pytest.param(
             st.case(
@@ -1671,13 +1505,6 @@ class TestL3UrmaAsync:
     @st.cases(st.case(functools.partial(_build_zero_length, 2), name="urma_zero_length_p2"))
     def test_zero_length_fails_loudly(self, case_run, test_config, capfd):
         """A runtime transfer extent of zero is rejected."""
-        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
-
-    @pytest.mark.multi_card(2)
-    @pytest.mark.stages("compile")
-    @st.cases(st.case(functools.partial(_build_negative_offset, 2), name="urma_negative_offset_p2"))
-    def test_negative_offset_fails_loudly(self, case_run, test_config, capfd):
-        """A negative runtime column offset is rejected."""
         _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
     @pytest.mark.multi_card(2)
@@ -1793,17 +1620,12 @@ def _build_early_resolve(n_ranks: int):
             nranks = pld.nranks(ctx)
             row = pl.load(inp, [my_rank, 0], [1, SIZE])
             data = pl.store(row, [my_rank, 0], data)
+            session = pld.system.make_session(ctx)
+            payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
             for peer in pl.range(nranks):
                 if peer != my_rank:
-                    pld.tensor.put_async(
-                        data,
-                        peer=peer,
-                        src=data,
-                        dst_offsets=[my_rank, 0],
-                        src_offsets=[my_rank, 0],
-                        shape=[1, SIZE],
-                        engine=pld.CommEngine.URMA,
-                    )
+                    event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                    pld.system.defer_wait_event(event)
         overwritten = overwrite_after_completion(inp2, data)
         announced = announce(overwritten, signal)
         waited = await_peers(announced)
@@ -1872,17 +1694,12 @@ def _build_producer_compute(n_ranks: int):
         row = pl.load(inp, [my_rank, 0], [1, SIZE])
         row = pl.add(row, 1.0)  # compute before submission
         data = pl.store(row, [my_rank, 0], data)
+        session = pld.system.make_session(ctx)
+        payload = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                pld.tensor.put_async(
-                    data,
-                    peer=peer,
-                    src=data,
-                    dst_offsets=[my_rank, 0],
-                    src_offsets=[my_rank, 0],
-                    shape=[1, SIZE],
-                    engine=pld.CommEngine.URMA,
-                )
+                event = pld.tensor.put_async(payload, peer, payload, session)[1]
+                pld.system.defer_wait_event(event)
         after = pl.add(row, 2.0)  # compute after submission
         extra = pl.store(after, [my_rank, 0], extra)
         return data, extra
@@ -2014,7 +1831,7 @@ class TestL3UrmaAsyncProducerCompute:
 CHUNK_ROWS = 65537
 CHUNK_COLS = 1024
 # 65537 x 1024 x 4 = 268,439,552 bytes = 256 MiB + 4 KiB, just above the
-# runtime's kUrmaMaxWqeTransferBytes chunk limit.
+# 256 MiB per-request limit.
 CHUNK_BYTES = CHUNK_ROWS * CHUNK_COLS * pl.FP32.get_byte()
 
 
@@ -2028,7 +1845,7 @@ def _chunk_inputs(n_ranks: int) -> torch.Tensor:
 
 
 def _build_chunked_put(n_ranks: int):
-    """A full-window PUT larger than the runtime's 256 MiB chunk limit (A16)."""
+    """Cover a window larger than 256 MiB using two dense PUT requests."""
 
     @pl.jit.incore
     def fill_and_put(
@@ -2039,16 +1856,24 @@ def _build_chunked_put(n_ranks: int):
         pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
         pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
     ]:
-        ctx = pld.get_comm_ctx(src)
+        ctx = pld.get_comm_ctx(dst)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
         for r in pl.range(CHUNK_ROWS):
             row = pl.load(inp, [r, 0], [1, CHUNK_COLS])
             src = pl.store(row, [r, 0], src)
+        # The first request fills the 256 MiB limit. The last row needs its own event.
+        session = pld.system.make_session(ctx)
+        head_src = pl.tensor.view(src, [CHUNK_ROWS - 1, CHUNK_COLS], offsets=[0, 0])
+        head_dst = pl.tensor.view(dst, [CHUNK_ROWS - 1, CHUNK_COLS], offsets=[0, 0])
+        tail_src = pl.tensor.view(src, [1, CHUNK_COLS], offsets=[CHUNK_ROWS - 1, 0])
+        tail_dst = pl.tensor.view(dst, [1, CHUNK_COLS], offsets=[CHUNK_ROWS - 1, 0])
         for peer in pl.range(nranks):
             if peer != my_rank:
-                # Full-slice form: nbytes is CHUNK_BYTES, above the chunk limit.
-                pld.tensor.put_async(dst, peer=peer, src=src)
+                head = pld.tensor.put_async(head_dst, peer, head_src, session)[1]
+                tail = pld.tensor.put_async(tail_dst, peer, tail_src, session)[1]
+                pld.system.defer_wait_event(head)
+                pld.system.defer_wait_event(tail)
         return src, dst
 
     @pl.jit.incore
@@ -2146,7 +1971,7 @@ class TestL3UrmaAsyncChunking:
         ),
     )
     def test_put_above_urma_chunk_limit(self, case_run):
-        """A16: a >256 MiB PUT is chunked by the runtime and arrives intact."""
+        """Both requests must complete before the peer reads the full window."""
         case_run.assert_passed()
 
 
@@ -2195,13 +2020,13 @@ def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, merged_
             for index in pl.range(15):
                 src = pl.tensor.view(flat_src, [row], offsets=[index * row])
                 dst = pl.tensor.view(flat_dst, [row], offsets=[SIZE + index * row])
-                pld.tensor.put_async_event(dst, peer, src, session)
+                pld.tensor.put_async(dst, peer, src, session)
             src_final = pl.tensor.view(flat_src, [row], offsets=[15 * row])
             dst_final = pl.tensor.view(flat_dst, [row], offsets=[SIZE + 15 * row])
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            _, event = pld.tensor.put_async_event(dst_final, peer, src_final, session)
+            _, event = pld.tensor.put_async(dst_final, peer, src_final, session)
             ok = pld.system.wait_event(event)
             if not ok:
                 scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
@@ -2213,13 +2038,13 @@ def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, merged_
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + index * quarter])
-                pld.tensor.put_async_event(dst, peer, src, session)
+                pld.tensor.put_async(dst, peer, src, session)
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + 3 * quarter])
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            _, event = pld.tensor.put_async_event(dst_final, peer, src_final, session)
+            _, event = pld.tensor.put_async(dst_final, peer, src_final, session)
             ok = pld.system.wait_event(event)
             if not ok:
                 scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
@@ -2234,12 +2059,12 @@ def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, merged_
             if merged_batch:
                 other = pld.system.make_session(ctx)
                 other.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
-                _, e1 = pld.tensor.put_async_event(left, peer, first, session)
-                _, e2 = pld.tensor.put_async_event(right, peer, second, other)
+                _, e1 = pld.tensor.put_async(left, peer, first, session)
+                _, e2 = pld.tensor.put_async(right, peer, second, other)
             else:
-                _, e1 = pld.tensor.put_async_event(left, peer, first, session)
+                _, e1 = pld.tensor.put_async(left, peer, first, session)
                 session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
-                _, e2 = pld.tensor.put_async_event(right, peer, second, session)
+                _, e2 = pld.tensor.put_async(right, peer, second, session)
             ok1 = pld.system.wait_event(e1)
             ok2 = pld.system.wait_event(e2)
             if (not ok1) or (not ok2):
@@ -2311,13 +2136,13 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[index * quarter])
-                pld.tensor.get_async_event(dst, peer, src, session)
+                pld.tensor.get_async(dst, peer, src, session)
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[3 * quarter])
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            _, event = pld.tensor.get_async_event(dst_final, peer, src_final, session)
+            _, event = pld.tensor.get_async(dst_final, peer, src_final, session)
             ok = pld.system.wait_event(event)
             if not ok:
                 pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
@@ -2326,11 +2151,11 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
             left = pl.tensor.view(flat_dst, [half], offsets=[0])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
             session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8)
-            _, e1 = pld.tensor.get_async_event(left, peer, first, session)
+            _, e1 = pld.tensor.get_async(left, peer, first, session)
             right = pl.tensor.view(flat_dst, [half], offsets=[half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
             session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
-            _, e2 = pld.tensor.get_async_event(right, peer, second, session)
+            _, e2 = pld.tensor.get_async(right, peer, second, session)
             ok1 = pld.system.wait_event(e1)
             ok2 = pld.system.wait_event(e2)
             if not ok1:
@@ -2379,7 +2204,7 @@ def _build_put_from_scratch(window_rows: int, put_pattern: str, *, tile_size: in
             transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
         else:
             transfer_src = src
-        _, event = pld.tensor.put_async_event(dst, peer, transfer_src, session=session)
+        _, event = pld.tensor.put_async(dst, peer, transfer_src, session=session)
         if wait_put:
             # Reuse the source on the issuing AIV as soon as the PUT succeeds.
             # The peer must still see the original payload, never this sentinel.
@@ -2390,7 +2215,7 @@ def _build_put_from_scratch(window_rows: int, put_pattern: str, *, tile_size: in
             pld.system.defer_wait_event(event, session)
         if repeated_put:
             dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
-            _, next_event = pld.tensor.put_async_event(dst_next, peer, src, session)
+            _, next_event = pld.tensor.put_async(dst_next, peer, src, session)
             pld.system.defer_wait_event(next_event, session)
         return scratch, data
 
@@ -2401,8 +2226,6 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
     registered_dst = case == "event_get_registered_dst"
-    tensor_put = case == "tensor_put_event"
-    tensor_get = case in ("tensor_get_event", "tensor_get_wait")
     native_get = case == "tensor_get_wait"
     use_plain_src = case == "event_put_plain_src"
     put_to_view = use_plain_src or case == "event_put_registered_src"
@@ -2439,15 +2262,13 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
         ready: pld.DistributedTensor[[2, 8], pl.INT32],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
-        peer = 1 - pld.rank(pld.get_comm_ctx(data))
+        ctx = pld.get_comm_ctx(data)
+        peer = 1 - pld.rank(ctx)
         # inp is a normal device allocation, never a communication-window view.
-        if tensor_put:
-            session = pld.system.make_session(pld.get_comm_ctx(data))
-            after, event = pld.tensor.put_async_event(data, peer, inp, session=session)
-            pld.system.defer_wait_event(event)
-            return after
-        else:
-            return pld.tensor.put_async(data, peer, inp)
+        session = pld.system.make_session(ctx)
+        after, event = pld.tensor.put_async(data, peer, inp, session=session)
+        pld.system.defer_wait_event(event)
+        return after
 
     @pl.jit.incore
     def get_local(
@@ -2457,19 +2278,16 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
         ctx = pld.get_comm_ctx(data)
         peer = 1 - pld.rank(ctx)
-        if tensor_get:
-            session = pld.system.make_session(ctx)
-            after, event = pld.tensor.get_async_event(scratch, peer, data, session=session)
-            if native_get:
-                ok = pld.system.wait_event(event)
-                if not ok:
-                    # Peer inputs are positive. Poison the checked payload on a failed wait.
-                    after = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], after)
-            else:
-                pld.system.defer_wait_event(event, session)
-            return after
+        session = pld.system.make_session(ctx)
+        after, event = pld.tensor.get_async(scratch, peer, data, session=session)
+        if native_get:
+            ok = pld.system.wait_event(event)
+            if not ok:
+                # Peer inputs are positive. Poison the checked payload on a failed wait.
+                after = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], after)
         else:
-            return pld.tensor.get_async(scratch, peer, data)
+            pld.system.defer_wait_event(event, session)
+        return after
 
     fetch_local = (
         _build_controlled_get(nocqe_prefix=case == "event_get_nocqe_final", tile_size=SIZE)
@@ -2487,7 +2305,7 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
         session = pld.system.make_session(ctx)
         src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
-        _after, event = pld.tensor.get_async_event(dst, 1 - pld.rank(ctx), src, session)
+        _after, event = pld.tensor.get_async(dst, 1 - pld.rank(ctx), src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -2504,7 +2322,7 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
         dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
         peer = 1 - pld.rank(ctx)
         src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], src)
-        _after, event = pld.tensor.put_async_event(dst, peer, src, session)
+        _after, event = pld.tensor.put_async(dst, peer, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -2584,8 +2402,6 @@ def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int 
 
     chip_orch = {
         "put_plain_src": chip_put,
-        "tensor_put_event": chip_put,
-        "tensor_get_event": chip_get,
         "tensor_get_wait": chip_get,
         "get_plain_dst": chip_get,
         "event_get_registered_dst": chip_get_into_window,
@@ -2665,7 +2481,6 @@ def test_put_payload_control(case_run, test_config):
 
 
 _SCRATCH_DST_CASES = (
-    "tensor_get_event",
     "tensor_get_wait",
     "get_plain_dst",
     "event_get_nocqe_final",
@@ -2673,7 +2488,6 @@ _SCRATCH_DST_CASES = (
 )
 
 _PLAIN_LOCAL_ENDPOINT_NAMES = (
-    "tensor_put_event",
     "put_plain_src",
     "event_get_registered_dst",
     "event_put_registered_src",

@@ -318,6 +318,13 @@ def test_uncalled_collective_does_not_provision_domains(
 def test_ccu_and_transfer_require_dedicated_domains(ascend_backend, mode, transfer, workspace, shared):
     # All four windows have identical device coverage. The transfer reads the CCU
     # input locally; only its remote destination imposes a transfer-engine requirement.
+    submit = (
+        "session = pld.system.make_session(ctx)\n"
+        "        _, event = pld.tensor.put_async(dst, peer, src, session)\n"
+        "        pld.system.defer_wait_event(event)"
+        if transfer == "put_async"
+        else "pld.tensor.put(dst, peer, src)"
+    )
     program = pl.parse_program(f"""
 @pl.program
 class P:
@@ -326,7 +333,7 @@ class P:
         ctx = pld.get_comm_ctx(dst)
         rank = pld.rank(ctx)
         peer = 1 - rank
-        pld.tensor.{transfer}(dst, peer, src)
+        {submit}
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip(self, x: pld.DistributedTensor[[1, 64], pl.BF16],
@@ -424,7 +431,10 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
-            dst = pld.tensor.put_async(dst, 0, src)
+            ctx = pld.get_comm_ctx(dst)
+            session = pld.system.make_session(ctx)
+            _transferred, event = pld.tensor.put_async(dst, 0, src, session)
+            pld.system.defer_wait_event(event)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host(self, local: pl.Tensor[[1, 16], pl.BF16]):
@@ -493,7 +503,10 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
-            _transferred = pld.tensor.put_async(dst, 0, src)
+            ctx = pld.get_comm_ctx(dst)
+            session = pld.system.make_session(ctx)
+            _transferred, event = pld.tensor.put_async(dst, 0, src, session)
+            pld.system.defer_wait_event(event)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host(self, local: pl.Tensor[[1, 16], pl.BF16]):
@@ -611,7 +624,10 @@ def test_uncalled_put_async_does_not_request_engines():
             dst: pld.DistributedTensor[[16], pl.FP32],
             src: pld.DistributedTensor[[16], pl.FP32],
         ) -> pld.DistributedTensor[[16], pl.FP32]:
-            return pld.tensor.put_async(dst, 1, src)
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            out, event = pld.tensor.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+            return out
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -644,7 +660,10 @@ def test_uncalled_get_async_does_not_request_engines():
             dst: pld.DistributedTensor[[16], pl.FP32],
             src: pld.DistributedTensor[[16], pl.FP32],
         ) -> pld.DistributedTensor[[16], pl.FP32]:
-            return pld.tensor.get_async(dst, 1, src)
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            out, event = pld.tensor.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+            return out
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -2476,7 +2495,7 @@ class Before:
     def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
                src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
         s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-        out, event = pld.tensor.{op_name}_event(dst, peer, src, s)
+        out, event = pld.tensor.{op_name}(dst, peer, src, s)
         pld.system.defer_wait_event(event, s)
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -2499,7 +2518,7 @@ class Expected:
     def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
                src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
         s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
-        out, event = pld.tensor.{op_name}_event(dst, peer, src, s)
+        out, event = pld.tensor.{op_name}(dst, peer, src, s)
         pld.system.defer_wait_event(event, s)
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -2548,20 +2567,14 @@ def _build_async_window_program(
     window-view capacity invariant is checked at materialization, independent of
     which op (sync or async) consumes the views.
     """
-    kwargs = f", engine=pld.CommEngine.{engine}" if "async" in op_name else ""
-    call = f"pld.tensor.{op_name}(dst, peer, src{kwargs})"
-    completion = ""
-    if engine == "RDMA":
+    call = f"pld.tensor.{op_name}(dst, peer, src)"
+    if op_name.endswith("_async"):
+        remote = "dst" if op_name == "put_async" else "src"
         call = (
-            "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)\n"
-            "                    s = pld.system.make_session("
-            "pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)\n"
-            f"                    out, event = pld.tensor.{op_name}_event(dst, peer, src, s)"
+            f"s = pld.system.make_session(pld.get_comm_ctx({remote}), engine=pld.CommEngine.{engine})\n"
+            f"                    out, event = pld.tensor.{op_name}(dst, peer, src, s)\n"
+            "                    pld.system.defer_wait_event(event, s)"
         )
-        completion = "pld.system.defer_wait_event(event, s)"
-    elif op_name.endswith("_event"):
-        call = "out, event = " + call
-        completion = "pld.system.defer_wait_event(event)"
     return pl.parse_program(
         textwrap.dedent(
             f"""
@@ -2575,7 +2588,6 @@ def _build_async_window_program(
                     peer: pl.Scalar[pl.INT32],
                 ):
                     {call}
-                    {completion}
 
                 @pl.function(type=pl.FunctionType.Orchestration)
                 def chip(

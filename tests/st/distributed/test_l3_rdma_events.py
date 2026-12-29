@@ -77,11 +77,11 @@ def _programs(nbytes, completion="defer", operation="get", failure=False):
         source = pl.tensor.view(src, [1, count], offsets=[0, guard])
         target = pl.tensor.view(dst, [1, count], offsets=[0, guard])
         session = pld.system.make_session(context, engine=pld.CommEngine.RDMA)
-        pair = pld.tensor.get_async_event(target, peer, source, session)
+        pair = pld.tensor.get_async(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
         second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
         second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
-        second_dst, event = pld.tensor.get_async_event(second_dst, peer, second_src, session)
+        second_dst, event = pld.tensor.get_async(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
@@ -96,11 +96,11 @@ def _programs(nbytes, completion="defer", operation="get", failure=False):
         target = pl.tensor.view(dst, [1, count], offsets=[0, guard])
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(context, scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tensor.put_async_event(target, peer, source, session)
+        pair = pld.tensor.put_async(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
         second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
         second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
-        second_dst, event = pld.tensor.put_async_event(second_dst, peer, second_src, session)
+        second_dst, event = pld.tensor.put_async(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
@@ -139,7 +139,7 @@ def _programs(nbytes, completion="defer", operation="get", failure=False):
             scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
             session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
             # The two-rank context rejects rank 2 before posting any WQE.
-            pair = pld.tensor.get_async_event(target, 2, source, session)
+            pair = pld.tensor.get_async(target, 2, source, session)
             pld.system.defer_wait_event(pair[1], session)
             return dst
 

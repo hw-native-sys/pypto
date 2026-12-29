@@ -2432,9 +2432,7 @@ class TestScalarDCE:
         ir.assert_structural_equal(after, Before)
 
     def test_keeps_async_transfer_with_unused_result(self):
-        """An async transfer writes dst through argument 0 (ReadWrite) and
-        returns it. Even with the result unused, Simplify/DCE must keep the
-        assignment and preserve its engine kwarg."""
+        """A NoCqe submission has observable effects even when both results are unused."""
 
         @pl.program
         class Before:
@@ -2445,7 +2443,9 @@ class TestScalarDCE:
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
-                _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
+                pld.tensor.put_async(dst, peer, src, session)
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Before)
@@ -2462,12 +2462,12 @@ class TestScalarDCE:
             ):
                 ctx = pld.system.get_comm_ctx(src)
                 session = pld.system.make_session(ctx)
-                next_dst, _event = pld.tensor.get_async_event(dst, 1, src, session)
-                _out, _another_event = pld.tensor.get_async_event(next_dst, 2, src, session=session)
+                next_dst, _event = pld.tensor.get_async(dst, 1, src, session)
+                _out, _another_event = pld.tensor.get_async(next_dst, 2, src, session=session)
 
         # Both requests write dst even if the author drops their completion handles.
         after = str(passes.simplify()(Before))
-        assert after.count("pld.tensor.get_async_event(") == 2
+        assert after.count("pld.tensor.get_async(") == 2
 
     def test_keeps_put_and_wait_when_success_flag_is_unused(self):
         @pl.program
@@ -2480,12 +2480,12 @@ class TestScalarDCE:
             ):
                 ctx = pld.system.get_comm_ctx(dst)
                 session = pld.system.make_session(ctx)
-                _out, sent = pld.tensor.put_async_event(dst, 1, src, session)
+                _out, sent = pld.tensor.put_async(dst, 1, src, session)
                 _done = pld.system.wait_event(sent, session)
 
         # Observing completion is an effect even if the BOOL result has no SSA uses.
         after = str(passes.simplify()(Before))
-        assert after.count("pld.tensor.put_async_event(") == 1
+        assert after.count("pld.tensor.put_async(") == 1
         assert after.count("pld.system.wait_event(") == 1
 
     def test_keeps_used_scalar(self):
