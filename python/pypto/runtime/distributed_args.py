@@ -293,10 +293,3 @@ def bind_tensor_array(info: "ParamInfo", value: Any) -> tuple[Any, ...]:
         if tensor.buffer.access == AccessMode.WRITE and info.direction != ParamDirection.Out:
             raise ValueError(f"{name} requires readable storage for {info.direction.name}")
     return tuple(blocked) if blocked is not None else elements
-
-
-def bind_tensor_arrays(params: Sequence["ParamInfo"], tensors: dict[str, Any]) -> None:
-    """Bind HOST array parameters in a per-submission frame, before publishing the callback."""
-    for info in params:
-        if info.array_extent is not None:
-            tensors[info.name] = bind_tensor_array(info, tensors.get(info.name))

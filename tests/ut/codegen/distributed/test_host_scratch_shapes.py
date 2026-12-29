@@ -55,9 +55,7 @@ def test_host_scratch_uses_current_shape(tmp_path, ascend_backend, dynamic_scrat
         orch = MagicMock()
         args = MagicMock()
         args.tensor.return_value.shapes = (rows_now, 4)
-        namespace["host"](
-            orch, args, None, tensors={}, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=2
-        )
+        namespace["host"](orch, args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=2)
         args.tensor.assert_called_once_with(0)
         shape = (rows_now if dynamic_scratch else 3, 4)
         orch.alloc.assert_called_once_with(shape, interface.DataType.FLOAT32)
@@ -95,7 +93,7 @@ def test_loop_carried_scratch_survives_the_iteration():
     buffers = [MagicMock(), MagicMock()]
     orch.alloc.side_effect = buffers
     args.scalar.return_value = 2
-    namespace["host"](orch, args, None, tensors={}, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=1)
+    namespace["host"](orch, args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=1)
     dispatched = [c.args[1].add_tensor.call_args.args[0] for c in orch.submit_next_level.call_args_list]
     assert dispatched == [args.tensor.return_value, *(b.tensor.return_value for b in buffers)]
 
@@ -122,7 +120,7 @@ def test_conditional_scratch_uses_a_real_simpler_scope():
         tracked = MagicMock(wraps=orch)
         tracked.scope.side_effect = orch.scope
         tracked.alloc.side_effect = orch.alloc
-        namespace["host"](tracked, args, config, tensors={}, callables={}, sub_ids={}, _keep=[], world_size=1)
+        namespace["host"](tracked, args, config, callables={}, sub_ids={}, _keep=[], world_size=1)
         seen.append((tracked.scope.call_count, tracked.alloc.call_count))
 
     with Worker(

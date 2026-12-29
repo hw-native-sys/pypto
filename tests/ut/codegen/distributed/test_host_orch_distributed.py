@@ -358,7 +358,7 @@ def test_symbolic_window_slot_emits_capacity_guard(dim_name):
     code = _lower(Prog, convert_to_ssa=True)
     assert code.count("__view_shape = ") == 1
     tree = ast.parse(code)
-    host = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name != "_intermediate_specs")
+    host = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "host_orch")
     start = next(
         i
         for i, n in enumerate(host.body)
@@ -1638,7 +1638,6 @@ def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_worker
         controller,
         Mock(tensor=Mock(side_effect=[Mock(shapes=(7, 3))])),
         None,
-        tensors={},
         callables={"init": chip, "builtin.tensor.allreduce__sum__fp32": chip},
         sub_ids={},
         _keep=[],
@@ -3583,7 +3582,7 @@ class Program:
     )
 
     def graph(orch, args, cfg):
-        namespace["host"](orch, args, cfg, tensors={}, callables={}, sub_ids={}, _keep=[], world_size=1)
+        namespace["host"](orch, args, cfg, callables={}, sub_ids={}, _keep=[], world_size=1)
 
     entry = host_orch_worker.register(graph, kind="orch")
     for start in (0, 3):
@@ -3643,7 +3642,6 @@ class Program:
             Mock(wraps=orch, submit_next_level_group=Mock()),
             args,
             config,
-            tensors={},
             callables={"chip": object()},
             sub_ids={},
             _keep=[],
@@ -3720,7 +3718,6 @@ def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
             target,
             args,
             config,
-            tensors={},
             callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
             sub_ids={},
             _keep=[],
@@ -3785,7 +3782,6 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
             scalar=Mock(side_effect=[6, 2]),
         ),
         None,
-        tensors={},
         callables={"chip": object()},
         sub_ids={},
         _keep=[],
@@ -3930,7 +3926,6 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
             MagicMock(),
             Mock(tensor=Mock(side_effect=[dense, *weights])),
             None,
-            tensors={},
             callables={"chip": object()},
             sub_ids={},
             _keep=[],
@@ -4154,7 +4149,6 @@ class Program:
         Orchestrator(sink),
         Mock(scalar=Mock(side_effect=[17])),
         None,
-        tensors={},
         callables={"chip": chip},
         sub_ids={},
         _keep=[],
