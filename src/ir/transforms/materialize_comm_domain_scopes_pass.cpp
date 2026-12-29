@@ -433,16 +433,16 @@ class BufferEngineCollector : public IRVisitor {
       return;
     }
     size_t target = 0;
-    if (IsAsyncEventTransfer(op)) {
+    const bool is_async = IsAsyncEventTransfer(op);
+    if (is_async) {
+      INTERNAL_CHECK_SPAN(args.size() > 3, span) << "Async transfer is missing its session operand";
       const auto builder = As<Call>(definitions_->Resolve(args[3]).value);
       if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
         async_engine = kRdma;
       }
     }
-    const bool async_get = IsOp(op, "pld.tensor.get_async") || IsAsyncTransferGet(op);
     // URMA needs only the remote window. RDMA also registers the local endpoint.
-    const bool is_async = async_get || IsOp(op, "pld.tensor.put_async") || IsAsyncTransferPut(op);
-    if (async_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
+    if (IsAsyncTransferGet(op) || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
       target = 2;
     } else if (IsOp(op, "pld.tensor.remote_store") || IsOp(op, "pld.tile.remote_store")) {
       target = 1;

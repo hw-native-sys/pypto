@@ -198,7 +198,7 @@ class Transfer:
                src: pld.DistributedTensor[[1, 64], pl.FP32]):
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = {constructor}
-        pair = pld.tensor.{direction}_async_event(dst, 1, src, session)
+        pair = pld.tensor.{direction}_async(dst, 1, src, session)
         pld.system.defer_wait_event(pair[1], session)
 """)
     diagnostics = caps.check_program(program, target)
@@ -217,8 +217,8 @@ class Transfer:
     "api",
     [
         pld.system.make_session,
-        pld.tensor.put_async_event,
-        pld.tensor.get_async_event,
+        pld.tensor.put_async,
+        pld.tensor.get_async,
         pld.system.defer_wait_event,
     ],
 )
@@ -237,7 +237,6 @@ def test_shared_async_api_discovery_is_engine_aware(target, api):
         "tile.tmov_x2zz",
         "system.get_buf",
         "system.rls_buf",
-        "pld.tensor.put_async",
         "pld.tensor.indexed_all_to_all_v",
     ],
 )

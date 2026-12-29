@@ -21,7 +21,6 @@ from pypto.backend.pto_backend import (
     _URMA_ERROR_HELPER,
     _URMA_EVENT_ADAPTER,
     _URMA_SESSION_ADAPTER,
-    _URMA_TRANSFER_ADAPTER_TEMPLATE,
     _URMA_TRANSFER_INCLUDE,
     _generate_urma_transfer_adapter,
 )
@@ -41,7 +40,7 @@ def deferred_get_program():
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _dst, event = pld.tensor.get_async_event(dst, peer, src, session)
+            _dst, event = pld.tensor.get_async(dst, peer, src, session)
             pld.system.defer_wait_event(event, session)
 
     return DeferredGet
@@ -183,21 +182,17 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _tile, get_event = pld.tensor.get_async_event(dst, peer, src, session)
-            _view, put_event = pld.tensor.put_async_event(src, peer, dst, session)
+            _tile, get_event = pld.tensor.get_async(dst, peer, src, session)
+            _view, put_event = pld.tensor.put_async(src, peer, dst, session)
             pld.system.defer_wait_event(get_event, session)
             pld.system.defer_wait_event(put_event, session)
-            _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
-            _back = pld.tensor.get_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
 
     backend.set_backend_type(backend.BackendType.Ascend950)
     func = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P).get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
-    assert "pypto_urma_put_async_f32" in adapter
-    assert "pypto_urma_get_async_f32" in adapter
-    assert "pypto_urma_transfer_impl<float, true>" in adapter
-    assert "pypto_urma_transfer_impl<float, false>" in adapter
+    assert "pypto_urma_deferred_put_f32" in adapter
+    assert "pypto_urma_deferred_get_f32" in adapter
 
     source = tmp_path / "urma_adapter.cpp"
     source.write_text(
@@ -208,8 +203,6 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
         + "  pto::comm::AsyncSession session{};\n"
         + "  pypto_urma_deferred_get_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
         + "  pypto_urma_deferred_put_f32(args, args, session, PyptoUrmaScratch{}, nullptr, nullptr, 0, 0);\n"
-        + "  pypto_urma_put_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
-        + "  pypto_urma_get_async_f32(args, args, nullptr, nullptr, 0, 0, 0, 0, 0, 0);\n"
         + "}\n"
     )
     binary = KernelCompiler("a5").compile_incore(
@@ -221,7 +214,7 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
 
 
 def test_urma_adapter_accepts_local_memory_outside_remote_domain(tmp_path):
-    """Execute the generated guards with CPU stubs; keep endpoint/window bounds."""
+    """Execute session submission and remote window guards with CPU stubs."""
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("A C++ compiler is required")
@@ -234,12 +227,10 @@ def test_urma_adapter_accepts_local_memory_outside_remote_domain(tmp_path):
 #define PTO_URMA_SUPPORTED
 constexpr int SIMPLER_ERROR_NONE = 0;
 constexpr int SIMPLER_ERROR_ASYNC_COMPLETION_INVALID = 1;
-constexpr int PIPE_ALL = 0;
 int errors = 0, submissions = 0;
 uint64_t submitted_dst = 0, submitted_src = 0;
 struct AsyncCtx { int32_t* completion_error_code{}; int64_t* args{}; };
 AsyncCtx get_async_ctx(int64_t* args) { return {nullptr, args}; }
-void pipe_barrier(int) {}
 struct Workspace { uint64_t addr = 1; };
 struct CommContext {
   uint32_t rankNum = 2, rankId = 0;
@@ -348,14 +339,11 @@ template <typename T> Request UrmaTput(T dst, T src, uint8_t*, uint32_t) {
 template <typename T> Request UrmaTget(T dst, T src, uint8_t* w, uint32_t p) {
   return UrmaTput(dst, src, w, p);
 }
-bool send_request_entry(AsyncCtx&, Request request) {
+bool send_request_entry(AsyncCtx&, Request request, pto::comm::AsyncSession&) {
   ++submissions;
   submitted_dst = request.dst;
   submitted_src = request.src;
   return true;
-}
-bool send_request_entry(AsyncCtx& ctx, Request request, pto::comm::AsyncSession&) {
-  return send_request_entry(ctx, request);
 }
 """
     cases = r"""
@@ -369,23 +357,22 @@ int main() {
   for (uint64_t address : {uint64_t{0x8000}, uint64_t{0x30000}}) {
     auto* local = reinterpret_cast<float*>(address);
     errors = submissions = 0;
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 4, 8, 32, 1, 64, 64);
+    pto::comm::AsyncSession session;
+    // Subregions arrive as pre-offset dense views in both directions.
+    pypto_urma_submit<true, false>(&raw_args, ctx, session, remote + 1, local + 2, 32, 1);
     assert(errors == 0 && submissions == 1);
     assert(submitted_dst == 0x20044 && submitted_src == address + 8);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, remote, 8, 4, 32, 1, 64, 64);
+    pypto_urma_submit<false, false>(&raw_args, ctx, session, local + 2, remote + 1, 32, 1);
     assert(errors == 0 && submissions == 2);
     assert(submitted_dst == address + 8 && submitted_src == 0x20044);
-    // Local view bounds remain enforced in each direction.
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 0, 40, 32, 1, 64, 64);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, remote, 40, 0, 32, 1, 64, 64);
-    assert(errors == 2 && submissions == 2);
-    // Remote view bounds and the selected communication window remain enforced.
-    pypto_urma_transfer_impl<float, true>(&raw_args, ctx, remote, local, 40, 0, 32, 1, 64, 64);
+    // Reject invalid peers, lengths and remote window ranges before posting.
     auto* outside = reinterpret_cast<float*>(0x10100);
-    pypto_urma_transfer_impl<float, false>(&raw_args, ctx, local, outside, 0, 0, 32, 1, 64, 64);
+    pypto_urma_submit<true, false>(&raw_args, ctx, session, remote, local, 32, 0);
+    pypto_urma_submit<false, false>(&raw_args, ctx, session, local, remote, 32, 2);
+    pypto_urma_submit<true, false>(&raw_args, ctx, session, remote, local, 0, 1);
+    pypto_urma_submit<false, false>(&raw_args, ctx, session, local, outside, 32, 1);
     assert(errors == 4 && submissions == 2);
 
-    pto::comm::AsyncSession session;
     pypto_urma_submit<true, false>(&raw_args, ctx, session, remote, local, 32, 1);
     assert(errors == 4 && submissions == 3 && submitted_dst == 0x20040 && submitted_src == address);
     pypto_urma_submit<true, false>(&raw_args, ctx, session, outside, local, 32, 1);
@@ -488,7 +475,6 @@ int main() {
         + _URMA_ERROR_HELPER
         + _URMA_SESSION_ADAPTER
         + _URMA_EVENT_ADAPTER.replace("__PYPTO_WQE_BYTES__", "2048")
-        + _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "")
         + cases
     )
     binary = tmp_path / "adapter_guards"

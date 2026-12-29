@@ -79,7 +79,7 @@ def test_hbg_native_urma_wait_needs_async_context(ascend_backend):
         ):
             session = pld.system.make_session(pld.get_comm_ctx(window))
             destination = pl.tensor.view(window, [32], offsets=[0])
-            _, sent = pld.tensor.put_async_event(destination, 1, src, session)
+            _, sent = pld.tensor.put_async(destination, 1, src, session)
             pld.system.wait_event(sent)
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1338,7 +1338,9 @@ def test_submit_async_transfer_allow_early_resolve_emits_hint():
             src: pld.DistributedTensor[[16, 64], pl.FP16],
             peer: pl.Scalar[pl.INT32],
         ):
-            pld.tensor.put_async(dst, peer, src)
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _, event = pld.tensor.put_async(dst, peer, src, session)
+            pld.system.defer_wait_event(event)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(

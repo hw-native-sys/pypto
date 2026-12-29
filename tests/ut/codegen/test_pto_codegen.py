@@ -3001,38 +3001,6 @@ class TestGenerateKernelWrapper:
         assert ") + signal_tensor->start_offset;" in wrapper
         assert "deferred_kernel(signal, expected, args);" in wrapper
 
-    def test_urma_transfer_wrapper_injects_adapter_and_forwards_raw_args(self):
-        @pl.program
-        class UrmaWrapperProgram:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
-                src: pld.DistributedTensor[[16, 64], pl.FP16],
-                peer: pl.Scalar[pl.INT32],
-            ):
-                _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
-
-        func = UrmaWrapperProgram.get_function("kernel")
-        assert func is not None
-        wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
-
-        assert '#include "backend/urma/urma_completion_kernel.h"' in wrapper
-        assert '#include "platform_comm/comm_context.h"' in wrapper
-        assert "static __aicore__ void pypto_urma_put_async_f16(" in wrapper
-        assert "pypto_urma_transfer_impl<half, true>" in wrapper
-        assert "comm_workspace<CommWorkspaceKind::URMA>" in wrapper
-        assert "UrmaTput(" in wrapper
-        assert "pipe_barrier(PIPE_ALL)" in wrapper
-        # Dynamic subregions are bounded against each endpoint tensor's extent,
-        # not only against the whole communication window.
-        assert "int64_t dst_extent, int64_t src_extent" in wrapper
-        assert "bytes > local_extent - local_off" in wrapper
-        assert "bytes > remote_extent - remote_view_off" in wrapper
-        # The kernel wrapper forwards the raw dispatch args required by the ABI.
-        assert ", args);" in wrapper
-        assert "pypto_register_counter_completion" not in wrapper
-
     @pytest.mark.parametrize(
         "dtype,suffix,cpp_type",
         [
@@ -3052,7 +3020,9 @@ class TestGenerateKernelWrapper:
         ],
     )
     def test_urma_transfer_adapter_element_types(self, dtype, suffix, cpp_type):
-        """Shared dtype conversions preserve every supported helper ABI."""
+        """Generate deferred PUT wrappers for all supported element types."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
 
         @pl.program
         class TransferProgram:
@@ -3063,14 +3033,23 @@ class TestGenerateKernelWrapper:
                 src: pld.DistributedTensor[[16, 64], dtype],
                 peer: pl.Scalar[pl.INT32],
             ):
-                pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                _, event = pld.tensor.put_async(dst, peer, src, session)
+                pld.system.defer_wait_event(event)
 
-        func = TransferProgram.get_function("kernel")
+        func = _run_default_passes(TransferProgram).get_function("kernel")
         assert func is not None
         wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
 
-        assert f"static __aicore__ void pypto_urma_put_async_{suffix}(" in wrapper
-        assert f"pypto_urma_transfer_impl<{cpp_type}, true>" in wrapper
+        assert '#include "backend/urma/urma_completion_kernel.h"' in wrapper
+        assert '#include "platform_comm/comm_context.h"' in wrapper
+        assert f"static __aicore__ void pypto_urma_deferred_put_{suffix}(" in wrapper
+        assert f"__gm__ {cpp_type}* dst, __gm__ {cpp_type}* src" in wrapper
+        assert "pypto_urma_submit<true, false>" in wrapper
+        assert "comm_workspace<CommWorkspaceKind::URMA>" in wrapper
+        assert "UrmaTput(" in wrapper
+        assert ", args);" in wrapper
+        assert "pypto_register_counter_completion" not in wrapper
 
     def test_ptoas_code_made_static(self):
         func = _make_func("my_kernel", [("a", "tensor"), ("s", "scalar"), ("out", "tensor")])

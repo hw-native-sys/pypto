@@ -26,8 +26,8 @@ buffer 的 signal credit。同一个 buffer 内共享缓存行的多个 view 仍
 | `pld.tensor.remote_store` | push（写本地 tensor 级值 → peer）；1:1 下降为 `pld.tile.remote_store` | `Unknown`（副作用） | TSTORE |
 | `pld.tensor.get` | pull（读 peer → 本地 GM） | `Unknown`（副作用） | TGET |
 | `pld.tensor.put` | push（写本地 → peer） | `Unknown`（副作用） | TPUT |
-| `pld.tensor.get_async` | 异步拉取（peer → 本地 GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
-| `pld.tensor.put_async` | 异步推送（本地 → peer GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
+| `pld.tensor.get_async` | 异步拉取（peer → 本地 GM） | `(dst_alias, event)` | A5 URMA 或 A3 RDMA |
+| `pld.tensor.put_async` | 异步推送（本地 → peer GM） | `(dst_alias, event)` | A5 URMA 或 A3 RDMA |
 | `pld.tensor.allreduce` | 对各 rank 的窗口分片做归约 | `DistributedTensorType`（同 src） | 组合算子 / HOST 内置算子 / CHIP 内置算子 |
 | `pld.tensor.barrier` | 跨 rank 同步窗口数据可见性 | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.broadcast` | 将 root rank 的数据复制到所有 rank | `DistributedTensorType`（同 src） | builtin collective |
@@ -45,7 +45,7 @@ SSA 值而存在。
 
 ## 异步传输校验（Async Transfer Validation）
 
-支持的传输矩阵、使用模式、ABI 说明和失败诊断见[异步传输校验](distributed_async.md)。
+引擎限制、完成规则和窗口校验见[异步传输校验](distributed_async.md)。
 
 ### PUT 和 GET 的显式完成
 
@@ -53,8 +53,8 @@ SSA 值而存在。
 | ---- | ---- |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 为每个用于传输的物理 session 自动绑定一个 `[1, 2048]` UINT8 Vec tile。 |
 | `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 等价于 `s.set_config(...)`，原地替换 URMA 策略，不发布暂存请求。 |
-| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
-| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
+| `pld.tensor.get_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
+| `pld.tensor.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
 | `pld.system.wait_event(event[, session])` | 在当前核等待，返回 `BOOL` 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将完成责任移交给发起传输的 task |
 
@@ -78,7 +78,7 @@ L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
 - `wait_event(event)` 在当前核内等待原生 PUT 或 GET 事件，返回成功标志。
 - `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
 
-在 A5 上通过 `s.set_config(...)` 配置后续 PUT 和 GET。仅隐式默认提交允许 `defer_wait_event`。
+在 A5 上通过 `s.set_config(...)` 配置后续 PUT 和 GET。仅在该会话首次配置前提交的传输允许使用 `defer_wait_event`。
 合并配置过的 session 时编译器会告警。合并后共享队列进度和已暂存的请求，各句柄的配置相互独立。
 重置只影响该逻辑句柄及其别名。`NoCqe` 事件不单独消费，
 须用 `wait_event` 等待同一队列上覆盖它的 `Final`。详见 [Session 策略](distributed_async.md#session-策略)。
@@ -87,8 +87,8 @@ L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-left, first = pld.tensor.get_async_event(left, first_peer, window, session)
-right, second = pld.tensor.get_async_event(right, second_peer, window, session)
+left, first = pld.tensor.get_async(left, first_peer, window, session)
+right, second = pld.tensor.get_async(right, second_peer, window, session)
 pld.system.defer_wait_event(first)
 pld.system.defer_wait_event(second, session)
 ```
@@ -155,14 +155,14 @@ pld.system.defer_wait_event(second, session)
 ## ABI 枚举（`include/pypto/ir/comm.h`）
 
 枚举值属于只可追加的 ABI，IR 用算子 kwarg 保存它们的整数值。
-异步传输和 allgather 的 `engine` 共用 `CommEngine` 枚举。
+`pld.system.make_session` 和 `pld.tensor.allgather` 的 `engine` 共用 `CommEngine` 枚举。
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
 enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / defer_wait
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put、remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
-enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3 };
+enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3, kRDMA = 4 };
 ```
 
 | 枚举 | 变体 | 含义 |
@@ -177,7 +177,8 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS =
 | `ReduceOp` | `kMax` | 对所有参与 rank 的窗口切片做最大值规约 |
 | `ReduceOp` | `kMin` | 对所有参与 rank 的窗口切片做最小值规约 |
 | `ReduceOp` | `kProd` | 对所有参与 rank 的窗口切片做乘法规约 |
-| `CommEngine` | `kURMA` | URMA 异步传输引擎 |
+| `CommEngine` | `kURMA` | A5 URMA 会话（默认） |
+| `CommEngine` | `kRDMA` | A3 RDMA 会话（仅支持延迟完成） |
 | `CommEngine` | `kDefault` | 默认集合通信降低（lowering） |
 | `CommEngine` | `kCCU_SCHED` | CCU AllGather 直接写入对端 HBM |
 | `CommEngine` | `kCCU_MS` | CCU AllGather 经 CCU MS 暂存后写入对端 HBM |

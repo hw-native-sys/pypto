@@ -1210,14 +1210,7 @@ def test_chip_rail_requests_no_async_workspace(tmp_path):
 @pytest.mark.parametrize("skip_ptoas", [True, False])
 @pytest.mark.parametrize("memory_source", ["device", "host"])
 def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_ptoas, memory_source):
-    """End-to-end A9: an async transfer reaches the host domain's engine list.
-
-    The engine scan must recognise ``put_async`` on the chip function, the pass
-    must record ``urma`` on the remote operand's buffer, and codegen must
-    render the derived domain requirement as ``workspace_engines``. Nothing else in
-    the program asks for URMA, so a missing match would emit a domain with no
-    engine list and the runtime would hand the helper a zero workspace.
-    """
+    """Only the domain of the PUT destination needs a URMA workspace."""
     f32_bytes = pl.FP32.get_byte()
     window_bytes = SIZE * f32_bytes
     # Exercise both backend emission branches without requiring PTOAS. The
@@ -1241,7 +1234,9 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
             dst: pld.DistributedTensor[[SIZE], pl.FP32],
             src: pld.DistributedTensor[[SIZE], pl.FP32],
         ):
-            pld.tensor.put_async(dst, 1, src)
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _, event = pld.tensor.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_async(
@@ -1282,7 +1277,7 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
         emitted_mlir = [p.read_text() for p in result.output_dir.rglob("*.pto")]
     else:
         wrappers = [p.read_text() for p in result.output_dir.rglob("*.cpp") if "kernels" in p.parts]
-        assert any("pypto_urma_put_async_f32" in wrapper and ", args);" in wrapper for wrapper in wrappers)
+        assert any("pypto_urma_deferred_put_f32" in wrapper and ", args);" in wrapper for wrapper in wrappers)
     assert any("%__pypto_deferred_raw_args: !pto.ptr<i64>" in source for source in emitted_mlir)
 
 
@@ -1326,7 +1321,10 @@ def _host_collective_operands(kind, *, async_operand=None, runtime_width=False):
     def async_touch(self, x: pld.DistributedTensor[{shape}, pl.{dtype}],
                     local: pl.InOut[pl.Tensor[{shape}, pl.{dtype}]]
     ) -> pl.Tensor[{shape}, pl.{dtype}]:
-        return pld.tensor.get_async(local, 0, x)
+        session = pld.system.make_session(pld.get_comm_ctx(x))
+        local, event = pld.tensor.get_async(local, 0, x, session)
+        pld.system.defer_wait_event(event)
+        return local
 """
         async_call = f"        local = self.async_touch({async_operand}, local)\n"
         chip_return_type = f" -> pl.Tensor[{shape}, pl.{dtype}]"
@@ -1514,7 +1512,10 @@ class Chip:
     def __builtin_allreduce__read(
         self, signal: pld.DistributedTensor[[3, 2], pl.INT32], local: pl.InOut[pl.Tensor[[3, 2], pl.INT32]]
     ) -> pl.Tensor[[3, 2], pl.INT32]:
-        return pld.tensor.get_async(local, 0, signal)
+        session = pld.system.make_session(pld.get_comm_ctx(signal))
+        local, event = pld.tensor.get_async(local, 0, signal, session)
+        pld.system.defer_wait_event(event)
+        return local
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_pipeline(self, data: pl.InOut[pld.DistributedTensor[[64], pl.FP32]],

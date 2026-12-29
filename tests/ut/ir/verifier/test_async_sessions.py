@@ -85,7 +85,7 @@ def test_accepts_a_lowered_tensor_transfer_and_its_wait():
         ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
-            _after, event = pld.tensor.put_async_event(dst, 0, src, session)
+            _after, event = pld.tensor.put_async(dst, 0, src, session)
             pld.system.wait_event(event)
 
     assert _verify_lowered(Before) == []
@@ -111,7 +111,7 @@ def test_accepts_a_session_reached_through_a_chain_of_aliases():
             session = pld.system.make_session(ctx)
             first = session
             second = first
-            _after, event = pld.tensor.put_async_event(dst, 0, src, second)
+            _after, event = pld.tensor.put_async(dst, 0, src, second)
             pld.system.defer_wait_event(event, second)
 
     assert _verify_lowered(Before) == []
@@ -141,7 +141,7 @@ def test_accepts_a_wait_naming_the_submitting_session_through_an_alias():
             session = pld.system.make_session(ctx)
             first = session
             second = first
-            _after, event = pld.tensor.put_async_event(dst, 0, src, first)
+            _after, event = pld.tensor.put_async(dst, 0, src, first)
             pld.system.wait_event(event, second)
 
     assert _verify_lowered(Before) == []
@@ -166,7 +166,7 @@ def test_accepts_a_nocqe_submission_with_no_consumer():
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
             session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
-            _a, _unconsumed = pld.tensor.get_async_event(dst, 1, src, session)
+            _a, _unconsumed = pld.tensor.get_async(dst, 1, src, session)
 
     assert _verify_lowered(Before) == []
 
@@ -191,7 +191,7 @@ def test_reports_the_postconditions_only_after_the_pass_has_run():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
+            _a, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.wait_event(event)
 
     authored = _verify(Before)
@@ -220,7 +220,7 @@ def test_reports_a_completion_mode_that_disagrees_with_the_consumer():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
+            _a, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     class _MisStamp(ir.IRMutator):
@@ -261,7 +261,7 @@ def test_reports_a_wait_bound_to_the_wrong_session():
             session = pld.system.make_session(ctx)
             other_ctx = pld.system.get_comm_ctx(other)
             other_session = pld.system.make_session(other_ctx)
-            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
+            _a, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.wait_event(event, other_session)
 
     diagnostics = _verify(Before)
@@ -291,7 +291,7 @@ def test_accepts_a_remote_endpoint_reached_through_a_view():
             # A reshaping view: same storage, same window, different rank -- so the endpoint
             # check has to reach through `tensor.view` rather than compare the operand itself.
             window_view = pl.tensor.view(src, [4, 4])
-            _a, event = pld.tensor.get_async_event(dst, 1, window_view, session)
+            _a, event = pld.tensor.get_async(dst, 1, window_view, session)
             pld.system.wait_event(event)
 
     assert _verify_lowered(Before) == []
@@ -323,7 +323,7 @@ def test_reports_a_view_of_another_window_as_a_remote_source():
             session = pld.system.make_session(ctx)
             # Same view as the accepting case, but the session comes from `other`.
             window_view = pl.tensor.view(src, [4, 4])
-            _a, event = pld.tensor.get_async_event(dst, 1, window_view, session)
+            _a, event = pld.tensor.get_async(dst, 1, window_view, session)
             pld.system.wait_event(event)
 
     with pytest.raises(pypto.Error, match="reads a remote source"):
@@ -351,7 +351,7 @@ def test_accepts_a_nocqe_submission_written_as_a_bare_statement():
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
             session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
-            pld.tensor.get_async_event(dst, 1, src, session)
+            pld.tensor.get_async(dst, 1, src, session)
 
     assert _verify_lowered(Before) == []
 
@@ -384,7 +384,7 @@ def test_reports_a_get_whose_remote_source_is_another_window():
         ):
             ctx = pld.system.get_comm_ctx(other)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
+            _a, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.wait_event(event)
 
     # The pass's own post-verification rejects it, which is the point: the check is reached on
@@ -410,7 +410,7 @@ def test_reports_a_put_whose_remote_destination_is_another_window():
         ):
             ctx = pld.system.get_comm_ctx(other)
             session = pld.system.make_session(ctx)
-            _after, event = pld.tensor.put_async_event(dst, 0, src, session)
+            _after, event = pld.tensor.put_async(dst, 0, src, session)
             pld.system.wait_event(event)
 
     with pytest.raises(pypto.Error, match="writes a remote destination"):
@@ -434,11 +434,11 @@ def test_rejects_async_transfer_using_a_session_parameter():
             src: pl.Tensor[[16], pl.FP32],
             session: pl.AsyncSession,
         ):
-            _after, _event = pld.tensor.put_async_event(dst, 0, src, session)
+            _after, _event = pld.tensor.put_async(dst, 0, src, session)
 
     diagnostics = _verify(Before)
     assert any(d.rule_name == "AsyncSessionsMaterialized" for d in diagnostics)
-    assert "pld.tensor.put_async_event" in _messages(diagnostics)
+    assert "pld.tensor.put_async" in _messages(diagnostics)
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
 
 
@@ -455,7 +455,7 @@ def test_rejects_an_alias_of_a_session_parameter():
             session: pl.AsyncSession,
         ):
             alias = session
-            _after, _event = pld.tensor.put_async_event(dst, 0, src, alias)
+            _after, _event = pld.tensor.put_async(dst, 0, src, alias)
 
     diagnostics = _verify(Before)
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
@@ -487,9 +487,9 @@ def _workspace_program(
     if transfers is None:
         transfers = f"""
         s = pld.system.make_session(pld.get_comm_ctx(first))
-        _a, sent_a = pld.tensor.put_async_event(left, 1, src, session=s)
+        _a, sent_a = pld.tensor.put_async(left, 1, src, session=s)
         {"" if shared else "t = pld.system.make_session(pld.get_comm_ctx(second))"}
-        _b, sent_b = pld.tensor.put_async_event(right, 1, src, session={"s" if shared else "t"})
+        _b, sent_b = pld.tensor.put_async(right, 1, src, session={"s" if shared else "t"})
         pld.system.wait_event(sent_a)
         pld.system.wait_event(sent_b)
         """
@@ -543,7 +543,7 @@ def _check_workspace_transfers(
 ) -> None:
     """Both posts must still precede both waits, with the right views and owners."""
     constructor = ir.get_op("pld.system.make_session").name
-    post = ir.get_op("pld.tile.put_async" if lowered else "pld.tensor.put_async_event").name
+    post = ir.get_op("pld.tile.put_async" if lowered else "pld.tensor.put_async").name
     wait = ir.get_op("pld.system.wait_event").name
     calls = [call for call in _calls_in(program, name) if call.op.name in (constructor, post, wait)]
     assert sum(call.op.name == constructor for call in calls) == (1 if one_session else 2)
@@ -643,11 +643,11 @@ def test_workspace_nonadjacent_sessions(calls, reuse, submit):
     transfers = """
         tail = pl.tensor.view(third, [16], offsets=[16])
         s1 = pld.system.make_session(pld.get_comm_ctx(first))
-        _, e1 = pld.tensor.put_async_event(left, 1, src, session=s1)
+        _, e1 = pld.tensor.put_async(left, 1, src, session=s1)
         s2 = pld.system.make_session(pld.get_comm_ctx(second))
-        _, e2 = pld.tensor.put_async_event(right, 1, src, session=s2)
+        _, e2 = pld.tensor.put_async(right, 1, src, session=s2)
         s3 = pld.system.make_session(pld.get_comm_ctx(third))
-        _, e3 = pld.tensor.put_async_event(tail, 1, src, session=s3)
+        _, e3 = pld.tensor.put_async(tail, 1, src, session=s3)
         pld.system.wait_event(e1)
         pld.system.wait_event(e2)
         pld.system.wait_event(e3)
@@ -657,7 +657,7 @@ def test_workspace_nonadjacent_sessions(calls, reuse, submit):
     assert [f.name for f in program.functions.values() if f.name.startswith("kernel")] == ["kernel"]
     ops = _calls_in(program, "kernel")
     sessions = [op for op in ops if op.op.name == ir.get_op("pld.system.make_session").name]
-    posts = [op for op in ops if op.op.name == ir.get_op("pld.tensor.put_async_event").name]
+    posts = [op for op in ops if op.op.name == ir.get_op("pld.tensor.put_async").name]
     waits = [op for op in ops if op.op.name == ir.get_op("pld.system.wait_event").name]
     assert len(sessions) == (2 if reuse else 3)
     assert len(posts) == len(waits) == 3
@@ -682,11 +682,11 @@ def test_workspace_preserves_shared_session_config(
         s.set_config(
             cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
         )
-        pld.tensor.put_async_event(left, 1, src, session=s)
+        pld.tensor.put_async(left, 1, src, session=s)
         {"s" if shared else "t"}.set_config(
             cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
         )
-        _b, done = pld.tensor.put_async_event(right, 1, src, session={"s" if shared else "t"})
+        _b, done = pld.tensor.put_async(right, 1, src, session={"s" if shared else "t"})
         pld.system.wait_event(done)
     """
     program = default_pass_manager.run_passes(_workspace_program(("ab",), submit, transfers=transfers))
@@ -720,8 +720,8 @@ def test_workspace_configured_sessions_still_need_proven_equivalence(calls, capf
         s = pld.system.make_session(pld.get_comm_ctx(left))
         t = pld.system.make_session(pld.get_comm_ctx(right))
         s.set_config()
-        _, a = pld.tensor.put_async_event(left, 1, src, session=s)
-        _, b = pld.tensor.put_async_event(right, 1, src, session=t)
+        _, a = pld.tensor.put_async(left, 1, src, session=s)
+        _, b = pld.tensor.put_async(right, 1, src, session=t)
         pld.system.wait_event(a)
         pld.system.wait_event(b)
     """
@@ -734,25 +734,25 @@ def test_workspace_configured_session_reuses_owner_across_iterations(capfd):
     """A reset through a loop-local alias keeps the pre-loop queue owner."""
     transfers = """
         outer = pld.system.make_session(pld.get_comm_ctx(left))
-        _, a = pld.tensor.put_async_event(left, 1, src, session=outer)
+        _, a = pld.tensor.put_async(left, 1, src, session=outer)
         pld.system.wait_event(a)
         for i in pl.range(2):
             current = pld.system.make_session(pld.get_comm_ctx(right))
-            _, b = pld.tensor.put_async_event(right, 1, src, session=current)
+            _, b = pld.tensor.put_async(right, 1, src, session=current)
             pld.system.wait_event(b)
             configured = pld.system.make_session(pld.get_comm_ctx(left))
             alias = configured
             alias.set_config()
-            _, c = pld.tensor.put_async_event(left, 1, src, session=configured)
+            _, c = pld.tensor.put_async(left, 1, src, session=configured)
             pld.system.wait_event(c)
         after = pld.system.make_session(pld.get_comm_ctx(right))
-        _, d = pld.tensor.put_async_event(right, 1, src, session=after)
+        _, d = pld.tensor.put_async(right, 1, src, session=after)
         pld.system.wait_event(d)
     """
     program = _lowered(_workspace_program(("ab",), False, transfers=transfers))
     calls = _calls_in(program, "kernel")
     assert sum(c.op.name == ir.get_op("pld.system.make_session").name for c in calls) == 1
-    posts = [c for c in calls if c.op.name == ir.get_op("pld.tensor.put_async_event").name]
+    posts = [c for c in calls if c.op.name == ir.get_op("pld.tensor.put_async").name]
     views = [c for c in calls if c.op.name == ir.get_op("pld.system.session_view").name]
     assert len(views) == 2 and views[0].args[0].same_as(views[1].args[0])
     first, before_reset, configured, after_loop = posts
@@ -768,7 +768,7 @@ def test_workspace_configured_session_reuses_owner_across_iterations(capfd):
 def test_workspace_get_uses_remote_source(calls):
     transfers = """
         s = pld.system.make_session(pld.get_comm_ctx(first))
-        dst, received = pld.tensor.get_async_event(src, 1, right, session=s)
+        dst, received = pld.tensor.get_async(src, 1, right, session=s)
         pld.system.wait_event(received)
     """
     program = _lowered(_workspace_program(calls, False, transfers=transfers))

@@ -543,7 +543,7 @@ validates the box grid of every `pto.alloc_tile` it emits.
 
 ## Session-bound async transfers
 
-`pld.tensor.put_async_event` and `pld.tensor.get_async_event` lower to the internal
+`pld.tensor.put_async` and `pld.tensor.get_async` lower to the internal
 `pld.tile.put_async` and `pld.tile.get_async` ops. The endpoints stay in GM. The
 destination alias, event, session and submission controls are preserved.
 

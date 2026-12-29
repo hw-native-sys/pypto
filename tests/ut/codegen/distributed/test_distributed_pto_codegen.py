@@ -2085,19 +2085,11 @@ def _sync_put_get_program():
 
 
 def test_sync_put_get_keep_their_synchronous_lowering():
-    """V1 guardrail: the async URMA path must not change the sync put/get lowering.
-
-    The sync ops keep their PTOAS ``pto.comm.tput`` / ``pto.comm.tget`` calls
-    and never emit the URMA external helper. If a future change routes the sync
-    path through the async helper, or makes the async helper the default, this
-    test fails.
-    """
-
+    """Synchronous transfers use their dedicated PTOAS instructions."""
     mlir = _generate_mlir_a5(_sync_put_get_program())
     assert "pto.comm.tput(" in mlir, mlir
     assert "pto.comm.tget(" in mlir, mlir
-    assert "pypto_urma_put_async" not in mlir, mlir
-    assert "pypto_urma_get_async" not in mlir, mlir
+    assert "pypto_urma_" not in mlir, mlir
 
 
 @pytest.mark.ptoas_compile
@@ -2438,210 +2430,11 @@ def test_remote_load_fp16_tail_padding_widens_the_peer_view_not_its_strides():
 
 
 # ---------------------------------------------------------------------------
-# V1 asynchronous URMA transfer: pld.tensor.put_async / get_async
+# Session-based URMA transfer
 # ---------------------------------------------------------------------------
 
 
-def test_put_async_emits_urma_helper_call():
-    """PUT lowers to one external helper call, with no staging tile.
-
-    V1 deliberately does not lower the async op through
-    ``ConvertTensorToTileOps``: the transfer must not allocate UB or emit a
-    native ``pto.comm.tput``. The whole lowering is a private ``func.call``
-    whose body the Python backend generates per dtype, carrying the base
-    pointers, byte offsets, byte count and peer index.
-    """
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pld.DistributedTensor[[16, 64], pl.FP16],
-            src: pl.Tensor[[16, 64], pl.FP16],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.tensor.put_async(dst, peer, src)
-
-    mlir = _generate_mlir_a5(P)
-
-    # Declared once per module, and called once per op.
-    declaration = next(
-        line for line in mlir.splitlines() if "func.func private @pypto_urma_put_async_f16" in line
-    )
-    assert "(!pto.ptr<i64>, !pto.ptr<i64>, !pto.ptr<f16>, !pto.ptr<f16>" in declaration, declaration
-    assert "i64, i64, i64, i64, i64, i64)" in declaration, declaration
-
-    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
-    assert call.count(",") >= 9, call
-    signature = (
-        ") : (!pto.ptr<i64>, !pto.ptr<i64>, !pto.ptr<f16>, !pto.ptr<f16>, i64, i64, i64, i64, i64, i64) -> ()"
-    )
-    assert signature in call, call
-
-    # The full-slice byte count is rows x cols x element bytes = 16 * 64 * 2.
-    assert "arith.constant 2048 : i64" in mlir, mlir
-
-    # Async means no native transfer and no staging: the V1 contract forbids
-    # both, and either would silently reintroduce synchronous completion.
-    assert "pto.comm.tput" not in mlir, mlir
-    assert "pto.alloc_tile" not in mlir, mlir
-
-
-def test_get_async_uses_the_get_symbol_and_element_bytes():
-    """GET shares the emitter but must select the get helper and its own dtype."""
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pl.Tensor[[8, 32], pl.FP32],
-            src: pld.DistributedTensor[[8, 32], pl.FP32],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.tensor.get_async(dst, peer, src)
-
-    mlir = _generate_mlir_a5(P)
-
-    assert "func.func private @pypto_urma_get_async_f32" in mlir, mlir
-    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line)
-    assert "!pto.ptr<f32>" in call, call
-    # 8 * 32 * 4 bytes.
-    assert "arith.constant 1024 : i64" in mlir, mlir
-    assert "pto.comm.tget" not in mlir, mlir
-
-
-def test_get_async_plain_tensor_result_preserves_base_pointer():
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pl.Tensor[[8, 32], pl.FP32],
-            src: pld.DistributedTensor[[8, 32], pl.FP32],
-        ):
-            result = pld.tensor.get_async(dst, 1, src)
-            pld.tensor.get_async(result, 1, src)
-
-    mlir = _generate_mlir_a5(P)
-    calls = [line.strip() for line in mlir.splitlines() if "func.call @pypto_urma_get_async_f32" in line]
-    assert len(calls) == 2, mlir
-    # Reusing the result must retain both dst's pointer and src's communication context.
-    for call in calls:
-        args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
-        assert args[:4] == ["%__pypto_deferred_raw_args", "%arg2", "%arg1", "%arg0"], mlir
-
-
-def test_put_async_subregion_offsets_are_bytes_not_elements():
-    """Subregion coordinates become byte offsets through the logical strides.
-
-    Row offset 2 of a ``[16, 64]`` f16 window is element 128, i.e. 256 bytes —
-    the helper divides by ``sizeof(T)`` itself, so codegen must send bytes.
-    The transfer itself is 4 rows x 64 columns = 512 bytes.
-    """
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pld.DistributedTensor[[16, 64], pl.FP16],
-            src: pl.Tensor[[16, 64], pl.FP16],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.tensor.put_async(
-                dst,
-                peer,
-                src,
-                dst_offsets=[2, 0],
-                src_offsets=[6, 0],
-                shape=[4, 64],
-            )
-
-    mlir = _generate_mlir_a5(P)
-
-    assert "arith.constant 256 : i64" in mlir, mlir  # dst: 2 rows x 64 x 2 B
-    assert "arith.constant 768 : i64" in mlir, mlir  # src: 6 rows x 64 x 2 B
-    assert "arith.constant 512 : i64" in mlir, mlir  # transfer: 4 * 64 * 2 B
-
-    # The adapter bounds the subregion against each endpoint's full span, so
-    # the call also carries 16 * 64 * 2 = 2048 bytes for both tensors.
-    call = next(line for line in mlir.splitlines() if "func.call @pypto_urma_put_async_f16" in line)
-    assert "i64, i64, i64, i64, i64, i64) -> ()" in call, call
-    # Both extents are the 2048-byte span of a full [16, 64] f16 tensor.
-    assert call.count("%c2048_i64"), call
-
-    # Static coordinates are already IR-verified; the runtime per-dimension
-    # guard is emitted for the general dynamic case.
-    assert "arith.cmpi sge" in mlir, mlir
-    assert "arith.cmpi sle" in mlir, mlir
-
-
-def test_put_async_dynamic_subregion_guards_each_dimension():
-    """A dynamic coordinate must be bounded per dimension, not only flattened.
-
-    A 32-wide row slice at a runtime column can be contiguous in bytes yet
-    cross into the next row; the guard collapses such a region to a zero byte
-    count so the helper rejects it instead of transferring the wrong elements.
-    """
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pld.DistributedTensor[[16, 64], pl.FP32],
-            src: pl.Tensor[[16, 64], pl.FP32],
-            col: pl.Scalar[pl.INT32],
-        ):
-            pld.tensor.put_async(
-                dst,
-                1,
-                src,
-                dst_offsets=[0, 0],
-                src_offsets=[0, col],
-                shape=[1, 32],
-            )
-
-    mlir = _generate_mlir_a5(P)
-
-    assert "arith.cmpi sge" in mlir, mlir
-    assert "arith.cmpi sle" in mlir, mlir
-    # The bounds check is `extent <= limit - off`, not `off + extent <= limit`:
-    # the sum can wrap for large runtime coordinates and pass the check.
-    assert "arith.subi" in mlir, mlir
-    assert "arith.select" in mlir, mlir
-
-
-def test_put_async_above_urma_chunk_limit_emits_one_full_extent_call():
-    """A15: PyPTO emits one helper call with the full byte count.
-
-    The URMA runtime chunks transfers above ``kUrmaMaxWqeTransferBytes``
-    (256 MiB); PyPTO does not. This pins the boundary: a 256 MiB + 4 KiB
-    static transfer still lowers to a single ``func.call`` carrying the full
-    extent, not a compile-time chunk loop.
-    """
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            dst: pld.DistributedTensor[[65537, 1024], pl.FP32],
-            src: pld.DistributedTensor[[65537, 1024], pl.FP32],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.tensor.put_async(dst, peer, src)
-
-    mlir = _generate_mlir_a5(P)
-    assert mlir.count("func.call @pypto_urma_put_async_f32") == 1, mlir
-    # 65537 x 1024 x 4 = 268,439,552 bytes = 256 MiB + 4 KiB.
-    assert "arith.constant 268439552 : i64" in mlir, mlir
-    assert "pto.comm.tput" not in mlir, mlir
-
-
-def test_put_async_rejects_non_a5_backend():
+def test_urma_put_async_rejects_non_a5_backend():
     """The URMA adapter is A5-only; a2a3 must fail here, not in device C++."""
 
     @pl.program
@@ -2653,7 +2446,9 @@ def test_put_async_rejects_non_a5_backend():
             src: pld.DistributedTensor[[16, 64], pl.FP16],
             peer: pl.Scalar[pl.INT32],
         ):
-            pld.tensor.put_async(dst, peer, src)
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _, event = pld.tensor.put_async(dst, peer, src, session)
+            pld.system.defer_wait_event(event)
 
     with pytest.raises(ValueError, match="requires the A5 backend"):
         _generate_mlir(P)
@@ -2671,9 +2466,11 @@ def test_put_async_rejects_subbyte_element_type_before_byte_offset_codegen():
             src: pld.DistributedTensor[[16, 64], pl.BOOL],
             peer: pl.Scalar[pl.INT32],
         ):
-            pld.tensor.put_async(dst, peer, src)
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _, event = pld.tensor.put_async(dst, peer, src, session)
+            pld.system.defer_wait_event(event)
 
-    with pytest.raises(ValueError, match="byte-sized element types"):
+    with pytest.raises(ValueError, match="byte-sized elements"):
         _generate_mlir_a5(P)
 
 
@@ -2692,8 +2489,8 @@ def _urma_get_program(dtype=pl.FP32):
             view = pl.tensor.view(src, [32], offsets=[16])
             if peer > 0:
                 for rank in pl.range(peer):
-                    after, first = pld.tensor.get_async_event(dst, rank, view, session)
-                    _result, second = pld.tensor.get_async_event(after, 0, view, session)
+                    after, first = pld.tensor.get_async(dst, rank, view, session)
+                    _result, second = pld.tensor.get_async(after, 0, view, session)
                     pld.system.defer_wait_event(first, session)
                     pld.system.defer_wait_event(second)
 
@@ -2728,7 +2525,7 @@ def test_urma_get_pairs_completion_after_pipeline_lowering(trips):
             src = pl.tensor.view(window, [32], offsets=[0])
             dst = pl.tensor.view(window, [32], offsets=[32])
             session = pld.system.make_session(pld.get_comm_ctx(window))
-            pair = pld.tensor.get_async_event(dst, 1, src, session)
+            pair = pld.tensor.get_async(dst, 1, src, session)
             for _ in pl.pipeline(0, trips, 1, stage=2):
                 pld.system.defer_wait_event(pair[1], session)
 
@@ -2751,16 +2548,16 @@ def test_urma_get_tensor_projections_share_the_submitted_window_view():
             session = pld.system.make_session(pld.get_comm_ctx(window))
             src = pl.tensor.view(window, [32], offsets=[0])
             dst = pl.tensor.view(window, [32], offsets=[32])
-            pair = pld.tensor.get_async_event(dst, 1, src, session)
+            pair = pld.tensor.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(pair[1])
             pair_alias = pair  # A tuple copy still borrows the same offset destination.
             first = pair[0]
             second = pair_alias[0]
-            _, e1 = pld.tensor.get_async_event(first, 1, src, session)
+            _, e1 = pld.tensor.get_async(first, 1, src, session)
             pld.system.defer_wait_event(e1)
-            _, e2 = pld.tensor.get_async_event(second, 1, src, session)
+            _, e2 = pld.tensor.get_async(second, 1, src, session)
             pld.system.defer_wait_event(e2)
-            pld.system.defer_wait_event(pld.tensor.get_async_event(pair[0], 1, src, session)[1])
+            pld.system.defer_wait_event(pld.tensor.get_async(pair[0], 1, src, session)[1])
 
     mlir = _generate_mlir_a5(P)
     calls = re.findall(r"func.call @pypto_urma_deferred_get_f32\(([^)]+)\)", mlir)
@@ -2779,7 +2576,7 @@ def test_urma_get_event_byte_limit(elements):
             self, dst: pl.Tensor[[elements], pl.UINT8], src: pld.DistributedTensor[[elements], pl.UINT8]
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _after, event = pld.tensor.get_async_event(dst, 1, src, session)
+            _after, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(event)
 
     if elements == 256 << 20:
@@ -2815,7 +2612,7 @@ def test_urma_ub_scratch_preserves_explicit_submit_output(tmp_path):
             self, src: pld.DistributedTensor[[1, 32], pl.FP32], dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]]
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            result, event = pld.tensor.get_async_event(dst, 1, src, session)
+            result, event = pld.tensor.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(event)
             return result
 
@@ -2876,7 +2673,7 @@ def test_urma_get_mix_members_omit_gm_scratch(tmp_path):
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _dst, event = pld.tensor.get_async_event(dst, peer, src, session)
+            _dst, event = pld.tensor.get_async(dst, peer, src, session)
             pld.system.defer_wait_event(event)
 
         @pl.function(type=pl.FunctionType.Group)
@@ -2925,15 +2722,15 @@ def _controlled_get_program():
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4
             )
-            after, _prefix = pld.tensor.get_async_event(dst, 1, src, session)
+            after, _prefix = pld.tensor.get_async(dst, 1, src, session)
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            final = pld.tensor.get_async_event(after, 1, src, session)
+            final = pld.tensor.get_async(after, 1, src, session)
             pld.system.wait_event(final[1])
             # The default handle must retain task-owned completion on the shared queue.
             default = pld.system.make_session(ctx)
-            _, event = pld.tensor.get_async_event(after, 1, src, default)
+            _, event = pld.tensor.get_async(after, 1, src, default)
             pld.system.defer_wait_event(event, default)
 
     return P
@@ -2974,10 +2771,10 @@ def test_configured_get_after_loop_uses_updated_batch_size():
             a = pl.tensor.view(local, [32], offsets=[0])
             b = pl.tensor.view(local, [32], offsets=[32])
             session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8)
-            _, first = pld.tensor.get_async_event(a, 1, window, session)
+            _, first = pld.tensor.get_async(a, 1, window, session)
             for i in pl.range(2):
                 session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
-            _, second = pld.tensor.get_async_event(b, 1, window, session)
+            _, second = pld.tensor.get_async(b, 1, window, session)
             pld.system.wait_event(first)
             pld.system.wait_event(second)
 
@@ -3006,13 +2803,13 @@ def test_configured_put_loop_uses_session_policy():
             for i in pl.range(15):
                 dst = pl.tensor.view(window, [256], offsets=[i * 256])
                 src = pl.tensor.view(local, [256], offsets=[i * 256])
-                pld.tensor.put_async_event(dst, 1, src, session=session)
+                pld.tensor.put_async(dst, 1, src, session=session)
             pld.system.set_session_config(
                 session, cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
             last_dst = pl.tensor.view(window, [256], offsets=[3840])
             last_src = pl.tensor.view(local, [256], offsets=[3840])
-            _, event = pld.tensor.put_async_event(last_dst, 1, last_src, session=alias)
+            _, event = pld.tensor.put_async(last_dst, 1, last_src, session=alias)
             pld.system.wait_event(event)
 
     backend.reset_for_testing()
@@ -3046,10 +2843,10 @@ def test_merged_urma_handles_only_keep_settings_observed_by_their_own_posts():
             second = pld.system.make_session(ctx)
             first.set_config(batch_size=8)
             second.set_config(batch_size=4)
-            _remote, posted = pld.tensor.put_async_event(window, 1, local, session=second)
+            _remote, posted = pld.tensor.put_async(window, 1, local, session=second)
             pld.system.wait_event(posted)
             first.set_config(batch_size=2)
-            _, done = pld.tensor.get_async_event(local, 1, window, session=first)
+            _, done = pld.tensor.get_async(local, 1, window, session=first)
             pld.system.wait_event(done)
 
     mlir = _generate_mlir_a5(P)
@@ -3063,7 +2860,7 @@ def test_merged_urma_handles_only_keep_settings_observed_by_their_own_posts():
         ("if n > 0:\n            s.set_config(batch_size=4)", [2]),
         (
             "for i in pl.range(n):\n"
-            "            _, prev = pld.tensor.get_async_event(local, 1, window, s)\n"
+            "            _, prev = pld.tensor.get_async(local, 1, window, s)\n"
             "            pld.system.wait_event(prev)\n"
             "            s.set_config(batch_size=4)",
             [8, 4, 2],
@@ -3082,7 +2879,7 @@ class P:
         s.set_config(batch_size=8)
         {body}
         s.set_config(batch_size=2)
-        _, done = pld.tensor.get_async_event(local, 1, window, s)
+        _, done = pld.tensor.get_async(local, 1, window, s)
         pld.system.wait_event(done)
 """)
     mlir = _generate_mlir_a5(program)
@@ -3109,8 +2906,8 @@ def test_interleaved_urma_handles_select_their_own_policy():
                 batch_size=2,
             )
             for i in pl.range(2):
-                pld.tensor.put_async_event(window, 1, local, session=first)
-                _, event = pld.tensor.put_async_event(window, 1, local, session=second)
+                pld.tensor.put_async(window, 1, local, session=first)
+                _, event = pld.tensor.put_async(window, 1, local, session=second)
                 pld.system.wait_event(event, second)
 
     mlir = _generate_mlir_a5(P)
@@ -3138,11 +2935,11 @@ def test_session_config_aliases_and_reset_keep_independent_policies():
             writer = second
             reader = second
             writer.set_config()
-            _, a = pld.tensor.get_async_event(local, 1, window, session=reader)
+            _, a = pld.tensor.get_async(local, 1, window, session=reader)
             pld.system.wait_event(a)
-            _window, b = pld.tensor.put_async_event(window, 1, local, session=second)
+            _window, b = pld.tensor.put_async(window, 1, local, session=second)
             pld.system.wait_event(b)
-            _, c = pld.tensor.get_async_event(local, 1, window, session=first)
+            _, c = pld.tensor.get_async(local, 1, window, session=first)
             pld.system.defer_wait_event(c)
 
     mlir = _generate_mlir_a5(P)
@@ -3169,15 +2966,15 @@ def _controlled_put_program():
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4
             )
-            after, _prefix = pld.tensor.put_async_event(dst, 1, src, session)
+            after, _prefix = pld.tensor.put_async(dst, 1, src, session)
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
-            final = pld.tensor.put_async_event(after, 1, src, session)
+            final = pld.tensor.put_async(after, 1, src, session)
             pld.system.wait_event(final[1])
             # The default handle must retain task-owned completion on the shared queue.
             default = pld.system.make_session(ctx)
-            _, event = pld.tensor.put_async_event(after, 1, src, default)
+            _, event = pld.tensor.put_async(after, 1, src, default)
             pld.system.defer_wait_event(event, default)
 
     return P
@@ -3257,8 +3054,8 @@ def test_default_get_wait_uses_submitting_session():
             second_ctx = pld.system.get_comm_ctx(second_src)
             first_session = pld.system.make_session(ctx)
             second_session = pld.system.make_session(second_ctx)
-            pair = pld.tensor.get_async_event(dst, 1, src, first_session)
-            second_event = pld.tensor.get_async_event(second, 1, second_src, second_session)[1]
+            pair = pld.tensor.get_async(dst, 1, src, first_session)
+            second_event = pld.tensor.get_async(second, 1, second_src, second_session)[1]
             pair_alias = pair
             event = pair_alias[1]
             alias = event
@@ -3285,7 +3082,7 @@ def test_get_no_cqe_without_final_still_submits():
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.system.get_comm_ctx(src))
             session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
-            pld.tensor.get_async_event(dst, 1, src, session)
+            pld.tensor.get_async(dst, 1, src, session)
 
     mlir = _generate_mlir_a5(P)
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 1
@@ -3297,7 +3094,7 @@ def test_tensor_events_reuse_urma_wrappers(direction, deferred):
     """Reuse wrappers across repeated submissions with explicit and inferred wait sessions."""
     from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
 
-    name = f"pld.tensor.{direction}_async_event"
+    name = f"pld.tensor.{direction}_async"
     assert pl.capabilities.is_supported(name, backend.get_backend_instance(BackendType.Ascend950))
     assert not pl.capabilities.is_supported(name, BackendType.Ascend910, param="URMA")
     dst, src = ("remote", "local") if direction == "put" else ("local", "remote")
@@ -3310,13 +3107,13 @@ class P:
         session = pld.system.make_session(ctx)
         peer = 1 - pld.rank(ctx)
         remote = pl.tensor.view(window, [32], offsets=[32])
-        _, a = pld.tensor.{direction}_async_event({dst}, peer, {src}, session=session)
+        _, a = pld.tensor.{direction}_async({dst}, peer, {src}, session=session)
         pld.system.wait_event(a)
-        _, b = pld.tensor.{direction}_async_event({dst}, peer, {src}, session)
+        _, b = pld.tensor.{direction}_async({dst}, peer, {src}, session)
         pld.system.wait_event(b, session)
-        _, c = pld.tensor.{direction}_async_event({dst}, peer, {src}, session=session)
+        _, c = pld.tensor.{direction}_async({dst}, peer, {src}, session=session)
         pld.system.defer_wait_event(c)
-        _, d = pld.tensor.{direction}_async_event({dst}, peer, {src}, session)
+        _, d = pld.tensor.{direction}_async({dst}, peer, {src}, session)
         pld.system.defer_wait_event(d, session)
 """)
     backend.reset_for_testing()
@@ -3342,11 +3139,11 @@ def _mixed_put_program():
             self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
-            after, first = pld.tensor.put_async_event(dst, 1, src, session)
+            after, first = pld.tensor.put_async(dst, 1, src, session)
             pld.system.wait_event(first)
-            after, second = pld.tensor.put_async_event(after, 1, src, session)
+            after, second = pld.tensor.put_async(after, 1, src, session)
             pld.system.wait_event(second, session)
-            _, last = pld.tensor.put_async_event(after, 1, src, session)
+            _, last = pld.tensor.put_async(after, 1, src, session)
             pld.system.defer_wait_event(last)
 
     return P
@@ -3367,8 +3164,8 @@ def _urma_wait_before_loop_program():
             session = pld.system.make_session(pld.get_comm_ctx(window))
             send_to = pl.tensor.view(window, [32], offsets=[0])
             fetch_from = pl.tensor.view(window, [32], offsets=[32])
-            sent = pld.tensor.put_async_event(send_to, 1, src, session)[1]
-            fetched = pld.tensor.get_async_event(dst, 1, fetch_from, session)[1]
+            sent = pld.tensor.put_async(send_to, 1, src, session)[1]
+            fetched = pld.tensor.get_async(dst, 1, fetch_from, session)[1]
             put_ok = pld.system.wait_event(sent)
             get_ok = pld.system.wait_event(fetched, session)
             for i in pl.range(n):
@@ -3435,8 +3232,8 @@ def _urma_put_program():
             view = pl.tensor.view(dst, [32], offsets=[16])
             if peer > 0:
                 for rank in pl.range(peer):
-                    after, first = pld.tensor.put_async_event(view, rank, src, session)
-                    _result, second = pld.tensor.put_async_event(after, 0, src, session)
+                    after, first = pld.tensor.put_async(view, rank, src, session)
+                    _result, second = pld.tensor.put_async(after, 0, src, session)
                     pld.system.defer_wait_event(first, session)
                     pld.system.defer_wait_event(second)
 
@@ -3498,14 +3295,14 @@ def test_urma_public_compile_shares_wqe_scratch(tmp_path, case):
                     cqe_policy=pld.UrmaCqePolicy.Final,
                     submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
                 )
-                _, event = pld.tensor.get_async_event(local_dst, 1, remote_src, native)
+                _, event = pld.tensor.get_async(local_dst, 1, remote_src, native)
                 pld.system.wait_event(event)
-            _, sent = pld.tensor.put_async_event(destination, 1, src, session)
+            _, sent = pld.tensor.put_async(destination, 1, src, session)
             pld.system.defer_wait_event(sent, session)
             if with_get:
                 remote = pl.tensor.view(window, [32], offsets=[32])
                 local = pl.tensor.view(window, [32], offsets=[64])
-                _, fetched = pld.tensor.get_async_event(local, 1, remote, session)
+                _, fetched = pld.tensor.get_async(local, 1, remote, session)
                 pld.system.defer_wait_event(fetched, session)
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -3545,7 +3342,7 @@ def test_urma_put_orders_producer_store_before_submission():
             src = pl.tensor.view(window, [1, 32], offsets=[0, 0])
             dst = pl.tensor.view(window, [1, 32], offsets=[1, 0])
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     mlir = _generate_mlir_a5(P)
@@ -3584,7 +3381,7 @@ def test_urma_put_payload_release_placement(scenario):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             src = scratch
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, src, session)
+            _, first = pld.tensor.put_async(row, 1, src, session)
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3594,7 +3391,7 @@ def test_urma_put_payload_release_placement(scenario):
             dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3607,7 +3404,7 @@ def test_urma_put_payload_release_placement(scenario):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, src, session)
+            _, first = pld.tensor.put_async(row, 1, src, session)
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3627,7 +3424,7 @@ def test_urma_put_payload_release_placement(scenario):
             # still be published before submission.
             pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], other)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, scratch, session)
+            _, first = pld.tensor.put_async(row, 1, scratch, session)
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3641,7 +3438,7 @@ def test_urma_put_payload_release_placement(scenario):
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             alias_view = pl.tensor.view(src, [1, 32], offsets=[0, 0])
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, alias_view, session)
+            _, first = pld.tensor.put_async(row, 1, alias_view, session)
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3654,10 +3451,10 @@ def test_urma_put_payload_release_placement(scenario):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, src, session)
+            _, first = pld.tensor.put_async(row, 1, src, session)
             pld.system.defer_wait_event(first, session)
             next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
-            _, second = pld.tensor.put_async_event(next_row, 1, src, session)
+            _, second = pld.tensor.put_async(next_row, 1, src, session)
             pld.system.defer_wait_event(second, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3670,11 +3467,11 @@ def test_urma_put_payload_release_placement(scenario):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, first = pld.tensor.put_async_event(row, 1, src, session)
+            _, first = pld.tensor.put_async(row, 1, src, session)
             pld.system.defer_wait_event(first, session)
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
-            _, second = pld.tensor.put_async_event(next_row, 1, src, session)
+            _, second = pld.tensor.put_async(next_row, 1, src, session)
             pld.system.defer_wait_event(second, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3688,7 +3485,7 @@ def test_urma_put_payload_release_placement(scenario):
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             pl.system.fence()
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
-            _, event = pld.tensor.put_async_event(row, 1, src, session)
+            _, event = pld.tensor.put_async(row, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -3705,7 +3502,7 @@ def test_urma_put_payload_release_placement(scenario):
             # mscatter writes a window-backed tensor, then PUT reads it as the
             # payload; release the scatter before asynchronous submission.
             src = pl.mscatter(src_tile, index_tile, scratch)
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     func = Probe.get_function(scenario)
@@ -3757,13 +3554,13 @@ def test_urma_put_loop_keeps_read_only_batch_free_of_payload_fences(cached_write
             for i in pl.range(15):
                 local = pl.tensor.view(src, [256], offsets=[i * 256])
                 remote = pl.tensor.view(dst, [256], offsets=[i * 256])
-                pld.tensor.put_async_event(remote, 1, local, session)
+                pld.tensor.put_async(remote, 1, local, session)
             session.set_config(
                 cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
             tail = pl.tensor.view(src, [256], offsets=[15 * 256])
             target = pl.tensor.view(dst, [256], offsets=[15 * 256])
-            _, event = pld.tensor.put_async_event(target, 1, tail, session)
+            _, event = pld.tensor.put_async(target, 1, tail, session)
             pld.system.wait_event(event)
 
     mlir = _generate_mlir_a5(P)
@@ -3791,7 +3588,7 @@ def test_urma_put_keeps_cache_maintenance_for_scalar_writes():
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             pl.write(src, [0, 0], value)
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     mlir = _generate_mlir_a5(P)
@@ -3816,7 +3613,7 @@ def test_urma_put_keeps_release_when_fence_is_conditional():
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
             if cond:
                 pl.system.fence()
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     mlir = _generate_mlir_a5(P)
@@ -3862,7 +3659,7 @@ def test_urma_put_event_byte_limit(elements):
             src: pld.DistributedTensor[[elements], pl.UINT8],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(dst))
-            _after, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _after, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event)
 
     if elements == 256 << 20:
@@ -3884,7 +3681,7 @@ def test_urma_put_dynamic_size_cannot_wrap_before_validation():
             src: pl.Tensor[[n], pl.FP32],
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
-            _, event = pld.tensor.put_async_event(dst, 1, src, session)
+            _, event = pld.tensor.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event)
 
     mlir = _generate_mlir_a5(P)

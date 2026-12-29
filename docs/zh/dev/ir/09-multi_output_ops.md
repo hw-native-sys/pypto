@@ -4,7 +4,7 @@
 
 有些硬件指令会产生多个结果。PTOAS `TGATHER` 的 compare 形式同时写出收集到的索引和每行的匹配计数，`pto.tgather` 把它们写作两个 `outs(...)` 操作数。包装这类指令的算子就是**多输出算子 (multi-output operator)**，PyPTO 用 `TupleType` 表达它的结果。
 
-每个输出都是 `f_deduce_type` 返回的 `TupleType` 中的一个元素。编译器为新 tile 结果分配存储。原地更新已有 GM 张量时，用 `set_tuple_result_alias(result, arg)` 声明元组元素与输入的别名关系。例如 `pld.tensor.get_async_event` 和 `pld.tensor.put_async_event` 的第 0 项与目标张量共享存储，第 1 项是新 event。
+每个输出都是 `f_deduce_type` 返回的 `TupleType` 中的一个元素。编译器为新 tile 结果分配存储。原地更新已有 GM 张量时，用 `set_tuple_result_alias(result, arg)` 声明元组元素与输入的别名关系。例如 `pld.tensor.get_async` 和 `pld.tensor.put_async` 的第 0 项与目标张量共享存储，第 1 项是新 event。
 
 参见 [算子系统](05-operators.md) 了解通用注册 API，[类型与示例](02-types.md#tupletype) 了解 `TupleType` 本身。
 

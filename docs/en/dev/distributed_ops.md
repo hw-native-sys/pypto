@@ -31,8 +31,8 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.remote_store` | push (write local tensor-level value → peer); lowered 1:1 to `pld.tile.remote_store` | `Unknown` (side effect) | TSTORE |
 | `pld.tensor.get` | pull (read peer → local GM) | `Unknown` (side effect) | TGET |
 | `pld.tensor.put` | push (write local → peer) | `Unknown` (side effect) | TPUT |
-| `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5); external helper + adapter |
-| `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5); external helper + adapter |
+| `pld.tensor.get_async` | asynchronous pull (peer → local GM) | `(dst_alias, event)` | A5 URMA or A3 RDMA |
+| `pld.tensor.put_async` | asynchronous push (local → peer GM) | `(dst_alias, event)` | A5 URMA or A3 RDMA |
 | `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.barrier` | synchronise visibility of window data across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
@@ -49,7 +49,7 @@ exist for their cross-rank effect, not for an SSA value a consumer reads.
 
 ## Async transfer validation
 
-See [Async transfer validation](distributed_async.md) for the supported transfer matrix, usage pattern, ABI notes and failure diagnostics.
+See [Async transfer validation](distributed_async.md) for engine constraints, completion rules and window validation.
 
 ### Explicit PUT and GET completion
 
@@ -57,8 +57,8 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 | --------- | ------ |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA automatically binds a `[1, 2048]` UINT8 Vec tile per physical session used for transfers. |
 | `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
-| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
-| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
+| `pld.tensor.get_async(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
+| `pld.tensor.put_async(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
@@ -87,8 +87,8 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-Configure subsequent A5 PUTs and GETs with `s.set_config(...)`. Only implicit default
-submissions allow `defer_wait_event`. Configured sessions merge with a warning. They share
+Configure subsequent A5 PUTs and GETs with `s.set_config(...)`. Use `defer_wait_event` only
+for submissions made before any setter on that session. Configured sessions merge with a warning. They share
 queue progress and staged requests while keeping independent policies. A reset affects only
 the logical handle and its aliases. Leave `NoCqe` events unconsumed and use `wait_event` for a covering
 `Final` on the same queue. See [session policy](distributed_async.md#session-policy).
@@ -97,8 +97,8 @@ One session can fetch from different peers. In the example below, both GET event
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-left, first = pld.tensor.get_async_event(left, first_peer, window, session)
-right, second = pld.tensor.get_async_event(right, second_peer, window, session)
+left, first = pld.tensor.get_async(left, first_peer, window, session)
+right, second = pld.tensor.get_async(right, second_peer, window, session)
 pld.system.defer_wait_event(first)
 pld.system.defer_wait_event(second, session)
 ```
@@ -176,14 +176,14 @@ the author's job; see `docs/en/user/language/04-scopes.md`.
 ## ABI enums (`include/pypto/ir/comm.h`)
 
 The enum values form an append-only ABI. IR stores the integer values in op kwargs.
-Async transfers and allgather share the `CommEngine` enum for their `engine` kwargs.
+`pld.system.make_session` and `pld.tensor.allgather` share the `CommEngine` enum for their `engine` kwargs.
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
 enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / defer_wait
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put, remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
-enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3 };
+enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3, kRDMA = 4 };
 ```
 
 | Enum | Variant | Meaning |
@@ -198,7 +198,8 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS =
 | `ReduceOp` | `kMax` | max-reduce every participating rank's window slice |
 | `ReduceOp` | `kMin` | min-reduce every participating rank's window slice |
 | `ReduceOp` | `kProd` | product-reduce every participating rank's window slice |
-| `CommEngine` | `kURMA` | URMA asynchronous transfer engine |
+| `CommEngine` | `kURMA` | A5 URMA session (default) |
+| `CommEngine` | `kRDMA` | A3 RDMA session (deferred completion only) |
 | `CommEngine` | `kDefault` | Default collective lowering |
 | `CommEngine` | `kCCU_SCHED` | CCU AllGather with direct writes to peer HBM |
 | `CommEngine` | `kCCU_MS` | CCU AllGather staged through CCU MS |

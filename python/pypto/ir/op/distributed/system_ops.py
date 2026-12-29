@@ -35,7 +35,6 @@ from pypto.pypto_core.ir import (
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 from ..system_ops import _check_enum
-from .tensor_ops import _normalize_async_engine
 
 
 def make_session(
@@ -58,11 +57,13 @@ def make_session(
         A call returning an AsyncSessionType handle.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
-    engine_value = _normalize_async_engine(engine, "pld.system.make_session")
+    engine_value = _check_enum(
+        engine, CommEngine, "engine", "pld.system.make_session", allowed=(CommEngine.URMA, CommEngine.RDMA)
+    )
     return _ir_core.create_op_call(
         "pld.system.make_session",
         [comm_ctx] if scratch is None else [comm_ctx, scratch],
-        {"engine": engine_value},
+        {"engine": int(engine_value)},
         actual_span,
     )
 

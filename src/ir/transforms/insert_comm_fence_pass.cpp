@@ -1128,8 +1128,7 @@ class GmWrites : public OperandVisitor {
     }
     // syncall's private counter is maintained by the barrier itself.
     // Async distributed transfers complete at wait_event, not at a GM fence.
-    if (IsOp(call, "system.syncall") || IsAsyncEventTransfer(call) || IsOp(call, "pld.tensor.get_async") ||
-        IsOp(call, "pld.tensor.put_async")) {
+    if (IsOp(call, "system.syncall") || IsAsyncEventTransfer(call)) {
       return;
     }
     // TNOTIFY publishes its signal line independently of earlier payload writes.
@@ -1189,8 +1188,7 @@ class GmWrites : public OperandVisitor {
         IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view") ||
         IsOp(call, "pld.system.set_session_config") || IsOp(call, "pld.system.defer_wait_event") ||
         IsOp(call, "pld.system.wait_event") || IsAsyncEventTransfer(call) ||
-        IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
-        IsOp(call, "system.fence") || IsOp(call, "tensor.read")) {
+        IsOp(call, "system.cacheinvalid") || IsOp(call, "system.fence") || IsOp(call, "tensor.read")) {
       return false;
     }
     // `tensor.read` declares no argument effects, so the undeclared-Tensor-arg

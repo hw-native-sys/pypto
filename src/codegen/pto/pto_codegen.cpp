@@ -512,17 +512,6 @@ void PTOCodegen::EmitDeferredCompletionAdapterDeclaration() {
           << "(!pto.ptr<i64>, !pto.ptr<i32>, i64, i64)\n";
 }
 
-std::string PTOCodegen::RegisterUrmaTransferAdapter(bool is_put, DataType dtype) {
-  const std::string element = DataTypeToMLIR(dtype);
-  CHECK(element.rfind("!pto.", 0) != 0 && element != "index" && element != "i1")
-      << "URMA async transfer does not support element type '" << element << "'";
-  const std::string symbol = std::string("pypto_urma_") + (is_put ? "put" : "get") + "_async_" + element;
-  const std::string ptr = "!pto.ptr<" + element + ">";
-  RegisterUrmaAdapter(
-      symbol, "(!pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64, i64, i64, i64, i64)");
-  return symbol;
-}
-
 void PTOCodegen::RegisterUrmaAdapter(const std::string& symbol, const std::string& signature) {
   urma_adapter_signatures_[symbol] = signature;
 }

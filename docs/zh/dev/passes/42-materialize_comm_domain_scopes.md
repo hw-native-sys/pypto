@@ -36,8 +36,8 @@ HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 即使 HOST 另外分配了本地窗口，编译也会报错。
 
 A3 RDMA 事件传输要求两个端点窗口处于同一个 RDMA 域。
-在 A5 上，`pld.tensor.put_async` 和 `pld.tensor.put_async_event` 要求目标窗口使用 URMA，
-`pld.tensor.get_async` 和 `pld.tensor.get_async_event` 要求源窗口使用 URMA。
+在 A5 上，`pld.tensor.put_async` 要求目标窗口使用 URMA，
+`pld.tensor.get_async` 要求源窗口使用 URMA。
 显式 session 使用远端窗口所属的通信域。本地端点可属于任意通信域，其引擎需求取决于参与的其他操作。
 
 `remote_load`/`remote_store` 和 `put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。

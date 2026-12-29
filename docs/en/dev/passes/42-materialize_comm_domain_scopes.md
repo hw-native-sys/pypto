@@ -41,9 +41,9 @@ codegen traces the materialized context parameter back to its paired window. An
 external window that also needs MTE is rejected even if HOST allocates other windows.
 
 A3 RDMA event transfers require both endpoint windows in the same RDMA domain.
-On A5, `pld.tensor.put_async` and `pld.tensor.put_async_event` require URMA on the
-destination window. `pld.tensor.get_async` and `pld.tensor.get_async_event` require
-URMA on the source window. An explicit session uses the remote window's domain.
+On A5, `pld.tensor.put_async` requires URMA on the destination window.
+`pld.tensor.get_async` requires URMA on the source window.
+The session uses the remote window's domain.
 The local endpoint can belong to any domain. Its other uses determine its engine requirements.
 
 `remote_load`/`remote_store` and `put`/`get` require MTE on their remote operand,

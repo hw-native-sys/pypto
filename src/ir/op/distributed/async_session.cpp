@@ -59,8 +59,10 @@ void CheckHandle(const char* op_name, const char* arg_role, const ExprPtr& arg, 
 
 TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp, /*allow_rdma=*/true);
-  const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
+  const int engine = GetRequiredKwarg<int>(kwargs, "engine", kMakeSessionOp);
+  const bool rdma = engine == static_cast<int>(CommEngine::kRDMA);
+  CHECK(rdma || engine == static_cast<int>(CommEngine::kURMA))
+      << kMakeSessionOp << " supports engine=CommEngine.URMA or CommEngine.RDMA, got " << engine;
   // Only the materialization pass supplies URMA storage, after queue merging.
   CHECK(args.size() == 1 || (rdma && args.size() == 2))
       << kMakeSessionOp
@@ -89,14 +91,19 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
   return GetAsyncSessionType();
 }
 
-void ValidatePutEndpoints(const std::vector<ExprPtr>& args, const std::string& name) {
+void ValidateTransferEndpoints(const std::vector<ExprPtr>& args, const std::string& name, bool put) {
   comm_op::ValidateAsyncPeer(args[1], name);
-  auto dst_type = As<DistributedTensorType>(args[0]->GetType());
-  CHECK_SPAN(dst_type, args[0]->span_)
-      << name << " dst must be a window-bound DistributedTensor, got " << args[0]->GetType()->TypeName();
+  // Only the remote address requires a window. The local endpoint may also be ordinary GM.
+  const auto& remote = args[put ? 0 : 2];
+  CHECK_SPAN(IsA<DistributedTensorType>(remote->GetType()), remote->span_)
+      << name << (put ? " dst" : " src") << " must be a window-bound DistributedTensor, got "
+      << remote->GetType()->TypeName();
+  auto dst_type = AsTensorTypeLike(args[0]->GetType());
   auto src_type = AsTensorTypeLike(args[2]->GetType());
-  CHECK_SPAN(src_type, args[2]->span_)
-      << name << " src must be a local GM tensor, got " << args[2]->GetType()->TypeName();
+  const auto& local = args[put ? 2 : 0];
+  CHECK_SPAN(dst_type && src_type, local->span_)
+      << name << (put ? " src" : " dst") << " must be a local GM tensor, got "
+      << local->GetType()->TypeName();
   CHECK_SPAN(dst_type->dtype_ == src_type->dtype_, args[0]->span_)
       << name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
       << " vs src " << args[2]->GetType()->TypeName();
@@ -119,11 +126,7 @@ TypePtr DeduceEventTransferType(const char* name, bool put, bool tile, const std
   // The registry skips validation for ops without declared attributes. Reject
   // old per-transfer controls here so a caller cannot silently lose batching.
   if (!kwargs.empty()) ValidateKwargs(kwargs, {}, name);
-  if (put) {
-    ValidatePutEndpoints(args, name);
-  } else {
-    comm_op::ValidateGetEndpoints(args, name, true);
-  }
+  ValidateTransferEndpoints(args, name, put);
   CheckHandle<AsyncSessionType>(name, "session to be an AsyncSession", args[3], "pld.system.make_session");
   return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
 }
@@ -161,8 +164,8 @@ OpRegistryEntry& RegisterEventTransfer(const char* name, bool put, bool tile) {
           });
 }
 
-const auto& tensor_put = RegisterEventTransfer("pld.tensor.put_async_event", /*put=*/true, /*tile=*/false);
-const auto& tensor_get = RegisterEventTransfer("pld.tensor.get_async_event", /*put=*/false, /*tile=*/false);
+const auto& tensor_put = RegisterEventTransfer("pld.tensor.put_async", /*put=*/true, /*tile=*/false);
+const auto& tensor_get = RegisterEventTransfer("pld.tensor.get_async", /*put=*/false, /*tile=*/false);
 const auto& tile_put = RegisterEventTransfer("pld.tile.put_async", /*put=*/true, /*tile=*/true);
 const auto& tile_get = RegisterEventTransfer("pld.tile.get_async", /*put=*/false, /*tile=*/true);
 

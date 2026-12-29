@@ -974,13 +974,8 @@ class TestConvertTensorToTileOps:
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
 
-    def test_put_async_passes_through_without_staging(self):
-        """The async transfer is IR-only in this slice: no tile.create/tile.load.
-
-        ``put_async`` has no tile conversion registered and is a DistributedOp,
-        so ConvertTensorToTileOps leaves the call untouched. Its ReadWrite
-        destination still upgrades the ``dst`` param from In to InOut.
-        """
+    def test_put_async_lowers_to_tile_without_payload_staging(self):
+        """The Tile op keeps both GM endpoints. Session scratch is bound in a later pass."""
 
         @pl.program
         class Before:
@@ -991,7 +986,9 @@ class TestConvertTensorToTileOps:
                 dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
-                _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                _out, event = pld.tensor.put_async(dst, peer, src, session)
+                pld.system.defer_wait_event(event)
                 return _out
 
         @pl.program
@@ -1003,7 +1000,15 @@ class TestConvertTensorToTileOps:
                 dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
-                _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                pair = pl._dump.call(
+                    "pld.tile.put_async",
+                    [dst, peer, src, session],
+                    pl.Tuple[pld.DistributedTensor[[16, 64], pl.FP16], pl.AsyncEvent],
+                )
+                _out = pair[0]
+                event = pair[1]
+                pld.system.defer_wait_event(event)
                 return _out
 
         After = passes.convert_tensor_to_tile_ops()(Before)
@@ -1012,11 +1017,12 @@ class TestConvertTensorToTileOps:
         assert kernel is not None
         assert _find_first_call_to(kernel, ir.get_op("tile.create").name) is None
         assert _find_first_call_to(kernel, ir.get_op("tile.load").name) is None
-        call = _find_first_call_to(kernel, ir.get_op("pld.tensor.put_async").name)
+        call = _find_first_call_to(kernel, ir.get_op("pld.tile.put_async").name)
         assert call is not None
-        assert call.kwargs["engine"] == int(ir.CommEngine.URMA)
-        # The result aliases dst and the ReadWrite destination upgrades the param.
-        ir.assert_structural_equal(call.type, kernel.params[1].type)
+        assert len(call.args) == 4 and isinstance(call.args[3].type, ir.AsyncSessionType)
+        assert isinstance(call.type, ir.TupleType)
+        ir.assert_structural_equal(call.type.types[0], kernel.params[1].type)
+        assert isinstance(call.type.types[1], ir.AsyncEventType)
         assert kernel.param_directions[1] == ir.ParamDirection.InOut
         assert kernel.param_directions[0] == ir.ParamDirection.In
         assert "pld.CommEngine.URMA" in str(After)
@@ -6822,7 +6828,9 @@ class TestSubmitCallSiteUpdate:
                 dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
-                out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                out, event = pld.tensor.put_async(dst, peer, src, session)
+                pld.system.defer_wait_event(event)
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
@@ -6852,7 +6860,15 @@ class TestSubmitCallSiteUpdate:
                 dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
-                out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+                session = pld.system.make_session(pld.get_comm_ctx(dst))
+                pair = pl._dump.call(
+                    "pld.tile.put_async",
+                    [dst, peer, src, session],
+                    pl.Tuple[pld.DistributedTensor[[16, 64], pl.FP16], pl.AsyncEvent],
+                )
+                out = pair[0]
+                event = pair[1]
+                pld.system.defer_wait_event(event)
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
@@ -6880,7 +6896,7 @@ class TestSubmitCallSiteUpdate:
         assert kernel is not None and main is not None
         assert kernel.param_directions[1] == ir.ParamDirection.InOut
         assert _find_first_call_to(kernel, ir.get_op("tile.create").name) is None
-        assert _find_first_call_to(kernel, ir.get_op("pld.tensor.put_async").name) is not None
+        assert _find_first_call_to(kernel, ir.get_op("pld.tile.put_async").name) is not None
 
         class _SubmitFinder(ir.IRVisitor):
             def __init__(self) -> None:

@@ -618,67 +618,29 @@ def get(
     )
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _require_transfer_session(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    # Point callers of the former implicit API at the correct remote window.
+    remote = "dst" if fn.__name__ == "put_async" else "src"
+
+    @wraps(fn)
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if (len(args) < 4 and "session" not in kwargs) or "engine" in kwargs:
+            raise TypeError(
+                f"pld.tensor.{fn.__name__} requires session=s. Create "
+                f"s = pld.system.make_session(pld.get_comm_ctx({remote}), engine=pld.CommEngine.URMA) "
+                f"and call pld.tensor.{fn.__name__}(dst, peer, src, session=s)."
+            )
+        return fn(*args, **kwargs)
+
+    return checked
+
+
+@_require_transfer_session
 def put_async(
-    dst: DistributedTensor,
-    peer: IntLike,
-    src: Tensor | DistributedTensor,
-    dst_offsets: Sequence[IntLike] | None = None,
-    src_offsets: Sequence[IntLike] | None = None,
-    shape: Sequence[IntLike] | None = None,
-    *,
-    engine: CommEngine = CommEngine.URMA,
-) -> DistributedTensor:
-    """Asynchronously write the local ``src`` into the peer rank's ``dst`` slice.
-
-    ``dst`` must be a window-bound :class:`DistributedTensor`; ``src`` may be
-    a plain :class:`Tensor` or a distributed tensor from another domain.
-    The caller supplies memory accessible to URMA; no registration or staging is added.
-
-    Returns ``dst`` (the result aliases the destination). Returning does **not**
-    mean the transfer completed: completion is owned by the enclosing task and
-    rides the producer ``InOut`` -> consumer ``In`` dependency. The user must
-    pass ``dst`` as an ``InOut`` producer parameter and let a later task consume
-    it as ``In``.
-
-    ``engine`` is a compile-time kwarg; V1 accepts
-    :attr:`pld.CommEngine.URMA` only; other types are rejected before integer
-    conversion. A constant ``peer`` must be non-negative. Offsets and shape,
-    when supplied, must be provided together and describe a contiguous GM
-    range: skip leading singleton transfer dimensions, then require every
-    dimension after the first non-singleton to span its full extent.
-
-    .. warning::
-
-       This dependency gate does not yet enforce completion: task-completion
-       integration (the enclosing task releasing the consumer) is still
-       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
-       this way may run before the transfer lands. Do not rely on this
-       pattern for correctness until that integration ships.
-    """
-    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async", dst=dst)
-    src_expr = _unwrap(src)
-    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
-    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
-        raise ValueError("pld.tensor.put_async dst_offsets, src_offsets, and shape must be provided together")
-    if not has_region:
-        call = _ir_tensor.put_async(dst_expr, _unwrap(peer), src_expr, engine=engine)
-    else:
-        assert dst_offsets is not None
-        assert src_offsets is not None
-        assert shape is not None
-        call = _ir_tensor.put_async(
-            dst_expr,
-            _unwrap(peer),
-            src_expr,
-            _normalize_intlike(dst_offsets),
-            _normalize_intlike(src_offsets),
-            _normalize_intlike(shape),
-            engine=engine,
-        )
-    return DistributedTensor(expr=call)
-
-
-def put_async_event(
     dst: DistributedTensor,
     peer: IntLike,
     src: Tensor,
@@ -701,15 +663,15 @@ def put_async_event(
         peer: Rank receiving the transfer.
         src: Local GM source with the same shape and dtype as dst.
         session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
-            Use session.set_config(...) for URMA controls. Only implicit default submissions can
-            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+            Use session.set_config(...) for URMA controls. Defer completion only if no setter
+            has run. Leave NoCqe events unconsumed and wait on a covering Final.
 
     Returns:
         The destination alias and its completion event. Complete each waitable event exactly
         once. RDMA requires defer_wait_event. Synchronize ranks before reading the peer window.
     """
-    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async_event", dst=dst)
-    call = _ir_tensor.put_async_event(
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async", dst=dst)
+    call = _ir_tensor.put_async(
         dst_expr,
         _unwrap(peer),
         _unwrap(src),
@@ -718,27 +680,8 @@ def put_async_event(
     return _wrap_async_transfer_result(dst, call)
 
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-
-def _migrate_get_session(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-    # Explain the old implicit form without making session optional in the typed API.
-    @wraps(fn)
-    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        if (len(args) < 4 and "session" not in kwargs) or "engine" in kwargs:
-            raise TypeError(
-                "pld.tensor.get_async_event requires session=s. Create "
-                "s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA) "
-                "and call pld.tensor.get_async_event(dst, peer, src, session=s)."
-            )
-        return fn(*args, **kwargs)
-
-    return checked
-
-
-@_migrate_get_session
-def get_async_event(
+@_require_transfer_session
+def get_async(
     dst: TensorT,
     peer: IntLike,
     src: DistributedTensor,
@@ -758,80 +701,21 @@ def get_async_event(
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
         session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
-            Use session.set_config(...) for URMA controls. Only implicit default submissions can
-            defer completion. Leave NoCqe events unconsumed and wait on a covering Final.
+            Use session.set_config(...) for URMA controls. Defer completion only if no setter
+            has run. Leave NoCqe events unconsumed and wait on a covering Final.
 
     Returns:
         The destination alias and event. RDMA requires defer_wait_event; for URMA,
         wait on a covering Final before using NoCqe results.
     """
-    (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async_event", src=src)
-    call = _ir_tensor.get_async_event(
+    (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async", src=src)
+    call = _ir_tensor.get_async(
         _unwrap(dst),
         _unwrap(peer),
         src_expr,
         _unwrap(session),
     )
     return _wrap_async_transfer_result(dst, call)
-
-
-def get_async(
-    dst: TensorT,
-    peer: IntLike,
-    src: DistributedTensor,
-    dst_offsets: Sequence[IntLike] | None = None,
-    src_offsets: Sequence[IntLike] | None = None,
-    shape: Sequence[IntLike] | None = None,
-    *,
-    engine: CommEngine = CommEngine.URMA,
-) -> TensorT:
-    """Asynchronously read the peer rank's ``src`` slice into local ``dst``.
-
-    ``src`` must be a window-bound :class:`DistributedTensor`; ``dst`` may be
-    a plain :class:`Tensor` or a distributed tensor from another domain.
-    The caller supplies memory accessible to URMA; no registration or staging is added.
-
-    Returns ``dst`` (the result aliases the destination). Returning does **not**
-    mean the data has arrived: completion is owned by the enclosing task and
-    rides the producer ``InOut`` -> consumer ``In`` dependency. A local consumer
-    may read the fetched data only after that dependency is released.
-
-    ``engine`` is a compile-time kwarg; V1 accepts
-    :attr:`pld.CommEngine.URMA` only; other types are rejected before integer
-    conversion. A constant ``peer`` must be non-negative. Offsets and shape,
-    when supplied, must be provided together and describe a contiguous GM
-    range: skip leading singleton transfer dimensions, then require every
-    dimension after the first non-singleton to span its full extent.
-
-    .. warning::
-
-       This dependency gate does not yet enforce completion: task-completion
-       integration (the enclosing task releasing the consumer) is still
-       pending (see ``docs/en/dev/distributed_ops.md``). A consumer scheduled
-       this way may run before the transfer lands. Do not rely on this
-       pattern for correctness until that integration ships.
-    """
-    (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async", src=src)
-    dst_expr = _unwrap(dst)
-    has_region = dst_offsets is not None or src_offsets is not None or shape is not None
-    if has_region and (dst_offsets is None or src_offsets is None or shape is None):
-        raise ValueError("pld.tensor.get_async dst_offsets, src_offsets, and shape must be provided together")
-    if not has_region:
-        call = _ir_tensor.get_async(dst_expr, _unwrap(peer), src_expr, engine=engine)
-    else:
-        assert dst_offsets is not None
-        assert src_offsets is not None
-        assert shape is not None
-        call = _ir_tensor.get_async(
-            dst_expr,
-            _unwrap(peer),
-            src_expr,
-            _normalize_intlike(dst_offsets),
-            _normalize_intlike(src_offsets),
-            _normalize_intlike(shape),
-            engine=engine,
-        )
-    return dst.__class__(expr=call)
 
 
 @overload
@@ -1447,10 +1331,8 @@ __all__ = [
     "broadcast",
     "get",
     "get_async",
-    "get_async_event",
     "put",
     "put_async",
-    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",
