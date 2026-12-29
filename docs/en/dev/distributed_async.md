@@ -81,7 +81,9 @@ After a branch or loop, paths may differ in `batch_size`, `submit_mode` or the c
 `OneCqe` and `Final`. Ensure every path publishes the batch before waiting. If some paths use
 `NoCqe` and others produce a waitable event, call `set_config` again before the next transfer.
 
-A5 ships only the `.text` section, so the setter maps enums with conditional expressions (#3808).
+The setter casts both the CQE policy and submit mode directly to their PTO-ISA enums.
+Compile-time checks enforce matching values. This avoids lookup tables in `.rodata`,
+which A5 omits when packaging only `.text` (#3808).
 PUT and GET use the session by reference and leave its policy intact.
 
 ### Completion and visibility

@@ -87,7 +87,7 @@ inline bool IsCcuEngine(CommEngine engine) {
 enum class UrmaCqePolicy { NoCqe = 0, OneCqe = 1, Final = 2 };
 inline constexpr int kDefaultUrmaCqePolicy = static_cast<int>(UrmaCqePolicy::OneCqe);
 
-enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
+enum class AsyncSubmitMode { Immediate = 0, Defer = 1, DeferAndSubmit = 2 };
 
 // Lowering records the unique completion mode of each event-returning transfer after SSA verification.
 inline constexpr char kAttrAsyncTransferCompletionMode[] = "completion_mode";

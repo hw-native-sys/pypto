@@ -3535,6 +3535,12 @@ def test_urma_cqe_policy_matches_pto_isa():
     assert int(ir.UrmaCqePolicy.Final) == 2
 
 
+def test_async_submit_mode_matches_pto_isa():
+    assert int(ir.AsyncSubmitMode.Immediate) == 0
+    assert int(ir.AsyncSubmitMode.Defer) == 1
+    assert int(ir.AsyncSubmitMode.DeferAndSubmit) == 2
+
+
 def test_session_rejects_batch_size_above_int_max():
     span = ir.Span.unknown()
     with pytest.raises(ValueError, match="INT32_MAX"):

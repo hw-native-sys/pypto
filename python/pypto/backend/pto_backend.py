@@ -461,6 +461,9 @@ struct PyptoUrmaPolicy {
   static_assert(static_cast<uint32_t>(Policy::NoCqe) == 0 &&
                 static_cast<uint32_t>(Policy::OneCqe) == 1 &&
                 static_cast<uint32_t>(Policy::Final) == 2, "Unexpected PTO-ISA CQE policy values");
+  static_assert(static_cast<uint32_t>(Mode::IMMEDIATE) == 0 &&
+                static_cast<uint32_t>(Mode::DEFER) == 1 &&
+                static_cast<uint32_t>(Mode::DEFER_AND_SUBMIT) == 2, "Unexpected PTO-ISA submit mode values");
   Policy cqe = Policy::OneCqe;
   Mode submit = Mode::IMMEDIATE;
   uint32_t batch = static_cast<uint32_t>(-1);
@@ -472,7 +475,7 @@ static __aicore__ void pypto_urma_set_view_config(
   using Policy = PyptoUrmaPolicy::Policy;
   using Mode = PyptoUrmaPolicy::Mode;
   view.cqe = static_cast<Policy>(policy);
-  view.submit = mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
+  view.submit = static_cast<Mode>(mode);
   view.batch = batch_size;
 }
 
