@@ -37,7 +37,7 @@ namespace codegen {
  *     of a Python assignment (``var = <returned>``), or
  *   * return the empty string after calling ``codegen.Emit(...)`` to write
  *     one or more lines directly — used when the op needs a different LHS
- *     shape (e.g. ``tensors["x"] = ...``) or no LHS at all (markers).
+ *     shape (e.g. ``x = ...``) or no LHS at all (markers).
  */
 class DistributedOpRegistry {
  public:
@@ -82,7 +82,7 @@ class DistributedOpRegistryEntry {
  *   REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
  *     // op:      const ir::CallPtr&
  *     // codegen: codegen::CodegenBase&  (dynamic_cast to DistributedCodegen if needed)
- *     codegen.Emit("tensors[\"x\"] = ...");
+ *     codegen.Emit("x = ...");
  *     return "";  // returning empty signals "already emitted, no RHS to splice"
  *   }
  */

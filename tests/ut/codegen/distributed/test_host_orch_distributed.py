@@ -132,8 +132,8 @@ def test_host_orch_subworker_returns_caller_output(tmp_path):
     compiled = ir.compile(Prog, output_dir=str(tmp_path), dump_passes=False, skip_ptoas=True)
     code = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
     assert code.count(".add_tensor(") == 2
-    assert '.add_tensor(tensors["dst__ssa_v0"], _TENSOR_OUTPUT_EXISTING)' in code
-    assert 'tensors["result__ssa_v0"] = tensors["dst__ssa_v0"]' in code
+    assert ".add_tensor(dst__ssa_v0, _TENSOR_OUTPUT_EXISTING)" in code
+    assert "result__ssa_v0 = dst__ssa_v0" in code
 
 
 def test_host_orch_reads_cpu_input_metadata():
@@ -146,7 +146,7 @@ def test_host_orch_reads_cpu_input_metadata():
                 _step = token + 1
 
     code = _lower(Prog, convert_to_ssa=True)
-    assert 'orch.get_tensor_data(tensors["lengths__ssa_v0"], (1, 2))' in code
+    assert "orch.get_tensor_data(lengths__ssa_v0, (1, 2))" in code
     compile(code, "<host_orch>", "exec")
     assert "ImportRegistry" not in code and "torch" not in code
     assert "pypto.runtime" not in code and "simpler_setup" not in code
@@ -178,7 +178,7 @@ def test_host_orch_tensor_assemble_uses_orchestrator_access():
 
     assert "with orch.host_view(" in code and "__copy_source[__copy_index]" in code
     assert "orch.set_tensor_data(__copy_target, (3 + __copy_index[0], 7 + __copy_index[1])," in code
-    assert re.search(r'tensors\["out__ssa_v1"\] = tensors\["out__ssa_v0"\]', code), code
+    assert re.search(r"out__ssa_v1 = out__ssa_v0", code), code
     assert "tensor.assemble(" not in code
     compile(code, "<host_orch>", "exec")
 
@@ -210,7 +210,7 @@ def test_host_orch_tensor_assemble_uses_source_valid_shape():
 
     code = _lower(Prog, convert_to_ssa=True)
 
-    assert 'with orch.host_view(tensors["narrowed__ssa_v0"]) as __copy_source:' in code
+    assert "with orch.host_view(narrowed__ssa_v0) as __copy_source:" in code
     assert "__product(__range(3), __range(9))" in code
     compile(code, "<host_orch>", "exec")
 
@@ -300,7 +300,7 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
 
 
 def test_host_slice_rejects_distributed_window():
-    """Window views have no host tensors-dict entry; reject them in the handler."""
+    """Window views use a separate dispatch path and cannot be sliced."""
 
     @pl.program
     class Prog:
@@ -589,7 +589,7 @@ def test_host_binds_partial_chip_return_after_direction_promotion():
     assert [p.name_hint for p in chip.params] == ["b", "a"]
     assert ir.returned_param_indices(chip, after) == [1]
     code = _lower(after)
-    assert 'tensors["result"] = tensors["a"]' in code, code
+    assert "result = a" in code, code
 
 
 def test_comm_buffer_specs_align_each_physical_allocation():
@@ -1042,9 +1042,9 @@ def test_host_submit_deps_lower_to_l3_add_dep_wait():
     assert "_consumer_task = _ta_1_handle" in generated, generated
     assert "_last_task" not in generated, generated
     # The unpacked DistributedTensor results alias comm windows, which resolve
-    # through the window handle and never live in the tensors dict.
-    assert 'tensors["_produced"]' not in generated, generated
-    assert 'tensors["_consumed"]' not in generated, generated
+    # through the window handle.
+    assert "_produced = " not in generated, generated
+    assert "_consumed = " not in generated, generated
     compile(generated, "<host_orch>", "exec")
 
 
@@ -1071,8 +1071,8 @@ def test_host_submit_rejects_local_resource_edges():
         _lower(Prog)
 
 
-def test_dist_tensor_result_never_aliases_through_tensors_dict():
-    """A window-typed dispatch result must not emit a tensors[...] alias."""
+def test_dist_tensor_result_does_not_alias_a_local():
+    """A window-typed dispatch result must not emit a local alias."""
 
     @pl.program
     class Prog:
@@ -1092,7 +1092,7 @@ def test_dist_tensor_result_never_aliases_through_tensors_dict():
     generated = _lower(Prog)
 
     assert "orch.submit_next_level(" in generated, generated
-    assert 'tensors["_result"]' not in generated, generated
+    assert "_result = " not in generated, generated
     compile(generated, "<host_orch>", "exec")
 
 
@@ -1977,7 +1977,7 @@ def test_backend_materializes_ring_allreduce_builtin_next_level_files(tmp_path):
 
 def test_host_orch_binds_bare_dynamic_dims_from_shape():
     """Bare dynamic dims (``M``, ``N``) carried by a per-rank-sliced param are
-    recovered from ``tensors["x"].shapes[<i>]`` before the loop references them."""
+    recovered from ``x.shapes[<i>]`` before the loop references them."""
 
     @pl.program
     class Prog:
@@ -2007,15 +2007,15 @@ def test_host_orch_binds_bare_dynamic_dims_from_shape():
 
     # Each dim is recovered from the first param that exposes it (``x``),
     # at the matching shape index.
-    assert re.search(r'^\s*M = tensors\["x"\]\.shapes\[1\]\s*$', code, re.M), code
-    assert re.search(r'^\s*N = tensors\["x"\]\.shapes\[2\]\s*$', code, re.M), code
-    assert 'tensors["x"][r]' in code
-    assert code.index('M = tensors["x"].shapes[1]') < code.index('tensors["x"][r]')
+    assert re.search(r"^\s*M = x\.shapes\[1\]\s*$", code, re.M), code
+    assert re.search(r"^\s*N = x\.shapes\[2\]\s*$", code, re.M), code
+    assert "x[r]" in code
+    assert code.index("M = x.shapes[1]") < code.index("x[r]")
 
 
 def test_host_orch_binds_composite_dynamic_dim_from_shape():
     """A composite dim ``NR * 64`` in a per-rank-sliced param is recovered by
-    inverting the affine form to ``NR = (tensors["outputs"].shapes[2] // 64)``
+    inverting the affine form to ``NR = (outputs.shapes[2] // 64)``
     (regression for #1803). Integer ``//`` keeps the slice bound int-typed."""
 
     @pl.program
@@ -2032,9 +2032,9 @@ def test_host_orch_binds_composite_dynamic_dim_from_shape():
 
     code = _lower(Prog)
 
-    assert re.search(r'^\s*NR = \(tensors\["outputs"\]\.shapes\[2\] // 64\)\s*$', code, re.M), code
-    assert 'tensors["outputs"][r]' in code
-    assert code.index("NR = (tensors") < code.index('tensors["outputs"][r]')
+    assert re.search(r"^\s*NR = \(outputs\.shapes\[2\] // 64\)\s*$", code, re.M), code
+    assert "outputs[r]" in code
+    assert code.index("NR = (outputs") < code.index("outputs[r]")
 
 
 def test_barrier_preserves_real_signal_dependencies():
@@ -2809,7 +2809,7 @@ def test_host_collective_builtin_template_package_exists(package_name, variant):
 
 def test_if_cross_branch_phi_yields_tensors() -> None:
     """Tensor phi emitted by ConvertToSSA for a cross-branch diverging variable
-    is yielded via ``tensors[...]`` assignments, not bare Python names (issue #2180)."""
+    is yielded via Python locals (issue #2180)."""
     SIZE = 4
     P = 2
 
@@ -2860,21 +2860,13 @@ def test_if_cross_branch_phi_yields_tensors() -> None:
     then_block = "\n".join(lines[if_idx + 1 : else_idx])
     else_block = "\n".join(lines[else_idx + 1 :])
 
-    # Both branches must emit a tensors-based phi assignment so the merged
-    # scope has a single ``tensors["boundary__phi_v<...>"]`` entry.
-    phi_yield_pat = r'tensors\["boundary__phi_v\d+"\]\s*=\s*tensors\["[^"]+"\]'
-    assert re.search(phi_yield_pat, then_block), (
-        "Then-branch must yield tensor phi via tensors[...] = tensors[...]:\n" + code
-    )
-    assert re.search(phi_yield_pat, else_block), (
-        "Else-branch must yield tensor phi via tensors[...] = tensors[...]:\n" + code
-    )
-
-    # No bare-Python-name tensor assignment in the then-branch (the bug was
-    # ``boundary__ssa_v0 = zero__ssa_v0`` which raised NameError).
-    assert not re.search(r"boundary__ssa_v\d+\s*=.*\w+__ssa", then_block), (
-        "Then-branch must not contain bare Python tensor assignments:\n" + code
-    )
+    # Both branches must define the same local before its first use after the join.
+    phi = r"(boundary__phi_v\d+)\s*=\s*\w+"
+    then_result = re.search(phi, then_block)
+    else_result = re.search(phi, else_block)
+    assert then_result and else_result, code
+    assert then_result.group(1) == else_result.group(1)
+    assert "tensors[" not in then_block + else_block
 
 
 def test_host_window_without_urma_uses_domain_context():
@@ -3952,7 +3944,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
 
 
 def test_host_spmd_array_binding_through_if_and_loop():
-    """Aliases, branch results and loop carries must all reference the same HOST dictionary."""
+    """Aliases, branch results and loop carries must all pass their current descriptor to SPMD."""
 
     @pl.program
     class Program:
@@ -3976,13 +3968,14 @@ def test_host_spmd_array_binding_through_if_and_loop():
                 self.chip(selected[pld.rank_idx()])
 
     source = _host_spmd_source(Program)
-    # Bare names would read unbound locals before the group sees its descriptor tuple.
-    assert not any(
-        isinstance(node, ast.Name) and node.id.startswith("selected__")
+    # The group must capture the final local, after both control-flow joins.
+    assert any(
+        isinstance(node, ast.Call)
+        and any(isinstance(arg, ast.Name) and arg.id.startswith("selected__") for arg in node.args)
         for node in ast.walk(ast.parse(source))
     )
-    assert 'tensors["selected__phi_' in source
-    assert 'tensors["selected__iter_' in source
+    assert "selected__phi_" in source
+    assert "selected__iter_" in source
 
 
 def test_host_spmd_mixed_dispatch_uses_signature_for_binding():
@@ -4432,7 +4425,7 @@ def test_host_spmd_dynamic_array_index_without_group():
 
     source = _host_spmd_source(Program)
     assert "from simpler.group import array_element" in source
-    assert "array_element(tensors[" in source and "% 2" in source
+    assert "array_element(weights__ssa_v0," in source and "% 2" in source
     assert "GroupTaskArgs" not in source
     assert "orch.submit_next_level(" in source
 

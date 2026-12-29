@@ -123,7 +123,7 @@ class TestDistributedCodegen:
         program = passes.materialize_dist_tensor_ctx()(program)
         code = codegen.DistributedCodegen().generate(program)
         assert "for __rank_column_row in range(" in code
-        assert 'tensors["x"][__rank_column_row]' in code
+        assert "x[__rank_column_row]" in code
 
     def test_chip_sub_worker_and_orchestrator(self):
         """HOST orchestrator calling CHIP orchestrator → CHIP worker dispatches via orch.submit_next_level."""
@@ -294,7 +294,7 @@ class TestDistributedCodegen:
 
         assert "orch.submit_next_level" in code
         assert "submit_sub" in code
-        assert re.search(r'\.add_tensor\(tensors\["[^"]+"\]\)', code)
+        assert re.search(r"\.add_tensor\(\w+\)", code)
 
     def test_for_loop_codegen(self):
         """ForStmt in function body produces Python for loop."""
@@ -377,7 +377,7 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert len(re.findall(r'\.add_tensor\(tensors\["[^"]+"\]\)', code)) == 2
+        assert len(re.findall(r"\.add_tensor\(\w+\)", code)) == 2
         assert code.count("TensorArgType.") == 1
         assert "_TENSOR_OUTPUT_EXISTING = TensorArgType.OUTPUT_EXISTING" in code
         assert code.count(", _TENSOR_OUTPUT_EXISTING)") == 1
@@ -722,8 +722,8 @@ class TestDistributedCodegen:
         code = cg.generate(program)
 
         assert code.count("yield ") == 2
-        assert '.add_tensor(tensors["a' in code
-        assert '.add_tensor(tensors["b' in code
+        assert ".add_tensor(a" in code
+        assert ".add_tensor(b" in code
 
     def test_host_orch_create_tensor_hoisted_to_intermediate_specs(self):
         """HOST-orch tensor.create lifts to _intermediate_specs().
@@ -786,9 +786,9 @@ class TestDistributedCodegen:
         hoisted_name = match.group(1)
 
         # host_orch must NOT re-allocate the hoisted tensor — but it must
-        # still pass it via `tensors["<name>"]` to the chip orchestrator.
+        # still pass it as a local to the chip orchestrator.
         assert "torch.zeros(" not in host_block
-        assert f'tensors["{hoisted_name}"]' in host_block
+        assert f".add_tensor({hoisted_name}" in host_block
 
     def test_intermediate_specs_emitted_when_no_creates(self):
         """HOST orchestrator without tensor.create still gets an empty alloc fn.
@@ -832,7 +832,7 @@ class TestDistributedCodegen:
         assert "    return ()" in alloc_block
 
     def test_tuple_return_pl_tuple(self):
-        """Tuple-return worker (pl.Tuple) populates per-element tensors aliases."""
+        """Tuple-return worker (pl.Tuple) populates per-element local aliases."""
 
         @pl.program
         class Input:
@@ -861,8 +861,9 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        # Each tuple element should get its own tensors[...] alias
-        assert code.count('tensors["') >= 2
+        # Each tuple element should get its own local alias
+        assert "s__ssa_v0 = out_s__ssa_v0" in code
+        assert "d__ssa_v0 = out_d__ssa_v0" in code
         # orch.submit_next_level dispatch emitted for chip_orch (comm-less, chip resolved at dispatch)
         assert "orch.submit_next_level" in code
         # Two OUTPUT_EXISTING args for the two Out params
@@ -899,7 +900,8 @@ class TestDistributedCodegen:
         code = cg.generate(program)
 
         # Must produce identical structure as the pl.Tuple variant
-        assert code.count('tensors["') >= 2
+        assert "s__ssa_v0 = out_s__ssa_v0" in code
+        assert "d__ssa_v0 = out_d__ssa_v0" in code
         assert "orch.submit_next_level" in code
         assert code.count(", _TENSOR_OUTPUT_EXISTING)") == 2
 
@@ -1039,10 +1041,8 @@ def test_chip_tensor_transfer_slots_ignore_scalar_parameters(tmp_path):
     code = (tmp_path / "orchestration/host_orch.py").read_text()
     assert '"host_tensor_indices": [1]' in (tmp_path / "next_levels/chip/kernel_config.py").read_text()
     assert "pypto.runtime" not in code
-    assert re.search(r'\.add_tensor\(tensors\["data[^"]*"\]\)', code)
-    assert re.search(
-        r'\.add_tensor\(tensors\["gate[^"]*"\], _TENSOR_INOUT, transfer=TensorTransfer.NONE\)', code
-    )
+    assert re.search(r"\.add_tensor\(data\w*\)", code)
+    assert re.search(r"\.add_tensor\(gate\w*, _TENSOR_INOUT, transfer=TensorTransfer.NONE\)", code)
     assert code.count("transfer=TensorTransfer.NONE") == 1
     assert code.count(".add_scalar(") == 1
     compile(code, "host_orch.py", "exec")
@@ -1100,9 +1100,7 @@ class ReturnBinding:
     if normalized:
         program = passes.normalize_return_order()(program)
     code = codegen.DistributedCodegen().generate(program)
-    aliases = dict(
-        re.findall(r'tensors\["(value\d+)(?:__ssa_v\d+)?"\] = tensors\["(\w+?)(?:__ssa_v\d+)?"\]', code)
-    )
+    aliases = dict(re.findall(r"(value\d+)(?:__ssa_v\d+)? = (\w+?)(?:__ssa_v\d+)?\b", code))
     assert aliases == dict(zip(values, returned, strict=True)), code
     assert code.count(", _TENSOR_INOUT)") == 1, code
     if submit:
@@ -1187,7 +1185,7 @@ def test_host_returned_readonly_input_does_not_allocate_output_carrier():
             return result
 
     source = codegen.DistributedCodegen().generate(Program)
-    assert 'tensors["result"] = tensors["x"]' in source
+    assert "result = x" in source
     assert "torch.zeros(" not in source
     compile(source, "<generated>", "exec")
 
@@ -1216,8 +1214,8 @@ def test_raw_typed_callee_does_not_trust_rebound_formal_identity(normalized):
         return
     program = passes.normalize_return_order()(passes.convert_to_ssa()(Program))
     source = codegen.DistributedCodegen().generate(program)
-    assert re.search(r'tensors\["result[^" ]*"\] = tensors\["first[^" ]*"\]', source)
-    assert not re.search(r'tensors\["result[^" ]*"\] = tensors\["second[^" ]*"\]', source)
+    assert re.search(r"result\w* = first\w*", source)
+    assert not re.search(r"result\w* = second\w*", source)
     compile(source, "<generated>", "exec")
 
 
@@ -1305,7 +1303,7 @@ class Program:
     if normalized:
         program = passes.normalize_return_order()(passes.convert_to_ssa()(program))
     source = codegen.DistributedCodegen().generate(program)
-    assert re.search(r'tensors\["result[^" ]*"\] = tensors\["out[^" ]*"\]', source)
+    assert re.search(r"result\w* = out\w*", source)
     compile(source, "<generated>", "exec")
 
 
@@ -1379,7 +1377,7 @@ class SharedHelper:
             started = time.thread_time()
             source = generator.generate(program)
             samples.append(time.thread_time() - started)
-            aliases = re.findall(r'tensors\["result\d+"\] = tensors\["x"\]', source)
+            aliases = re.findall(r"result\d+ = x", source)
             assert len(aliases) == size
             compile(source, "host_orch.py", "exec")
         timings.append(min(samples))
@@ -1452,8 +1450,8 @@ class Program:
             codegen.DistributedCodegen().generate(program)
         return
     emitted = codegen.DistributedCodegen().generate(program)
-    assert re.search(r'tensors\["left(?:__ssa_v\d+)?"\] = tensors\["second(?:__ssa_v\d+)?"\]', emitted)
-    assert re.search(r'tensors\["right(?:__ssa_v\d+)?"\] = tensors\["first(?:__ssa_v\d+)?"\]', emitted)
+    assert re.search(r"left(?:__ssa_v\d+)? = second(?:__ssa_v\d+)?", emitted)
+    assert re.search(r"right(?:__ssa_v\d+)? = first(?:__ssa_v\d+)?", emitted)
 
 
 def test_raw_host_binds_directly_returned_call():
@@ -1476,7 +1474,7 @@ class Program:
         return result
 """)
     source = codegen.DistributedCodegen().generate(program)
-    assert 'tensors["result"] = tensors["out"]' in source
+    assert "result = out" in source
 
 
 def test_host_rejects_unresolved_readonly_return_instead_of_allocating_zeros():
@@ -1524,9 +1522,9 @@ class Program:
         return final
 """)
     source = codegen.DistributedCodegen().generate(program)
-    assert 'tensors["result"] = tensors["b"]' in source
+    assert "result = b" in source
     if tuple_result:
-        assert 'tensors["other"] = tensors["a"]' in source
+        assert "other = a" in source
     assert "torch.zeros(" not in source
     compile(source, "host_orch.py", "exec")
 
@@ -1564,8 +1562,8 @@ class Program:
         return left
 """)
     source = codegen.DistributedCodegen().generate(program)
-    assert 'tensors["left"] = tensors["second"]' in source
-    assert 'tensors["right"] = tensors["first"]' in source
+    assert "left = second" in source
+    assert "right = first" in source
 
 
 @pytest.mark.parametrize("other", ["second", "first"])
@@ -1597,8 +1595,8 @@ class Program:
             codegen.DistributedCodegen().generate(program)
         return
     emitted = codegen.DistributedCodegen().generate(program)
-    assert re.search(r'tensors\["left(?:__ssa_v\d+)?"\] = tensors\["second(?:__ssa_v\d+)?"\]', emitted)
-    assert re.search(r'tensors\["right(?:__ssa_v\d+)?"\] = tensors\["first(?:__ssa_v\d+)?"\]', emitted)
+    assert re.search(r"left(?:__ssa_v\d+)? = second(?:__ssa_v\d+)?", emitted)
+    assert re.search(r"right(?:__ssa_v\d+)? = first(?:__ssa_v\d+)?", emitted)
 
 
 @pytest.mark.parametrize("tensor_position", [0, 1])
@@ -1633,8 +1631,8 @@ class Program:
             codegen.DistributedCodegen().generate(program)
         return
     emitted = codegen.DistributedCodegen().generate(program)
-    assert 'tensors["result"] = tensors["out"]' in emitted
-    assert 'tensors["result"] = tensors["state"]' not in emitted
+    assert "result = out" in emitted
+    assert "result = state" not in emitted
 
 
 @pytest.mark.parametrize("change", [False, True])
@@ -1665,8 +1663,8 @@ class Program:
             codegen.DistributedCodegen().generate(program)
         return
     emitted = codegen.DistributedCodegen().generate(program)
-    assert re.search(r'tensors\["left(?:__ssa_v\d+)?"\] = tensors\["second(?:__ssa_v\d+)?"\]', emitted)
-    assert re.search(r'tensors\["right(?:__ssa_v\d+)?"\] = tensors\["first(?:__ssa_v\d+)?"\]', emitted)
+    assert re.search(r"left(?:__ssa_v\d+)? = second(?:__ssa_v\d+)?", emitted)
+    assert re.search(r"right(?:__ssa_v\d+)? = first(?:__ssa_v\d+)?", emitted)
 
 
 if __name__ == "__main__":

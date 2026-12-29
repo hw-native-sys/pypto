@@ -273,10 +273,10 @@ class DistributedCodegen : public CodegenBase {
   bool CollectHostOrchVarDefs(const ir::FunctionPtr& func);
   [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
-  /// Emit ``<dim> = tensors["<param>"].shapes[<i>]`` (or an inverted affine
+  /// Emit ``<dim> = <param>.shapes[<i>]`` (or an inverted affine
   /// form) at the top of a HOST-orchestrator body for every ``pl.dynamic()``
   /// shape dim carried by a tensor parameter. Without this, a per-rank host
-  /// slice that references a dynamic dim (e.g. ``tensors["x"][r, 0:M, 0:N]``)
+  /// slice that references a dynamic dim (e.g. ``x[r, 0:M, 0:N]``)
   /// emits the bare symbol ``M`` with no binding, raising ``NameError`` at
   /// runtime (#1873). Mirrors the device-side ``_append_dynamic_dim_unpacking``,
   /// sharing ``CollectVarsFromShapeExpr`` as the single source of truth so host
@@ -284,7 +284,7 @@ class DistributedCodegen : public CodegenBase {
   void EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& func);
 
   /// Return a Python expression that recovers ``target_var`` from
-  /// ``shape_access`` (e.g. ``tensors["x"].shapes[1]``), or an empty string if
+  /// ``shape_access`` (e.g. ``x.shapes[1]``), or an empty string if
   /// the shape dim is not invertible for that var. Supports ``var`` and the
   /// single-var affine forms ``var +/- c``, ``c - var``, ``var * c`` / ``c *
   /// var`` (-> ``shape // c``) and ``var // c`` (-> ``shape * c``). Python
@@ -308,7 +308,7 @@ class DistributedCodegen : public CodegenBase {
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
-  void EmitScalarBindings(const ir::FunctionPtr& func);
+  void EmitParameterBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string DispatchTensorTag(ir::ParamDirection dir, bool no_dep, bool needs_inout,
                                               size_t tensor_index, std::vector<size_t>& promoted);
   [[nodiscard]] std::string ChipDispatchName(const std::string& name, const std::vector<size_t>& promoted);
@@ -362,6 +362,7 @@ class DistributedCodegen : public CodegenBase {
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
   bool has_capacity_guard_ = false;
   std::unordered_set<std::string> local_names_;
+  std::unordered_map<const ir::Var*, std::string> var_names_;
   std::string current_target_var_;
   std::string current_expr_value_;
   std::set<std::string> window_source_keys_;
@@ -383,7 +384,7 @@ class DistributedCodegen : public CodegenBase {
   std::unordered_set<const ir::AssignStmt*> hoisted_allocs_;
 
   // Tuple-return support: maps (tuple_tmp_var_name, element_index) to the
-  // actual Out/InOut parameter tensor name in tensors[...].  Populated by
+  // actual Out/InOut parameter tensor local name.  Populated by
   // EmitCallToWorker when the callee has a TupleType return; consumed by
   // VisitStmt_(AssignStmt) when it encounters TupleGetItemExpr unpacking.
   std::map<std::pair<std::string, int>, std::string> tuple_element_tensors_;
