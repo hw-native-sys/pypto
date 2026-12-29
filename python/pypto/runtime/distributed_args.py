@@ -9,7 +9,7 @@
 
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
@@ -84,42 +84,75 @@ def _typed_scalar(info: ParamInfo, value: Any) -> Any:
     return value
 
 
-def pack_window_args(
-    params: Sequence["ParamInfo"],
+def _window_owner(
+    info: ParamInfo,
+    value: Any,
+    worker: "DistributedWorker | None",
+    requirements: dict[int, WindowRequirement] | None,
+    index: int,
+) -> CommDomain:
+    if not isinstance(value, DomainTensor):
+        raise TypeError(f"parameter {info.name!r} requires DomainTensor, received {type(value).__name__}")
+    owner = value._owner
+    owner._require_live()
+    if worker is None or owner._worker is not worker or worker._external_domains.get(owner.ref) is not owner:
+        raise ValueError(f"parameter {info.name!r} belongs to a different worker")
+    if (
+        type(value.buffer_index) is not int
+        or not 0 <= value.buffer_index < len(owner.buffers)
+        or owner._views[owner.buffers[value.buffer_index].name] is not value
+    ):
+        raise ValueError(f"parameter {info.name!r} has an invalid buffer_index or owner")
+    if (value.shape, value.dtype, value.layout) != (info.shape, info.dtype, info.layout):
+        raise ValueError(f"parameter {info.name!r} requires {info.shape} {info.dtype} {info.layout}")
+    assert requirements is not None
+    validate_window_use(owner, info.name, owner.members, requirements[index], len(worker.dc.device_ids))
+    return owner
+
+
+def pack_entry_args(
+    params: Sequence[ParamInfo],
     args: Sequence[Any],
-    worker: "DistributedWorker",
-    requirements: dict[int, WindowRequirement],
+    worker: "DistributedWorker | None" = None,
+    requirements: dict[int, WindowRequirement] | None = None,
+    *,
+    bind_tensor: Callable[[ParamInfo, Any], Any] | None = None,
 ) -> tuple["TaskArgs", tuple[CommDomain, ...]]:
-    """Pack scalar values and the context suffix for the existing HOST callback argument."""
-    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+    """Pack the two positional pools consumed by the generated HOST prologue."""
+    from simpler.task_interface import TaskArgs, TensorArgType  # noqa: PLC0415
+
+    from pypto.pypto_core.ir import ParamDirection  # noqa: PLC0415
 
     entry_args = TaskArgs()
+    # Simpler requires every tensor before any scalar. Arrays occupy consecutive
+    # slots in logical shard order, regardless of the owning device IDs.
+    for info, value in zip(params, args, strict=True):
+        if info.is_distributed:
+            continue
+        if isinstance(value, DomainTensor):
+            raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
+        if info.shape is None:
+            continue
+        bound = value if bind_tensor is None else bind_tensor(info, value)
+        tag = TensorArgType.INPUT
+        if info.direction == ParamDirection.Out:
+            tag = TensorArgType.OUTPUT_EXISTING
+        elif info.direction == ParamDirection.InOut:
+            tag = TensorArgType.INOUT
+        if info.array_extent is None:
+            entry_args.add_tensor(bound, tag)
+        else:
+            for element in bound:
+                entry_args.add_tensor(element, tag)
+
     contexts: list[int] = []
     owners: dict[CommDomainRef, CommDomain] = {}
     for i, (info, value) in enumerate(zip(params, args, strict=True)):
         if info.is_distributed:
-            if not isinstance(value, DomainTensor):
-                raise TypeError(
-                    f"parameter {info.name!r} requires DomainTensor, received {type(value).__name__}"
-                )
-            owner = value._owner
-            owner._require_live()
-            if owner._worker is not worker or worker._external_domains.get(owner.ref) is not owner:
-                raise ValueError(f"parameter {info.name!r} belongs to a different worker")
-            if (
-                type(value.buffer_index) is not int
-                or not 0 <= value.buffer_index < len(owner.buffers)
-                or owner._views[owner.buffers[value.buffer_index].name] is not value
-            ):
-                raise ValueError(f"parameter {info.name!r} has an invalid buffer_index or owner")
-            if (value.shape, value.dtype, value.layout) != (info.shape, info.dtype, info.layout):
-                raise ValueError(f"parameter {info.name!r} requires {info.shape} {info.dtype} {info.layout}")
-            validate_window_use(owner, info.name, owner.members, requirements[i], len(worker.dc.device_ids))
+            owner = _window_owner(info, value, worker, requirements, i)
             entry_args.add_scalar(value.buffer_index)
             contexts.extend(encode_domain_ref(owner.ref))
             owners[owner.ref] = owner
-        elif isinstance(value, DomainTensor):
-            raise TypeError(f"parameter {info.name!r} does not accept a DomainTensor")
         elif info.shape is None:
             entry_args.add_scalar(_typed_scalar(info, value))
     for scalar in contexts:
@@ -135,24 +168,15 @@ class TensorBinding:
     valid. Each dispatch retains the binding until its handle retires.
     """
 
-    _tensors: dict[str, Any]
     _keepalive: tuple[Any, ...]
     _domains: tuple[CommDomain, ...]
-    _entry_args: "TaskArgs | None"
+    _entry_args: "TaskArgs"
     _scalar_template: tuple[int, ...]
     _scalar_slots: tuple[tuple[int, ParamInfo], ...]
 
-    def _apply(self, tensors: dict[str, Any], scalars: tuple[Any, ...]) -> "TaskArgs | None":
-        # HOST code writes temporary aliases into its frame. The binding stays
-        # independent of those writes and of the frame's per-slot scratch.
-        tensors.update(self._tensors)
+    def _apply(self, scalars: tuple[Any, ...]) -> "TaskArgs":
         if not self._scalar_slots:
-            return None if self._entry_args is None else self._entry_args._copy_for_submit()
-
-        if self._entry_args is None:
-            for (_, info), value in zip(self._scalar_slots, scalars, strict=True):
-                tensors[info.name] = value
-            return None
+            return self._entry_args._copy_for_submit()
 
         from simpler.task_interface import scalar_to_uint64  # noqa: PLC0415
 
@@ -160,7 +184,6 @@ class TensorBinding:
         # the context suffix. Only the ordinary scalars vary between calls.
         values = list(self._scalar_template)
         for (index, info), value in zip(self._scalar_slots, scalars, strict=True):
-            tensors[info.name] = value
             values[index] = scalar_to_uint64(_typed_scalar(info, value))
         return self._entry_args._with_scalar_values(values)
 

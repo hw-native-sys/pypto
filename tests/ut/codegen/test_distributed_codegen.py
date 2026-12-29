@@ -57,9 +57,9 @@ class TestDistributedCodegen:
         interface.TaskArgs.side_effect = Mock
         namespace["host"](
             SimpleNamespace(submit_next_level=submit),
-            None,
+            Mock(tensor=Mock(side_effect=[wires])),
             SimpleNamespace(output_prefix=None),
-            tensors={"x": wires},
+            tensors={},
             callables=callables,
             sub_ids={},
             _keep=[],
@@ -92,9 +92,9 @@ class TestDistributedCodegen:
         orch = Mock()
         namespace["host"](
             orch,
+            Mock(tensor=Mock(side_effect=[SimpleNamespace(shapes=(2, 4))])),
             None,
-            None,
-            tensors={host.params[0].name_hint: SimpleNamespace(shapes=(2, 4))},
+            tensors={},
             callables={"chip": 1},
             sub_ids={},
             _keep=[],

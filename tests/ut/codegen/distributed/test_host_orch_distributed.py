@@ -1639,9 +1639,9 @@ def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_worker
     chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
     namespace["host"](
         controller,
+        Mock(tensor=Mock(side_effect=[Mock(shapes=(7, 3))])),
         None,
-        None,
-        tensors={"x": Mock(shapes=(7, 3))},
+        tensors={},
         callables={"init": chip, "builtin.tensor.allreduce__sum__fp32": chip},
         sub_ids={},
         _keep=[],
@@ -3603,9 +3603,9 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
             sink.reset_mock()
             namespace["host"](
                 target,
+                Mock(tensor=Mock(side_effect=[wire]), scalar=Mock(side_effect=[base])),
                 None,
-                None,
-                tensors={"counts__ssa_v0": wire, "base__ssa_v0": base},
+                tensors={},
                 callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
                 sub_ids={},
                 _keep=[],
@@ -3654,13 +3654,12 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
         exec(source, namespace)
     namespace["host"](
         Mock(),
+        Mock(
+            tensor=Mock(side_effect=[SimpleNamespace(shapes=(8, 8), strides=(16, 1))]),
+            scalar=Mock(side_effect=[6, 2]),
+        ),
         None,
-        None,
-        tensors={
-            "x__ssa_v0": SimpleNamespace(shapes=(8, 8), strides=(16, 1)),
-            "start__ssa_v0": 6,
-            "step__ssa_v0": 2,
-        },
+        tensors={},
         callables={"chip": object()},
         sub_ids={},
         _keep=[],
@@ -3803,9 +3802,9 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     def invoke():
         namespace["host"](
             Mock(),
+            Mock(tensor=Mock(side_effect=[dense, *weights])),
             None,
-            None,
-            tensors={"x__ssa_v0": dense, "w__ssa_v0": weights},
+            tensors={},
             callables={"chip": object()},
             sub_ids={},
             _keep=[],
@@ -3819,7 +3818,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     assert row.kwargs["shape"] == (8,)
     assert row.kwargs["strides"] == (1,)
     assert row.kwargs["rank_stride_bytes"] == 32
-    assert array.args[0] is weights
+    assert array.args[0] == tuple(weights)
     assert array.kwargs == {"name": "w__ssa_v0"}
     dense.shapes = (1, 8)
     with pytest.raises(ValueError, match="requires 2 rows"):
@@ -4027,9 +4026,9 @@ class Program:
     chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
     namespace["host"](
         Orchestrator(sink),
+        Mock(scalar=Mock(side_effect=[17])),
         None,
-        None,
-        tensors={"n__ssa_v0": 17},
+        tensors={},
         callables={"chip": chip},
         sub_ids={},
         _keep=[],

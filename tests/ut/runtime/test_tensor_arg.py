@@ -314,6 +314,15 @@ def test_host_tensor_delegates_to_simpler():
     assert result is sentinel
 
 
+def _entry_args(*tensors):
+    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+
+    args = TaskArgs()
+    for tensor in tensors:
+        args.add_tensor(tensor)
+    return args
+
+
 def _submit_host_arg(wire, *, control=True):
     from types import SimpleNamespace  # noqa: PLC0415
 
@@ -339,9 +348,9 @@ def _submit_host_arg(wire, *, control=True):
     submit = MagicMock()
     module["host"](
         SimpleNamespace(submit_next_level=submit),
+        _entry_args(wire),
         None,
-        None,
-        tensors={"x": wire},
+        tensors={},
         callables={"chip": 1},
         sub_ids={},
         _keep=[],
@@ -461,9 +470,9 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
             ):
                 module["host"](
                     SimpleNamespace(submit_next_level=submit),
-                    None,
+                    _entry_args(bound["x"], bound["y"]),
                     SimpleNamespace(output_prefix=None),
-                    tensors=bound,
+                    tensors={},
                     callables=chips,
                     sub_ids={},
                     _keep=[],
@@ -636,9 +645,9 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
             orch = SimpleNamespace(submit_next_level=lambda *_, worker: ranks.append(worker))
             module["host"](
                 orch,
+                _entry_args(wire),
                 None,
-                None,
-                tensors={"x": wire},
+                tensors={},
                 callables={"chip": 1},
                 sub_ids={},
                 _keep=[],
@@ -671,7 +680,7 @@ def test_host_assemble_maps_strided_aliases_without_setup():
 
     def run(x, out):
         module["host"](
-            None, None, None, tensors={"x": x, "out": out}, callables={}, sub_ids={}, _keep=[], world_size=1
+            None, _entry_args(x, out), None, tensors={}, callables={}, sub_ids={}, _keep=[], world_size=1
         )
 
     storage = create_host_shared_buffer(8 * 8 * 4 + 1, mint_owner_instance_id(), 1)

@@ -2990,15 +2990,14 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     dynamic._with_calendar_pgo_disabled.assert_not_called()
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
-    tensors = {"x": object(), "count": 1}
     run = exported.bind(
-        tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
+        tensors={}, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
     )
     orch = Mock()
     config = SimpleNamespace(output_prefix="")
     for count in (1, 0, 2):
-        tensors["count"] = count
-        run(orch, None, config)
+        entry_args = Mock(tensor=Mock(side_effect=[object()]), scalar=Mock(side_effect=[count]))
+        run(orch, entry_args, config)
     assert orch.submit_next_level.call_count == 6
     assert all(call.args[2] is config for call in orch.submit_next_level.call_args_list)
     assert not hasattr(config, "outer_calendar_hash")

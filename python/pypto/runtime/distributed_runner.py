@@ -43,7 +43,6 @@ from .comm_domain import (
     CommDomain,
     DomainBufferSpec,
     DomainState,
-    DomainTensor,
     _cleanup_on_exit,
     allocate_external_domain,
 )
@@ -52,7 +51,7 @@ from .distributed_args import (
     TensorBinding,
     bind_tensor_array,
     entry_window_requirements,
-    pack_window_args,
+    pack_entry_args,
 )
 from .rdma_config import normalize_rdma_config
 from .runner import (
@@ -153,7 +152,6 @@ class _DispatchFrame:
     external_domains: tuple[CommDomain, ...] = ()
     creating_domain_prefix: str = ""
     in_use: bool = False
-    tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
     handle: DistributedRunHandle | None = None
     abandoned: bool = False
@@ -161,7 +159,6 @@ class _DispatchFrame:
     def clear(self) -> None:
         self.external_domains = ()
         self.creating_domain_prefix = ""
-        self.tensors.clear()
         self.keepalive.clear()
         self.handle = None
         self.in_use = False
@@ -1623,14 +1620,14 @@ class _RootOrchestration:
 def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     root: _RootOrchestration,
     entry_fn: Any,
-    tensors: dict[str, Any],
+    entry_args: TaskArgs,
     chip_cids: dict[str, Any],
     sub_ids: dict[str, Any],
     call_config: Any,
     device_nums: int,
     keepalive: list[Any],
     *,
-    entry_args: TaskArgs | None = None,
+    scratch: dict[str, Any],
     persistent: bool = False,
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
@@ -1639,7 +1636,7 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     """Submit one orchestration closure and return Simpler's run handle."""
     orch_fn = _make_dispatch_orchestration(
         entry_fn,
-        tensors,
+        scratch,
         chip_cids,
         sub_ids,
         call_config,
@@ -1656,23 +1653,26 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
 def _dispatch(
     w: Any,
     entry_fn: Any,
-    tensors: dict[str, Any],
+    entry_args: TaskArgs,
     chip_cids: dict[str, Any],
     sub_ids: dict[str, Any],
     call_config: Any,
     device_nums: int,
+    *,
+    scratch: dict[str, Any],
 ) -> None:
     """Blocking compatibility composition of submit plus result."""
     keepalive: list[Any] = []
     native_handle = _submit_dispatch(
         _RootOrchestration(w),
         entry_fn,
-        tensors,
+        entry_args,
         chip_cids,
         sub_ids,
         call_config,
         device_nums,
         keepalive,
+        scratch=scratch,
     )
     native_handle.result()
 
@@ -1746,7 +1746,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     # The one-shot API uses torch.Tensor for both kinds of arguments. Unbox
     # scalar slots before prebinding turns tensors into Simpler descriptors.
     param_infos, _, _ = compiled._get_metadata()
-    tensors: dict[str, Any] = {}
+    values: list[Any] = []
     for info, arg in zip(param_infos, host_args, strict=True):
         if info.shape is None:
             if arg.device.type != "cpu" or arg.ndim != 0:
@@ -1754,16 +1754,17 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                     f"Parameter {info.name!r} expects a zero-dimensional CPU tensor, "
                     f"got shape {tuple(arg.shape)} on {arg.device}"
                 )
-            tensors[info.name] = arg.item()
+            values.append(arg.item())
             continue
         if not arg.is_shared():
             arg.share_memory_()
-        tensors[info.name] = arg
+        values.append(arg)
 
     # Pre-fork: allocate HOST-level intermediate tensors so the POSIX
     # shared-memory mappings exist before w.init() forks child processes.
+    scratch: dict[str, Any] = {}
     if alloc_fn is not None:
-        alloc_fn(tensors)
+        alloc_fn(scratch)
 
     sub_worker_fns = _load_sub_worker_fns(output_dir)
     # The one-shot path cannot supply callbacks; if the program declares any
@@ -1797,8 +1798,19 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
             # Each pass owns a different Worker and therefore different Buffer identities.
-            bound = bind_host_tensors(w, tensors)
-            _dispatch(w, entry_fn, bound, chip_cids, sub_ids, call_config, len(dc.device_ids))
+            entry_args, _ = pack_entry_args(
+                param_infos, values, bind_tensor=lambda _, arg: _bind_host_tensor(w, arg)
+            )
+            _dispatch(
+                w,
+                entry_fn,
+                entry_args,
+                chip_cids,
+                sub_ids,
+                call_config,
+                len(dc.device_ids),
+                scratch=bind_host_tensors(w, scratch),
+            )
             if swimlane:
                 _label_dispatches(dfx_base, chip_cids)
         except BaseException:  # noqa: BLE001 - cleanup must also run for interruption
@@ -2421,9 +2433,9 @@ class DistributedWorker(Worker):
     def _submit_prepared_native(
         self,
         state: dict[str, Any],
-        tensors: dict[str, Any],
+        entry_args: TaskArgs,
         call_config: Any,
-        keepalive: list[Any],
+        frame: _DispatchFrame,
     ) -> Any:
         """Delegate domain allocation and lifetime to the generated HOST entry and Simpler."""
         if self._persistent_error is not None:
@@ -2431,17 +2443,17 @@ class DistributedWorker(Worker):
         return _submit_dispatch(
             self._root,
             state["entry_fn"],
-            tensors,
+            entry_args,
             state["chip_cids"],
             state["sub_ids"],
             call_config,
             state["device_nums"],
-            keepalive,
+            frame.keepalive,
+            scratch=state["base_tensor_frames"][frame.slot_id],
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
             window_sources=state["window_sources"],
             rdma_config=self._rdma_config,
-            **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
     def _recover_interrupted_run(self, native: Any) -> None:
@@ -2469,13 +2481,13 @@ class DistributedWorker(Worker):
         handle: DistributedRunHandle,
         frame: _DispatchFrame,
         state: dict[str, Any],
-        tensors: dict[str, Any],
+        entry_args: TaskArgs,
         call_config: Any,
     ) -> None:
         """Install or recover the native handle for one published frame."""
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(state, tensors, call_config, frame.keepalive)
+            handle._native_handle = self._submit_prepared_native(state, entry_args, call_config, frame)
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
@@ -3419,28 +3431,16 @@ class DistributedWorker(Worker):
         self,
         state: dict[str, Any],
         args: Sequence[Any],
-        tensors: dict[str, Any],
         slot_id: int | None,
-    ) -> tuple[TaskArgs | None, tuple[CommDomain, ...]]:
+    ) -> tuple[TaskArgs, tuple[CommDomain, ...]]:
         """Bind one full signature for an ordinary dispatch or a reusable template."""
-        param_infos = state["param_infos"]
-        entry_args = None
-        domains: tuple[CommDomain, ...] = ()
-        if state["window_requirements"]:
-            entry_args, domains = pack_window_args(param_infos, args, self, state["window_requirements"])
-        for info, arg in zip(param_infos, args, strict=True):
-            if isinstance(arg, DomainTensor):
-                if not state["window_requirements"]:
-                    raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
-                continue
-            if info.shape is None:
-                # HOST uses the original Python value. Bind-time zeroes only
-                # reserve slots in the entry TaskArgs.
-                if slot_id is not None:
-                    tensors[info.name] = arg
-            else:
-                tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, slot_id)
-        return entry_args, domains
+        return pack_entry_args(
+            state["param_infos"],
+            args,
+            self,
+            state["window_requirements"],
+            bind_tensor=lambda info, arg: self._bind_prepared_dispatch_arg(info, arg, slot_id),
+        )
 
     def _submit_compiled(
         self, compiled: DistributedCompiledProgram, *args: Any, config: RunConfig | None = None
@@ -3483,18 +3483,12 @@ class DistributedWorker(Worker):
             # after the previous pass retires; an interrupted pass keeps this frame and its public handle.
             frame.in_use = True
             try:
-                tensors = frame.tensors
-                tensors.clear()
-                tensors.update(state["base_tensor_frames"][frame.slot_id])
                 frame.keepalive.extend((compiled, pass_config, config, *args))
                 if binding is None:
-                    entry_args, frame.external_domains = self._bind_dispatch_args(
-                        state, args, tensors, frame.slot_id
-                    )
+                    entry_args, frame.external_domains = self._bind_dispatch_args(state, args, frame.slot_id)
                 else:
-                    entry_args = binding._apply(tensors, args[1:])
+                    entry_args = binding._apply(args[1:])
                     frame.external_domains = binding._domains
-                pass_state = state if entry_args is None else {**state, "entry_args": entry_args}
 
                 self._check_dispatch_domains(frame, state["domain_prefix"])
                 handle = DistributedRunHandle(
@@ -3508,7 +3502,7 @@ class DistributedWorker(Worker):
                     self._discard_unsubmitted_dispatch_handle(handle, frame)
                     raise
 
-                self._submit_native_dispatch(handle, frame, pass_state, tensors, pass_config)
+                self._submit_native_dispatch(handle, frame, state, entry_args, pass_config)
                 return handle
             except BaseException:
                 if frame.handle is None and frame.in_use:
@@ -3745,12 +3739,11 @@ class DistributedWorker(Worker):
                     if info.is_distributed:
                         offset += 1
 
-            bound: dict[str, Any] = {}
-            entry_args, domains = self._bind_dispatch_args(state, args, bound, slot_id=None)
+            entry_args, domains = self._bind_dispatch_args(state, args, slot_id=None)
             template = ()
-            if entry_args is not None and slots:
+            if slots:
                 template = tuple(entry_args.scalar(i) for i in range(entry_args.scalar_count()))
-            return TensorBinding(bound, tensors, domains, entry_args, template, tuple(slots))
+            return TensorBinding(tensors, domains, entry_args, template, tuple(slots))
 
     def submit(
         self,
