@@ -36,6 +36,7 @@ from pypto.runtime.bench import (
     _L3_SWIMLANE_TIMING_END,
     _LEGACY_SPAN_NAMES,
     BenchmarkStats,
+    TraceInvocation,
     TraceSpan,
     _parse_stats_from_strace,
     _span_names,
@@ -310,6 +311,53 @@ def test_mean_effective_pairs_phases_within_each_launch(span_root, windows, per_
     assert mean.by_name()[f"{wall}.sched"].dur_us == 4.0
 
 
+@pytest.mark.parametrize(
+    "declarations, per_launch, expected_mean",
+    [([True], [0.0], 0.0), ([False], [4.0], 4.0), ([True, False], [0.0, 4.0], 4.0)],
+)
+def test_mean_effective_distinguishes_rejected_phases_from_legacy(
+    span_root, declarations, per_launch, expected_mean
+):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i, declared in enumerate(declarations):
+        lines.extend(
+            [
+                _strace_line(i, span_root, 20_000),
+                _strace_line(i, wall, 10_000, dev=True, ts=0) + (" di=wall" if declared else ""),
+                _strace_line(i, wall + ".sched", 4_000, dev=True, ts=1_000),
+            ]
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=len(declarations), warmup=0)
+    assert stats.per_round("effective") == per_launch
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.effective_us == expected_mean
+
+
+def test_mean_device_duration_is_independent_of_timestamp_rounding(span_root):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
+        pytest.skip("runtime predates declared device phases")
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i in range(2):
+        lines.extend(
+            [
+                _strace_line(i, span_root, 20_000),
+                _strace_line(i, wall, 10_000, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall",
+                _strace_line(i, wall + ".sched", 1_001, dev=True, ts=1_000 + i)
+                + " di=s dp=wall dt=Sched dl=Sched",
+            ]
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[wall + ".sched"].dur == 1_001
+    assert _row_present(stats.format_mean_tree(us=False, spread="minmax"), "1001.0ns [1001.0..1001.0]")
+
+
 def test_mean_invocation_preserves_touching_device_phases(span_root):
     if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
         pytest.skip("runtime predates declared device phases")
@@ -334,6 +382,115 @@ def test_mean_invocation_preserves_touching_device_phases(span_root):
     assert mean is not None
     assert mean.effective_us == 5.0
     assert "|  |- orch [dev]" in stats.format_mean_tree()
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_retried_host_orchestration_is_one_launch(span_root, distributed):
+    """A retry contributes prepare work only to the matching final dispatch."""
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "_run_invocations"):
+        pytest.skip("runtime predates retryable prepares")
+    lease = " run_id=9 dispatch_id=3 slot_id=0 generation=2 ctx=0x42"
+    orch = f"{span_root}.bind.orch"
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = [
+        *_launch_lines(0, span_root, host_us=20, device_us=10),
+        _strace_line(1, span_root, 200_000) + lease + " retry=1",
+        _strace_line(1, orch, 100_000) + " part=graph",
+        _strace_line(2, span_root, 30_000) + lease + " retry=1",
+        _strace_line(2, orch, 10_000) + " part=image",
+        _strace_line(1, span_root, 80_000, pid=101) + lease + " retry=1",
+        _strace_line(1, orch, 60_000, pid=101) + " part=graph",
+        _strace_line(3, span_root, 400_000) + lease,
+        _strace_line(3, orch, 25_000) + " part=image",
+        _strace_line(3, wall, 10_000, dev=True, ts=0) + " di=wall dt=Stream dl=RunWall",
+        _strace_line(3, wall + ".sched", 5_000, dev=True, ts=1_000) + " di=s dp=wall dt=Sched dl=Sched",
+    ]
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=1, warmup=1, distributed=distributed)
+    assert stats.host_wall_us == [400.0]
+    assert stats.device_wall_us == [10.0]
+    (dispatch,) = stats.invocations
+    assert [s.dur_us for s in dispatch.spans if s.name == orch] == [100.0, 10.0, 25.0]
+    assert dispatch.effective_us == 0.0
+    assert _row_present(dispatch.format_tree(), "bind.orch 135.0us")
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[orch].dur_us == 135.0
+
+
+@pytest.mark.parametrize("missing", ["graph", "image"])
+def test_host_orchestration_mean_omits_incomplete_work(span_root, missing):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "_run_invocations"):
+        pytest.skip("runtime predates split Host Orch")
+    orch = f"{span_root}.bind.orch"
+    lines = []
+    for inv in range(2):
+        lines += _launch_lines(inv, span_root, host_us=400, device_us=30)
+        for part, dur in [("graph", 100_000), ("image", 25_000)]:
+            if inv or part != missing:
+                lines.append(_strace_line(inv, orch, dur) + f" part={part}")
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    assert orch in stats.invocations[0].by_name()
+    assert "bind.orch" not in stats.invocations[0].format_tree()
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[orch].dur_us == 125.0
+
+
+def test_overlapping_logs_without_bind_count_each_launch_once(span_root):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "_run_invocations"):
+        pytest.skip("runtime predates retryable prepares")
+    first = _launch_lines(1, span_root, host_us=100, device_us=10)
+    lines = [*first, *first, *_launch_lines(2, span_root, host_us=200, device_us=20)]
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    assert len(stats.invocations[0].spans) == 4
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.host_wall_us == 150.0
+    assert mean.device_wall_us == 15.0
+
+
+def test_host_tree_sums_repeated_graph_seeds_once_per_launch(span_root):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "_run_invocations"):
+        pytest.skip("runtime predates split Host Orch")
+    seed = f"{span_root}.bind.calendar.graph_seed"
+    first = _strace_line(1, seed, 10_000, ts=1_000)
+    lines = [
+        *_launch_lines(1, span_root, host_us=100, device_us=40),
+        first,
+        first,  # An overlapping log repeats the exact same record.
+        _strace_line(1, seed, 20_000, ts=15_000),
+        *_launch_lines(2, span_root, host_us=90, device_us=40),
+        _strace_line(2, seed, 40_000, ts=2_000),
+    ]
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    assert _row_present(stats.invocations[0].format_tree(), "graph_seed 30.0us")
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[seed].dur_us == 35.0
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_retry_bind_needs_a_final_interval(span_root, complete):
+    if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "_run_invocations"):
+        pytest.skip("runtime predates retryable prepares")
+    bind = f"{span_root}.bind"
+    lease = " run_id=2 dispatch_id=4 slot_id=0 generation=1 ctx=0x31"
+    lines = [
+        _strace_line(1, span_root, 20_000) + lease + " retry=1",
+        _strace_line(1, bind, 10_000),
+        _strace_line(2, span_root, 100_000) + lease,
+        _strace_line(3, span_root, 100_000),
+        _strace_line(3, bind, 50_000),
+    ]
+    if complete:
+        lines.append(_strace_line(2, bind, 20_000, ts=40_000))
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    first = stats.invocations[0]
+    assert bind in first.by_name()
+    assert ("bind" in first.format_tree()) is complete
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.by_name()[bind].dur_us == (40.0 if complete else 50.0)
 
 
 def test_run_keyed_chip_work_does_not_mix_with_native_invocations(span_root):
@@ -404,6 +561,17 @@ def test_trace_span_clock_domain(name, attrs, is_device, root):
     name = name.replace("chip.run", root, 1)
     span = TraceSpan(pid=1, tid=1, inv=1, hid="abc", depth=0, name=name, ts=1000, dur=0, attrs=attrs)
     assert span.is_device is is_device
+
+
+@pytest.mark.parametrize("root", ["run_prepared", "simpler_run", "chip.run"])
+def test_invocation_recognizes_captured_root_without_matching_sdk(root):
+    outer = TraceSpan(
+        pid=1, tid=1, inv=1, hid="abc", depth=0, name="worker.dispatch", ts=0, dur=20_000, attrs=""
+    )
+    run = TraceSpan(pid=1, tid=1, inv=1, hid="abc", depth=1, name=root, ts=1000, dur=12_000, attrs="")
+    invocation = TraceInvocation(pid=1, inv=1, hid="abc", spans=[outer, run])
+    assert invocation.root() is run
+    assert invocation.host_wall_us == 12.0
 
 
 @pytest.mark.parametrize("root", ["run_prepared", "simpler_run", "chip.run"])

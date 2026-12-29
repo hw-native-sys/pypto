@@ -336,8 +336,13 @@ dispatch。`format_tree()` 的 launch 表头也带上 `round=` / `slot=`。`mean
 `effective` 记录每卡 TMR 的 `orch` 与 `sched` 两阶段从最早开始到最晚结束的时间。
 当日志包含阶段声明时，两个窗口必须在同一次调用中通过验证，否则返回零。
 `mean_invocation().effective_us` 对所选派发各次调用的非零有效时长求平均，
-没有有效样本时返回零。平均计时树仍按阶段独立计算均值。HBG 可以只提供 `sched`
-或 `calendar` 而不提供 `orch`，可用 `device_wall_us` 查看完整耗时。
+没有有效样本时返回零。平均计时树仍按阶段独立计算均值。
+
+HBG 在主机上编排，在设备上调度。两者使用不同的时钟，无法合算 `effective`。
+可用 `device_wall_us` 查看设备运行的完整耗时。计时树将同一次派发各次准备尝试中
+构图和生成镜像的耗时累加到 `chip.run.bind.orch`。重试不单独计为一轮。
+不完整的编排样本不参与均值计算。原始区间保留在 `TraceInvocation.spans` 中。
+
 `union` 是跨卡 host
 时间轴并集窗口（能反映起跑错位——host 域，含派发开销）。可导航的
 `round -> rank -> [dispatch]` 网格是 `stats.rounds_dispatches`，每个

@@ -384,8 +384,15 @@ same reason. `mean_invocation()` returns a single tree, so it raises unless
 validate in the same launch, otherwise the result is zero.
 `mean_invocation().effective_us` averages the nonzero per-launch values for
 the selected dispatch and returns zero when none qualify. The mean tree
-still averages each phase independently. HBG can report `sched` or `calendar`
-without an `orch` phase. Use `device_wall_us` for its full run.
+still averages each phase independently.
+
+HBG runs orchestration on the host and scheduling on the device. These clocks
+cannot form an `effective` window. Use `device_wall_us` for the full device run.
+The timing tree sums the graph and image work in `chip.run.bind.orch` across
+matching prepare attempts. A retry does not count as a round. An incomplete
+stage contributes no sample to the mean. The raw intervals remain available
+in `TraceInvocation.spans`.
+
 `union` is the cross-rank host-timeline window (captures start skew — host-domain, so it
 includes dispatch overhead). The navigable `round -> rank -> [dispatch]` grid is
 `stats.rounds_dispatches`, where each `TraceInvocation` exposes `.task` (callable
