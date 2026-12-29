@@ -66,7 +66,7 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
                                const backend::Backend* backend) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
-  const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
+  const memref_collectors::BaseAlignment base_alignment(func->body_);
   PreparedProblems problems;
   std::vector<std::optional<dsa::BufferId>> buffer_by_interval(allocation_plan.intervals.size());
   std::map<MemorySpace, std::vector<size_t>> by_space;
@@ -81,9 +81,8 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
       const auto type = As<TileType>(lifetime.variable->GetType());
       INTERNAL_CHECK_SPAN(type && type->memref_.has_value(), lifetime.variable->span_)
           << "DSA-RP expected a tile with a MemRef";
-      return std::max<uint64_t>(
-          mx_bases.count(GetDefinedMemRef(type)->base_.get()) ? kMxFp8OperandAlignment : 1,
-          policy.AlignAddress(1, lifetime.memory_space));
+      return std::max(base_alignment(GetDefinedMemRef(type)->base_.get()),
+                      policy.AlignAddress(1, lifetime.memory_space));
     };
     uint64_t capacity = backend ? backend->GetMemSize(space) : 0;
     if (!capacity) {

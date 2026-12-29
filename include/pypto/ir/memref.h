@@ -20,11 +20,35 @@
 
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/reflection/field_traits.h"
 #include "pypto/ir/span.h"
 
 namespace pypto {
 namespace ir {
+
+/**
+ * @brief Ownership scope of a declared MemRef allocation.
+ *
+ * - kLocal: private to one kernel (default for all compiler and single-kernel allocations).
+ * - kGroup: shared across sibling kernels inside a `pl.group` scope.
+ */
+enum class MemRefScope : uint8_t {
+  kLocal = 0,
+  kGroup = 1,
+};
+
+/**
+ * @brief Convert MemRefScope enum to its serialized/display string.
+ */
+std::string MemRefScopeToString(MemRefScope scope);
+
+/**
+ * @brief Convert string ("Local", "Group") to MemRefScope enum.
+ *
+ * Throws `pypto::ValueError` on an unknown string.
+ */
+MemRefScope StringToMemRefScope(const std::string& str);
 
 /**
  * @brief Memory reference variable for shaped types (tensor and tile)
@@ -84,25 +108,44 @@ class MemRef : public Var {
   /// `byte_offset_`, which substitution likewise leaves alone.
   std::optional<ExprPtr> slot_index_;
 
+  /// Optional explicit on-chip memory space from `pl.MemRef(..., space=...)`.
+  /// Nullopt means the space is inferred from bound tiles (or this is a normal
+  /// compiler-created allocation).
+  std::optional<MemorySpace> declared_space_ = std::nullopt;
+
+  /// Whether this allocation is local to one kernel (`kLocal`) or shared across
+  /// sibling kernels in a `pl.group` (`kGroup`).
+  MemRefScope scope_ = MemRefScope::kLocal;
+
+  /// Optional explicit fixed slot capacity in bytes before alignment rounding;
+  /// `0` means auto-inferred from the tiles bound to the declaration.
+  uint64_t slot_bytes_ = 0;
+
   /**
    * @brief Construct MemRef from base pointer, expression offset, and size.
    * Name is derived from the base Ptr's name.
    */
   MemRef(VarPtr base, ExprPtr byte_offset, uint64_t size, Span span = Span::unknown(), bool is_pinned = false,
-         uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt);
+         uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt,
+         std::optional<MemorySpace> declared_space = std::nullopt, MemRefScope scope = MemRefScope::kLocal,
+         uint64_t slot_bytes = 0);
 
   /**
    * @brief Convenience: construct with integer byte_offset (auto-wrapped in ConstInt).
    */
   MemRef(VarPtr base, int64_t byte_offset, uint64_t size, Span span = Span::unknown(), bool is_pinned = false,
-         uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt);
+         uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt,
+         std::optional<MemorySpace> declared_space = std::nullopt, MemRefScope scope = MemRefScope::kLocal,
+         uint64_t slot_bytes = 0);
 
   /**
    * @brief Construct with explicit variable name. Used by deserialization and
    * address allocation where the name must be preserved exactly.
    */
   MemRef(std::string name, VarPtr base, ExprPtr byte_offset, uint64_t size, Span span = Span::unknown(),
-         bool is_pinned = false, uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt);
+         bool is_pinned = false, uint64_t slot_count = 1, std::optional<ExprPtr> slot_index = std::nullopt,
+         std::optional<MemorySpace> declared_space = std::nullopt, MemRefScope scope = MemRefScope::kLocal,
+         uint64_t slot_bytes = 0);
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::MemRef; }
   [[nodiscard]] std::string TypeName() const override { return "MemRef"; }
@@ -122,7 +165,10 @@ class MemRef : public Var {
                                           reflection::UsualField(&MemRef::size_, "size"),
                                           reflection::UsualField(&MemRef::is_pinned_, "is_pinned"),
                                           reflection::UsualField(&MemRef::slot_count_, "slot_count"),
-                                          reflection::UsualField(&MemRef::slot_index_, "slot_index")));
+                                          reflection::UsualField(&MemRef::slot_index_, "slot_index"),
+                                          reflection::UsualField(&MemRef::declared_space_, "declared_space"),
+                                          reflection::UsualField(&MemRef::scope_, "scope"),
+                                          reflection::UsualField(&MemRef::slot_bytes_, "slot_bytes")));
   }
 };
 

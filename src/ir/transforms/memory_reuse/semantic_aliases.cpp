@@ -298,6 +298,8 @@ class DefMapVisitor : public IRVisitor {
   using BindingReads = std::map<VarPtr, std::vector<std::pair<const IRNode*, VarPtr>>>;
   BindingReads binding_reads;
   std::vector<LoopStmtPtr> loops;  // Lexical preorder
+  std::set<const Var*> explicit_alloc_bases;
+  std::set<const Var*> cross_core_alloc_bases;
   StmtPtr root;
 
   void Run(const StmtPtr& body) {
@@ -328,6 +330,8 @@ class DefMapVisitor : public IRVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
+    if (auto base = GetExplicitAllocBase(op)) explicit_alloc_bases.insert(base.get());
+    if (auto base = GetCrossCoreAllocBase(op)) cross_core_alloc_bases.insert(base.get());
     if (As<TileType>(op->var_->GetType())) {
       VarDef d;
       d.kind = VarDef::kAssign;
@@ -629,7 +633,7 @@ class BranchGatherStorageIndex : public DefMapVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& assign) override {
-    if (auto pinned = GetPinnedAllocBase(assign)) explicit_bases.insert(pinned.get());
+    if (auto explicit_base = GetExplicitAllocBase(assign)) explicit_bases.insert(explicit_base.get());
     if (const auto call = As<Call>(assign->value_); call && call->HasAttr(kPipelineMembershipAttr)) {
       if (const auto memory = GetTypeMemRef(assign->var_->GetType()).value_or(nullptr)) {
         explicit_bases.insert(memory->base_.get());
@@ -822,11 +826,7 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
           pipeline_bases.insert((*memory)->base_.get());
         }
       }
-      if (const auto call = As<Call>(assign->value_); call && IsOp(call, "tile.alloc")) {
-        for (const auto& [name, value] : call->kwargs_) {
-          if (name == "pinned" && AnyCast<bool>(value, "pinned")) bases.insert(assign->var_.get());
-        }
-      }
+      if (auto base = GetExplicitAllocBase(assign)) bases.insert(base.get());
       IRVisitor::VisitStmt_(assign);
     }
   } contracts;
@@ -1461,6 +1461,7 @@ class LoopInputIsolation : public IRVisitor {
     names_.Collect(body, parameters);
     DefMapVisitor demand;
     demand.Run(body);
+    cross_core_bases_ = std::move(demand.cross_core_alloc_bases);
     if (protect_vec_joins && recurrence_only) {
       // A divergent Vec join still names its then input until yield repair. Index
       // provisional bases once so renames and forwarding carries are covered.
@@ -1570,6 +1571,7 @@ class LoopInputIsolation : public IRVisitor {
       // Flatten immutable renames/full-window views once in definition order.
       // Mutating aliases and partial windows do not establish value identity.
       if (identity) identity_roots_[statement->var_.get()] = IdentityRoot(source);
+      if (provisional_.count(source.get())) provisional_.insert(statement->var_.get());
       // Visit the expression through the demand filter: non-source operands
       // and reference attributes can be real observations even for a view.
       VisitExpr(statement->value_);
@@ -1581,7 +1583,11 @@ class LoopInputIsolation : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& branch) override {
     VisitExpr(branch->condition_);
     VisitControlFlowBody(branch->then_body_);
-    if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
+    RecordSharedYields(branch, branch->then_body_);
+    if (branch->HasElse()) {
+      VisitControlFlowBody(branch->else_body_);
+      RecordSharedYields(branch, branch->else_body_);
+    }
     for (const auto& result : branch->return_vars_) definitions_[result.get()] = ++order_;
   }
   void VisitStmt_(const SimtLaunchStmtPtr& launch) override {
@@ -1599,6 +1605,9 @@ class LoopInputIsolation : public IRVisitor {
     for (const auto& argument : loop->iter_args_) {
       VisitExpr(argument->initValue_);
       definitions_[argument.get()] = current_;
+      if (auto initial = AsVarLike(argument->initValue_); initial && provisional_.count(initial.get())) {
+        provisional_.insert(argument.get());
+      }
     }
     // Initializers execute once at entry, outside this loop's recurrence.
     const bool repeats = LoopMayExecute(loop, true);
@@ -1611,6 +1620,7 @@ class LoopInputIsolation : public IRVisitor {
     VisitControlFlowBody(loop->body_);
     if (repeats) loop_stack_.pop_back();
     loop_ends_[loop.get()] = order_;
+    if (!cross_core_bases_.empty() && LoopMayExecute(loop, false)) RecordSharedYields(loop, loop->body_);
     for (const auto& result : loop->return_vars_) definitions_[result.get()] = ++order_;
   }
 
@@ -1635,9 +1645,34 @@ class LoopInputIsolation : public IRVisitor {
  private:
   bool recurrence_only_ = false;
   std::set<const Var*> join_result_bases_;
+  std::set<const Var*> cross_core_bases_;
   const IRNode* current_statement_ = nullptr;
   std::map<const IRNode*, std::set<VarPtr>> payload_observations_;
   std::map<const Var*, VarPtr> identity_roots_;
+  std::set<const Var*> provisional_;
+
+  [[nodiscard]] bool HasStableWindow(const VarPtr& source, const MemRefPtr& window) const {
+    if (!source || provisional_.count(source.get())) return false;
+    const auto tile = GetTileTypeWithMemRef(source->GetType());
+    return tile && SamePhysicalWindow(GetDefinedMemRef(tile), window);
+  }
+
+  // InitMemRef borrows the then arm's or initializer's window until yield
+  // repair. A shared result is stable only if every incoming value agrees.
+  void RecordSharedYields(const ControlFlowStmtPtr& owner, const ControlFlowBodyPtr& body) {
+    if (cross_core_bases_.empty()) return;
+    const auto count = std::min(owner->return_vars_.size(), body->yield_values_.size());
+    for (size_t i = 0; i < count; ++i) {
+      const auto& result = owner->return_vars_[i];
+      const auto tile = GetTileTypeWithMemRef(result->GetType());
+      if (!tile) continue;
+      const auto window = GetDefinedMemRef(tile);
+      if (cross_core_bases_.count(window->base_.get()) &&
+          !HasStableWindow(AsVarLike(body->yield_values_[i]), window)) {
+        provisional_.insert(result.get());
+      }
+    }
+  }
 
   [[nodiscard]] VarPtr IdentityRoot(const VarPtr& value) const {
     auto root = identity_roots_.find(value.get());
@@ -1672,6 +1707,14 @@ class LoopInputIsolation : public IRVisitor {
         return reachable != reachable_indexes_.end() &&
                reachable->second.HasAfter(position + 1, order_, reverse_order_.at(loop.get()));
       };
+      // A peer may observe this slot even without a local read of the seed.
+      // Only an in-place yield can keep the carry on the shared allocation.
+      bool protect_cross_core = false;
+      if (cross_core_bases_.count(base)) {
+        const auto& values = loop->body_->yield_values_;
+        const auto value = i < values.size() ? AsVarLike(values[i]) : nullptr;
+        protect_cross_core = value != loop->iter_args_[i] && !HasStableWindow(value, memref);
+      }
       if (recurrence_only_) {
         // A later join repair cannot undo an inner producer already retargeted
         // to the old tile. Isolate the carry before propagating its destination.
@@ -1680,14 +1723,16 @@ class LoopInputIsolation : public IRVisitor {
         // read seed payloads with a private carry when a legal entry copy exists;
         // unsupported spaces retain the retarget guard and explicit copy error.
         const auto memory = tile->GetMemorySpace();
-        if ((nested_observation || protect_join) && memory && IsTileMoveEverSupported(*memory, *memory)) {
+        if ((nested_observation || protect_join || protect_cross_core) && memory &&
+            IsTileMoveEverSupported(*memory, *memory)) {
           isolate.insert(i);
         }
         // Equivalent conditional results can share storage until two loop
         // carries need to update them independently. Include their provisional
         // windows in the overlap sweep before retargeting any loop producer.
         if (!join_result_bases_.count(base) || isolate.count(i)) continue;
-      } else if (incoming_bases_.count(base) != 0 || nested_observation || observed_after()) {
+      } else if (incoming_bases_.count(base) != 0 || nested_observation || observed_after() ||
+                 protect_cross_core) {
         isolate.insert(i);
       }
       auto offset = As<ConstInt>(memref->byte_offset_);
@@ -1843,7 +1888,7 @@ class TopDownRetargeter {
 
       void VisitExpr(const ExprPtr&) override {}
       void VisitStmt_(const AssignStmtPtr& assign) override {
-        if (auto base = GetPinnedAllocBase(assign)) protected_bases.insert(base.get());
+        if (auto base = GetExplicitAllocBase(assign)) protected_bases.insert(base.get());
         if (auto call = As<Call>(assign->value_);
             call && !call->GetAttr<std::string>(kPipelineMembershipAttr, std::string()).empty()) {
           protected_bases.insert(SelectionConstraints::BaseOf(assign->var_.get()));
@@ -1883,7 +1928,7 @@ class TopDownRetargeter {
     // authoritative declaration contract. Preserve those output bindings.
     if (auto body = As<SeqStmts>(func_body)) {
       for (const auto& stmt : body->stmts_) {
-        if (auto base = GetPinnedAllocBase(stmt)) protected_branch_bases_.insert(base.get());
+        if (auto base = GetExplicitAllocBase(stmt)) protected_branch_bases_.insert(base.get());
       }
     }
     VisitBranchStorage(func_body, allocations);
@@ -1931,8 +1976,11 @@ class TopDownRetargeter {
       if (!SamePhysicalWindow(result_ref, then_ref)) continue;
       const bool declared = result_ref->is_pinned_ || index.explicit_bases.count(result_base);
       if (declared && result_ref != then_ref) continue;
+      // A peer may observe this window through a different descriptor. Even a
+      // branch-local shared slot must not become an implicit copy destination.
+      const bool shared = IsCrossCoreAllocation(then_ref);
       const bool slotted = result_ref->slot_count_ != 1 || result_ref->slot_index_;
-      if (slotted) {
+      if (slotted && !shared) {
         // A slot supplied by a producer inside the arm is a fixed branch
         // destination. Leave conflicting sibling slices to yield validation.
         // Follow views first: an arm-local slice may still name an incoming tile.
@@ -1941,7 +1989,7 @@ class TopDownRetargeter {
           continue;
         }
       }
-      const bool preserve = HasIndependentExternalUseAfterIf(branch, result, then_value);
+      const bool preserve = shared || HasIndependentExternalUseAfterIf(branch, result, then_value);
       if (!preserve && branch->return_vars_.size() == 1) continue;
       // A sibling may need the inherited bytes even without an external
       // read. A unique use and sole definition of the gather allocation
@@ -2016,6 +2064,8 @@ class TopDownRetargeter {
   std::map<const Var*, size_t> storage_handle_counts_;
   std::map<const Var*, const Var*> branch_storage_handle_bases_;
   std::set<const Var*> protected_branch_bases_;
+  std::set<const Var*> explicit_alloc_bases_;
+  std::set<const Var*> cross_core_alloc_bases_;
   uint64_t branch_storage_counter_ = 0;
 
   void BuildAnalysis(const StmtPtr& func_body, bool index_branch_storage = false) {
@@ -2030,6 +2080,8 @@ class TopDownRetargeter {
     defs_ = std::move(def_v.defs);
     stmt_order_ = std::move(def_v.stmt_order);
     stmt_end_order_ = std::move(def_v.stmt_end_order);
+    explicit_alloc_bases_ = def_v.explicit_alloc_bases;
+    cross_core_alloc_bases_ = def_v.cross_core_alloc_bases;
     analysis_root_ = def_v.root;
 
     ReverseBranchOrderVisitor reverse_v;
@@ -3016,11 +3068,36 @@ class TopDownRetargeter {
     return GetDefinedMemRef(tile)->base_.get();
   }
 
+  [[nodiscard]] bool IsExplicitAllocation(const MemRefPtr& memref) const {
+    return memref &&
+           (memref->is_pinned_ || (memref->base_ && explicit_alloc_bases_.count(memref->base_.get()) != 0));
+  }
+
+  [[nodiscard]] bool IsCrossCoreAllocation(const MemRefPtr& memref) const {
+    return memref && memref->base_ && cross_core_alloc_bases_.count(memref->base_.get()) != 0;
+  }
+
+  /// Whether storage currently bound to `current` may be retargeted onto `target`.
+  ///
+  /// Same physical window (same root, slot count/index, offset, and size) is
+  /// always allowed. Across distinct windows, never move an author-declared
+  /// (`pinned`), cross-core (`shared_id`), or remote (`is_remote`) binding onto
+  /// another root/slot/window, and never redirect an unannotated write into a
+  /// cross-core shared or remote proxy allocation.
+  [[nodiscard]] bool CanRetargetStorage(const MemRefPtr& current, const MemRefPtr& target) const {
+    if (SamePhysicalWindow(current, target)) return true;
+    if (IsExplicitAllocation(current)) return false;
+    if (IsCrossCoreAllocation(target)) return false;
+    return true;
+  }
+
   /// Attempts to rewrite `var`'s MemRef to `target` by walking its producer chain.
   /// Returns true if var already has target MemRef or a rewrite was planned.
   bool TryRetargetVar(const VarPtr& var, const MemRefPtr& target, std::optional<MemorySpace> target_memory) {
-    if (SamePhysicalWindow(CurrentMemRef(var), target)) return true;  // already aligned
-    if (!visiting_.insert(var).second) return false;                  // cycle
+    const auto current = CurrentMemRef(var);
+    if (SamePhysicalWindow(current, target)) return true;  // already aligned
+    if (!CanRetargetStorage(current, target)) return false;
+    if (!visiting_.insert(var).second) return false;  // cycle
     struct Guard {
       std::set<VarPtr>* s;
       VarPtr v;
@@ -3055,6 +3132,7 @@ class TopDownRetargeter {
   bool RetargetAssign(const VarPtr& var, const VarDef& def, const MemRefPtr& target,
                       std::optional<MemorySpace> target_memory, bool check_liveness = true,
                       const Var* original_base = nullptr) {
+    if (!CanRetargetStorage(CurrentMemRef(var), target)) return false;
     auto assign = As<AssignStmt>(def.assign_stmt);
     INTERNAL_CHECK_SPAN(assign, var->span_) << "Internal error: kAssign VarDef must carry an AssignStmt";
     auto call = As<Call>(assign->value_);

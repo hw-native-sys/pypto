@@ -110,7 +110,7 @@ DDR ──────────► Vec ────────────�
 | `pl.create_tile(shape, dtype, ...)` | — | 分配片上缓冲区 |
 | `pl.create_l1(...)` | — | 显式在 L1 上分配 |
 
-一个被放置好的缓冲区在 IR 里由 `pl.MemRef` 描述 —— 空间加上分配器指派的地址。你很少需要自己写它；它出现在读 printed IR 和看 memory map 的时候。
+一个被放置好的缓冲区在 IR 里由 `pl.MemRef` 描述 —— 空间加上分配器指派的地址，以及它的作用域 `pl.MemRefScope`（单核内的 `Local` 或配对 AIC/AIV 核间共享的 `Group`）。你很少需要自己写它；它出现在读 printed IR 和看 memory map 的时候。
 
 `offsets` 与 `shape` 是被搬运的那块张量区域 —— 偏移是**张量**内的偏移，shape 是结果 tile 的尺寸。
 

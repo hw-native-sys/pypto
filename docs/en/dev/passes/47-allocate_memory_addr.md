@@ -35,7 +35,7 @@ and this pass consumes the allocation identities from
 
 | C++ | Python | Level |
 | --- | ------ | ----- |
-| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | Function-level |
+| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | Program-level |
 
 **Factory function**:
 
@@ -74,6 +74,20 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
    offsets and slot metadata. The IR mutator rewrites references in types,
    operands and call attributes together and sets the resolved `base` on
    `system.reserve_buffer`.
+
+### Shared on-chip storage
+
+The pass first places local roots on each core and records the owner's
+base for each `shared_id`. Both `PYPTO` and `DSA_RP` exclude remote
+proxies from local placement. A second traversal applies the owner's base
+plus each peer view's relative offset. This also works when both kernels
+own storage for each other or the peer has no local allocations.
+
+For example, a 1,024-byte reservation at the start of L1 leaves the first
+shared Mat slot at byte 1,024 or later on **both** cores. A typed view of
+the reservation keeps its own base. The verifier checks matching owners,
+sizes, slot counts and address bounds that can be determined statically.
+Direct sharing requires A5 and an in-tree planner.
 
 ### DSA-RP policy
 

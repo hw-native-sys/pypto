@@ -445,6 +445,23 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
   }
   const auto allocation_sizes = memref_collectors::CollectAllocSizes(func_body);
   const auto reserved = cross_core_pipe::CollectReservedMatBases(func_body);
+  // Single-slot pinned or cross-core shared allocations may be sized larger than
+  // any local member (e.g. from slot_bytes or a peer kernel's tile), so
+  // SpaceFootprint must honor their alloc statement capacity just like multi-slot
+  // pools. Ordinary single-slot allocations keep member-driven sizing.
+  std::set<const Var*> reserved_capacity_bases;
+  auto collect_reserved_base = [&](const StmtPtr& stmt) {
+    auto [assign, call] = MatchAllocStmt(stmt);
+    if (!call || !assign || !assign->var_) return;
+    if (call->GetKwarg<bool>("pinned", false) || !call->GetKwarg<std::string>("shared_id", "").empty()) {
+      reserved_capacity_bases.insert(assign->var_.get());
+    }
+  };
+  if (const auto top_level = As<SeqStmts>(func_body)) {
+    for (const auto& stmt : top_level->stmts_) collect_reserved_base(stmt);
+  } else {
+    collect_reserved_base(func_body);
+  }
 
   // Step 2: Build MemRef sharing groups (keyed by base_ Ptr identity)
   std::map<const Var*, std::vector<VarPtr>> memref_groups;
@@ -525,8 +542,11 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     interval.size = GetDefinedMemRef(representative_tile_type)->size_;
     // Reuse moves the complete allocation. Keep its capacity separate from
     // each slot's window size and from the author's pinned ownership contract.
-    if (has_slots) {
-      const auto capacity = allocation_sizes.find(GetDefinedMemRef(representative_tile_type)->base_.get());
+    // Pinned and shared single-slot allocations also carry authoritative alloc
+    // sizes that may exceed any single local member window.
+    const Var* base = GetDefinedMemRef(representative_tile_type)->base_.get();
+    if (has_slots || reserved_capacity_bases.count(base) > 0) {
+      const auto capacity = allocation_sizes.find(base);
       if (capacity != allocation_sizes.end()) interval.size = std::max(interval.size, capacity->second);
     }
 

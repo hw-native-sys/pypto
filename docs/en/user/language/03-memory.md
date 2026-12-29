@@ -123,8 +123,9 @@ the `tile.move` — you write it explicitly when you want to control where it ha
 | `pl.create_l1(...)` | — | Allocate in L1 explicitly |
 
 A placed buffer is described in the IR by a `pl.MemRef` — the space plus the address the
-allocator assigned. You rarely write one; it shows up when reading printed IR and in the
-memory map.
+allocator assigned, along with its `pl.MemRefScope` (`Local` within one kernel or `Group`
+when shared across paired AIC/AIV kernels). You rarely write one; it shows up when reading
+printed IR and in the memory map.
 
 `offsets` and `shape` are the region of the tensor being moved — the offsets are into the
 **tensor**, and the shape is the size of the resulting tile.

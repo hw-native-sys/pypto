@@ -473,8 +473,24 @@ static IRNodePtr DeserializeMemRef(const msgpack::object& fields_obj, msgpack::z
       slot_index = std::static_pointer_cast<const Expr>(ctx.DeserializeNode(slot_obj, zone));
     }
   }
+  std::optional<MemorySpace> declared_space = std::nullopt;
+  if (ctx.HasField(fields_obj, "declared_space")) {
+    const auto& space_obj = GET_FIELD_OBJ("declared_space");
+    if (!space_obj.is_nil()) {
+      declared_space = StringToMemorySpace(GET_FIELD(std::string, "declared_space"));
+    }
+  }
+  MemRefScope scope = MemRefScope::kLocal;
+  if (ctx.HasField(fields_obj, "scope")) {
+    const auto& scope_obj = GET_FIELD_OBJ("scope");
+    if (!scope_obj.is_nil()) {
+      scope = StringToMemRefScope(GET_FIELD(std::string, "scope"));
+    }
+  }
+  uint64_t slot_bytes =
+      ctx.HasField(fields_obj, "slot_bytes") ? GET_FIELD(uint64_t, "slot_bytes") : uint64_t{0};
   return std::make_shared<MemRef>(name_hint, base, byte_offset, size, span, is_pinned, slot_count,
-                                  std::move(slot_index));
+                                  std::move(slot_index), declared_space, scope, slot_bytes);
 }
 
 // Deserialize ConstInt

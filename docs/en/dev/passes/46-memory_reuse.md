@@ -182,6 +182,12 @@ After MemRef sharing, some MemRef objects become unreferenced (their variables n
 
 ## Declared allocations
 
+For shared on-chip storage, the owner reserves every slot even when its
+own views use fewer bytes. An `is_remote=True` declaration preserves the
+alias and slot checks on the peer without entering its packing or capacity
+calculation. A Mat view borrowed from `tile.from_buffer` still belongs to
+its reservation.
+
 Reuse is opportunistic: any two tiles whose lifetimes do not overlap are candidates
 for one buffer. That is the right default for capacity, but it is not free — two
 tiles sharing a buffer are ordered by a WAR dependency the source never asked for,
