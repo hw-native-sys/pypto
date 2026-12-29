@@ -65,13 +65,12 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 
 无论是否启用持久化，`worker.bind_tensors(compiled, *tensors)` 都会使用已注册的
 HOST 参数元数据绑定描述符，无需占用派发帧。调用方传入张量时跳过普通标量。
-若有外部窗口，绑定时会打包入口 `TaskArgs` 模板，普通标量对应的槽位填零。
+绑定时统一打包根任务的 `TaskArgs` 模板，普通标量对应的槽位填零。
 绑定持有输入对象和去重后的外部通信域。调用方负责管理绑定的生命周期和适用范围，
 详见[执行指南](../user/distributed/03-execution.md#跨次分发复用张量绑定)。
 
 `worker.submit(compiled, binding, *scalars)` 在选中的派发帧中保留绑定引用。
-该帧独立的 HOST 字典包含本帧的临时缓冲区、已绑定的描述符和本次 Python 标量值。
-若有外部窗口，每次执行都使用独立的入口参数对象。没有普通标量时由 Simpler 复制模板。
+每次执行都使用独立的入口参数对象。没有普通标量时由 Simpler 复制模板。
 有普通标量时 PyPTO 整体替换标量数组，保留窗口索引和通信域上下文后缀。
 每次执行仍检查通信域的存活状态，并运行 HOST 编排，重新构造组任务参数和依赖。
 
@@ -80,16 +79,13 @@ HOST 参数元数据绑定描述符，无需占用派发帧。调用方传入张
 在已经完成初始化的 `DistributedWorker`（包括 `persistent=True`）上，可以不重建
 常驻 `DeviceTensor` 与外部 `CommDomain` 窗口，直接动态注册、替换或注销程序：
 
-- `register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)`
+- `register_program(compiled, *, callbacks=None, window_sources=None)`
   会在调用 `simpler.Worker.register()` 广播 callable 之前，校验 platform、
   device IDs、runtime、sub-worker 容量、chip 与 HOST 域合并后的 SDMA 就绪条件
   （`_requires_sdma`）、`callbacks` 名称与签名、标准化后的 `window_sources`
   快照，以及 Direct MPI 限制。若任一 callable 注册失败，已注册的句柄会自动回滚。
-- **Fork 前 `FORK_SHM` 复用（`reuse_base_tensors_from`）**：子进程无法访问
-  `init()` 之后新创建的 host 共享内存。没有 HOST 临时张量的程序可直接注册。
-  否则必须传入一个仍在注册表中的 `reuse_base_tensors_from` 基准程序，且其
-  探测出的中间张量在键名、形状与 dtype 上完全一致。新程序会复用基准程序的两份
-  worker 全局 `_DispatchFrame` 槽位，即使之后注销基准程序，这些槽位依然有效。
+- **临时存储**。每次调用在当前 Simpler 作用域中通过 `orch.alloc` 分配 HOST 临时张量。
+  启动后注册的新程序可以使用与旧程序不同的临时张量数量、形状和数据类型。
 - **单调 `domain_prefix` 隔离与回收**：每个使用内部通信域的动态注册程序都会获
   得严格递增的 `p{k}:` 前缀，确保其保留的 `CommDomain` 不会与历史程序或外部域
   冲突。`unregister_program(compiled)` 会先排空在途派发（并发 `close()` 或存在
@@ -112,10 +108,10 @@ Simpler 缓存域句柄并在关闭时回收。旧版 HOST 产物需重新编译
 HOST 入口。每个入口以静态、连续 ND 的 `pld.DistributedTensor` 声明窗口。
 每次调用传入的 `DomainTensor` 决定域和槽位。
 
-schema 13 和 14 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
-冷加载时按这个顺序恢复 scalar 后缀。每个窗口占一个 scalar 槽，存放
-buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次为按小端编码的
-8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。
+schema 15 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
+根任务的 `TaskArgs` 按此顺序混排普通标量和窗口的缓冲区索引。标量后缀中每个窗口
+占三个 uint64 槽，依次保存按小端编码的 8 字节 owner ID、domain ID 和 generation。
+HOST 入口将普通参数一次性解包为局部变量。
 每次运行通过当前 orchestrator 查询各个不同的 ref，按成员取命名 buffer 和设备 ctx。
 HOST 编排从命名 buffer 的起点传递分布式窗口。
 两个派发帧可以引用同一窗口。PyPTO 在绑定或普通提交时校验窗口参数，每次提交时

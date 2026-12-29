@@ -163,7 +163,12 @@ L3 构建按 L2 重放；旧 L3 的 sidecar 会让 `DistributedCompiledProgram.f
 
 ## 重放 L3 / 分布式构建
 
-Worker 在调用 HOST 入口前将输入、输出和临时张量绑定为 Simpler 描述符。
+Worker 将输入和输出描述符打包到根任务的 `TaskArgs`。生成的 HOST 入口按形参顺序
+分别读取张量槽和标量槽，每个槽只解包一次。张量数组占用连续的张量槽，入口将它们绑定为
+一个元组。标量槽保存无符号位模式。入口按声明的位宽还原有符号整数、转换布尔值，并解码
+FP32 浮点值，包括按 FP32 传递的 FP16 和 BF16 参数。
+
+函数体在切片、任务派发、分支合流和循环迭代间传值时都使用 Python 局部变量。
 动态维度从 `x.shapes` 恢复。沿首维选取完整分片时生成 `x[r]`，循环中包含通信窗口操作时也适用。
 通用切片沿用源 Buffer 标识，根据起始字节偏移和元素步长计算视图。
 只有读写 CPU 数据的入口才导入 PyTorch 并创建 `ImportRegistry`。每次回调在首次访问操作数时建立映射，
@@ -177,17 +182,19 @@ Worker 假定共享存储在其生命周期内保持注册。
 更换存储或改变视图元数据会触发重新绑定。任务完成后，用 `copy_()` 原地更新数据仍可保留原绑定。
 注销程序时，Worker 会清除该程序缓存的 HOST 描述符。
 
-请重新编译旧的分布式程序再重放。HOST 入口不再接收通信域顺序张量，分配临时张量时也不再需要 rank 数。
-`from_dir` 在派发前检查 `distributed_meta.json`。普通签名使用 schema 12，带外部窗口的签名使用
-schema 13，带张量数组的签名使用 schema 14。
+重放前请重新编译使用 schema 12、13 或 14 的分布式程序。所有签名统一使用
+`distributed_meta.json` 的 schema 15。`from_dir` 在派发前校验有序形参元数据和生成的
+HOST 源码的摘要。即使两个输入的类型相同，交换它们也会改变摘要。
 
-生成的 `host_orch.py` 在模块加载时导入 Simpler 辅助函数，只绑定程序实际用到的窗口数据类型和
+生成的 `host_orch.py` 在模块加载时导入 Simpler 辅助函数，只绑定程序实际用到的张量数据类型和
 非默认张量标记。输入张量沿用 `TaskArgs.add_tensor` 和 `GroupTaskArgs.add_tensor` 的默认值
 `TensorArgType.INPUT`。每次调用 HOST 入口时，都会重新构造任务参数。
-`_intermediate_specs()` 为每个共享临时张量
-列出一组 `(name, shape, dtype_name)`，由调用方在 Worker 启动前分配。
-HOST 中 `pl.create_tensor` 的每一维都必须在编译期确定。如果形状取决于本次调用，
-请将该张量作为 HOST 参数传入。
+
+`tensor.create` 的处理函数在原赋值位置生成 `orch.alloc(shape, dtype).tensor(shape, dtype)`。
+形状可以依赖本次调用，未执行的分支不会分配内存。循环内有临时分配且没有跨迭代传递的
+描述符时，每次迭代使用独立的 `orch.scope()`。循环需要传递描述符时，临时张量在外层作用域
+分配，后续迭代和循环外的消费者都可以继续使用其别名。作用域结束且所有下游消费者执行完毕后，
+Simpler 回收存储。请在读取前写入所需的数据。
 
 在一次 HOST 调用中，所属实例、通信域 ID 和代次（generation）均相同的外部窗口共用通信域句柄和
 worker 到 rank 的映射。每个窗口保留自己的缓冲区索引和上下文参数。下次调用时，入口会重新解析通信域，
@@ -246,7 +253,7 @@ python build_output/<jit_dir>/debug/run.py
 所以改 `next_levels/rank0/ptoas/<unit>.pto`（或直接改 kernel cpp）会
 被识别，行为与单芯片完全一致。
 
-重建方式与上面单芯片一节相同，只凭 `distributed_meta.json`。
+重载时需要 `distributed_meta.json` 和与之匹配的 `orchestration/host_orch.py`。
 既可以一次性调用，也可以留作可复用对象：
 
 ```python
@@ -281,7 +288,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 
 ### 重载后重新绑定数组
 
-含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 14。`array_extent`
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 15。`array_extent`
 记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 

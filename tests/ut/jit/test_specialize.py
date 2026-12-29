@@ -818,7 +818,7 @@ def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
 
     # A worker permutation is part of the compiled HOST artifact's identity.
     source.write_text(code.replace("[1, 0]", "[0, 1]"))
-    with pytest.raises(ValueError, match="Tensor array metadata"):
+    with pytest.raises(ValueError, match="parameter metadata"):
         DistributedCompiledProgram.from_dir(tmp_path)
 
 

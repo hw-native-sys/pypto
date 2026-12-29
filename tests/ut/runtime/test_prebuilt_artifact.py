@@ -33,7 +33,12 @@ from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.compiled_program import _COMPILED_META_SCHEMA, CompiledProgram
-from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram, DistributedConfig
+from pypto.ir.distributed_compiled_program import (
+    _META_SCHEMA,
+    DistributedCompiledProgram,
+    DistributedConfig,
+    _host_entry_digest,
+)
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit._persistent import JITArtifactStore
@@ -100,6 +105,16 @@ def _chip(root: Path) -> None:
     )
 
 
+def _write_host_entry(root: Path, source: str) -> None:
+    """Pair a synthetic HOST callback with the fixture's empty public signature."""
+    entry = root / "orchestration/host_orch.py"
+    _write(entry, source)
+    path = root / "distributed_meta.json"
+    meta = json.loads(path.read_text())
+    meta["entry_digest"] = _host_entry_digest(entry, [])
+    _write(path, json.dumps(meta))
+
+
 def _generated(
     root: Path,
     kind: BuildKind,
@@ -131,9 +146,7 @@ def _generated(
             ),
         )
         _write(root / "distributed_meta.json", json.dumps(meta))
-        _write(
-            root / "orchestration/host_orch.py", "def entry(): pass\nentry._pypto_distributed_entry = True"
-        )
+        _write_host_entry(root, "def entry(): pass\nentry._pypto_distributed_entry = True")
 
 
 def _spec(kind=BuildKind.SINGLE_CHIP):
@@ -197,8 +210,7 @@ def test_single_chip_restore_rejects_distributed_config(tmp_path):
 
 def test_export_named_ready_chip_without_loading_host_entry(tmp_path, fake_runtime, monkeypatch):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
-    entry = tmp_path / "orchestration" / "host_orch.py"
-    entry.write_text("raise AssertionError('HOST entry loaded during CHIP export')\n")
+    _write_host_entry(tmp_path, "raise AssertionError('HOST entry loaded during CHIP export')\n")
     right = tmp_path / "next_levels" / "right" / "kernel_config.py"
     right.write_text(right.read_text().replace("function_name='entry'", "function_name='right_entry'"))
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
@@ -242,7 +254,7 @@ def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_
         config.write_text(config.read_text().replace("enable_sdma=True, ", ""))
     if host_sdma:
         entry = tmp_path / "orchestration/host_orch.py"
-        entry.write_text(entry.read_text() + "\nentry._requires_sdma = True\n")
+        _write_host_entry(tmp_path, entry.read_text() + "\nentry._requires_sdma = True\n")
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3", BuildKind.DISTRIBUTED)
 
     exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
@@ -251,8 +263,8 @@ def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_
 
 def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runtime, monkeypatch):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
-    _write(
-        tmp_path / "orchestration/host_orch.py",
+    _write_host_entry(
+        tmp_path,
         "def entry(orch, args, config, *, callables, sub_ids, _keep, world_size):\n"
         "    orch.record(args, config, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
@@ -2968,7 +2980,7 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     # must not inspect the tensor layout, aliases or packed scalar arguments.
     args = Mock(spec=["add_tensor", "add_scalar"])
     fake_runtime.interface.TaskArgs = Mock(return_value=args)
-    _write(tmp_path / "orchestration/host_orch.py", source)
+    _write_host_entry(tmp_path, source)
     dynamic = Mock()
     fixed = Mock()
     chips = {

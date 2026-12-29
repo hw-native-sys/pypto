@@ -182,8 +182,15 @@ loudly. Artifact trees are never deleted — only these markers.
 
 ## Replaying an L3 / distributed build
 
-The worker binds inputs, outputs and scratch tensors to Simpler
-descriptors before calling the entry. Dynamic extents come from `x.shapes`.
+The worker packs input and output descriptors into the root `TaskArgs`.
+The generated HOST entry reads each slot once, in declaration order within
+each of the tensor and scalar sequences. An array occupies consecutive tensor
+slots and becomes one tuple. Scalar slots contain unsigned bits. The prologue
+recovers signed values at their declared width, converts booleans and decodes
+FP32 values, including promoted FP16 and BF16 arguments.
+
+The body uses Python locals for slices, dispatch arguments, branch results
+and values carried between loop iterations. Dynamic extents come from the bound descriptor's `x.shapes`.
 A whole leading-axis selection uses `x[r]`, including when the loop also
 acquires communication windows. General slices preserve the source Buffer
 identity, byte offset and element strides. Only entries that read or write
@@ -204,20 +211,23 @@ view metadata triggers rebinding. After dispatch completes, updating values
 in place with `copy_()` preserves the binding. Unregistering a program drops
 its cached HOST descriptors.
 
-Recompile saved distributed programs before replay. The HOST entry no longer
-takes per-domain ordering tensors, and its scratch allocator takes no rank
-count. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
-schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays.
+Recompile distributed programs saved with schema 12, 13 or 14 before replay.
+`from_dir` requires schema 15 in `distributed_meta.json` for all signatures.
+It checks a digest over the ordered parameter metadata and the generated HOST
+source before dispatch. Swapping two inputs of the same type changes the digest.
 
 The generated `host_orch.py` imports Simpler helpers at module load and binds
-only the window data types and non-default tensor tags used by the program.
+only the tensor data types and non-default tensor tags used by the program.
 For input tensors, both `TaskArgs.add_tensor` and `GroupTaskArgs.add_tensor`
-default to `TensorArgType.INPUT`. Each HOST invocation builds fresh task
-arguments. The module's `_intermediate_specs()`
-lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
-caller can allocate it before Worker startup. Every dimension of a HOST
-`pl.create_tensor` must be a compile-time constant. For a shape that depends
-on the current call, pass the tensor as a HOST argument instead.
+default to `TensorArgType.INPUT`. Each HOST invocation builds fresh task arguments.
+
+The `tensor.create` handler emits `orch.alloc(shape, dtype).tensor(shape, dtype)`
+at the original assignment. The shape can depend on the current invocation.
+A skipped branch allocates nothing. A loop with local allocations and only
+scalar carries opens `orch.scope()` per iteration. When a loop carries a
+descriptor, allocations stay in the enclosing scope so a later iteration or
+consumer can use its aliases. Simpler reclaims storage after the scope ends
+and all downstream consumers finish. Initialize any bytes that will be read.
 
 Within one HOST invocation, external windows with the same owner instance,
 domain ID and generation share a domain handle and a worker-to-rank map.
@@ -286,8 +296,8 @@ The `.pto` → cpp splice and `.so` invalidation recurse into every
 `next_levels/{rank}/`, so editing `next_levels/rank0/ptoas/<unit>.pto` (or the
 kernel cpp directly) is picked up exactly as in the single-chip case.
 
-Reconstruction works as in the single-chip case above, from
-`distributed_meta.json` alone, in either a one-shot or a reusable shape:
+Reload the saved signature and its matching `orchestration/host_orch.py`
+for one-shot execution or for repeated calls on a prepared worker.
 
 ```python
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
@@ -324,7 +334,7 @@ correctness re-checks and L3 runtime diagnostics.
 
 ### Rebinding arrays after reload
 
-For a HOST signature containing tensor arrays, schema 14 of `distributed_meta.json`
+For a HOST signature containing tensor arrays, schema 15 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
 direction. Dynamic dimensions are stored as `-1`. The entry digest covers
 the generated HOST source, including ordered worker lists,
