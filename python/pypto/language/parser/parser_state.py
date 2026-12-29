@@ -71,6 +71,7 @@ class ParseCallbacks:
     body: Callable[[Sequence[ast.stmt]], None]
     assign: AssignCallback
     bind_unpack_target: Callable[[ast.expr, ir.Expr, ir.Span], list[ir.Var]]
+    bind_memrefs: Callable[[ast.Call, TypeResolver], ast.Call] | None
 
 
 class FunctionContext:

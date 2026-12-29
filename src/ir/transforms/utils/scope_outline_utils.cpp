@@ -666,6 +666,52 @@ VarPtr DescriptorBoundSymbol(const ExprPtr& dim) {
   return symbol;
 }
 
+/// A tile view and its slot can be the only uses of a runtime scalar.
+/// Deliberately skips ``TensorType::shape_`` so bare tensor dimension symbols
+/// remain governed by ``CaptureShapeDependencies``.
+void VisitRuntimeTypeUses(IRVisitor& visitor, const TypePtr& type) {
+  if (!type) return;
+  if (auto tuple = As<TupleType>(type)) {
+    for (const auto& elem : tuple->types_) VisitRuntimeTypeUses(visitor, elem);
+    return;
+  }
+  if (As<TileType>(type)) {
+    var_collectors::VisitTypeExprFields(visitor, type);
+    return;
+  }
+  if (auto shaped = As<ShapedType>(type); shaped && shaped->memref_.has_value()) {
+    const auto& memref = *shaped->memref_;
+    if (memref && memref->slot_index_.has_value() && *memref->slot_index_) {
+      visitor.VisitExpr(*memref->slot_index_);
+    }
+  }
+}
+
+/// Include the same runtime type dependencies in tail liveness and live-in capture.
+class RuntimeTypeVarDefUseCollector : public var_collectors::VarDefUseCollector {
+ public:
+  void VisitExpr(const ExprPtr& expr) override {
+    if (expr) VisitRuntimeTypeUses(*this, expr->GetType());
+    var_collectors::VarDefUseCollector::VisitExpr(expr);
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (auto assign = As<AssignStmt>(stmt); assign && assign->var_) {
+      VisitRuntimeTypeUses(*this, assign->var_->GetType());
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(control)) {
+        for (const auto& ia : loop->iter_args_) {
+          if (ia) VisitRuntimeTypeUses(*this, ia->GetType());
+        }
+      }
+      for (const auto& rv : control->return_vars_) {
+        if (rv) VisitRuntimeTypeUses(*this, rv->GetType());
+      }
+    }
+    var_collectors::VarDefUseCollector::VisitStmt(stmt);
+  }
+};
+
 /**
  * @brief Collect the *upward-exposed* uses of a subtree — variables read
  *        before the subtree (re)defines them.
@@ -690,6 +736,11 @@ VarPtr DescriptorBoundSymbol(const ExprPtr& dim) {
  */
 class UpwardExposedUseCollector : public IRVisitor {
  public:
+  void VisitExpr(const ExprPtr& expr) override {
+    if (!expr) return;
+    VisitRuntimeTypeUses(*this, expr->GetType());
+    IRVisitor::VisitExpr(expr);
+  }
   /// Live-in variables in first-read order. Deliberately the only iterable
   /// view: the membership set behind ``IsExternal`` is unordered, and the
   /// derived parameter list must stay deterministic.
@@ -749,33 +800,46 @@ class UpwardExposedUseCollector : public IRVisitor {
   void VisitExpr_(const IterArgPtr& op) override { RecordUse(op.get()); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    // The assigned value is evaluated before the target is bound.
+    // The assigned value and target type metadata (e.g. MemRef::slot_index_)
+    // are evaluated before the target is bound.
     if (op->value_) VisitExpr(op->value_);
+    if (op->var_) VisitRuntimeTypeUses(*this, op->var_->GetType());
     Define(op->var_);
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    // iter_arg init values are evaluated in the enclosing scope.
+    // Carry initializers and ForStmt bounds are evaluated in the enclosing scope.
     for (const auto& ia : op->iter_args_) {
-      if (ia->initValue_) VisitExpr(ia->initValue_);
+      if (ia && ia->initValue_) VisitExpr(ia->initValue_);
     }
     auto for_stmt = As<ForStmt>(op);
-    if (for_stmt) Define(for_stmt->loop_var_);
-    for (const auto& rv : op->return_vars_) Define(rv);
-    for (const auto& ia : op->iter_args_) Define(ia);
     if (for_stmt) {
       VisitExpr(for_stmt->start_);
       VisitExpr(for_stmt->stop_);
       VisitExpr(for_stmt->step_);
-    } else if (auto while_stmt = As<WhileStmt>(op)) {
+    }
+
+    // Header binders are in scope for carry type expressions, while conditions,
+    // and the loop body (mirroring verify_use_after_def.cpp).
+    const size_t loop_mark = journal_.size();
+    if (for_stmt) Define(for_stmt->loop_var_);
+    for (const auto& ia : op->iter_args_) Define(ia);
+    const size_t header_end = journal_.size();
+    for (const auto& ia : op->iter_args_) {
+      if (ia) VisitRuntimeTypeUses(*this, ia->GetType());
+    }
+    if (auto while_stmt = As<WhileStmt>(op)) {
       VisitExpr(while_stmt->condition_);
     }
     VisitControlFlowBody(op->body_);
+
+    // Plain loops export their body definitions. SSA loops export only their results.
+    ForgetDefinitions(loop_mark, op->return_vars_.empty() ? header_end : journal_.size());
+    DefineResults(op->return_vars_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    for (const auto& rv : op->return_vars_) Define(rv);
     // Walk both arms from the same incoming state so a read on one arm is never
     // masked by a write on the other, then join on *must*-definitions: a
     // variable written by only one arm may still carry its incoming value.
@@ -783,12 +847,14 @@ class UpwardExposedUseCollector : public IRVisitor {
     // Bound to a local so the optional's engagement is provable at the use:
     // through `op->`, the analysis cannot tie the guard to the access.
     const auto& else_body = op->else_body_;
-    if (!op->HasElse()) return;
-    const std::vector<const Var*> else_new = VisitBranchIsolated(else_body);
-    const std::unordered_set<const Var*> then_set(then_new.begin(), then_new.end());
-    for (const auto* var : else_new) {
-      if (then_set.count(var) > 0) Define(var);
+    if (op->HasElse()) {
+      const std::vector<const Var*> else_new = VisitBranchIsolated(else_body);
+      const std::unordered_set<const Var*> then_set(then_new.begin(), then_new.end());
+      for (const auto* var : else_new) {
+        if (then_set.count(var) > 0) Define(var);
+      }
     }
+    DefineResults(op->return_vars_);
   }
 
  private:
@@ -812,6 +878,25 @@ class UpwardExposedUseCollector : public IRVisitor {
     if (var && defined_.insert(var).second) journal_.push_back(var);
   }
 
+  // All sibling results are in scope before evaluating their types, as in VerifyUseAfterDef.
+  void DefineResults(const std::vector<VarPtr>& results) {
+    for (const auto& result : results) Define(result);
+    for (const auto& result : results) {
+      if (result) VisitRuntimeTypeUses(*this, result->GetType());
+    }
+  }
+
+  // Only membership matters within the current scope. Fill holes from the end so
+  // removing a loop header never shifts the entire body at each nesting level.
+  void ForgetDefinitions(size_t begin, size_t end) {
+    while (end > begin) {
+      --end;
+      defined_.erase(journal_[end]);
+      journal_[end] = journal_.back();
+      journal_.pop_back();
+    }
+  }
+
   /// Visit `body`, then roll back every definition it introduced and return
   /// them. Undoing via the insertion journal (rather than copying ``defined_``
   /// per arm) keeps the walk linear in the branch's own size; total work is
@@ -821,14 +906,13 @@ class UpwardExposedUseCollector : public IRVisitor {
     const size_t mark = journal_.size();
     VisitControlFlowBody(body);
     std::vector<const Var*> introduced(journal_.begin() + static_cast<std::ptrdiff_t>(mark), journal_.end());
-    for (const auto* var : introduced) defined_.erase(var);
-    journal_.resize(mark);
+    ForgetDefinitions(mark, journal_.size());
     return introduced;
   }
 
   std::unordered_set<const Var*> live_in_;  ///< membership view of `ordered`
   std::unordered_set<const Var*> defined_;
-  std::vector<const Var*> journal_;  ///< insertion order, for branch rollback
+  std::vector<const Var*> journal_;  ///< Definitions grouped by active lexical scope.
 };
 
 }  // namespace
@@ -997,7 +1081,7 @@ StmtPtr ScopeOutliner::VisitStmt_(const SeqStmtsPtr& op) {
     // needs to leak out. Empty when nothing at this position can read it.
     std::unordered_set<const Var*> after_refs;
     if (needs_tail_uses[i]) {
-      var_collectors::VarDefUseCollector after_ref_collector;
+      RuntimeTypeVarDefUseCollector after_ref_collector;
       for (size_t j = i + 1; j < op->stmts_.size(); ++j) {
         if (dropped_indices.count(j)) continue;
         after_ref_collector.VisitStmt(op->stmts_[j]);

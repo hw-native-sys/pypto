@@ -10,7 +10,7 @@
 """AST entry point composing focused DSL parsers and shared parse services."""
 
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NoReturn, cast
 
 from pypto._function_attrs import AUTO_SCOPE_ATTR, DISPATCH_LEVEL_ATTR, EXTERNAL_SOURCE_ATTR
@@ -70,8 +70,10 @@ from .syntax_helpers import (
     references_ir_binding,
 )
 from .type_resolver import (
+    MemRefSymbols,
     TypeResolver,
     _is_dump_call,  # noqa: PLC2701
+    is_memref_param_annotation,
 )
 from .type_semantics import (
     ShapeDimAliasExpander,
@@ -201,6 +203,9 @@ class ASTParser:
         dyn_var_cache: dict[str, ir.Var] | None = None,
         pending_comments: dict[int, list[tuple[int, str]]] | None = None,
         alloc_window_buffer_names: set[str] | None = None,
+        bind_memrefs: Callable[[ast.Call, TypeResolver], ast.Call] | None = None,
+        memref_symbols: MemRefSymbols | None = None,
+        default_memref_scope: ir.MemRefScope | None = None,
     ):
         """Initialize AST parser.
 
@@ -225,12 +230,18 @@ class ASTParser:
             alloc_window_buffer_names: Optional shared set of declared buffer names
                 (``pld.tensor.alloc_window_buffer`` LHS). Shared across all functions in
                 a ``@pl.program`` to enforce program-wide name uniqueness.
+            bind_memrefs: Specialize program method calls in the current lexical scope.
+            memref_symbols: Declarations shared by one kernel or Group and its helpers.
+            default_memref_scope: Optional default scope for body-local ``pl.MemRef``
+                declarations (overrides the function-type default for Group launch wrappers).
         """
         self.span_tracker = SpanTracker(source_file, source_lines, line_offset, col_offset)
         self.scope_manager = ScopeManager(strict_ssa=strict_ssa)
+        self._default_memref_scope = default_memref_scope
         self.expr_evaluator = ExprEvaluator(
             closure_vars=closure_vars or {},
             span_tracker=self.span_tracker,
+            scope_lookup=self.scope_manager.lookup_var,
         )
         self.type_resolver = TypeResolver(
             expr_evaluator=self.expr_evaluator,
@@ -238,6 +249,7 @@ class ASTParser:
             span_tracker=self.span_tracker,
             dyn_var_cache=dyn_var_cache,
             parse_expression=self.parse_expression,
+            memref_symbols=memref_symbols,
         )
         self.builder = IRBuilder()
         self.services = ParserServices(
@@ -250,6 +262,7 @@ class ASTParser:
             self._parse_body_siblings,
             self._assign_or_let,
             self._bind_unpack_target,
+            bind_memrefs,
         )
         self.comments = SourceCommentTracker(
             span_tracker=self.span_tracker, pending_comments=pending_comments
@@ -410,6 +423,7 @@ class ASTParser:
         inline_body: str | None = None,
         requires_runtime_binding: bool = False,
         signature_only: bool = False,
+        prebound_memrefs: dict[str, ir.MemRef] | None = None,
     ) -> ir.Function:
         """Parse function definition and build IR.
 
@@ -453,6 +467,7 @@ class ASTParser:
 
         # Enter function scope
         self.scope_manager.enter_scope("function")
+        self._bind_prebound_memrefs(prebound_memrefs)
 
         # Forward-sticky selective tensor dump (simpler#844): a
         # ``pl.dump_tag(t)`` statement (handled in ``_handle_dump_tag``) records
@@ -858,6 +873,11 @@ class ASTParser:
                 span=self.span_tracker.get_span(stmt),
                 hint="Provide a value for the assignment",
             )
+        if is_memref_param_annotation(stmt.annotation) and self._try_parse_body_local_memref(
+            var_name, stmt.value, span
+        ):
+            return
+
         # Resolve the LHS once, including the normal Ptr marker. A direct
         # reservation needs this type before the RHS defaults to an INT32 FIFO.
         ann = stmt.annotation
@@ -894,7 +914,7 @@ class ASTParser:
             # so ``res: pl.Tuple[..., TASK_ID] = pl.submit(...)`` actually
             # validates the annotation against the inferred Submit return
             # type the way every other annotated RHS does.
-            value_expr = self.calls.build_submit_single_lhs_expr(stmt.value)
+            value_expr = self.calls.build_submit_expr(stmt.value)
         elif is_pl_call(stmt.value, "spmd_submit"):
             if not isinstance(stmt.target, ast.Name):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ParserSyntaxError(
@@ -902,7 +922,7 @@ class ASTParser:
                     span=self.span_tracker.get_span(stmt.target),
                     hint="Use `result: pl.Tuple[..., TASK_ID] = pl.spmd_submit(self.kernel, core_num=N)`.",
                 )
-            value_expr = self.calls.build_submit_single_lhs_expr(stmt.value, is_spmd=True)
+            value_expr = self.calls.build_submit_expr(stmt.value, is_spmd=True)
         else:
             value_expr = self.parse_expression(stmt.value)
 
@@ -1363,6 +1383,9 @@ class ASTParser:
                     return
                 if is_pl_call(stmt.value, "spmd_submit"):
                     self.calls.parse_submit_single_lhs(target, stmt.value, is_spmd=True)
+                    return
+
+                if self._try_parse_body_local_memref(var_name, stmt.value, span):
                     return
 
                 # Check if this is a yield assignment: var = pl.yield_(...)
@@ -1923,6 +1946,14 @@ class ASTParser:
         var = self.scope_manager.lookup_var(var_name)
 
         if var is not None:
+            if isinstance(var, ir.MemRef) and var.is_pinned_:
+                raise ParserTypeError(
+                    f"Declared pl.MemRef '{var_name}' is a compile-time handle and cannot be used as a "
+                    "runtime value",
+                    span=self.span_tracker.get_span(name),
+                    hint=f"Use {var_name}.tile(...) / {var_name}[slot].tile(...) or pass it to a "
+                    "pl.MemRef parameter",
+                )
             return var
 
         # Fall back to closure variables
@@ -2222,11 +2253,12 @@ class ASTParser:
         if isinstance(func, ast.Attribute):
             # Check for self.method_name pattern
             if isinstance(func.value, ast.Name) and func.value.id == "self":
-                span = self.span_tracker.get_span(call)
-                # Plain ``self.kernel(...)`` is fire-and-forget — no producer
-                # TaskId and ``deps=`` is rejected. Use ``pl.submit(...)`` to
-                # capture a TaskId and attach explicit dependency edges.
-                return self.calls.parse_kernel_call(func, call.args, call.keywords, span, as_submit=False)
+                return self.calls.parse_kernel_call(call, as_submit=False)
+
+            if func.attr == "tile":
+                memref = self.type_resolver.try_resolve_memref(func.value)
+                if memref is not None:
+                    return self._parse_memref_tile_view(memref, call)
 
             # Handle pl.tensor.*, pl.tile.*, and pl.* operation calls
             return self.ops.parse_op_call(call)
@@ -2247,6 +2279,183 @@ class ASTParser:
             span=self.span_tracker.get_span(call),
             hint="Use pl.* operations, pl.yield_(), self.method() for cross-function calls, "
             "or call an external @pl.function / @pl.inline by name",
+        )
+
+    def _bind_prebound_memrefs(self, prebound_memrefs: dict[str, ir.MemRef] | None) -> None:
+        if not prebound_memrefs:
+            return
+        for mr_name, mr_val in prebound_memrefs.items():
+            self.scope_manager.define_var(mr_name, mr_val, allow_redef=True)
+
+    def _try_parse_body_local_memref(self, var_name: str, value: ast.expr, span: ir.Span) -> bool:
+        """Bind ``var_name = pl.MemRef(...)`` in scope without emitting IR."""
+        if not self.type_resolver._is_memref_node(value):
+            return False
+        if self._default_memref_scope is not None:
+            default_scope = self._default_memref_scope
+        elif self.function.func_type == ir.FunctionType.Group:
+            default_scope = ir.MemRefScope.Group
+        else:
+            default_scope = ir.MemRefScope.Local
+        memref = self.type_resolver.resolve_memref(value, default_name=var_name, default_scope=default_scope)
+        if not memref.is_pinned_:
+            raise ParserTypeError(
+                f"Body-local MemRef declaration '{var_name}' must use a declaration form "
+                "(not a 3-argument resolved MemRef)",
+                span=span,
+                hint="Use pl.MemRef(pl.Mem.<space>, slots=N) or pl.MemRef('name', slots=N)",
+            )
+        self.scope_manager.define_var(var_name, memref, span=span)
+        return True
+
+    def _extract_memref_tile_args(
+        self, call: ast.Call, span: ir.Span
+    ) -> tuple[ast.expr, ast.expr, dict[str, ast.expr]]:
+        """Validate and unpack ``MemRef.tile(shape, dtype, ...)`` arguments."""
+        if len(call.args) > 2:
+            raise ParserTypeError(
+                f"MemRef.tile() takes at most 2 positional arguments (shape, dtype), got {len(call.args)}",
+                span=span,
+            )
+
+        allowed_kw = {"shape", "dtype", "view", "valid_shape", "offset", "memory"}
+        kw_map: dict[str, ast.expr] = {}
+        for kw in call.keywords:
+            if kw.arg is None or kw.arg not in allowed_kw:
+                raise ParserTypeError(
+                    f"Unsupported keyword argument '{kw.arg}' in MemRef.tile()",
+                    span=span,
+                    hint="Supported keywords: view, valid_shape, offset, memory",
+                )
+            if kw.arg in kw_map:
+                raise ParserTypeError(f"Duplicate keyword argument '{kw.arg}' in MemRef.tile()", span=span)
+            kw_map[kw.arg] = kw.value
+
+        def pick_required(index: int, name: str) -> ast.expr:
+            if len(call.args) > index:
+                if name in kw_map:
+                    raise ParserTypeError(
+                        f"MemRef.tile() got multiple values for argument '{name}'", span=span
+                    )
+                return call.args[index]
+            if name in kw_map:
+                return kw_map[name]
+            raise ParserTypeError(f"MemRef.tile() missing required argument '{name}'", span=span)
+
+        shape_node = pick_required(0, "shape")
+        dtype_node = pick_required(1, "dtype")
+        # Normalize explicit `None` and compile-time `None` constants to omitted
+        # optional arguments before mutual-exclusion checks and resolution.
+        for opt in ("view", "valid_shape", "memory"):
+            if opt in kw_map and self.type_resolver._is_compile_time_none(kw_map[opt]):
+                del kw_map[opt]
+        if "view" in kw_map and "valid_shape" in kw_map:
+            raise ParserTypeError(
+                "Specify either 'view' or 'valid_shape' in MemRef.tile(), not both",
+                span=span,
+            )
+        return shape_node, dtype_node, kw_map
+
+    def _resolve_memref_tile_view_arg(
+        self,
+        kw_map: dict[str, ast.expr],
+        shape_exprs: list[ir.Expr],
+        memory_space: ir.MemorySpace,
+    ) -> ir.TileView | None:
+        """Resolve optional ``view=`` or ``valid_shape=`` keyword on ``MemRef.tile()``."""
+        if "view" in kw_map:
+            return self.type_resolver._resolve_tileview(kw_map["view"], shape_exprs, memory_space)
+        if "valid_shape" not in kw_map:
+            return None
+        vs_node = kw_map["valid_shape"]
+        synthetic_view = ast.copy_location(
+            ast.Call(
+                func=ast.Name(id="TileView", ctx=ast.Load()),
+                args=[],
+                keywords=[ast.keyword(arg="valid_shape", value=vs_node)],
+            ),
+            vs_node,
+        )
+        return self.type_resolver._resolve_tileview(synthetic_view, shape_exprs, memory_space)
+
+    def _parse_memref_tile_view(self, memref: ir.MemRef, call: ast.Call) -> ir.Expr:
+        """Lower ``mr.tile(shape, dtype, ...)`` / ``mr[slot].tile(...)`` to a pinned ``tile.create``."""
+        span = self.span_tracker.get_span(call)
+        if not memref.is_pinned_:
+            raise ParserTypeError(
+                "Only a declared pl.MemRef supports .tile(...)",
+                span=span,
+                hint="Declare it with pl.MemRef(pl.Mem.<space>, slots=N) before calling .tile(...)",
+            )
+        if memref.slot_count_ > 1 and memref.slot_index_ is None:
+            raise ParserTypeError(
+                f"Multi-slot MemRef '{memref.base_.name_hint}' requires selecting a slot "
+                "before calling .tile(...)",
+                span=span,
+                hint="Use mr[slot].tile(shape, dtype, ...)",
+            )
+
+        shape_node, dtype_node, kw_map = self._extract_memref_tile_args(call, span)
+        shape_items = self.type_resolver._parse_shape(shape_node)
+        shape_exprs = [
+            ir.ConstInt(dim, DataType.INDEX, span) if isinstance(dim, int) else dim for dim in shape_items
+        ]
+        dtype = self.type_resolver.resolve_dtype(dtype_node)
+
+        explicit_ms = (
+            self.type_resolver._resolve_memory_space(kw_map["memory"]) if "memory" in kw_map else None
+        )
+        if (
+            explicit_ms is not None
+            and memref.declared_space_ is not None
+            and explicit_ms != memref.declared_space_
+        ):
+            raise ParserTypeError(
+                f"MemRef.tile() memory space ({explicit_ms.name}) conflicts with MemRef declared space "
+                f"({memref.declared_space_.name})",
+                span=span,
+            )
+        memory_space = explicit_ms if explicit_ms is not None else memref.declared_space_
+        if memory_space is None:
+            raise ParserTypeError(
+                "MemRef.tile() requires a memory space; declare pl.MemRef(pl.Mem.<space>, ...) "
+                "or pass memory=pl.Mem.<space>",
+                span=span,
+            )
+
+        offset_bytes = 0
+        if "offset" in kw_map:
+            offset_bytes = self.type_resolver.resolve_decl_offset(kw_map["offset"], span)
+        memref = self.type_resolver.bind_tile_memref(memref, memory_space)
+        base_offset = int(memref.byte_offset_.value) if isinstance(memref.byte_offset_, ir.ConstInt) else 0
+        bound_memref = ir.MemRef(
+            memref.base_,
+            base_offset + offset_bytes,
+            0,
+            span,
+            is_pinned=True,
+            slots=memref.slot_count_,
+            slot=memref.slot_index_,
+            declared_space=memory_space,
+            scope=memref.scope_,
+            slot_bytes=memref.slot_bytes_,
+        )
+
+        tile_view = self._resolve_memref_tile_view_arg(kw_map, shape_exprs, memory_space)
+        base_call = ir.create_op_call(
+            "tile.create",
+            [ir.MakeTuple(shape_exprs, span)],
+            {"dtype": dtype, "target_memory": memory_space},
+            span,
+        )
+        final_view = (
+            tile_view
+            if tile_view is not None
+            else (base_call.type.tile_view if isinstance(base_call.type, ir.TileType) else None)
+        )
+        result_type = ir.TileType(shape_exprs, dtype, bound_memref, final_view, memory_space)
+        return ir.Call(
+            base_call.op, base_call.args, dict(base_call.kwargs), base_call.attrs, result_type, span
         )
 
     def parse_attribute(self, attr: ast.Attribute) -> ir.Expr:

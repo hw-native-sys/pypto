@@ -10,7 +10,7 @@
 """Centralized expression evaluator for resolving Python expressions against closure variables."""
 
 import ast
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from pypto.pypto_core import DataType, ir
@@ -19,6 +19,7 @@ from ..typing.dynamic import DynVar
 from ..typing.scalar import Scalar
 from .diagnostics import BUG_CLASS_EXCEPTIONS, ParserTypeError
 from .span_tracker import get_span_or_unknown
+from .syntax_helpers import references_ir_binding
 
 if TYPE_CHECKING:
     from .span_tracker import SpanTracker
@@ -56,14 +57,18 @@ class ExprEvaluator:
         self,
         closure_vars: dict[str, Any],
         span_tracker: "SpanTracker | None" = None,
+        scope_lookup: Callable[[str], object | None] | None = None,
     ):
         """Initialize expression evaluator.
 
         Args:
             closure_vars: Variables from the enclosing scope
             span_tracker: Optional span tracker for source locations in errors
+            scope_lookup: Current DSL bindings that shadow names in the Python closure
+                when folding via ``try_eval_expr`` / ``try_eval_as_ir``
         """
         self.closure_vars = closure_vars
+        self.scope_lookup = scope_lookup
         self.span_tracker = span_tracker
         self.dynvar_cache: dict[str, ir.Var] = {}
         self._local_dynamic_symbols: dict[str, ir.Var] = {}
@@ -120,6 +125,10 @@ class ExprEvaluator:
         Returns:
             Tuple of (success, value). On failure, value is None.
         """
+        # A local binding blocks folding even when it is nested in an index
+        # expression or the parser has not materialized its IR value yet.
+        if self.scope_lookup is not None and references_ir_binding(node, self.scope_lookup):
+            return False, None
         try:
             return (True, self.eval_expr(node))
         except ParserTypeError:

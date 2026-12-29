@@ -86,7 +86,7 @@ A nested yield forwards the operand requirement only when every use agrees. A co
 | Registered op with no `MemorySpec` | Read from `Call` return type if set & not `DDR`; else `Vec` |
 | Registered op with `deduce_output_memory` returning `Some(s)` (e.g. `tile.matmul → Acc`) | `s` |
 | `output_inherits_input` op (e.g. `tile.slice`, `tile.fillpad`, `tile.reshape`) and resolver returned `None` | First tile input's space; else `Vec` |
-| `HasRetargetableMemoryKwarg()` op (e.g. `tile.load`, `tile.create`) and resolver returned `None` (kwarg absent) | Phase-0 demand if it is `Vec` or `Mat`; a cube-operand demand (`Left`, `Right`, `LeftScale`, `RightScale`, `Bias`) resolves to `Mat`; otherwise input-inherit; else `Vec` |
+| `HasRetargetableMemoryKwarg()` op (e.g. `tile.load`, `tile.create`) and resolver returned `None` (kwarg absent) | A pinned declaration fixes the destination. Otherwise Phase 0 selects `Vec` or `Mat`, staging cube operands in `Mat`. With no demand, keep a reachable `TileType` annotation, then try the input space and finally `Vec`. |
 | `tile.*` op with `deduce_output_memory` returning `None` and not retargetable / not inherit | Input-inherit; else `Vec` |
 
 The public Python load builder normalizes an omitted target on a

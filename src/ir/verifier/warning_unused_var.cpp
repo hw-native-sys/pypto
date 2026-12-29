@@ -48,23 +48,41 @@ class UseCollector : public IRVisitor {
   std::unordered_set<const Var*> used_vars;
 
  protected:
+  void CollectMemRefUses(const TypePtr& type) {
+    if (!type) return;
+    if (auto tuple = As<TupleType>(type)) {
+      for (const auto& elem : tuple->types_) CollectMemRefUses(elem);
+      return;
+    }
+    auto shaped_type = As<ShapedType>(type);
+    if (!shaped_type || !shaped_type->memref_.has_value()) return;
+    const auto& memref = *shaped_type->memref_;
+    if (memref->base_) used_vars.insert(memref->base_.get());
+    if (memref->byte_offset_) VisitExpr(memref->byte_offset_);
+    if (memref->slot_index_.has_value() && *memref->slot_index_) VisitExpr(*memref->slot_index_);
+  }
+
+  void VisitExpr_(const CallPtr& op) override {
+    if (!op) return;
+    CollectMemRefUses(op->GetType());
+    IRVisitor::VisitExpr_(op);
+  }
+
   void VisitVarLike_(const VarPtr& op) override {
     if (!op) return;
     used_vars.insert(op.get());
     // A shaped-type MemRef annotation references the allocation Ptr via base_
-    // — a real data-flow use (e.g., `tile: Tile[..., MemRef(mem_vec, 0, 64)]`).
-    if (auto shaped_type = As<ShapedType>(op->GetType()); shaped_type && shaped_type->memref_.has_value()) {
-      const auto& memref = *shaped_type->memref_;
-      if (memref->base_) used_vars.insert(memref->base_.get());
-      if (memref->byte_offset_) VisitExpr(memref->byte_offset_);
-    }
+    // (and dynamic slot/offset expressions) — real data-flow uses.
+    CollectMemRefUses(op->GetType());
     // Don't recurse into type shape expressions — they aren't data-flow uses.
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op) return;
     if (op->value_) VisitExpr(op->value_);
-    // Skip var_ — definition site, not a use
+    // Definition-site var_ itself is not a use, but its MemRef annotation can
+    // reference a dynamic slot index or offset variable.
+    if (op->var_) CollectMemRefUses(op->var_->GetType());
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -76,6 +94,10 @@ class UseCollector : public IRVisitor {
     }
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+      if (iter_arg) CollectMemRefUses(iter_arg->GetType());
+    }
+    for (const auto& rv : op->return_vars_) {
+      if (rv) CollectMemRefUses(rv->GetType());
     }
     if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
       VisitExpr(while_stmt->condition_);
@@ -87,6 +109,9 @@ class UseCollector : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
     if (op->condition_) VisitExpr(op->condition_);
+    for (const auto& rv : op->return_vars_) {
+      if (rv) CollectMemRefUses(rv->GetType());
+    }
     if (op->then_body_) VisitControlFlowBody(op->then_body_);
     if (op->HasElse() && op->else_body_) {
       VisitControlFlowBody(op->else_body_);

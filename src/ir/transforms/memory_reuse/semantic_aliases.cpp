@@ -1956,7 +1956,7 @@ class TopDownRetargeter {
     }
     if (joins.empty()) return {};
     index.IndexStorage(body, parameters);
-    BuildAnalysis(index);
+    BuildAnalysis(index, /*index_branch_storage=*/true);
     std::map<const IfStmt*, BranchPlan::Positions> protected_joins;
     for (const auto& [branch, position, then_value, other] : joins) {
       const auto& result = branch->return_vars_[position];
@@ -1976,11 +1976,12 @@ class TopDownRetargeter {
       if (!SamePhysicalWindow(result_ref, then_ref)) continue;
       const bool declared = result_ref->is_pinned_ || index.explicit_bases.count(result_base);
       if (declared && result_ref != then_ref) continue;
-      // A peer may observe this window through a different descriptor. Even a
-      // branch-local shared slot must not become an implicit copy destination.
-      const bool shared = IsCrossCoreAllocation(then_ref);
+      // A declared window can be read through another descriptor even when
+      // the incoming SSA value is dead. A peer can observe it outside this body.
+      const bool observed =
+          IsCrossCoreAllocation(then_ref) || (declared && WindowObservedAfterIf(branch, then_ref));
       const bool slotted = result_ref->slot_count_ != 1 || result_ref->slot_index_;
-      if (slotted && !shared) {
+      if (slotted && !observed) {
         // A slot supplied by a producer inside the arm is a fixed branch
         // destination. Leave conflicting sibling slices to yield validation.
         // Follow views first: an arm-local slice may still name an incoming tile.
@@ -1989,7 +1990,7 @@ class TopDownRetargeter {
           continue;
         }
       }
-      const bool preserve = shared || HasIndependentExternalUseAfterIf(branch, result, then_value);
+      const bool preserve = observed || HasIndependentExternalUseAfterIf(branch, result, then_value);
       if (!preserve && branch->return_vars_.size() == 1) continue;
       // A sibling may need the inherited bytes even without an external
       // read. A unique use and sole definition of the gather allocation
@@ -2091,7 +2092,7 @@ class TopDownRetargeter {
     BuildAliasFamilies();
     BuildAccessIndexes(def_v.reads, def_v.writes, index_branch_storage);
     BuildRecurringReadIndexes(def_v.condition_reads, def_v.observation_reads, def_v.binding_reads,
-                              def_v.loops);
+                              def_v.loops, index_branch_storage);
     if (!index_branch_storage) return;
 
     // Count distinct storage handles once, including incoming handles with no
@@ -2173,16 +2174,22 @@ class TopDownRetargeter {
     return reverse.at(def.definition_stmt.get()) < reverse_stmt_order_.at(branch.get());
   }
 
+  [[nodiscard]] bool WindowObservedAfterIf(const IfStmtPtr& branch, const MemRefPtr& memory) const {
+    const auto component = memref_component_.find(memory.get());
+    if (component == memref_component_.end()) return true;
+    const auto begin = stmt_order_.at(branch.get());
+    const auto recurring = recurring_physical_read_index_.find(component->second);
+    if (recurring != recurring_physical_read_index_.end() && recurring->second.HasAfter(0, begin, begin)) {
+      return true;
+    }
+    const auto reads = physical_read_index_.find(component->second);
+    return reads == physical_read_index_.end() || reads->second.ObservedAfter(begin);
+  }
+
   bool CanOverwriteWindow(const IfStmtPtr& branch, const VarDef& producer, const MemRefPtr& memory,
                           bool check_post_if_reads) {
-    if (!IsTargetDeadAfterDefinition(producer, memory, branch.get())) return false;
-    if (!check_post_if_reads) return true;
-    // An unrelated handle can cover the same bytes without sharing an SSA
-    // alias root. Include forwarding uses, but ignore the new phi version.
-    const auto component = memref_component_.find(memory.get());
-    if (component == memref_component_.end()) return false;
-    const auto reads = physical_read_index_.find(component->second);
-    return reads != physical_read_index_.end() && !reads->second.ObservedAfter(stmt_order_.at(branch.get()));
+    return IsTargetDeadAfterDefinition(producer, memory, branch.get()) &&
+           (!check_post_if_reads || !WindowObservedAfterIf(branch, memory));
   }
 
   using RewrittenBases = std::unordered_set<const Var*>;
@@ -2419,6 +2426,22 @@ class TopDownRetargeter {
     if (lhs != rhs) parent[rhs] = lhs;
   }
 
+  // A descriptor has a lexical definition, but opening it does not write its
+  // bytes. Only a proposed change of branch storage must account for reads
+  // through descriptors opened later. Loop and accumulator bindings advance
+  // at their own definitions, even when backed by a declared allocation.
+  [[nodiscard]] bool OpensDeclaredStorage(const VarPtr& var) const {
+    const auto def = defs_.find(var);
+    if (def == defs_.end() || def->second.kind != VarDef::kAssign ||
+        !IsExplicitAllocation(GetTypeMemRef(var->GetType()).value_or(nullptr))) {
+      return false;
+    }
+    const auto call = transform_utils::GetCallFromStmt(def->second.assign_stmt);
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess &&
+           !op_predicates::GetBufferAliasSource(call);
+  }
+
   void BuildAccessIndexes(const std::map<const IRNode*, std::set<VarPtr>>& reads,
                           const std::map<const IRNode*, std::set<VarPtr>>& writes,
                           bool index_branch_storage) {
@@ -2515,7 +2538,6 @@ class TopDownRetargeter {
       if (primary == stmt_order_.end() || reverse == reverse_stmt_order_.end()) return;
       VersionedReachableEventIndex::Event event{primary->second, reverse->second, 0};
       if (is_read) {
-        // External handles predate every statement in the analysed body.
         if (auto def = defs_.find(var); def != defs_.end()) {
           event.definition = def->second.order;
         }
@@ -2525,7 +2547,10 @@ class TopDownRetargeter {
         auto component = memref_component_.find(GetDefinedMemRef(tile).get());
         if (component != memref_component_.end()) {
           physical_events[component->second].emplace_back(primary->second, reverse->second);
-          if (is_read && index_branch_storage) physical_read_events[component->second].push_back(event);
+          if (is_read && index_branch_storage) {
+            if (OpensDeclaredStorage(var)) event.definition = 0;
+            physical_read_events[component->second].push_back(event);
+          }
         }
       }
     };
@@ -2576,7 +2601,7 @@ class TopDownRetargeter {
   void BuildRecurringReadIndexes(const std::map<const IRNode*, std::set<VarPtr>>& condition_reads,
                                  const std::map<const IRNode*, std::set<VarPtr>>& observation_reads,
                                  const DefMapVisitor::BindingReads& binding_reads,
-                                 const std::vector<LoopStmtPtr>& loops) {
+                                 const std::vector<LoopStmtPtr>& loops, bool index_branch_storage) {
     recurring_alias_read_index_.clear();
     recurring_physical_read_index_.clear();
     // A carry's value advances on its own backedge, but re-entering its
@@ -2633,10 +2658,11 @@ class TopDownRetargeter {
                       [](size_t definition, const auto& interval) { return definition < interval.first; });
         if (recurring != loop_stack.end()) {
           recurring_events[ResolveAliasRoot(var).get()].push_back(*recurring);
-          // Alias and physical recurrence must share payload demand. Unused
-          // forwarding bindings belong only to the ordinary access indexes.
-          record_physical(var, *recurring);
         }
+        // A later descriptor can observe a branch write even across an enclosing backedge.
+        const auto physical =
+            index_branch_storage && OpensDeclaredStorage(var) ? loop_stack.begin() : recurring;
+        if (physical != loop_stack.end()) record_physical(var, *physical);
       }
     }
     // While conditions, unlike initializers, are evaluated again at the same

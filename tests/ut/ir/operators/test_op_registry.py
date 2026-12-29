@@ -1548,6 +1548,7 @@ _IN_PLACE_OPS = [
         "tile.set_validshape",
         "tile.store",
         "tile.tget_scale_addr",
+        "tile.write",
     )
 ]
 

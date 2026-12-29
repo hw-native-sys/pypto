@@ -282,20 +282,35 @@ std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
     if (memref.slot_bytes_ != 0) oss << ", slot_bytes=" << memref.slot_bytes_;
   };
 
+  auto get_memref_base_str = [&]() -> std::string {
+    if (auto it = memref_base_rename_map_.find(memref.base_.get()); it != memref_base_rename_map_.end()) {
+      return it->second;
+    }
+    return GetVarName(memref.base_.get());
+  };
+
   // An author-declared allocation prints in the one-argument form: it carries no
   // size or address to print, since InitMemRef derives both. Printing it with the
   // invented pair would make it indistinguishable from a compiler allocation on
   // reparse.
   if (memref.is_pinned_) {
     oss << prefix_ << ".MemRef(";
-    if (!printing_signature_ && body_defined_vars_.count(memref.base_.get())) {
+    if (auto it = shared_memref_bases_.find(memref.base_.get()); it != shared_memref_bases_.end()) {
+      oss << it->second;
+    } else if (!printing_signature_ && body_defined_vars_.count(memref.base_.get())) {
       oss << GetVarName(memref.base_.get());
     } else {
-      oss << std::quoted(GetVarName(memref.base_.get()));
+      oss << std::quoted(get_memref_base_str());
     }
     // `slots=` and cross-core declaration metadata ride along only when non-default,
     // so ordinary single-slot local declarations print identically to before.
     append_optional_metadata();
+    if (memref.byte_offset_) {
+      const auto const_off = As<ConstInt>(memref.byte_offset_);
+      if (!const_off || const_off->value_ != 0) {
+        oss << ", offset=" << PrintSubExpr(memref.byte_offset_, true);
+      }
+    }
     oss << ")";
     if (memref.slot_index_.has_value() && *memref.slot_index_) {
       // The index may be a runtime expression, so print it through the expression
@@ -317,7 +332,7 @@ std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
   if (!printing_signature_ && body_defined_vars_.count(memref.base_.get())) {
     oss << GetVarName(memref.base_.get());
   } else {
-    oss << "\"" << GetVarName(memref.base_.get()) << "\"";
+    oss << "\"" << get_memref_base_str() << "\"";
   }
 
   // Print byte offset off the main stream, but with this printer's naming state:

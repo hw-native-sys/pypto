@@ -29,6 +29,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -568,6 +569,21 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       return InheritFromInput(call).value_or(MemorySpace::Vec);
     }
     if (entry.HasRetargetableMemoryKwarg()) {
+      // A pinned declaration fixes the producer's own destination. Consumer
+      // staging cannot turn a DDR load into a direct write to an operand buffer.
+      const auto tile = As<TileType>(out_var->GetType());
+      const auto can_place = [&](MemorySpace space) {
+        return entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess ||
+               StagingSpaceForLoad(space) == space;
+      };
+      const MemRef* binding = tile->memref_ ? tile->memref_->get() : nullptr;
+      if (binding && binding->is_pinned_ && binding->declared_space_) {
+        const auto space = *binding->declared_space_;
+        CHECK_SPAN(can_place(space), call->span_)
+            << op_name << " cannot write directly to " << MemorySpaceToString(space)
+            << " for declared allocation '" << binding->base_->name_hint_ << "'";
+        return space;
+      }
       auto demand_it = demands_.GetDemands().find(out_var);
       if (demand_it != demands_.GetDemands().end()) {
         MemorySpace demand = demand_it->second;
@@ -613,6 +629,11 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
                  "in "
               << MemorySpaceToString(demand) << " memory.";
         }
+      }
+      // With no consumer demand, keep a reachable staging annotation. Falling
+      // through to Vec here can turn a valid Mat producer into an illegal move.
+      if (const auto space = tile->GetMemorySpace(); space && can_place(*space)) {
+        return *space;
       }
     }
     return InheritFromInput(call).value_or(MemorySpace::Vec);

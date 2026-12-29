@@ -1583,6 +1583,83 @@ def test_direct_tpush_to_aiv(case_run):
     case_run.assert_passed()
 
 
+@pl.program
+class GroupMailbox:
+    """Pass one declaration to both cores. Slot 0 stays live while FIX writes slot 1."""
+
+    @pl.function(type=pl.FunctionType.AIC)
+    def produce(
+        self,
+        a: pl.Tensor[[64, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+        dst: pl.MemRef,
+    ):
+        left = pl.tile.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        right = pl.tile.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(left, right)
+        mailbox = dst[1].tile([32, 128], pl.FP32)
+        pl.tpush_to_aiv(acc, split=1, dst=mailbox)
+        pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+        pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def consume(
+        self, src: pl.MemRef, out: pl.Out[pl.Tensor[[64, 128], pl.FP32]]
+    ) -> pl.Tensor[[64, 128], pl.FP32]:
+        pl.func_attr({"split_aiv": True})
+        bias: pl.Tile[[32, 128], pl.FP32, src[0]] = pl.tile.full([32, 128], dtype=pl.FP32, value=1.0)
+        mailbox = src[1].tile([32, 128], pl.FP32)
+        pl.system.wait_intra_block(4, pipe=pl.PipeType.V)
+        pl.tile.mark_remote_written(mailbox)
+        result = pl.tile.add(mailbox, bias)
+        return pl.tile.store(result, [pl.tile.get_subblock_idx() * 32, 0], out)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self,
+        a: pl.Tensor[[64, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+        out: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
+    ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ring = pl.MemRef(pl.Mem.Vec, slots=2)
+        self.produce(a, b, ring)
+        return self.consume(ring, out)
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(
+        self,
+        a: pl.Tensor[[64, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+        out: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
+    ) -> pl.Tensor[[64, 128], pl.FP32]:
+        with pl.spmd(1):
+            out = self.group(a, b, out)
+        return out
+
+
+def _group_mailbox_case(planner: MemoryPlanner):
+    def inputs():
+        return {
+            "a": torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous(),
+            "b": torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous(),
+            "out": torch.zeros(64, 128, dtype=torch.float32),
+        }
+
+    def golden(tensors):
+        return tensors["a"].float() @ tensors["b"].float() + 1.0
+
+    case = st.case(
+        GroupMailbox, inputs=inputs, name=f"group_mailbox_{planner.name}", golden=golden, rtol=0, atol=0
+    )
+    return pytest.param(case, marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False))
+
+
+@pytest.mark.platforms("a5")
+@st.cases(_group_mailbox_case(MemoryPlanner.PYPTO), _group_mailbox_case(MemoryPlanner.DSA_RP))
+def test_group_memref_argument(case_run):
+    case_run.assert_passed()
+
+
 def _loop_carry_shared_ub():
     @pl.jit.incore(level=pl.Level.AIC)
     def produce(

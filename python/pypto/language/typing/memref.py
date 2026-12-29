@@ -21,13 +21,16 @@ forms emitted by the IR printer inside ``@pl.program`` code:
   constant offset as ``pl.const(0, pl.INT64)``, which is statically a ``Scalar``.
 """
 
-from typing import Any, overload
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, overload
 
+from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import (
     Expr,
     MemorySpace,
     MemRefScope,
     Span,
+    TileView,
     Var,
 )
 from pypto.pypto_core.ir import (
@@ -36,6 +39,9 @@ from pypto.pypto_core.ir import (
 
 from .ptr import Ptr
 from .scalar import Scalar
+
+if TYPE_CHECKING:
+    from .tile import Tile
 
 # A printed MemRef byte offset is either a constant (rendered by the printer as
 # ``pl.const(...)``, statically a ``Scalar``), a DSL ``Scalar`` arithmetic
@@ -124,14 +130,43 @@ class MemRef(_IrMemRef):
         """
         return super().__getitem__(slot)  # type: ignore[arg-type]
 
+    def tile(
+        self,
+        shape: Sequence[int | Scalar],
+        dtype: DataType,
+        *,
+        view: TileView | None = None,
+        valid_shape: Sequence[int | Scalar] | None = None,
+        offset: int = 0,
+        memory: MemorySpace | None = None,
+    ) -> "Tile":
+        """Create a zero-copy tile view bound to this MemRef (or selected slot).
+
+        The parser creates a pinned ``tile.create``. Its space comes from the
+        declaration or ``memory=``. When both are present they must agree.
+        """
+        raise RuntimeError("pl.MemRef.tile() can only be used inside a @pl.program or @pl.jit function")
+
     @overload
     def __init__(
         self,
         span: Span = ...,
         slots: int = ...,
+        *,
+        memory: MemorySpace | None = ...,
         declared_space: MemorySpace | None = ...,
         scope: MemRefScope = ...,
-        slot_bytes: int = ...,
+        slot_bytes: int | None = ...,
+    ) -> None: ...
+    @overload
+    def __init__(
+        self,
+        memory: MemorySpace,
+        span: Span = ...,
+        *,
+        slots: int = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int | None = ...,
     ) -> None: ...
     @overload
     def __init__(
@@ -139,14 +174,26 @@ class MemRef(_IrMemRef):
         name: str,
         span: Span = ...,
         slots: int = ...,
+        *,
+        memory: MemorySpace | None = ...,
         declared_space: MemorySpace | None = ...,
         scope: MemRefScope = ...,
-        slot_bytes: int = ...,
+        slot_bytes: int | None = ...,
     ) -> None: ...
-    # The resolved forms take ``slots`` / ``slot`` and cross-core metadata too:
-    # a MemRef stays slot k of an N-slot allocation after InitMemRef has folded
-    # the index into the offset, and the printer emits non-default metadata so
-    # print/parse round-trips preserve structural equality.
+    @overload
+    def __init__(
+        self,
+        name: str,
+        memory: MemorySpace,
+        span: Span = ...,
+        *,
+        slots: int = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int | None = ...,
+    ) -> None: ...
+    # The resolved forms take ``slots`` / ``slot`` too: a MemRef stays slot k of an
+    # N-slot allocation after InitMemRef has folded the index into the offset, and
+    # `pl.MemRef(base, offset, size, slots=N)[k]` is what the printer emits for one.
     @overload
     def __init__(
         self,
@@ -158,7 +205,7 @@ class MemRef(_IrMemRef):
         slot: "Expr | int | Scalar | None" = ...,
         declared_space: MemorySpace | None = ...,
         scope: MemRefScope = ...,
-        slot_bytes: int = ...,
+        slot_bytes: int | None = ...,
     ) -> None: ...
     @overload
     def __init__(
@@ -193,7 +240,33 @@ class MemRef(_IrMemRef):
         self, memory_space: MemorySpace, addr: Expr | int, size: int, id: int, span: Span = ...
     ) -> None: ...
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if "memory" in kwargs:
+            if "declared_space" in kwargs:
+                raise ValueError("Specify either 'memory' or 'declared_space', not both")
+            kwargs["declared_space"] = kwargs.pop("memory")
+
+        # The IR constructor already represents a declared space. Normalize only
+        # declaration spellings (`MemRef(space, [span])` / `MemRef(name, space, [span])`),
+        # leaving legacy address constructors (`MemRef(space, addr, size, id, ...)`) alone.
+        index = 1 if args and isinstance(args[0], str) else 0
+        is_legacy_addr_call = bool({"addr", "size", "id"} & kwargs.keys())
+        if (
+            not is_legacy_addr_call
+            and len(args) > index
+            and isinstance(args[index], MemorySpace)
+            and (len(args) == index + 1 or (len(args) == index + 2 and isinstance(args[index + 1], Span)))
+        ):
+            if "declared_space" in kwargs:
+                raise ValueError("Memory space passed both positionally and as a keyword argument")
+            kwargs["declared_space"] = args[index]
+            args = args[:index] + args[index + 1 :]
+        if "slot_bytes" in kwargs:
+            slot_bytes = kwargs["slot_bytes"]
+            if slot_bytes is None:
+                kwargs["slot_bytes"] = 0
+            elif isinstance(slot_bytes, bool) or not isinstance(slot_bytes, int) or slot_bytes < 0:
+                raise ValueError(f"slot_bytes must be a non-negative integer or None, got {slot_bytes!r}")
         super().__init__(*args, **kwargs)
 
 
-__all__ = ["MemRef"]
+__all__ = ["MemRef", "MemRefScope"]

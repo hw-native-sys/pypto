@@ -670,7 +670,7 @@ struct DeclaredAlloc {
   /// different count would then overwrite it instead of tripping the mismatch
   /// check. `Record` rejects anything below 1, so 0 is safe.
   uint64_t slot_count = 0;
-  std::string base_name;  ///< Author-declared base name used to link Group pairs.
+  std::string base_name;  ///< Display name for diagnostics and the assigned shared_id.
   std::optional<Span> first_span;
   std::optional<std::string> shared_id;
   bool is_remote = false;
@@ -806,6 +806,8 @@ class DeclaredAllocCollector : public IRVisitor {
   }
 
   DeclaredAllocMap buffers;
+  // Assign distinct shared IDs in source order even when several bases have the same display name.
+  std::vector<const Var*> declaration_order;
 
   // Every binding reaches this pass on a Var's type, so one VarLike override
   // covers assignment LHSs and iter_args alike. Parameters are NOT visited —
@@ -848,6 +850,7 @@ class DeclaredAllocCollector : public IRVisitor {
     if (alloc.slot_count == 0) {
       alloc.slot_count = binding->slot_count_;
       alloc.base_name = base->name_hint_;
+      declaration_order.push_back(base.get());
       alloc.first_span.emplace(var->span_);
     }
     CHECK_SPAN(alloc.slot_count == binding->slot_count_, var->span_)
@@ -877,6 +880,18 @@ class DeclaredAllocCollector : public IRVisitor {
       alloc.slot_bytes = binding->slot_bytes_;
     }
 
+    // Every slot start and subview origin must satisfy the tile's own
+    // alignment. A peer may impose an additional alignment during pairing.
+    auto alignment = policy_->ShouldAllocate(space) ? policy_->AlignAddress(1, space) : uint64_t{1};
+    if (space == MemorySpace::Mat &&
+        tile_view_semantics::GetEffectiveTileView(*tile_type).slayout != TileLayout::none_box) {
+      alignment = std::max(alignment, kCubeOperandAlignment);
+    }
+    // An unbound MX-FP8 operand may still alias this slot after collection.
+    if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
+        (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
+      alignment = std::max(alignment, kMxFp8OperandAlignment);
+    }
     uint64_t required = *size;
     if (auto const_offset = As<ConstInt>(binding->byte_offset_)) {
       CHECK_SPAN(const_offset->value_ >= 0, var->span_)
@@ -886,8 +901,10 @@ class DeclaredAllocCollector : public IRVisitor {
       CHECK_SPAN(sub_offset <= std::numeric_limits<uint64_t>::max() - *size, var->span_)
           << "Tile '" << var->name_hint_ << "' offset " << sub_offset << " plus size " << *size
           << " overflows 64-bit bytes for declared allocation '" << base->name_hint_ << "'";
-      // A legacy declaration may acquire Group scope only after both
-      // functions are collected. Keep the first invalid offset for that check.
+      CHECK_SPAN(sub_offset % alignment == 0, var->span_)
+          << "Tile '" << var->name_hint_ << "' in allocation '" << base->name_hint_ << "' has byte offset "
+          << sub_offset << " which is not aligned to " << alignment << " bytes";
+      // Cross-core uses are discovered after both kernels have been collected.
       if (IsCrossCoreShareableSpace(space) && sub_offset % CrossCoreSlotAlignment(*policy_, space) != 0 &&
           !alloc.misaligned_view) {
         alloc.misaligned_view = var;
@@ -902,27 +919,7 @@ class DeclaredAllocCollector : public IRVisitor {
           << base->name_hint_ << "'";
     }
 
-    // One slot must hold the largest tile bound to ANY slot: the slots are
-    // uniform, so a per-slot size would make the stride inconsistent.
-    if (binding->slot_count_ > 1 && (space == MemorySpace::Left || space == MemorySpace::Right ||
-                                     space == MemorySpace::Acc || space == MemorySpace::Bias)) {
-      auto alignment = policy_->AlignAddress(1, space);
-      // Collection precedes alias resolution, so an unbound MX-FP8 operand
-      // may alias any eligible allocation. Conservatively align those slots
-      // as well: slot_size is the stride, and every slot must start at 1024 B.
-      if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
-          (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
-        alignment = std::max(alignment, kMxFp8OperandAlignment);
-      }
-      alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
-    }
-    // Only bump explicit kGroup declarations here; unmatched kLocal unowned
-    // allocations in standalone kernels stay untouched, and legacy Group-linked
-    // pairs are aligned during Phase B unification.
-    if (alloc.scope == MemRefScope::kGroup && alloc.space.has_value() &&
-        IsCrossCoreShareableSpace(*alloc.space)) {
-      alloc.slot_alignment = std::max(alloc.slot_alignment, CrossCoreSlotAlignment(*policy_, *alloc.space));
-    }
+    if (binding->slot_count_ > 1) alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
     const uint64_t slot_base = alloc.slot_bytes > 0 ? alloc.slot_bytes : alloc.max_raw_slot_bytes;
     alloc.slot_size = AlignUp(slot_base, alloc.slot_alignment, var->span_);
   }
@@ -985,7 +982,13 @@ class InitMemRefMutator : public IRMutator {
       INTERNAL_CHECK_SPAN(offset_bytes <= resolved_size, binding->span_)
           << "Internal error: declared allocation sub-offset " << offset_bytes
           << " exceeds resolved slot size " << resolved_size;
-      resolved_size -= offset_bytes;
+      // A subview occupies its physical window, not the unused end of the slot.
+      const auto tile = As<TileType>(WithVectorPitch(type, align_vectors_));
+      const auto bytes =
+          utils::StaticPhysicalAllocationBytes(tile, it->second.space.value_or(MemorySpace::DDR), backend_);
+      INTERNAL_CHECK_SPAN(bytes && *bytes <= resolved_size - offset_bytes, binding->span_)
+          << "Declared subview exceeds its validated storage";
+      resolved_size = *bytes;
     }
     return std::make_shared<MemRef>(binding->base_, SlotByteOffset(*binding, it->second), resolved_size,
                                     Span::unknown(), /*is_pinned=*/false, binding->slot_count_,
@@ -1105,7 +1108,10 @@ class InitMemRefMutator : public IRMutator {
   static StmtPtr BindTileStorage(const VarPtr& var, ExprPtr value, const Span& span) {
     const auto tile = As<TileType>(var->GetType());
     const auto call = As<Call>(value);
-    if (tile && call && tile_view_semantics::DenseVectorPitch(*tile)) {
+    // A software-pipeline call carries the slot template checked during lowering.
+    if (tile && call && !call->HasAttr(kSoftwarePipelineSlotsAttr) &&
+        (tile_view_semantics::DenseVectorPitch(*tile) ||
+         (IsOp(call, "tile.create") && GetDeclaredAlloc(call->GetType())))) {
       // Calls describe the computed shape. Only the binding owns a slot, which
       // MemoryReuse can later relocate or coalesce with another variable.
       const auto result = std::make_shared<TileType>(tile->shape_, tile->dtype_, std::nullopt,
@@ -1759,7 +1765,7 @@ struct PreparedFunction {
   MemoryPlanner planner = MemoryPlanner::PyPTO;
   std::unique_ptr<VectorCastAlignment> align_vectors;
   DeclaredAllocMap declared_allocs;
-  std::map<std::string, std::vector<const Var*>> allocs_by_name;
+  std::vector<const Var*> declaration_order;
 };
 
 struct GroupMembers {
@@ -1882,17 +1888,12 @@ PreparedFunction PrepareFunction(const GlobalVarPtr& gv, const FunctionPtr& func
     }
   }
 
-  std::map<std::string, std::vector<const Var*>> allocs_by_name;
-  for (const auto& [base, alloc] : declared_allocs) {
-    if (!alloc.base_name.empty()) allocs_by_name[alloc.base_name].push_back(base);
-  }
-
   return PreparedFunction{gv,
                           std::move(normalized_func),
                           planner,
                           std::move(align_vectors),
                           std::move(declared_allocs),
-                          std::move(allocs_by_name)};
+                          std::move(declared_alloc_collector.declaration_order)};
 }
 
 // A slot index must advance by the same number of bytes on both cores,
@@ -1939,24 +1940,23 @@ void ResolveCrossCorePairs(const ProgramPtr& program, const backend::AscendCross
   }
 
   std::vector<std::pair<std::string, const Var*>> explicit_group_owners;
-  std::set<std::string> seen_shared_ids;
+  std::set<std::string> shared_ids;
+  auto_name::NameSuffixCursors id_cursors;
 
   for (auto& [func_name, pf] : prepared) {
     const FunctionType func_type = pf.func->func_type_;
     const bool in_group = func_to_groups.count(func_name) != 0;
-    for (auto& [base, alloc] : pf.declared_allocs) {
+    for (const Var* base : pf.declaration_order) {
+      auto& alloc = pf.declared_allocs.at(base);
       const bool explicit_group = (alloc.scope == MemRefScope::kGroup);
-      // A named declaration on the other core requests shared storage
-      // only inside a Group. Local names on their own remain independent.
+      // Both explicit Group declarations and implicit peer views are bound by
+      // the frontend. A name is never evidence of sharing in the IR.
       const auto space = alloc.space.value_or(MemorySpace::DDR);
       const bool remote = IsUnownedOnChipSpace(func_type, space);
       if (!explicit_group && !(in_group && remote)) continue;
 
       const auto group =
           ValidateCrossCoreGroup(pf, alloc, cross_core, group_members_map, func_to_groups, prepared);
-      CHECK_SPAN(!alloc.base_name.empty(), alloc.FirstSpan())
-          << "Cross-core MemRef in kernel '" << func_name
-          << "' must have a non-empty name to match across Group kernels.";
       if (!remote) {
         explicit_group_owners.emplace_back(func_name, base);
         continue;
@@ -1964,16 +1964,12 @@ void ResolveCrossCorePairs(const ProgramPtr& program, const backend::AscendCross
 
       const std::string& owner_name = (func_type == FunctionType::AIC) ? group.aiv_name : group.aic_name;
       auto& owner_pf = prepared.at(owner_name);
-      const auto owner_it = owner_pf.allocs_by_name.find(alloc.base_name);
-      CHECK_SPAN(owner_it != owner_pf.allocs_by_name.end() && !owner_it->second.empty(), alloc.FirstSpan())
+      const auto owner_it = owner_pf.declared_allocs.find(base);
+      CHECK_SPAN(owner_it != owner_pf.declared_allocs.end(), alloc.FirstSpan())
           << "Cross-core MemRef '" << alloc.base_name << "' in peer kernel '" << func_name << "' (Group '"
-          << group.group_name << "') has no matching declaration in owner kernel '" << owner_name << "'.";
-      CHECK_SPAN(owner_it->second.size() == 1, alloc.FirstSpan())
-          << "Cross-core MemRef '" << alloc.base_name << "' in peer kernel '" << func_name << "' (Group '"
-          << group.group_name << "') matches multiple declarations in owner kernel '" << owner_name << "'.";
-
-      const Var* owner_base = owner_it->second.front();
-      auto& owner_alloc = owner_pf.declared_allocs.at(owner_base);
+          << group.group_name << "') has no matching declaration in owner kernel '" << owner_name
+          << "'. Bind both views to the same MemRef base.";
+      auto& owner_alloc = owner_it->second;
       if (explicit_group) {
         CHECK_SPAN(owner_alloc.scope == MemRefScope::kGroup, alloc.FirstSpan())
             << "Cross-core MemRef '" << alloc.base_name << "' (scope=MemRefScope.Group) in peer kernel '"
@@ -1996,11 +1992,9 @@ void ResolveCrossCorePairs(const ProgramPtr& program, const backend::AscendCross
           << "' has mismatched slot_bytes: owner '" << owner_name << "' has " << owner_alloc.slot_bytes
           << " while peer '" << func_name << "' has " << alloc.slot_bytes << ".";
 
-      const std::string shared_id = BuildSharedMemRefId(group.group_name, alloc.base_name);
-      CHECK_SPAN(seen_shared_ids.insert(shared_id).second, alloc.FirstSpan())
-          << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group.group_name
-          << "' is declared more than once in peer kernel '" << func_name << "'.";
-
+      const std::string shared_id = auto_name::ReserveUniqueName(
+          BuildSharedMemRefId(group.group_name, alloc.base_name.empty() ? "memref" : alloc.base_name),
+          shared_ids, &id_cursors);
       BindSharedAllocation(owner_alloc, alloc, shared_id, space, policy);
     }
   }

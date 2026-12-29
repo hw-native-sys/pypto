@@ -10,6 +10,7 @@
 """Kernel, external and inline calls, submit bindings and return-type deduction."""
 
 import ast
+from collections import ChainMap
 from typing import TYPE_CHECKING, Any
 
 from pypto._function_attrs import (
@@ -32,6 +33,7 @@ from .parser_state import FunctionContext, InlineState, ParseCallbacks, ParserSe
 from .syntax_helpers import is_pl_call
 from .type_resolver import (
     _is_dump_call,  # noqa: PLC2701
+    is_memref_param_annotation,
 )
 from .type_semantics import (
     InlineReturnProvenanceCollector,
@@ -137,33 +139,14 @@ class CallParser:
                     hint=f"Use `out, tid = {construct}(...)` or `(a, b), tid = {construct}(...)`.",
                 )
         n_outs = len(out_names)
-        if not call.args:
-            raise ParserSyntaxError(
-                f"{construct}(...) requires the kernel as its first argument",
-                span=span,
-                hint=f"Use `out, tid = {construct}(self.kernel, *kernel_args, deps=[...])`.",
-            )
-        method_attr = call.args[0]
-        if not (
-            isinstance(method_attr, ast.Attribute)
-            and isinstance(method_attr.value, ast.Name)
-            and method_attr.value.id == "self"
-        ):
-            raise ParserSyntaxError(
-                f"{construct}(...) first argument must be a `self.<kernel>` method reference",
-                span=span,
-                hint="Pass the kernel itself, not a call: "
-                f"`{construct}(self.kernel, x, y)` — not `{construct}(self.kernel(x, y))`.",
-            )
-
-        call_expr = self.parse_kernel_call(
-            method_attr, call.args[1:], call.keywords, span, as_submit=True, as_spmd=is_spmd
-        )
+        call_expr = self.build_submit_expr(call, is_spmd=is_spmd)
 
         # The submit Call returns a flat Tuple{*<kernel results>, TaskId};
         # validate the result-target arity against the kernel's return arity.
         ret_type = call_expr.type
         if isinstance(ret_type, ir.TupleType) and len(ret_type.types) != n_outs + 1:
+            method_attr = call.args[0]
+            assert isinstance(method_attr, ast.Attribute)
             raise ParserTypeError(
                 f"{construct}(...) unpacks {n_outs} result value(s) but kernel "
                 f"'{method_attr.attr}' returns {len(ret_type.types) - 1}",
@@ -189,16 +172,8 @@ class CallParser:
         for out_var in produced:
             self.dispatch.submit_producer_tid[out_var.unique_id] = (tid_var, gen)
 
-    def build_submit_single_lhs_expr(self, call: ast.Call, *, is_spmd: bool = False) -> ir.Expr:
-        """Build the ``ir.Submit`` expression for the single-LHS form
-        ``result = pl.submit(self.kernel, ...)`` (or ``pl.spmd_submit`` when
-        ``is_spmd=True``) without binding it.
-
-        Separated from :meth:`CallParser.parse_submit_single_lhs` so the annotated
-        assignment path can feed the inferred Submit type through the
-        standard annotation-consistency / ``override_type`` validation flow
-        that all other RHS expressions go through.
-        """
+    def build_submit_expr(self, call: ast.Call, *, is_spmd: bool = False) -> ir.Expr:
+        """Normalize the callee and operands before binding any submit result targets."""
         construct = "pl.spmd_submit" if is_spmd else "pl.submit"
         span = self.services.span_tracker.get_span(call)
         if not call.args:
@@ -219,9 +194,9 @@ class CallParser:
                 hint="Pass the kernel itself, not a call: "
                 f"`{construct}(self.kernel, x, y)` — not `{construct}(self.kernel(x, y))`.",
             )
-        return self.parse_kernel_call(
-            method_attr, call.args[1:], call.keywords, span, as_submit=True, as_spmd=is_spmd
-        )
+        kernel = ast.Call(func=method_attr, args=call.args[1:], keywords=call.keywords)
+        ast.copy_location(kernel, call)
+        return self.parse_kernel_call(kernel, as_submit=True, as_spmd=is_spmd)
 
     def parse_submit_single_lhs(self, target: ast.Name, call: ast.Call, *, is_spmd: bool = False) -> None:
         """Parse the bare single-LHS form ``result = pl.submit(self.kernel, ...)``
@@ -229,11 +204,11 @@ class CallParser:
 
         Used by :meth:`ASTParser.parse_assignment` (no annotation). The annotated form
         ``result: pl.Tuple[..., TASK_ID] = pl.submit(...)`` builds the Submit
-        via :meth:`CallParser.build_submit_single_lhs_expr` and runs the regular
+        via :meth:`CallParser.build_submit_expr` and runs the regular
         annotation-consistency flow before binding.
         """
         span = self.services.span_tracker.get_span(call)
-        call_expr = self.build_submit_single_lhs_expr(call, is_spmd=is_spmd)
+        call_expr = self.build_submit_expr(call, is_spmd=is_spmd)
         var = self.callbacks.assign(target.id, call_expr, span)
         self.services.scope_manager.define_var(target.id, var, span=span)
 
@@ -334,10 +309,7 @@ class CallParser:
 
     def parse_kernel_call(
         self,
-        method_attr: ast.Attribute,
-        arg_nodes: list[ast.expr],
-        keywords: list[ast.keyword],
-        span: ir.Span,
+        call: ast.Call,
         *,
         as_submit: bool,
         as_spmd: bool = False,
@@ -358,16 +330,20 @@ class CallParser:
           kwargs are accepted and recorded on the resulting ``ir.Submit``.
 
         Args:
-            method_attr: The ``self.<method>`` attribute node.
-            arg_nodes: Positional kernel argument AST nodes (no ``self.method``).
-            keywords: Keyword AST nodes from the call site.
-            span: Source span of the call.
+            call: The kernel invocation, with any submit wrapper removed.
             as_submit: Whether this originates from a ``pl.submit``/
                 ``pl.spmd_submit`` call.
             as_spmd: Whether this originates from a ``pl.spmd_submit(...)`` call
                 (accepts the ``core_num`` / ``sync_start`` launch-spec kwargs).
         """
-        method_name = method_attr.attr
+        span = self.services.span_tracker.get_span(call)
+        # Binding selects the caller's specialization and removes compile-time
+        # arguments before signature lookup, for direct calls and submits alike.
+        if self.callbacks.bind_memrefs is not None:
+            call = self.callbacks.bind_memrefs(call, self.services.type_resolver)
+        assert isinstance(call.func, ast.Attribute)
+        method_name = call.func.attr
+        arg_nodes, keywords = call.args, call.keywords
         if method_name not in self.bindings.global_vars:
             raise UndefinedVariableError(
                 f"Function '{method_name}' not defined in program",
@@ -387,9 +363,9 @@ class CallParser:
         if func_obj is not None:
             self.validate_kernel_call_arity(method_name, func_obj, len(arg_nodes), span, as_submit)
 
-        arg_directions = self.extract_arg_directions_from_attrs(method_name, keywords, len(arg_nodes), span)
-        if arg_directions is None:
-            arg_directions = []
+        arg_directions = (
+            self.extract_arg_directions_from_attrs(method_name, keywords, len(arg_nodes), span) or []
+        )
         # Manual deps live on Submit::deps_ only (ManualDepsOnSubmitOnly
         # invariant): there is no attrs-dict surface for them on any call kind.
         self.reject_manual_dep_edges_in_attrs(method_name, keywords, span)
@@ -1114,6 +1090,42 @@ class CallParser:
             and isinstance(stmt.value.value, str)
         )
 
+    def _parse_inline_call_arg(self, arg: ast.expr) -> ir.Expr | ir.MemRef:
+        memref = self.services.type_resolver.try_resolve_memref(arg)
+        if memref is not None and memref.is_pinned_:
+            return memref
+        return self.callbacks.expression(arg)
+
+    def _bind_inline_param(
+        self,
+        inline_func: "InlineFunction",
+        param: ast.arg,
+        arg: ir.Expr | ir.MemRef,
+        span: ir.Span,
+    ) -> None:
+        if param.annotation is None:
+            return
+        if is_memref_param_annotation(param.annotation):
+            if not isinstance(arg, ir.MemRef) or not arg.is_pinned_:
+                raise ParserTypeError(
+                    f"Inline function '{inline_func.name}' parameter '{param.arg}' expects a "
+                    "declared pl.MemRef handle",
+                    span=span,
+                )
+            self.services.scope_manager.define_var(param.arg, arg, allow_redef=True)
+            return
+        if isinstance(arg, ir.MemRef):
+            raise ParserTypeError(
+                f"Inline function '{inline_func.name}' parameter '{param.arg}' is not annotated "
+                "as pl.MemRef, cannot bind a MemRef handle",
+                span=span,
+            )
+        declared, direction = self.services.type_resolver.resolve_param_type(param.annotation)
+        value = self.services.type_resolver.convert_annotation_scalars(
+            arg, declared, param.arg, self.services.builder, direction=direction
+        )
+        self.services.scope_manager.define_var(param.arg, value, allow_redef=True)
+
     def parse_inline_call(self, _local_name: str, inline_func: "InlineFunction", call: ast.Call) -> ir.Expr:
         """Parse a call to an InlineFunction, expanding its body in-place.
 
@@ -1134,12 +1146,13 @@ class CallParser:
                 hint=f"Check the inline function's parameter list: {inline_func.param_names}",
             )
 
-        # Parse call arguments in the caller's context before entering inline scope
-        arg_exprs = [self.callbacks.expression(arg) for arg in call.args]
+        # Parse call arguments in the caller's context before entering inline scope.
+        # Declared pl.MemRef handles are compile-time objects rather than IR exprs.
+        arg_items = [self._parse_inline_call_arg(arg) for arg in call.args]
 
         self.services.scope_manager.enter_scope("inline")
-        for param_name, arg_expr in zip(inline_func.param_names, arg_exprs):
-            self.services.scope_manager.define_var(param_name, arg_expr, allow_redef=True)
+        for param_name, arg_item in zip(inline_func.param_names, arg_items):
+            self.services.scope_manager.define_var(param_name, arg_item, allow_redef=True)
 
         # Save parser state and switch to the inline function's context
         prev_inline_state = (self.inline.inline_mode, self.inline.inline_return_expr)
@@ -1162,14 +1175,8 @@ class CallParser:
 
         previous_returns = self.function.declared_return_types
         try:
-            for param, arg in zip(inline_func.func_def.args.args, arg_exprs):
-                if param.annotation is None:
-                    continue
-                declared, direction = self.services.type_resolver.resolve_param_type(param.annotation)
-                value = self.services.type_resolver.convert_annotation_scalars(
-                    arg, declared, param.arg, self.services.builder, direction=direction
-                )
-                self.services.scope_manager.define_var(param.arg, value, allow_redef=True)
+            for param, arg in zip(inline_func.func_def.args.args, arg_items):
+                self._bind_inline_param(inline_func, param, arg, span)
             self.function.declared_return_types = []
             if inline_func.func_def.returns is not None:
                 declared_return = self.services.type_resolver.resolve_type(inline_func.func_def.returns)
@@ -1192,14 +1199,17 @@ class CallParser:
             self.services.expr_evaluator.closure_vars = prev_closure_vars
             return_expr = self.inline.inline_return_expr
             self.inline.inline_mode, self.inline.inline_return_expr = prev_inline_state
-            # Keep the existing statement-level inline semantics for local
-            # definitions, but never expose formal parameter bindings. A
-            # formal may share a name with an unrelated caller variable; if it
-            # escaped, a later inline call could receive the first call's
-            # actual argument instead of the caller variable it names.
+            # Only ordinary statement-level definitions escape. Look up the caller's
+            # nearest binding, including handles captured from the Python closure.
+            scopes = self.services.scope_manager.scopes
+            caller = ChainMap(*reversed(scopes[:-1]), prev_closure_vars)
+            local = {
+                name
+                for name, value in scopes[-1].items()
+                if isinstance(value, ir.MemRef) or isinstance(caller.get(name), ir.MemRef)
+            }
             self.services.scope_manager.exit_scope(
-                leak_vars=True,
-                exclude_names=set(inline_func.param_names),
+                leak_vars=True, exclude_names=local.union(inline_func.param_names)
             )
 
         if return_expr is None:
@@ -1219,7 +1229,7 @@ class CallParser:
         inner = call.args[0]
         if not (is_pl_call(inner, "submit") or is_pl_call(inner, "spmd_submit")):
             raise ParserSyntaxError("_dump.submit requires pl.submit or pl.spmd_submit", span=span)
-        submit = self.build_submit_single_lhs_expr(inner, is_spmd=is_pl_call(inner, "spmd_submit"))
+        submit = self.build_submit_expr(inner, is_spmd=is_pl_call(inner, "spmd_submit"))
         assert isinstance(submit, ir.Submit)
         result_type = self.services.type_resolver.resolve_type(call.args[1])
         if isinstance(result_type, list):

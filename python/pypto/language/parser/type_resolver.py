@@ -32,6 +32,52 @@ if TYPE_CHECKING:
     from pypto.ir import IRBuilder
 
 
+def is_memref_param_annotation(node: ast.expr | None) -> bool:
+    """Return True if ``node`` is a bare ``<mod>.MemRef`` or ``MemRef`` annotation."""
+    return (isinstance(node, ast.Attribute) and node.attr == "MemRef") or (
+        isinstance(node, ast.Name) and node.id == "MemRef"
+    )
+
+
+class MemRefSymbols:
+    """Compile-time declarations visible to a kernel and its inline helpers.
+
+    A Group supplies one namespace to its two members. The same explicit spelling
+    can denote separate private Mat and Vec allocations there. The Tile use tells
+    us which space to bind, including for untyped pl.MemRef("name") declarations.
+    """
+
+    def __init__(self, *, group: bool = False) -> None:
+        self._group = group
+        self._symbols: dict[object, ir.Var] = {}
+        self._untyped: dict[int, str | ir.Var] = {}
+
+    def _base(self, key: object, name: str, span: ir.Span) -> ir.Var:
+        if key not in self._symbols:
+            self._symbols[key] = ir.Var(name, ir.PtrType(), span)
+        return self._symbols[key]
+
+    def intern(
+        self, key: str | int, name: str, span: ir.Span, space: ir.MemorySpace | None, namespace: object
+    ) -> ir.Var:
+        if not self._group or not isinstance(key, str):
+            return self._base(key, name, span)
+        if space is not None:
+            return self._base((key, space), name, span)
+        # An untyped name belongs to its declaring scope until a tile selects
+        # the storage space. Forwarding the handle preserves this identity.
+        base = self._base((key, namespace), name, span)
+        self._untyped.setdefault(base.unique_id, key)
+        return base
+
+    def tile_base(self, base: ir.Var, space: ir.MemorySpace) -> ir.Var:
+        binding = self._untyped.get(base.unique_id, base)
+        if isinstance(binding, str):
+            binding = self._base((binding, space), binding, base.span)
+            self._untyped[base.unique_id] = binding
+        return binding
+
+
 def _is_dump_call(node: object, name: str | None = None) -> TypeGuard[ast.Call]:
     """Match private dump calls under the printer's configurable module prefix."""
     return (
@@ -235,6 +281,7 @@ class TypeResolver:
         span_tracker: "SpanTracker | None" = None,
         dyn_var_cache: dict[str, ir.Var] | None = None,
         parse_expression: Callable[[ast.expr], "ir.Expr"] | None = None,
+        memref_symbols: MemRefSymbols | None = None,
     ):
         """Initialize type resolver.
 
@@ -253,15 +300,28 @@ class TypeResolver:
                 index expression the DSL itself can parse (matching what the C++
                 ``ir.TileView`` constructor accepts), not just integer constants
                 and bare names.
+            memref_symbols: Declarations shared by one kernel or Group and its helpers.
         """
         self.expr_evaluator = expr_evaluator
         self.scope_lookup = scope_lookup
         self.span_tracker = span_tracker
         self._dyn_var_cache: dict[str, ir.Var] = dyn_var_cache if dyn_var_cache is not None else {}
+        self._base_ptr_cache: dict[str, ir.Var] = {}
+        self._memref_symbols = memref_symbols or MemRefSymbols()
+        self._memref_scope = object()
         self._local_dynamic_symbols = _LocalDynamicSymbolRemapper()
         self._parse_expression = parse_expression
         self._window_buffers: dict[str | int, tuple[str, ir.WindowBuffer]] = {}
         self._window_buffer_nodes: dict[str | int, ast.Call] = {}
+
+    @classmethod
+    def is_unnamed_memref_decl(cls, node: ast.expr) -> bool:
+        """A declaration without a literal name creates fresh storage at each inline expansion."""
+        return (
+            isinstance(node, ast.Call)
+            and cls._is_memref_node(node)
+            and (not node.args or (len(node.args) == 1 and cls._is_memory_space_node(node.args[0])))
+        )
 
     @staticmethod
     def is_window_buffer_annotation(node: ast.expr) -> bool:
@@ -464,6 +524,13 @@ class TypeResolver:
             if wrapper_name is not None:
                 direction = self._DIRECTION_MAP[wrapper_name]
                 type_node = type_node.slice
+
+        if is_memref_param_annotation(type_node):
+            raise ParserTypeError(
+                "A pl.MemRef parameter needs a compile-time binding from the calling method",
+                span=self._get_span(type_node),
+                hint="Pass a handle from a Group to its members or from a kernel to an inline helper",
+            )
 
         resolved = self.resolve_type(type_node)
         if isinstance(resolved, list):
@@ -823,16 +890,14 @@ class TypeResolver:
         Constraint:
         - If `pl.MemRef(...)` is present, an explicit memory-space argument is required.
         """
+        memref: ir.MemRef | None = None
         memref_node: ast.expr | None = None
         tile_view_node: ast.expr | None = None
         memory_space_node: ast.expr | None = None
 
         for node in extra_nodes:
-            if (
-                self._is_memref_node(node)
-                or (self._resolve_memref_var_ref(node) is not None)
-                or (self._resolve_memref_slot_ref(node) is not None)
-            ):
+            candidate = self.try_resolve_memref(node)
+            if candidate is not None:
                 if memref_node is not None:
                     raise ParserTypeError(
                         "Tile annotation can contain at most one memref argument",
@@ -840,6 +905,7 @@ class TypeResolver:
                         hint="Remove the duplicate pl.MemRef(...) / MemRefType argument",
                     )
                 memref_node = node
+                memref = candidate
                 continue
 
             if self._is_tileview_node(node):
@@ -875,7 +941,18 @@ class TypeResolver:
                 hint="Use pl.TileView(...), pl.Mem.<space>, pl.MemRef(...), and/or a MemRefType variable",
             )
 
-        if memref_node is not None and memory_space_node is None:
+        memory_space = memref.declared_space_ if memref is not None else None
+        if memory_space_node is not None:
+            explicit_ms = self._resolve_memory_space(memory_space_node)
+            if memory_space is not None and explicit_ms != memory_space:
+                raise ParserTypeError(
+                    f"Tile annotation memory space ({explicit_ms.name}) conflicts with MemRef "
+                    f"declared space ({memory_space.name})",
+                    span=self._get_span(memory_space_node),
+                    hint=f"Omit the redundant pl.Mem.* argument or match pl.Mem.{memory_space.name}",
+                )
+            memory_space = explicit_ms
+        if memref_node is not None and memory_space is None:
             raise ParserTypeError(
                 "Tile annotation with a memref argument must also specify explicit memory space",
                 span=self._get_span(memref_node),
@@ -883,33 +960,44 @@ class TypeResolver:
                 'pl.Tile[[shape], dtype, pl.MemRef("scratch"), pl.Mem.Vec], or '
                 "pl.Tile[[shape], dtype, memref_var, pl.Mem.Vec]",
             )
-
-        if memref_node is None:
-            memref = None
-        elif self._is_memref_node(memref_node):
-            memref = self.resolve_memref(memref_node)
-        else:
-            memref = self._resolve_memref_var_ref(memref_node) or self._resolve_memref_slot_ref(memref_node)
-        # Resolve memory_space first so it can be passed to _resolve_tileview for
-        # memory-space-aware implicit blayout/slayout/fractal defaults.
-        #
-        # Known limitation: when the annotation omits memory_space but the inferred
-        # RHS type provides it (merged later in ast_parser.py), the TileView defaults
-        # here use the annotation-local memory_space (which may be None).  In practice
-        # this does not affect roundtrip because the printer always emits the memory
-        # space annotation when one is present.  User code that writes
-        # ``pl.Tile[..., pl.TileView(fractal=1024)]`` without ``pl.Mem.Acc`` would get
-        # shape-based blayout/slayout defaults instead of Acc defaults for unspecified
-        # fields — a known edge case that requires a larger refactor to fix properly.
-        memory_space = (
-            self._resolve_memory_space(memory_space_node) if memory_space_node is not None else None
-        )
         tile_view = (
             self._resolve_tileview(tile_view_node, shape, memory_space)
             if tile_view_node is not None
             else None
         )
+        if memref is not None and memory_space is not None:
+            memref = self.bind_tile_memref(memref, memory_space)
         return ir.TileType(shape, dtype, memref, tile_view, memory_space)
+
+    def bind_tile_memref(self, memref: ir.MemRef, space: ir.MemorySpace) -> ir.MemRef:
+        if not memref.is_pinned_:
+            return memref
+        base = self._memref_symbols.tile_base(memref.base_, space)
+        if base.same_as(memref.base_):
+            return memref
+        assert isinstance(memref.byte_offset_, ir.ConstInt)
+        return ir.MemRef(
+            base,
+            int(memref.byte_offset_.value),
+            0,
+            memref.span,
+            is_pinned=True,
+            slots=memref.slot_count_,
+            slot=memref.slot_index_,
+            declared_space=memref.declared_space_,
+            scope=memref.scope_,
+            slot_bytes=memref.slot_bytes_,
+        )
+
+    def try_resolve_memref(self, node: ast.expr) -> ir.MemRef | None:
+        """Resolve a handle, a slot selection, or an explicit MemRef expression once."""
+        if isinstance(node, ast.Name):
+            return self._resolve_memref_var_ref(node)
+        if isinstance(node, ast.Subscript):
+            return self._resolve_memref_slot_ref(node)
+        if self._is_memref_node(node):
+            return self.resolve_memref(node)
+        return None
 
     def _resolve_memref_var_ref(self, node: ast.expr) -> "ir.MemRef | None":
         """Resolve a MemRef referenced by name in a Tile annotation.
@@ -935,19 +1023,63 @@ class TypeResolver:
             return None
         if self.scope_lookup is not None:
             var = self.scope_lookup(node.id)
-            if isinstance(var, ir.MemRef):
-                return var
+            if var is not None:
+                return var if isinstance(var, ir.MemRef) else None
         declared = self.expr_evaluator.closure_vars.get(node.id)
         if not isinstance(declared, ir.MemRef):
             return None
         if not declared.is_pinned_:
             # A fully specified MemRef object: it already carries its own base.
             return declared
+        byte_offset = (
+            int(declared.byte_offset_.value) if isinstance(declared.byte_offset_, ir.ConstInt) else 0
+        )
         return self._make_declared_memref(
             self._declared_alloc_name(declared, node),
             self._get_span(node),
             slots=declared.slot_count_,
             slot=declared.slot_index_,
+            declared_space=declared.declared_space_,
+            scope=declared.scope_,
+            slot_bytes=declared.slot_bytes_,
+            byte_offset=byte_offset,
+            shared_key=declared.base_.name_hint or declared.base_.unique_id,
+            namespace=declared.base_.unique_id,
+        )
+
+    def select_memref_slot(self, declared: "ir.MemRef", index: "ir.Expr", span: "ir.Span") -> "ir.MemRef":
+        """Bind a slot index to a multi-slot declared MemRef, enforcing slot bounds."""
+        decl_name = declared.base_.name_hint
+        if declared.slot_index_ is not None:
+            raise ParserTypeError(
+                f"'{decl_name}' already selects a slot and cannot be subscripted again",
+                span=span,
+                hint="Pass the multi-slot MemRef unsubscripted if the callee needs to index its slots",
+            )
+        slot_count = declared.slot_count_
+        if slot_count <= 1:
+            raise ParserTypeError(
+                f"'{decl_name}' was declared with a single slot, so it cannot be subscripted",
+                span=span,
+                hint=f"Declare it as pl.MemRef(slots=N) to subscript it, or reference "
+                f"'{decl_name}' without a subscript",
+            )
+        const_index = index.value if isinstance(index, ir.ConstInt) else None
+        if const_index is not None and not 0 <= const_index < slot_count:
+            raise ParserTypeError(
+                f"Slot index {const_index} is out of range for '{decl_name}', "
+                f"declared with {slot_count} slot(s)",
+                span=span,
+                hint=f"Subscript within [0, {slot_count}), or declare more slots",
+            )
+        return ir.MemRef(
+            declared.base_,
+            int(declared.byte_offset_.value) if isinstance(declared.byte_offset_, ir.ConstInt) else 0,
+            0,
+            span,
+            is_pinned=True,
+            slots=slot_count,
+            slot=index,
             declared_space=declared.declared_space_,
             scope=declared.scope_,
             slot_bytes=declared.slot_bytes_,
@@ -975,81 +1107,30 @@ class TypeResolver:
             subscript over a declared allocation
 
         Raises:
-            ParserTypeError: If the declaration holds a single slot, or a constant
-                index is out of range
+            ParserTypeError: If the declaration holds a single slot, already selects
+                a slot, or a constant index is out of range
         """
         if not isinstance(node, ast.Subscript):
             return None
         span = self._get_span(node)
 
-        inline = None
-        # Two spellings reach here: a reference to a declared variable, and the
-        # inline `pl.MemRef("name", slots=N)[k]` the printer emits for a dump.
+        # Resolve the declaration once so indexing preserves the same base as an
+        # unsubscripted use, including captured and prebound inline handles.
         if isinstance(node.value, ast.Name):
-            declared = self.expr_evaluator.closure_vars.get(node.value.id)
-            if not isinstance(declared, ir.MemRef) or not declared.is_pinned_:
+            declared = self._resolve_memref_var_ref(node.value)
+            if declared is None or not declared.is_pinned_:
                 return None
-            decl_name = self._declared_alloc_name(declared, node.value)
-            slot_count = declared.slot_count_
-            declared_space = declared.declared_space_
-            scope = declared.scope_
-            slot_bytes = declared.slot_bytes_
         elif self._is_memref_node(node.value):
-            inline = self.resolve_memref(node.value)
-            if not inline.is_pinned_:
-                # A resolved slot: `pl.MemRef(base, offset, size, slots=N)[k]`, what
-                # the printer emits once InitMemRef has scaled the index into the
-                # offset. The offset and size are already right, so only the index
-                # is read back.
-                return self._resolve_slot_of_resolved_memref(inline, node, span)
-            decl_name = inline.base_.name_hint
-            slot_count = inline.slot_count_
-            declared_space = inline.declared_space_
-            scope = inline.scope_
-            slot_bytes = inline.slot_bytes_
+            declared = self.resolve_memref(node.value)
+            if not declared.is_pinned_:
+                return self._resolve_slot_of_resolved_memref(declared, node, span)
         else:
             return None
-        if slot_count <= 1:
-            raise ParserTypeError(
-                f"'{decl_name}' was declared with a single slot, so it cannot be subscripted",
-                span=span,
-                hint=f"Declare it as pl.MemRef(slots=N) to subscript it, or reference "
-                f"'{decl_name}' without a subscript",
-            )
 
         # Same pure-index-expression contract as a TileView field: constants, vars
         # and arithmetic over them, with no parsing side effects.
         index = self._parse_tileview_expr(node.slice)
-        const_index = index.value if isinstance(index, ir.ConstInt) else None
-        if const_index is not None and not 0 <= const_index < slot_count:
-            raise ParserTypeError(
-                f"Slot index {const_index} is out of range for '{decl_name}', "
-                f"declared with {slot_count} slot(s)",
-                span=span,
-                hint=f"Subscript within [0, {slot_count}), or declare more slots",
-            )
-        if inline is not None:
-            return ir.MemRef(
-                inline.base_,
-                0,
-                0,
-                span,
-                is_pinned=True,
-                slots=slot_count,
-                slot=index,
-                declared_space=declared_space,
-                scope=scope,
-                slot_bytes=slot_bytes,
-            )
-        return self._make_declared_memref(
-            decl_name,
-            span,
-            slots=slot_count,
-            slot=index,
-            declared_space=declared_space,
-            scope=scope,
-            slot_bytes=slot_bytes,
-        )
+        return self.select_memref_slot(declared, index, span)
 
     def _resolve_slot_of_resolved_memref(
         self, inline: "ir.MemRef", node: ast.Subscript, span: "ir.Span"
@@ -1155,82 +1236,112 @@ class TypeResolver:
             )
         return name
 
-    _MEMREF_METADATA_KWARGS: frozenset[str] = frozenset({"slots", "declared_space", "scope", "slot_bytes"})
+    def _resolve_slots_kwarg(self, value: ast.expr, span: "ir.Span") -> int:
+        success, evaluated = self.expr_evaluator.try_eval_expr(value)
+        if not success or not isinstance(evaluated, int) or isinstance(evaluated, bool) or evaluated < 1:
+            raise ParserTypeError(
+                f"slots must be a positive integer literal, got {ast.unparse(value)}",
+                span=span,
+                hint='Use pl.MemRef("scratch", slots=2)',
+            )
+        return evaluated
 
     def _resolve_memref_scope(self, node: ast.expr, span: "ir.Span") -> "ir.MemRefScope":
-        """Resolve ``pl.MemRefScope.Local`` / ``pl.MemRefScope.Group`` (or ``ir.MemRefScope.*``)."""
+        """Resolve ``pl.MemRefScope.Local`` / ``pl.MemRefScope.Group``."""
         if isinstance(node, ast.Attribute) and node.attr in ("Local", "Group"):
-            value = node.value
-            valid_owner = (isinstance(value, ast.Attribute) and value.attr == "MemRefScope") or (
-                isinstance(value, ast.Name) and value.id == "MemRefScope"
-            )
-            if valid_owner:
+            base = node.value
+            if (isinstance(base, ast.Name) and base.id == "MemRefScope") or (
+                isinstance(base, ast.Attribute) and base.attr == "MemRefScope"
+            ):
                 return ir.MemRefScope.Group if node.attr == "Group" else ir.MemRefScope.Local
+        success, evaluated = self.expr_evaluator.try_eval_expr(node)
+        if success and isinstance(evaluated, ir.MemRefScope):
+            return evaluated
         raise ParserTypeError(
             f"MemRef scope must be pl.MemRefScope.Local or pl.MemRefScope.Group, got {ast.unparse(node)}",
             span=span,
             hint="Use scope=pl.MemRefScope.Group or scope=pl.MemRefScope.Local",
         )
 
-    def _resolve_memref_kwargs(
-        self, node: ast.Call, span: "ir.Span"
-    ) -> "tuple[int, ir.MemorySpace | None, ir.MemRefScope, int]":
-        """Read optional metadata kwargs off a ``pl.MemRef(...)`` call.
+    def _is_compile_time_none(self, node: ast.expr) -> bool:
+        """Return True when ``node`` is literal ``None`` or evaluates to ``None``."""
+        if isinstance(node, ast.Constant) and node.value is None:
+            return True
+        success, evaluated = self.expr_evaluator.try_eval_expr(node)
+        return success and evaluated is None
 
-        Returns:
-            Tuple ``(slots, declared_space, scope, slot_bytes)`` with defaults
-            ``(1, None, ir.MemRefScope.Local, 0)``.
+    def _resolve_slot_bytes_kwarg(self, value: ast.expr, span: "ir.Span") -> int:
+        if isinstance(value, ast.Constant) and value.value is None:
+            return 0
+        success, evaluated = self.expr_evaluator.try_eval_expr(value)
+        if success and evaluated is None:
+            return 0
+        if not success or not isinstance(evaluated, int) or isinstance(evaluated, bool) or evaluated < 0:
+            raise ParserTypeError(
+                f"slot_bytes must be a non-negative integer or None, got {ast.unparse(value)}",
+                span=span,
+            )
+        return evaluated
 
-        Raises:
-            ParserTypeError: If an unknown keyword or invalid value is given
-        """
+    def resolve_decl_offset(self, value: ast.expr, span: "ir.Span") -> int:
+        """Declared offsets are constants, unlike the physical offsets in lowered IR."""
+        success, offset = self.expr_evaluator.try_eval_expr(value)
+        if not success or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ParserTypeError(
+                f"MemRef offset must be a non-negative integer constant, got {ast.unparse(value)}",
+                span=span,
+            )
+        return offset
+
+    def _resolve_memref_decl_kwargs(
+        self,
+        node: ast.Call,
+        span: "ir.Span",
+        *,
+        allow_offset: bool = True,
+        default_scope: "ir.MemRefScope" = ir.MemRefScope.Local,
+        has_pos_space: bool = False,
+    ) -> tuple[int, "ir.MemorySpace | None", "ir.MemRefScope", int, int]:
+        """Parse optional declaration kwargs: slots, memory/declared_space, scope, slot_bytes, offset."""
+        allowed = {"slots", "memory", "declared_space", "scope", "slot_bytes"}
+        if allow_offset:
+            allowed.add("offset")
+        seen: set[str] = set()
         slots = 1
         declared_space: ir.MemorySpace | None = None
-        scope = ir.MemRefScope.Local
+        scope = default_scope
         slot_bytes = 0
-        for keyword in node.keywords:
-            arg = keyword.arg
-            value = keyword.value
-            if arg == "slots":
-                if not (
-                    isinstance(value, ast.Constant)
-                    and isinstance(value.value, int)
-                    and not isinstance(value.value, bool)
-                    and value.value >= 1
-                ):
-                    raise ParserTypeError(
-                        f"slots must be a positive integer literal, got {ast.unparse(value)}",
-                        span=span,
-                        hint='Use pl.MemRef("scratch", slots=2)',
-                    )
-                slots = value.value
-            elif arg == "declared_space":
-                if isinstance(value, ast.Constant) and value.value is None:
-                    declared_space = None
-                else:
-                    declared_space = self._resolve_memory_space(value)
-            elif arg == "scope":
-                scope = self._resolve_memref_scope(value, span)
-            elif arg == "slot_bytes":
-                if not (
-                    isinstance(value, ast.Constant)
-                    and isinstance(value.value, int)
-                    and not isinstance(value.value, bool)
-                    and value.value >= 0
-                ):
-                    raise ParserTypeError(
-                        f"slot_bytes must be a non-negative integer literal, got {ast.unparse(value)}",
-                        span=span,
-                        hint='Use pl.MemRef("scratch", slot_bytes=4096)',
-                    )
-                slot_bytes = value.value
-            else:
+        byte_offset = 0
+        for kw in node.keywords:
+            if kw.arg is None or kw.arg not in allowed:
                 raise ParserTypeError(
-                    f"Unsupported pl.MemRef keyword argument: {arg}",
+                    f"Unsupported keyword argument '{kw.arg}' in pl.MemRef(...)",
                     span=span,
-                    hint="Supported keywords are slots, declared_space, scope, and slot_bytes",
+                    hint="Supported keywords: slots, memory, scope, slot_bytes"
+                    + (", offset" if allow_offset else ""),
                 )
-        return slots, declared_space, scope, slot_bytes
+            if kw.arg in seen:
+                raise ParserTypeError(f"Duplicate keyword argument '{kw.arg}' in pl.MemRef(...)", span=span)
+            seen.add(kw.arg)
+            if kw.arg == "slots":
+                slots = self._resolve_slots_kwarg(kw.value, span)
+            elif kw.arg in ("memory", "declared_space"):
+                if has_pos_space or {"memory", "declared_space"} <= seen:
+                    raise ParserTypeError(
+                        "Memory space specified more than once in pl.MemRef(...)",
+                        span=span,
+                        hint="Pass memory space either positionally or via memory=pl.Mem.<space>",
+                    )
+                declared_space = (
+                    None if self._is_compile_time_none(kw.value) else self._resolve_memory_space(kw.value)
+                )
+            elif kw.arg == "scope":
+                scope = self._resolve_memref_scope(kw.value, span)
+            elif kw.arg == "slot_bytes":
+                slot_bytes = self._resolve_slot_bytes_kwarg(kw.value, span)
+            elif kw.arg == "offset":
+                byte_offset = self.resolve_decl_offset(kw.value, span)
+        return slots, declared_space, scope, slot_bytes, byte_offset
 
     def _make_declared_memref(
         self,
@@ -1238,9 +1349,13 @@ class TypeResolver:
         span: "ir.Span",
         slots: int = 1,
         slot: "ir.Expr | None" = None,
+        *,
         declared_space: "ir.MemorySpace | None" = None,
         scope: "ir.MemRefScope" = ir.MemRefScope.Local,
         slot_bytes: int = 0,
+        byte_offset: int = 0,
+        shared_key: str | int | None = None,
+        namespace: object = None,
     ) -> "ir.MemRef":
         """Build the unresolved MemRef for a declared allocation's name.
 
@@ -1257,17 +1372,25 @@ class TypeResolver:
             span: Source location
             slots: How many slots the declaration holds
             slot: Index expression selecting the slot, or None when unsubscripted
-            declared_space: Optional explicit on-chip memory space
+            declared_space: Optional explicit on-chip MemorySpace
             scope: Ownership scope (Local or Group)
-            slot_bytes: Optional fixed slot capacity in bytes (0 means auto-inferred)
+            slot_bytes: Optional explicit fixed slot capacity (0 = auto-inferred)
+            byte_offset: Optional constant sub-offset within the slot
+            shared_key: Explicit name or captured base identity. None denotes a
+                function-local binding.
+            namespace: Declaring scope of an untyped name shared with inline methods.
 
         Returns:
             A MemRef with ``is_pinned_`` set, on the interned base Ptr
         """
-        base_var = self._intern_base_ptr(name, span, skip_scope_lookup=True)
+        base_var = (
+            ir.Var(name, ir.PtrType(), span)
+            if shared_key is None
+            else self._memref_symbols.intern(shared_key, name, span, declared_space, namespace)
+        )
         return ir.MemRef(
             base_var,
-            0,
+            byte_offset,
             0,
             span,
             is_pinned=True,
@@ -1567,7 +1690,7 @@ class TypeResolver:
                 # AST: the runtime pl.const stub returns the raw number, so
                 # Python eval would constant-fold and drop the dtype.
                 if self._contains_pl_const(elt):
-                    rebuilt = self._rebuild_composite_dim(elt)
+                    rebuilt = self._rebuild_composite_dim(elt, self._resolve_shape_dim)
                     if rebuilt is not None:
                         dims.append(rebuilt)
                         continue
@@ -1578,7 +1701,7 @@ class TypeResolver:
                     continue
                 # Composite over scope-only vars (e.g. `s + 1` for a Scalar
                 # param `s`) — not closure-evaluable; rebuild from the AST.
-                rebuilt = self._rebuild_composite_dim(elt)
+                rebuilt = self._rebuild_composite_dim(elt, self._resolve_shape_dim)
                 if rebuilt is not None:
                     dims.append(rebuilt)
                 else:
@@ -1624,8 +1747,10 @@ class TypeResolver:
         """Check whether the subtree contains a ``pl.const(...)`` call."""
         return any(cls._is_pl_const_call(sub) for sub in ast.walk(node))
 
-    def _rebuild_composite_dim(self, node: ast.expr) -> ir.Expr | None:
-        """Rebuild a composite shape dimension as an IR expression, no folding.
+    def _rebuild_composite_dim(
+        self, node: ast.expr, resolve_name: Callable[[ast.Name], int | ir.Expr]
+    ) -> ir.Expr | None:
+        """Preserve typed constants while using the enclosing expression's name resolution.
 
         Handles int literals, names (closure/scope), ``pl.const(value, dtype)``,
         ``pl.tensor.dim`` reads, recorded calls, and arithmetic/bitwise integer
@@ -1643,12 +1768,12 @@ class TypeResolver:
         ):
             return ir.ConstInt(-node.operand.value, DataType.INDEX, span)
         if isinstance(node, ast.Name):
-            resolved = self._resolve_shape_dim(node)
+            resolved = resolve_name(node)
             return ir.ConstInt(resolved, DataType.INDEX, span) if isinstance(resolved, int) else resolved
         if self._is_pl_const_call(node):
             call = cast(ast.Call, node)
             if len(call.args) == 2:
-                value = self._rebuild_composite_dim(call.args[0])
+                value = self._rebuild_composite_dim(call.args[0], resolve_name)
                 if isinstance(value, ir.ConstInt):
                     return ir.ConstInt(value.value, self.resolve_dtype(call.args[1]), span)
         if _is_dump_call(node, "call") and self._parse_expression is not None:
@@ -1673,8 +1798,8 @@ class TypeResolver:
         ):
             return self._rebuild_tensor_dim(node)
         if isinstance(node, ast.BinOp) and type(node.op) in self._SHAPE_BINOPS:
-            lhs = self._rebuild_composite_dim(node.left)
-            rhs = self._rebuild_composite_dim(node.right)
+            lhs = self._rebuild_composite_dim(node.left, resolve_name)
+            rhs = self._rebuild_composite_dim(node.right, resolve_name)
             if lhs is None or rhs is None:
                 return None
             return getattr(ir, self._SHAPE_BINOPS[type(node.op)])(lhs, rhs, span)
@@ -1696,7 +1821,7 @@ class TypeResolver:
         # Reconstruct only this pure read, without evaluating arbitrary calls
         # or applying the statement parser's dynamic-symbol fold.
         tensor = self.scope_lookup(tensor_node.id)
-        axis = self._rebuild_composite_dim(axis_node)
+        axis = self._rebuild_composite_dim(axis_node, self._parse_tileview_expr)
         if isinstance(tensor, ir.Expr) and isinstance(axis, ir.ConstInt):
             return ir.create_op_call("tensor.dim", [tensor, axis], self._get_span(call))
         return None
@@ -2449,7 +2574,7 @@ class TypeResolver:
         that the DSL uses everywhere else.
         """
         typed = self._contains_pl_const(node)
-        rebuilt = self._rebuild_composite_dim(node) if typed else None
+        rebuilt = self._rebuild_composite_dim(node, self._parse_tileview_expr) if typed else None
         if rebuilt is not None:
             return rebuilt
         val = None if typed else self._try_resolve_int(node)
@@ -2580,11 +2705,13 @@ class TypeResolver:
             isinstance(func, ast.Name) and func.id == name
         )
 
-    def _is_memref_node(self, node: ast.expr) -> bool:
+    @staticmethod
+    def _is_memref_node(node: ast.expr) -> bool:
         """Check if an AST node is a pl.MemRef(...) call."""
-        return self._is_call_to(node, "MemRef")
+        return TypeResolver._is_call_to(node, "MemRef")
 
-    def _is_memory_space_node(self, node: ast.expr) -> bool:
+    @classmethod
+    def _is_memory_space_node(cls, node: ast.expr) -> bool:
         """Check if an AST node is a pl.Mem.<space> or pl.MemorySpace.<space> reference."""
         if not isinstance(node, ast.Attribute):
             return False
@@ -2592,7 +2719,7 @@ class TypeResolver:
         is_memory_space_base = (
             isinstance(value, ast.Attribute) and value.attr in ("MemorySpace", "Mem")
         ) or (isinstance(value, ast.Name) and value.id in ("MemorySpace", "Mem"))
-        return is_memory_space_base and node.attr in self._MEMORY_SPACE_MAP
+        return is_memory_space_base and node.attr in cls._MEMORY_SPACE_MAP
 
     def _is_layout_node(self, node: ast.expr) -> bool:
         """Check if an AST node resolves to a TensorLayout."""
@@ -2602,23 +2729,93 @@ class TypeResolver:
             return False
         return True
 
-    def resolve_memref(self, node: ast.expr) -> "ir.MemRef":
-        """Resolve a pl.MemRef(base, byte_offset, size) AST call to ir.MemRef.
+    def _resolve_declared_memref_call(
+        self,
+        node: ast.Call,
+        span: ir.Span,
+        *,
+        default_name: str | None,
+        default_scope: ir.MemRefScope,
+    ) -> ir.MemRef:
+        name_node = node.args[0] if node.args else None
+        space_node = node.args[1] if len(node.args) == 2 else None
+        if space_node is not None and not self._is_memory_space_node(space_node):
+            raise ParserTypeError(
+                f"Second argument of 2-arg pl.MemRef(name, memory) must be pl.Mem.<space>, "
+                f"got {ast.unparse(space_node)}",
+                span=span,
+            )
+        if self.is_unnamed_memref_decl(node):
+            space_node, name_node = name_node, None
+        slots, space, scope, slot_bytes, offset = self._resolve_memref_decl_kwargs(
+            node, span, default_scope=default_scope, has_pos_space=space_node is not None
+        )
+        if space_node is not None:
+            space = self._resolve_memory_space(space_node)
+
+        if isinstance(name_node, ast.Name):
+            # A printed program may reference an explicit module-level Ptr.
+            base = self.scope_lookup(name_node.id) if self.scope_lookup is not None else None
+            if base is None:
+                base = self.expr_evaluator.closure_vars.get(name_node.id)
+            if isinstance(base, ir.Var) and isinstance(base.type, ir.PtrType):
+                return ir.MemRef(
+                    base,
+                    offset,
+                    0,
+                    span,
+                    is_pinned=True,
+                    slots=slots,
+                    declared_space=space,
+                    scope=scope,
+                    slot_bytes=slot_bytes,
+                )
+
+        if name_node is None:
+            if not default_name:
+                raise ParserTypeError(
+                    "An unnamed pl.MemRef(...) declaration must be bound to a variable",
+                    span=span,
+                    hint='Use buf = pl.MemRef(pl.Mem.Mat) or pass a name with pl.MemRef("buf")',
+                )
+            name = default_name
+        elif isinstance(name_node, ast.Constant) and isinstance(name_node.value, str) and name_node.value:
+            name = name_node.value
+        else:
+            raise ParserTypeError(
+                "A declared allocation's name must be a non-empty string literal, "
+                f"got {ast.unparse(name_node)}",
+                span=span,
+                hint='Use pl.MemRef("scratch")',
+            )
+        return self._make_declared_memref(
+            name,
+            span,
+            slots=slots,
+            declared_space=space,
+            scope=scope,
+            slot_bytes=slot_bytes,
+            byte_offset=offset,
+            shared_key=name if name_node is not None else None,
+            namespace=self._memref_scope if scope == ir.MemRefScope.Local else None,
+        )
+
+    def resolve_memref(
+        self,
+        node: ast.expr,
+        *,
+        default_name: str | None = None,
+        default_scope: "ir.MemRefScope" = ir.MemRefScope.Local,
+    ) -> "ir.MemRef":
+        """Resolve a pl.MemRef(...) AST call to ir.MemRef.
 
         Supports:
-        - Declaration: pl.MemRef(name) — an allocation of the author's own, size
-          and address left for InitMemRef and the allocator to derive
-        - New format: pl.MemRef(base_name, byte_offset, size) — bare name or string ref
-        - Legacy format: pl.MemRef(addr, size, id) — integer addr
-
-        Args:
-            node: AST Call node for pl.MemRef(...)
-
-        Returns:
-            ir.MemRef instance
-
-        Raises:
-            ParserTypeError: If the MemRef call is malformed
+        - Declaration:
+          - ``pl.MemRef([memory], *, slots=..., memory=..., scope=..., slot_bytes=..., offset=...)``
+            (when ``default_name`` is supplied by a body-local assignment)
+          - ``pl.MemRef(name, [memory], *, slots=..., memory=..., scope=..., slot_bytes=..., offset=...)``
+        - Resolved: ``pl.MemRef(base_name, byte_offset, size[, slots=N, memory=..., scope=..., slot_bytes])``
+        - Legacy formats: ``pl.MemRef(addr, size, id)`` and ``pl.MemRef(memory_space, addr, size, id)``
         """
         if not isinstance(node, ast.Call):
             raise ParserTypeError(
@@ -2628,45 +2825,12 @@ class TypeResolver:
             )
 
         span = self._get_span(node)
-
-        # One argument: a declared allocation. The author names it and nothing
-        # else — InitMemRef derives the size from the tiles bound to it and the
-        # allocator assigns the address — so there is no offset/size to give.
-        # Optional metadata kwargs (`slots`, `declared_space`, `scope`,
-        # `slot_bytes`) ride along so printed dumps round-trip losslessly.
-        if len(node.args) == 1 and all(kw.arg in self._MEMREF_METADATA_KWARGS for kw in node.keywords):
-            slots, declared_space, scope, slot_bytes = self._resolve_memref_kwargs(node, span)
-            name_node = node.args[0]
-            if isinstance(name_node, ast.Name) and self.scope_lookup is not None:
-                base = self.scope_lookup(name_node.id)
-                if isinstance(base, ir.Var) and isinstance(base.type, ir.PtrType):
-                    return ir.MemRef(
-                        base,
-                        0,
-                        0,
-                        span,
-                        is_pinned=True,
-                        slots=slots,
-                        declared_space=declared_space,
-                        scope=scope,
-                        slot_bytes=slot_bytes,
-                    )
-            if not (
-                isinstance(name_node, ast.Constant) and isinstance(name_node.value, str) and name_node.value
-            ):
-                raise ParserTypeError(
-                    f"A declared allocation's name must be a non-empty string literal, "
-                    f"got {ast.unparse(name_node)}",
-                    span=span,
-                    hint='Use pl.MemRef("scratch")',
-                )
-            return self._make_declared_memref(
-                name_node.value,
+        if len(node.args) <= 2:
+            return self._resolve_declared_memref_call(
+                node,
                 span,
-                slots=slots,
-                declared_space=declared_space,
-                scope=scope,
-                slot_bytes=slot_bytes,
+                default_name=default_name,
+                default_scope=default_scope,
             )
 
         if len(node.args) == 3:
@@ -2679,10 +2843,9 @@ class TypeResolver:
                 byte_offset = self._resolve_memref_byte_offset(node.args[1])
                 size = self._resolve_int_literal(node.args[2], "size", non_negative=True)
                 base_var = self._intern_base_ptr(base_name, span)
-                slots, declared_space, scope, slot_bytes = self._resolve_memref_kwargs(node, span)
-                # `slots=N` and cross-core metadata on a resolved MemRef: InitMemRef
-                # has already turned the subscript into the offset above, but slot
-                # geometry and scope outlive resolution for codegen and round-trips.
+                slots, declared_space, scope, slot_bytes, _ = self._resolve_memref_decl_kwargs(
+                    node, span, allow_offset=False, default_scope=ir.MemRefScope.Local, has_pos_space=False
+                )
                 return ir.MemRef(
                     base_var,
                     byte_offset,
@@ -2714,30 +2877,12 @@ class TypeResolver:
             hint="Use pl.MemRef(base_name, byte_offset, size)",
         )
 
-    def _intern_base_ptr(self, name: str, span: "ir.Span", skip_scope_lookup: bool = False) -> "ir.Var":
-        """Get or create a shared Var for a base Ptr name.
-
-        Ensures that two MemRef annotations referencing the same base name
-        share the same Var instance, so MemRef.SameAllocation() works after
-        parse round-trips. Checks scope_lookup first (for alloc-defined vars),
-        then falls back to a per-resolver cache.
-
-        Args:
-            name: Base Ptr name to intern
-            span: Source location, used when a fresh Var is created
-            skip_scope_lookup: Resolve only through the resolver-local cache.
-                Set for a declared allocation's name, which lives in its own
-                namespace — see ``_make_declared_memref``.
-
-        Returns:
-            The shared Var for this base name
-        """
-        if self.scope_lookup is not None and not skip_scope_lookup:
+    def _intern_base_ptr(self, name: str, span: "ir.Span") -> "ir.Var":
+        """Resolve the function-local Ptr used by an allocated MemRef."""
+        if self.scope_lookup is not None:
             existing = self.scope_lookup(name)
             if existing is not None:
                 return existing
-        if not hasattr(self, "_base_ptr_cache"):
-            self._base_ptr_cache: dict[str, ir.Var] = {}
         if name not in self._base_ptr_cache:
             self._base_ptr_cache[name] = ir.Var(name, ir.PtrType(), span)
         return self._base_ptr_cache[name]
@@ -2759,7 +2904,7 @@ class TypeResolver:
         Returns:
             The interned Var, or None if no annotation has referenced this name
         """
-        return getattr(self, "_base_ptr_cache", {}).get(name)
+        return self._base_ptr_cache.get(name)
 
     def _try_resolve_memref_base(self, node: ast.expr) -> str | None:
         """Try to resolve the first arg of pl.MemRef as a base name.

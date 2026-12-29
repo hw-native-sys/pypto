@@ -20,6 +20,7 @@
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -150,7 +151,16 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
       (IsOp(op, "system.reserve_buffer") || IsOp(op, "tile.bind_reserved_mat"))) {
     return CoreAffinity::CUBE;
   }
-  if (IsOp(op, "tile.assemble") && call->HasAttr(resident_mat::kReservation)) return CoreAffinity::MIXED;
+  if (IsOp(op, "tile.assemble") && call->args_.size() >= 2) {
+    if (call->HasAttr(resident_mat::kReservation)) return CoreAffinity::MIXED;
+    const auto target = std::dynamic_pointer_cast<const TileType>(call->args_[0]->GetType());
+    const auto source = std::dynamic_pointer_cast<const TileType>(call->args_[1]->GetType());
+    const MemRef* binding = target && target->memref_ ? target->memref_->get() : nullptr;
+    if (binding && binding->is_pinned_ && source && source->GetMemorySpace() == MemorySpace::Vec &&
+        target->GetMemorySpace() == MemorySpace::Mat) {
+      return CoreAffinity::VECTOR;
+    }
+  }
 
   // 1. Explicit override — cross-core ops, SPMD shared ops, tile.create/alloc.
   if (auto fixed = entry.GetCoreAffinity()) return *fixed;
