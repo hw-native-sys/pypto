@@ -356,7 +356,7 @@ struct SubmissionPolicy {
   bool known = true;
 
   static SubmissionPolicy Explicit(const CallPtr& op) {
-    const auto cqe = static_cast<UrmaCqePolicy>(op->GetKwarg<int>("cqe_policy", 0));
+    const auto cqe = static_cast<UrmaCqePolicy>(op->GetKwarg<int>("cqe_policy", kDefaultUrmaCqePolicy));
     return {cqe != UrmaCqePolicy::NoCqe, true, true};
   }
 

@@ -66,6 +66,8 @@ When a later setter replaces a policy before any PUT or GET can use it, the comp
 only the last write at its original position. This applies through aliases and includes
 `s.set_config()` resets. A post on another logical handle uses that handle's own policy.
 
+The IR uses PTO-ISA values (`NoCqe = 0`, `OneCqe = 1`, `Final = 2`). Omitting `cqe_policy` selects `OneCqe`.
+
 - `cqe_policy` controls completion. Wait for each `OneCqe` event. Leave `NoCqe` events unconsumed
   and wait on a covering payload-bearing `Final` on the same session and queue. The policy at
   submission determines whether the event can be consumed.

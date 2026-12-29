@@ -83,7 +83,10 @@ inline bool IsCcuEngine(CommEngine engine) {
   return engine == CommEngine::kCCU_SCHED || engine == CommEngine::kCCU_MS;
 }
 
-enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
+// Passed directly to PTO-ISA. Zero means NoCqe, not the session default.
+enum class UrmaCqePolicy { NoCqe = 0, OneCqe = 1, Final = 2 };
+inline constexpr int kDefaultUrmaCqePolicy = static_cast<int>(UrmaCqePolicy::OneCqe);
+
 enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
 // Lowering records the unique completion mode of each event-returning transfer after SSA verification.

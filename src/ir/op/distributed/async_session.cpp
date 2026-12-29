@@ -241,7 +241,7 @@ REGISTER_OP("pld.system.set_session_config")
       constexpr const char* name = "pld.system.set_session_config";
       CHECK(args.size() == 1 && args[0]) << name << " requires (session)";
       CheckHandle<AsyncSessionType>(name, "an AsyncSession", args[0], kMakeSessionOp);
-      const int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+      const int policy = GetKwargOr<int>(kwargs, "cqe_policy", kDefaultUrmaCqePolicy);
       const int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
       CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
       CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))

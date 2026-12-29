@@ -54,6 +54,8 @@ PTOAS 使用规划好的 tile 构造 session。生成的 C++ 辅助函数沿用�
 若同一逻辑句柄的配置在任何 PUT 或 GET 使用前就被覆盖，编译器只保留最后一次写入，位置不变。
 通过别名配置或调用 `s.set_config()` 重置时也适用。其他逻辑句柄的提交使用各自的配置。
 
+IR 使用 PTO-ISA 的编号（`NoCqe = 0`、`OneCqe = 1`、`Final = 2`）。省略 `cqe_policy` 时使用 `OneCqe`。
+
 - `cqe_policy` 控制完成事件。`OneCqe` 逐笔等待。`NoCqe` 不产生可等待的事件，
   由同一 session、同一队列上携带数据的 `Final` 覆盖。等待资格由提交时的策略决定。
 - `submit_mode` 控制发布时机。`Immediate` 立即发布，`Defer` 在每次提交时按当前阈值检查累计数，

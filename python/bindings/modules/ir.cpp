@@ -2045,8 +2045,8 @@ void BindIR(nb::module_& m) {
       .value("Add", AtomicType::kAdd, "Atomically add the source data into the destination");
 
   nb::enum_<UrmaCqePolicy>(ir, "UrmaCqePolicy", nb::is_arithmetic())
-      .value("OneCqe", UrmaCqePolicy::OneCqe)
       .value("NoCqe", UrmaCqePolicy::NoCqe)
+      .value("OneCqe", UrmaCqePolicy::OneCqe)
       .value("Final", UrmaCqePolicy::Final);
   nb::enum_<AsyncSubmitMode>(ir, "AsyncSubmitMode", nb::is_arithmetic())
       .value("Immediate", AsyncSubmitMode::Immediate)
