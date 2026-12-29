@@ -66,11 +66,9 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_artifact_metadata`` (both feed the build-kind marker table there) and is
 # re-exported here, where the rest of the L3 metadata contract lives. Bump
 # ``_META_SCHEMA`` on any incompatible format change.
-# All three formats embed generated HOST code. Older entries can construct
-# MappedArg without a direction or use the removed TensorArgType.NO_DEP.
-_META_SCHEMA = 15
-_EXTERNAL_META_SCHEMA = 16
-_TENSOR_ARRAY_META_SCHEMA = 17
+# All signatures use positional TaskArgs. Earlier HOST callbacks accepted
+# a tensor dictionary and cannot be called with this ABI.
+_META_SCHEMA = 18
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable, TaskArgs
@@ -180,7 +178,9 @@ class SimplerHostCallable:
 
 def _host_entry_digest(entry: Path, params: list[_ParamInfo]) -> str:
     """Bind the generated HOST entry to the ordered public signature used at submission."""
-    digest = hashlib.sha256(entry.read_bytes())
+    # Direct IR construction also supports metadata-only programs. Distinguish
+    # those from an emitted entry so adding or removing the source invalidates it.
+    digest = hashlib.sha256(b"entry\0" + entry.read_bytes() if entry.is_file() else b"metadata\0")
     digest.update(json.dumps([_param_info_to_dict(p) for p in params], sort_keys=True).encode())
     return digest.hexdigest()
 
@@ -419,6 +419,9 @@ class DistributedCompiledProgram:
         dc = self._distributed_config
         meta = {
             "schema": _META_SCHEMA,
+            "entry_digest": _host_entry_digest(
+                self._output_dir / "orchestration" / "host_orch.py", param_infos
+            ),
             "supported_execution_modes": self.execution_capabilities.record(),
             "params": [_param_info_to_dict(p) for p in param_infos],
             "num_return_types": len(return_types),
@@ -431,12 +434,6 @@ class DistributedCompiledProgram:
                 "aicpu_thread_num": dc.aicpu_thread_num,
             },
         }
-        arrays = any(p.array_extent is not None for p in param_infos)
-        if arrays or any(p.is_distributed for p in param_infos):
-            meta["schema"] = _TENSOR_ARRAY_META_SCHEMA if arrays else _EXTERNAL_META_SCHEMA
-            meta["entry_digest"] = _host_entry_digest(
-                self._output_dir / "orchestration" / "host_orch.py", param_infos
-            )
         _write_meta_atomically(self._output_dir / _DISTRIBUTED_META_FILENAME, meta)
 
     @classmethod
@@ -501,7 +498,7 @@ class DistributedCompiledProgram:
         meta = _load_meta(
             meta_path,
             filename=_DISTRIBUTED_META_FILENAME,
-            schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA, _TENSOR_ARRAY_META_SCHEMA),
+            schema=_META_SCHEMA,
         )
         platform = _reload_platform(
             meta["backend_type"],
@@ -513,26 +510,11 @@ class DistributedCompiledProgram:
         param_infos = meta["param_infos"]
         raw = meta["raw"]
         entry = meta_path.parent / "orchestration" / "host_orch.py"
-        external = any(p.is_distributed for p in param_infos)
-        arrays = any(p.array_extent is not None for p in param_infos)
-        if arrays != (raw["schema"] == _TENSOR_ARRAY_META_SCHEMA):
-            raise ValueError(f"Tensor arrays require distributed schema {_TENSOR_ARRAY_META_SCHEMA}")
-        if arrays:
-            if not entry.is_file() or raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
-                raise ValueError("Tensor array metadata disagrees with the generated HOST entry")
-        elif raw["schema"] == _EXTERNAL_META_SCHEMA:
-            if (
-                not external
-                or not entry.is_file()
-                or raw.get("entry_digest") != _host_entry_digest(entry, param_infos)
-            ):
-                raise ValueError("External window parameter metadata disagrees with the generated HOST entry")
-        elif (
-            external
-            or "entry_digest" in raw
-            or (entry.is_file() and "\n_PYPTO_WINDOW_REQUIREMENTS = " in entry.read_text())
-        ):
-            raise ValueError(f"External windows require distributed schema {_EXTERNAL_META_SCHEMA}")
+        if raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
+            raise ValueError(
+                "Distributed parameter metadata disagrees with the generated HOST entry. "
+                "Please recompile the program."
+            )
         output_indices = [i for i, p in enumerate(param_infos) if p.direction == ParamDirection.Out]
         # ``return_types`` contents are never inspected at runtime — only the
         # count matters (has_return = len(...) > 0), so placeholders suffice.
@@ -566,8 +548,8 @@ class DistributedCompiledProgram:
         """Export the generated HOST entry or a named CHIP entry for Simpler.
 
         Omitting the name loads the HOST entry, the CHIP callables, and the
-        SubWorker dependencies. Passing
-        a name exports the CHIP callable and its native signature. The caller
+        SubWorker dependencies. Passing a name exports the CHIP callable
+        and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
         if entry is None:

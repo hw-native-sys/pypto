@@ -75,15 +75,13 @@ runs can actually overlap.
 For either persistence mode, `worker.bind_tensors(compiled, *tensors)` uses
 the registered HOST parameter metadata to bind descriptors without reserving
 a dispatch frame. It omits ordinary scalars from the caller's tensor list.
-For external windows it packs an entry `TaskArgs` template with zeroes in
-the ordinary scalar slots. The binding retains its inputs and the distinct
+It packs a root `TaskArgs` template with zeroes in the ordinary scalar slots.
+The binding retains its inputs and the distinct
 external domains. The caller manages binding lifetime and compatibility as
 described in [the execution guide](../user/distributed/03-execution.md#reuse-tensor-bindings-across-dispatches).
 
 `worker.submit(compiled, binding, *scalars)` retains the binding in the
-selected frame. It adds descriptors to that frame's private HOST dictionary
-alongside its scratch buffers and the current Python scalar values. With
-external windows, each pass gets a fresh entry argument object. Simpler
+selected frame. Each pass gets its own entry arguments. Simpler
 copies the template when there are no ordinary scalars. Otherwise PyPTO
 replaces the entire scalar vector, preserving window indices and the context
 suffix. Each pass checks domain liveness and runs HOST orchestration,
@@ -95,26 +93,15 @@ On an already-initialized `DistributedWorker` (including `persistent=True`),
 programs can be registered, replaced, or unregistered live without recreating
 resident `DeviceTensor` buffers or external `CommDomain` windows:
 
-- `register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)`
+- `register_program(compiled, *, callbacks=None, window_sources=None)`
   validates platform, device IDs, runtime, sub-worker capacity, combined chip
   and HOST-domain SDMA readiness (`_requires_sdma`), callback names/arities,
   normalized `window_sources` snapshots, and Direct MPI restrictions before
   broadcasting callables via `simpler.Worker.register()`. If any callable
   registration fails, previously registered handles are rolled back.
-- **Pre-fork `FORK_SHM` reuse (`reuse_base_tensors_from`):** child processes
-  cannot see host shared-memory allocations created after `init()`. Programs
-  without HOST scratch tensors register directly. Otherwise callers must
-  supply a live `reuse_base_tensors_from` program whose probed intermediate
-  tensors match in keys, shapes, and dtypes. Use
-  `fork_shm_layout_signature(compiled)` to inspect a program's canonical sorted
-  `(name, shape, dtype)` signature (reading the recorded layout directly for a
-  live registered program without re-invoking the allocator) and
-  `is_fork_shm_layout_compatible(donor, candidate)` to preflight hot-swap
-  compatibility. On mismatch, registration fails fast with per-key diffs
-  (added, removed, or changed `(shape, dtype)`) without mutating live frames
-  or `_states`. The new program aliases the donor's two worker-global
-  `_DispatchFrame` slots, which stay valid even if the donor program is later
-  unregistered.
+- **Temporary storage.** Each invocation allocates HOST temporaries through
+  `orch.alloc` in the active Simpler scope. A program registered after startup
+  may use a different number of temporaries, shapes or dtypes from its predecessor.
 - **Monotonic `domain_prefix` isolation & cleanup:** every dynamically
   registered program using internal domains receives a fresh strictly
   monotonic `p{k}:` prefix so its retained `CommDomain`s never collide with
@@ -144,11 +131,11 @@ its named windows to independently compiled HOST entries. Each entry declares a
 static, contiguous ND `pld.DistributedTensor` for each window. Each invocation
 selects the owner and slot through its actual `DomainTensor` arguments.
 
-The schema 16 and 17 sidecars mark external parameters with `is_distributed` in declaration order.
-Reload uses these parameters to reconstruct the scalar suffix. Each window
-occupies one scalar slot holding its buffer index. The paired hidden context at
-the end occupies three uint64 slots for the eight-byte little-endian owner ID,
-domain ID and generation. The runner passes these scalars through the native HOST callback’s `TaskArgs`. Ordinary tensors and typed Python scalars remain available by name for HOST slicing and control flow. At each
+Schema 18 records external parameters in declaration order with `is_distributed`.
+The root `TaskArgs` scalar sequence interleaves ordinary scalars and window
+buffer indices in that order. Its suffix contains three uint64 slots per window
+for the eight-byte little-endian owner ID, domain ID and generation.
+The HOST prologue decodes ordinary parameters once into locals. At each
 invocation the HOST entry resolves each distinct ref through the active
 orchestrator and materializes each member's named buffer and device context.
 HOST orchestration passes distributed windows from the start of their named buffer.

@@ -25,14 +25,9 @@ worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
 ## 向 Simpler 导出 HOST 编排
 
-新生成的入口接收 Simpler 描述符。调用 `worker.init()` 后，可使用
-`pypto.runtime.distributed_runner` 的 `bind_host_tensors(worker, tensors)`
-绑定共享 CPU 参数和临时张量。将结果传给 `exported.bind` 并持有到任务结束。
-自行绑定时，参数需支持生成的索引表达式。入口读取动态维度时，参数还需提供 `.shapes`。
-
-对分布式程序调用 `compiled.get_simpler_callable()`，可以取得编译生成的 HOST 入口、可选的
-`alloc_intermediates` 函数，以及具名的 CHIP 和 SubWorker callable。`parameter_names`
-按签名顺序列出参数绑定键，`required_callbacks` 列出由调用方提供实现的 SubWorker。
+对分布式程序调用 `compiled.get_simpler_callable()`，可以取得编译生成的 HOST 入口
+以及具名的 CHIP 和 SubWorker callable。`parameter_names` 按签名顺序列出 HOST 形参，
+`required_callbacks` 列出由调用方提供实现的 SubWorker。
 `sub_workers` 仅包含已有实现。注册前调用
 `exported.bind_sub_workers(callbacks={"inspect_result": inspect_result})`，
 将已有实现和接收一个 Simpler `MappedArgs` 参数的回调合并。
@@ -42,11 +37,18 @@ worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 创建 Simpler Worker 时传入 `runtime=exported.runtime_name`。
 `exported.enable_sdma` 记录 CHIP 预取和 HOST 通信域的远端访问需求。
 Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。注册 SubWorker 时指定 `kind="sub"`。
-用 `callback = exported.bind(...)` 绑定张量和注册句柄。通过
-`entry = worker.register(callback, kind="orch")` 注册根编排，调用 `worker.run(entry)`，
-并保留注册直到所有相关运行完成。
-使用由 fork 继承的共享 HOST 张量时，如果提供了中间张量分配函数，请在初始化前调用
-`exported.alloc_intermediates(tensors)`。它会将临时张量写入传入的字典。
+绑定一次注册句柄和执行选项，每次运行时按形参顺序传入 HOST 参数，包括输出张量。
+
+```python
+callback = exported.bind(callables=chips, sub_ids=subs, keepalive=[], world_size=world_size)
+entry = worker.register(callback, kind="orch")
+args = exported.pack_args(worker, x, y, out)
+worker.run(entry, args)
+```
+
+在初始化 Worker 前创建共享 CPU 存储，保留注册和参数存储直到运行结束。
+HOST 入口只解包一次 `TaskArgs`。HOST 中的 `pl.create_tensor` 在执行到该语句时分配临时存储，
+可用于分支和循环，形状可以依赖本次调用。请先写入数据再读取，存储由 Simpler 回收。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
@@ -102,13 +104,11 @@ with compiled.prepare() as rt:
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
-| `rt.bind_tensors(compiled, *tensors)` | 一次性校验并绑定全部非标量 HOST 参数，返回 `TensorBinding`。 |
+| `rt.bind_tensors(compiled, *tensors)` | 一次性绑定全部非标量 HOST 参数，返回 `TensorBinding`。 |
 | `rt.submit(compiled, binding, *scalars)` | 复用张量描述符，传入本次分发的全部普通标量。`rt.run` 接受相同的参数并等待执行完成。 |
-| `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | 在 worker 初始化之后动态注册兼容程序。 |
+| `rt.register_program(compiled, *, callbacks=None, window_sources=None)` | 在 worker 初始化之后动态注册兼容程序。 |
 | `rt.unregister_program(compiled)` | 排空派发、释放该程序作用域内的持久域并注销 callable；未注册时返回 `False`。 |
-| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 原子地注册 `new_compiled` 并复用 `old_compiled` 的 fork 前中间张量帧，可选注销 `old_compiled`。 |
-| `rt.fork_shm_layout_signature(compiled)` | 返回程序 fork 前 `FORK_SHM` 临时张量的规范排序 `(name, shape, dtype)` 签名。 |
-| `rt.is_fork_shm_layout_compatible(donor, candidate)` | 若 `candidate` 无 `FORK_SHM` 临时张量或与存活 `donor` 的规范布局签名一致，返回 `True`。 |
+| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 在同一派发锁内注册 `new_compiled`，并可选择注销 `old_compiled`。 |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | 分配自有的设备驻留张量。`init` 从 Host 拷贝一次。 |
 | `rt.free_tensor(tensor)` | 释放自有的设备驻留张量。 |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | 显式 staged H2D 拷贝。`dst_offset` 和 `src_offset` 用于子区间传输：从 `src_host_ptr + src_offset` 拷贝到 `dst_dev_ptr + dst_offset`。`dst_offset + nbytes` 必须落在 device 分配内。host `torch.Tensor` 源只需为 CPU 连续张量，可在 `prepare()` 后创建。 |
@@ -216,6 +216,9 @@ with compiled.prepare() as rt:
 当缓冲区及其视图固定时，调用一次 `bind_tensors`，按声明顺序传入所有非标量参数，
 包括输出和外部窗口。一个张量数组算一个参数。只有一个元素的张量也按张量传入。
 每次提交时，按普通标量在声明中的先后顺序传入全部普通标量。没有标量时省略 `*scalars`。
+
+对于共享 CPU `torch.Tensor`，请确保数据类型和所有静态维度与形参声明一致。
+HOST 绑定时读取的是视图的实际元数据，这些约束由调用方保证。
 
 以 HOST 签名 `decode(tokens, seq_len, weights, window, scale, output)` 为例，
 其中 `seq_len` 和 `scale` 是标量。在 `prepare()` 之前分配好共享 HOST 张量，
@@ -414,15 +417,8 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
   `enable_sdma` 要求（包括 HOST 域 SDMA），并提供合法的 `callbacks` 和
   `window_sources`。Direct MPI worker 支持动态注册和替换使用内部通信域或外部窗口的程序。
   注册前请重新编译旧版 HOST 产物，确保 HOST 参数与 CHIP 签名使用相同的 ABI。
-- **`reuse_base_tensors_from` 限制**：`DistributedWorker` 在 `prepare()` /
-  `__init__()` 阶段完成子进程 fork，因此初始化之后无法新建 fork 前
-  `FORK_SHM` host 中间张量。不含 host 中间张量的程序可直接注册。
-  含 host 中间张量的程序必须通过
-  `reuse_base_tensors_from=donor`（或使用 `replace_program`）指定一个当前仍在
-  注册表中且中间张量键名、形状、dtype 完全匹配的基准程序。可通过
-  `rt.fork_shm_layout_signature(compiled)` 或
-  `rt.is_fork_shm_layout_compatible(donor, candidate)` 预检兼容性；不匹配时会
-  抛出包含逐键差异的 `RuntimeError`，且不会改动线上帧。
+- **HOST 临时张量**。新程序可以在 Worker 初始化之后自行分配临时张量，
+  其形状和类型可以与已注册程序不同。
 - **单程序与多程序模式切换**：当同时存在两个及以上已注册程序时，worker 进入多程序
   模式，此时 `rt(*args)` 快捷调用含义不明确会抛出 `TypeError`，必须显式调用
   `rt.run(...)`。注销到仅剩一个程序后，`rt(*args)` 会恢复可用并指向剩余程序；
