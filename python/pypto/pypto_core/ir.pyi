@@ -2488,8 +2488,8 @@ class AtomicType(enum.IntEnum):
     """Atomically add the source data into the destination."""
 
 class UrmaCqePolicy(enum.IntEnum):
-    OneCqe = 0
-    NoCqe = 1
+    NoCqe = 0
+    OneCqe = 1
     Final = 2
 
 class AsyncSubmitMode(enum.IntEnum):

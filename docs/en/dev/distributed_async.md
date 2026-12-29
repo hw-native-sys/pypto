@@ -66,6 +66,8 @@ When a later setter replaces a policy before any PUT or GET can use it, the comp
 only the last write at its original position. This applies through aliases and includes
 `s.set_config()` resets. A post on another logical handle uses that handle's own policy.
 
+The IR uses PTO-ISA values (`NoCqe = 0`, `OneCqe = 1`, `Final = 2`). Omitting `cqe_policy` selects `OneCqe`.
+
 - `cqe_policy` controls completion. Wait for each `OneCqe` event. Leave `NoCqe` events unconsumed
   and wait on a covering payload-bearing `Final` on the same session and queue. The policy at
   submission determines whether the event can be consumed.
@@ -79,7 +81,9 @@ After a branch or loop, paths may differ in `batch_size`, `submit_mode` or the c
 `OneCqe` and `Final`. Ensure every path publishes the batch before waiting. If some paths use
 `NoCqe` and others produce a waitable event, call `set_config` again before the next transfer.
 
-A5 ships only the `.text` section, so the setter maps enums with conditional expressions (#3808).
+The setter casts both the CQE policy and submit mode directly to their PTO-ISA enums.
+Compile-time checks enforce matching values. This avoids lookup tables in `.rodata`,
+which A5 omits when packaging only `.text` (#3808).
 PUT and GET use the session by reference and leave its policy intact.
 
 ### Completion and visibility

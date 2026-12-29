@@ -1596,8 +1596,8 @@ static std::string EmitPolicyRef(codegen::PTOCodegen& cg, const std::string& pol
 }
 
 static std::string UrmaControlArgs(const CallPtr& op, codegen::PTOCodegen& cg) {
-  const auto policy =
-      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const int64_t cqe = op->GetKwarg<int>("cqe_policy", ir::kDefaultUrmaCqePolicy);
+  const auto policy = cg.GetOrEmitConstant(cqe, DataType::UINT32);
   const auto mode_arg =
       cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
   const auto batch =

@@ -2960,7 +2960,7 @@ def test_controlled_get_routes_each_submission_and_wait():
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 2
     assert mlir.count("func.call @pypto_urma_wait_event") == 1
     assert mlir.count("func.call @pypto_urma_deferred_get_f32") == 1
-    assert _urma_session_controls(mlir) == [(1, 1, 4), (2, 2, 2**32 - 1)]
+    assert _urma_session_controls(mlir) == [(0, 1, 4), (2, 2, 2**32 - 1)]
 
 
 def test_configured_get_after_loop_uses_updated_batch_size():
@@ -2982,7 +2982,7 @@ def test_configured_get_after_loop_uses_updated_batch_size():
             pld.system.wait_event(second)
 
     mlir = _generate_mlir_a5(P)
-    assert _urma_session_controls(mlir) == [(0, 1, 8), (0, 1, 2)]
+    assert _urma_session_controls(mlir) == [(1, 1, 8), (1, 1, 2)]
     ops = re.findall(r"scf\.for|func.call @pypto_urma_(?:set_session_config|native_get_f32|wait_event)", mlir)
     setter = "func.call @pypto_urma_set_session_config"
     submit = "func.call @pypto_urma_native_get_f32"
@@ -3024,7 +3024,7 @@ def test_configured_put_loop_uses_session_policy():
     setter = "func.call @pypto_urma_set_session_config"
     submit = "func.call @pypto_urma_native_put_f32"
     assert ops == [setter, "scf.for", submit, setter, submit, "func.call @pypto_urma_wait_event"]
-    assert _urma_session_controls(mlir) == [(1, 1, 16), (2, 2, 2**32 - 1)]
+    assert _urma_session_controls(mlir) == [(0, 1, 16), (2, 2, 2**32 - 1)]
     func = optimized.get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
@@ -3054,7 +3054,7 @@ def test_merged_urma_handles_only_keep_settings_observed_by_their_own_posts():
 
     mlir = _generate_mlir_a5(P)
     assert mlir.count("pto.comm.build_urma_session") == 1
-    assert _urma_session_controls(mlir) == [(0, 0, 4), (0, 0, 2)]
+    assert _urma_session_controls(mlir) == [(1, 0, 4), (1, 0, 2)]
 
 
 @pytest.mark.parametrize(
@@ -3086,7 +3086,7 @@ class P:
         pld.system.wait_event(done)
 """)
     mlir = _generate_mlir_a5(program)
-    assert _urma_session_controls(mlir) == [(0, 0, batch) for batch in expected_batches]
+    assert _urma_session_controls(mlir) == [(1, 0, batch) for batch in expected_batches]
 
 
 def test_interleaved_urma_handles_select_their_own_policy():
@@ -3115,7 +3115,7 @@ def test_interleaved_urma_handles_select_their_own_policy():
 
     mlir = _generate_mlir_a5(P)
     assert mlir.count("pto.comm.build_urma_session") == 1
-    assert _urma_session_controls(mlir) == [(1, 1, 8), (2, 2, 2)]
+    assert _urma_session_controls(mlir) == [(0, 1, 8), (2, 2, 2)]
     setters, loop = mlir.split("scf.for", 1)
     assert "func.call @pypto_urma_set_view_config" not in loop
     refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) :", mlir))
@@ -3148,7 +3148,7 @@ def test_session_config_aliases_and_reset_keep_independent_policies():
     mlir = _generate_mlir_a5(P)
     assert mlir.count("pto.comm.build_urma_session") == 1
     assert mlir.count("func.call @pypto_urma_select_policy") == 3
-    assert _urma_session_controls(mlir) == [(0, 0, 2**32 - 1)]
+    assert _urma_session_controls(mlir) == [(1, 0, 2**32 - 1)]
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 1
     assert mlir.count("func.call @pypto_urma_native_put_f32") == 1
     assert mlir.count("func.call @pypto_urma_wait_event") == 2
@@ -3190,7 +3190,7 @@ def test_controlled_put_routes_each_submission_and_wait():
     assert mlir.count("func.call @pypto_urma_native_put_f32") == 2
     assert mlir.count("func.call @pypto_urma_wait_event") == 1
     assert mlir.count("func.call @pypto_urma_deferred_put_f32") == 1
-    assert _urma_session_controls(mlir) == [(1, 1, 4), (2, 2, 2**32 - 1)]
+    assert _urma_session_controls(mlir) == [(0, 1, 4), (2, 2, 2**32 - 1)]
 
 
 def test_controlled_put_adapter_maps_controls_without_rodata_tables():

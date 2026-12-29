@@ -458,6 +458,12 @@ _URMA_SESSION_ADAPTER = """\
 struct PyptoUrmaPolicy {
   using Policy = pto::comm::urma::UrmaCqePolicy;
   using Mode = pto::comm::AsyncSubmitMode;
+  static_assert(static_cast<uint32_t>(Policy::NoCqe) == 0 &&
+                static_cast<uint32_t>(Policy::OneCqe) == 1 &&
+                static_cast<uint32_t>(Policy::Final) == 2, "Unexpected PTO-ISA CQE policy values");
+  static_assert(static_cast<uint32_t>(Mode::IMMEDIATE) == 0 &&
+                static_cast<uint32_t>(Mode::DEFER) == 1 &&
+                static_cast<uint32_t>(Mode::DEFER_AND_SUBMIT) == 2, "Unexpected PTO-ISA submit mode values");
   Policy cqe = Policy::OneCqe;
   Mode submit = Mode::IMMEDIATE;
   uint32_t batch = static_cast<uint32_t>(-1);
@@ -468,8 +474,8 @@ static __aicore__ void pypto_urma_set_view_config(
     PyptoUrmaPolicy& view, uint32_t policy, uint32_t mode, uint32_t batch_size) {
   using Policy = PyptoUrmaPolicy::Policy;
   using Mode = PyptoUrmaPolicy::Mode;
-  view.cqe = policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
-  view.submit = mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
+  view.cqe = static_cast<Policy>(policy);
+  view.submit = static_cast<Mode>(mode);
   view.batch = batch_size;
 }
 

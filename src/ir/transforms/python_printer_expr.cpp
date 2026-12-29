@@ -1189,7 +1189,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         // and round-trippable through the parser (pl.AtomicType is exposed).
         stream_ << prefix_ << ".AtomicType." << AtomicTypeToString(static_cast<AtomicType>(int_val));
       } else if (key == "cqe_policy") {
-        constexpr const char* names[] = {"OneCqe", "NoCqe", "Final"};
+        constexpr const char* names[] = {"NoCqe", "OneCqe", "Final"};
         CHECK_SPAN(int_val >= 0 && int_val < 3, op->span_) << "Unknown cqe_policy: " << int_val;
         stream_ << "pld.UrmaCqePolicy." << names[int_val];
       } else if (key == "submit_mode") {
