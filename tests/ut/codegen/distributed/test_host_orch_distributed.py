@@ -4073,6 +4073,93 @@ def test_host_spmd_submit_dep_and_output_chain():
     assert 'orch.submit_next_level_group(callables["write$inout$0"], _ta_1,' in source
 
 
+def _host_overwrite_source(program):
+    """Check the HOST dispatch and its CHIP signature table from the same lowering."""
+    program = passes.flatten_call_expr()(passes.convert_to_ssa()(program))
+    outlined = passes.outline_cluster_scopes()(program)
+    cg = codegen.DistributedCodegen()
+    source = cg.generate(passes.derive_call_directions()(outlined))
+    compile(source, "host_orch.py", "exec")
+    return source, cg.get_chip_inout_variants()
+
+
+def test_host_single_chip_overwrites_select_matching_signature():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def write(
+            self, x: pl.Tensor[[8], pl.FP32], rank: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            dst: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            scratch: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+        ):
+            self.write(x, 0, dst[0], worker=0)
+            self.write(x, 1, dst[0], worker=1)
+            for r in pl.range(2):
+                self.write(x, r, scratch[0], worker=r)
+
+    source, variants = _host_overwrite_source(Program)
+    # The scalar occupies no tensor slot. The loop must order writes across
+    # iterations even though scratch has no writer before the loop.
+    assert variants == {"write$inout$1": [1]}
+    assert re.findall(r"TensorArgType\.(\w+)", source) == [
+        "INPUT",
+        "OUTPUT_EXISTING",
+        "INPUT",
+        "INOUT",
+        "INPUT",
+        "INOUT",
+    ]
+    assert 'orch.submit_next_level(callables["write"], _ta_0, config, worker=0)' in source
+    assert 'orch.submit_next_level(callables["write$inout$1"], _ta_1, config, worker=1)' in source
+    assert 'orch.submit_next_level(callables["write$inout$1"], _ta_2,' in source
+
+
+def test_pod_host_overwrites_keep_python_callable():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def node(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return out
+
+        @pl.function(level=pl.Level.POD, role=pl.Role.Orchestrator)
+        def pod(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            updated = self.node(dst, worker=0)
+            self.node(updated, worker=1)
+
+    source, variants = _host_overwrite_source(Program)
+    assert not variants
+    assert re.findall(r"TensorArgType\.(\w+)", source) == ["OUTPUT_EXISTING", "INOUT"]
+    assert source.count('orch.submit_next_level(callables["node"],') == 2
+
+
+def test_host_subworker_overwrites_order_writes_without_chip_variants():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
+        def write(out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, dst: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]]):
+            self.write(dst[0])
+            self.write(dst[0])
+
+    source, variants = _host_overwrite_source(Program)
+    # SubWorkers can run concurrently. The second tag must find the first
+    # writer in TensorMap while both calls reuse the same Python callback.
+    assert not variants
+    assert re.findall(r"TensorArgType\.(\w+)", source) == ["OUTPUT_EXISTING", "INOUT"]
+    assert 'orch.submit_sub(sub_ids["write"], _ta_0)' in source
+    assert 'orch.submit_sub(sub_ids["write"], _ta_1)' in source
+
+
 def test_host_spmd_output_variants_preserve_implicit_dependencies():
     @pl.program
     class Program:
@@ -4109,17 +4196,13 @@ def test_host_spmd_output_variants_preserve_implicit_dependencies():
                 self.write(a[r], r, x, b[r])
             self.write(a[0], 0, x, b[0], worker=0)
 
-    program = passes.flatten_call_expr()(passes.convert_to_ssa()(Program))
-    outlined = passes.outline_cluster_scopes()(program)
-    cg = codegen.DistributedCodegen()
-    source = cg.generate(passes.derive_call_directions()(outlined))
-    compile(source, "host_spmd.py", "exec")
-    # The SUB writes only a. Later groups overwrite both outputs. The scalar
-    # between the output and input tensors does not occupy a signature slot.
-    assert cg.get_chip_inout_variants() == {"write$inout$0": [0], "write$inout$0$2": [0, 2]}
+    source, variants = _host_overwrite_source(Program)
+    # The SUB writes only a. Later groups overwrite both outputs. Worker 0
+    # must also wait for worker 1's writes to row 0 in the reversed group.
+    assert variants == {"write$inout$0": [0], "write$inout$0$2": [0, 2]}
     assert source.count('callables["write$inout$0"]') == 1
-    assert source.count('callables["write$inout$0$2"]') == 2
-    assert 'orch.submit_next_level(callables["write"],' in source
+    assert source.count('callables["write$inout$0$2"]') == 3
+    assert 'orch.submit_next_level(callables["write$inout$0$2"],' in source
     assert "TaskCompletion" not in source and ".wait(" not in source
     assert "add_dep_wait(" not in source
 

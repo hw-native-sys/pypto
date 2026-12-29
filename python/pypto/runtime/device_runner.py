@@ -567,7 +567,9 @@ def _compile_and_assemble(  # pyright: ignore[reportUnusedFunction]
         raise _missing_kernel_config_error(work_dir)
     with binary_context_lock(work_dir):
         if save_prebuilt:
-            return _compile_and_assemble_locked(work_dir, platform, save_prebuilt=True)
+            return _compile_and_assemble_locked(
+                work_dir, platform, save_prebuilt=True, spmd_variants=spmd_variants
+            )
         from pypto._cache_config import record_stats, time_stage  # noqa: PLC0415
 
         record_stats(binary_builds=1)

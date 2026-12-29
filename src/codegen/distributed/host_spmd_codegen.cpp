@@ -456,18 +456,13 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto actual = call->args_[source];
     const auto name = QuotePythonString(GetExprAsCode(actual));
     auto dir = plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
-    std::string tag = ParamDirectionToTensorArgType(dir);
-    // NoDep suppresses inference without changing what the CHIP reads or writes.
-    if ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::NoDep) ||
-        (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep)) {
-      tag += ", no_dep=True";
-    } else if (plan.chip && dir == ir::ParamDirection::Out &&
-               ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
-                (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut))) {
-      tag = ParamDirectionToTensorArgType(ir::ParamDirection::InOut);
-      promoted.push_back(tensor_index);
-    }
+    const bool no_dep = (source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::NoDep) ||
+                        (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep);
+    const bool needs_inout =
+        plan.chip && ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
+                      (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut));
     const auto index = tensor_index++;
+    const auto tag = DispatchTensorTag(dir, no_dep, needs_inout, index, promoted);
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
       std::string domain, slot;
       const auto external = external_windows_.find(ir::AsVarLike(actual).get());
@@ -561,15 +556,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     options = ", ccu_bindings=" + FormatCcuBindings(regs);
   }
   emitter_.EmitLine("_keep.append(" + args + ")");
-  // Simpler validates each group against its callable. Keep the original
-  // signature for other calls and let TensorMap order promoted overwrites.
-  auto target = chip_name;
-  if (!promoted.empty()) {
-    auto variant = plan.chip->name_ + "$inout";
-    for (auto index : promoted) variant += "$" + std::to_string(index);
-    chip_inout_variants_.try_emplace(variant, std::move(promoted));
-    target = QuotePythonString(variant);
-  }
+  const auto target =
+      plan.chip ? QuotePythonString(ChipDispatchName(plan.chip->name_, std::move(promoted))) : chip_name;
   // Bound the lifetime of snapshots for each group, as for a single CHIP.
   if (may_snapshot) {
     emitter_.EmitLine("with orch.scope():");
