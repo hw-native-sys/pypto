@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -180,8 +181,9 @@ std::string DistributedCodegen::Generate(
       << "Program has no distributed functions (no functions with level/role metadata)";
 
   RequireImport("simpler.task_interface", {"CommBufferSpec", "TaskArgs"});
-  if (!host_tensor_indices_.empty())
+  if (!host_tensor_indices_.empty()) {
     RequireImport("simpler.task_interface", {"AddressSpace", "TensorTransfer"});
+  }
 
   // Emit the highest-level orchestrator as the entry function.
   // In an L3 program, this is the HOST Orchestrator.
