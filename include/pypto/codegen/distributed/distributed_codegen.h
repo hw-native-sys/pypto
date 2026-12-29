@@ -90,6 +90,11 @@ class DistributedCodegen : public CodegenBase {
     return builtin_next_level_specs_;
   }
 
+  /// Map HOST callable variants to the tensor slots promoted from OUT to INOUT.
+  [[nodiscard]] const std::map<std::string, std::vector<size_t>>& GetChipInoutVariants() const {
+    return chip_inout_variants_;
+  }
+
   /// Mark a builtin variant as seen in this codegen run. Returns true only for
   /// the first sighting, letting registered op handlers de-duplicate
   /// ``next_levels/<variant>/`` materialization.
@@ -299,6 +304,9 @@ class DistributedCodegen : public CodegenBase {
   void ReserveLocalNames(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
+  [[nodiscard]] std::string DispatchTensorTag(ir::ParamDirection dir, bool no_dep, bool needs_inout,
+                                              size_t tensor_index, std::vector<size_t>& promoted) const;
+  [[nodiscard]] std::string ChipDispatchName(const std::string& name, const std::vector<size_t>& promoted);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
   void ClassifyFunctions();
@@ -393,6 +401,7 @@ class DistributedCodegen : public CodegenBase {
 
   std::unordered_set<std::string> emitted_builtin_variants_;
   std::vector<BuiltinNextLevelSpec> builtin_next_level_specs_;
+  std::map<std::string, std::vector<size_t>> chip_inout_variants_;
 };
 
 }  // namespace codegen

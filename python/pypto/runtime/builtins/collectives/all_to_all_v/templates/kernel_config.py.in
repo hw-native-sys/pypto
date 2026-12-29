@@ -12,7 +12,7 @@ RUNTIME_CONFIG = {
 ORCHESTRATION = {
     "source": str(_ROOT_DIR / "orchestration" / "{{entry}}.cpp"),
     "function_name": "aicpu_orchestration_entry",
-    "signature": [_D.IN, _D.OUT, _D.OUT, _D.IN, _D.OUT],
+    "signature": [_D.IN, _D.INOUT, _D.INOUT, _D.IN, _D.INOUT],
 }
 
 KERNELS = [

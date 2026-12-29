@@ -604,6 +604,24 @@ class _RuntimeFacade:
         config = read_kernel_config(config_path)
         return getattr(config, "RUNTIME_CONFIG", {}).get("host_tensor_indices", ())
 
+    def _pack_orch_args(
+        self, coerced: "list[torch.Tensor | DeviceTensor | ctypes._SimpleCData[Any]]", worker: Any
+    ) -> Any:
+        """Use the assembled ABI when available without forcing compilation for extraction."""
+        from pypto.runtime.runner import _coerced_to_orch_args  # noqa: PLC0415
+
+        chip = self._chip_callable
+        # Codegen records tensor directions in lowered parameter order,
+        # omitting scalars that have their own TaskArgs pool.
+        directions = ()
+        if chip is None:
+            directions = tuple(
+                p.direction.name.upper() for p in self._lowered_param_infos if p.shape is not None
+            )
+        return _coerced_to_orch_args(
+            coerced, worker, self._host_tensor_indices(), chip_callable=chip, tensor_directions=directions
+        )
+
     @property
     def runtime_config(self) -> dict[str, Any]:
         """``RUNTIME_CONFIG`` dict from ``kernel_config.py`` (e.g. ``enable_sdma``)."""
@@ -1011,12 +1029,7 @@ class CompiledProgram(_RuntimeFacade):
             raise TypeError(
                 "_build_orch_args requires the simpler Worker that will own and dispatch these TaskArgs"
             )
-        from pypto.runtime.runner import (  # noqa: PLC0415 -- lazy import from outside the overlay scope; its precision lives there
-            _coerced_to_orch_args,
-        )
-
-        orch_args = _coerced_to_orch_args(coerced, worker, self._host_tensor_indices())
-        return orch_args, coerced, return_style
+        return self._pack_orch_args(coerced, worker), coerced, return_style
 
     def _build_call_config(
         self,
@@ -1266,12 +1279,7 @@ class _SubChipCallable(_RuntimeFacade):
             raise TypeError(
                 "_build_orch_args requires the simpler Worker that will own and dispatch these TaskArgs"
             )
-        from pypto.runtime.runner import (  # noqa: PLC0415 -- lazy import from outside the overlay scope; its precision lives there
-            _coerced_to_orch_args,
-        )
-
-        orch_args = _coerced_to_orch_args(coerced, worker, self._host_tensor_indices())
-        return orch_args, coerced, return_style
+        return self._pack_orch_args(coerced, worker), coerced, return_style
 
     def _build_call_config(
         self,

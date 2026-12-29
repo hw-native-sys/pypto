@@ -555,6 +555,21 @@ def test_failed_matching_cache_is_invalidated_before_retry(
     )
 
 
+def test_save_prebuilt_forwards_signature_variants(device_runner, monkeypatch, tmp_path):
+    _write_minimal_artifact(tmp_path)
+    variants = {}
+
+    def assemble_locked(_work_dir, _platform, *, save_prebuilt, spmd_variants):
+        assert save_prebuilt
+        assert spmd_variants is variants
+        spmd_variants["write$inout$0"] = object()
+        return object(), "runtime", {}
+
+    monkeypatch.setattr(device_runner, "_compile_and_assemble_locked", assemble_locked)
+    device_runner._compile_and_assemble(tmp_path, "a2a3sim", save_prebuilt=True, spmd_variants=variants)
+    assert "write$inout$0" in variants
+
+
 def test_compile_and_assemble_serializes_same_work_dir(
     device_runner,
     monkeypatch,

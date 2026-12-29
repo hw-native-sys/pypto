@@ -149,6 +149,8 @@ def test_host_orch_reads_cpu_input_metadata():
     assert '__host_view(tensors["lengths__ssa_v0"], torch.int32)[(1, 2)].item()' in code
     compile(code, "<host_orch>", "exec")
     assert code.count("ImportRegistry(ImportContext(") == 1
+    assert "tag = TensorArgType.OUTPUT_EXISTING if write else TensorArgType.INPUT" in code
+    assert "MappedArg(backing, t.byte_offset, t.shapes, t.strides, t.dtype, tag)" in code
     assert "pypto.runtime" not in code and "simpler_setup" not in code
 
 
@@ -792,7 +794,9 @@ def test_comm_less_dispatch_forwards_worker():
     assert ".buffers[" not in code, code
     assert "__comm_d0[" not in code, code
     assert "allocate_domain" not in code, code
-    assert "with orch" not in code, code
+    # The per-call snapshot scope must not introduce a communication domain.
+    assert [line.strip() for line in code.splitlines() if "with orch" in line] == ["with orch.scope():"]
+    assert 'with orch.scope():\n        orch.submit_next_level(callables["chip_orch"]' in code
 
 
 def test_world_size_lowers_to_kwarg_in_expression_context():
@@ -2237,7 +2241,7 @@ def test_backend_materializes_allgather_next_level_files(tmp_path):
         Prog,
         tmp_path,
         variant="builtin.tensor.allgather__fp32",
-        signature='"signature": [_D.IN, _D.OUT, _D.OUT]',
+        signature='"signature": [_D.IN, _D.INOUT, _D.INOUT]',
         kernel_snippet="TPUT",
     )
 
@@ -2271,7 +2275,7 @@ def test_backend_materializes_all_to_all_next_level_files(tmp_path):
         Prog,
         tmp_path,
         variant="builtin.tensor.all_to_all__fp32",
-        signature='"signature": [_D.IN, _D.OUT, _D.OUT]',
+        signature='"signature": [_D.IN, _D.INOUT, _D.INOUT]',
         kernel_snippet="TPUT",
     )
 
@@ -2311,7 +2315,7 @@ def test_backend_materializes_all_to_all_v_next_level_files(tmp_path):
         Prog,
         tmp_path,
         variant="builtin.tensor.all_to_all_v__fp32",
-        signature='"signature": [_D.IN, _D.OUT, _D.OUT, _D.IN, _D.OUT]',
+        signature='"signature": [_D.IN, _D.INOUT, _D.INOUT, _D.IN, _D.INOUT]',
         kernel_snippet="TPUT",
     )
 
@@ -2768,7 +2772,8 @@ def _assert_host_collective_next_level_files(
     assert f"{base}/kernels/aiv/{entry}_kernel.cpp" in files
 
     kernel_config = files[f"{base}/kernel_config.py"]
-    assert signature in kernel_config
+    # The CHIP entry and its inner core can have different tensor orders.
+    assert signature in kernel_config.partition("KERNELS =")[0]
 
     kernel_cpp = files[f"{base}/kernels/aiv/{entry}_kernel.cpp"]
     snippets = (kernel_snippet,) if isinstance(kernel_snippet, str) else kernel_snippet
@@ -3628,7 +3633,7 @@ def test_host_spmd_per_rank_scalars(monkeypatch):
 
 def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
     """One SSA expression can drive a view and a scalar with the same signed step."""
-    from unittest.mock import Mock  # noqa: PLC0415
+    from unittest.mock import MagicMock, Mock  # noqa: PLC0415
 
     interface = pytest.importorskip("simpler.task_interface")
 
@@ -3655,7 +3660,7 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
     plan = Mock()
     monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
     namespace["host"](
-        Mock(),
+        MagicMock(),
         None,
         None,
         tensors={
@@ -3769,7 +3774,7 @@ def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
 
 @pytest.mark.parametrize("container", [list, tuple])
 def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
-    from unittest.mock import Mock  # noqa: PLC0415
+    from unittest.mock import MagicMock, Mock  # noqa: PLC0415
 
     interface = pytest.importorskip("simpler.task_interface")
     width = pl.dynamic("GroupTaskArgs")
@@ -3795,7 +3800,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
 
     def invoke():
         namespace["host"](
-            Mock(),
+            MagicMock(),
             None,
             None,
             tensors={"x__ssa_v0": dense, "w__ssa_v0": weights},
@@ -4064,6 +4069,170 @@ def test_host_spmd_submit_dep_and_output_chain():
     assert "_ta_1.add_dep_wait(first__ssa_v0)" in source
     assert "_ta_0_t0, TensorArgType.OUTPUT_EXISTING" in source
     assert "_ta_1_t0, TensorArgType.INOUT" in source
+    assert 'orch.submit_next_level_group(callables["write"], _ta_0,' in source
+    assert 'orch.submit_next_level_group(callables["write$inout$0"], _ta_1,' in source
+
+
+def _host_overwrite_source(program):
+    """Check the HOST dispatch and its CHIP signature table from the same lowering."""
+    program = passes.flatten_call_expr()(passes.convert_to_ssa()(program))
+    outlined = passes.outline_cluster_scopes()(program)
+    cg = codegen.DistributedCodegen()
+    source = cg.generate(passes.derive_call_directions()(outlined))
+    compile(source, "host_orch.py", "exec")
+    return source, cg.get_chip_inout_variants()
+
+
+def test_host_single_chip_overwrites_select_matching_signature():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def write(
+            self, x: pl.Tensor[[8], pl.FP32], rank: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            dst: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            scratch: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+        ):
+            self.write(x, 0, dst[0], worker=0)
+            self.write(x, 1, dst[0], worker=1)
+            for r in pl.range(2):
+                self.write(x, r, scratch[0], worker=r)
+
+    source, variants = _host_overwrite_source(Program)
+    # The scalar occupies no tensor slot. The loop must order writes across
+    # iterations even though scratch has no writer before the loop.
+    assert variants == {"write$inout$1": [1]}
+    assert re.findall(r"TensorArgType\.(\w+)", source) == [
+        "INPUT",
+        "OUTPUT_EXISTING",
+        "INPUT",
+        "INOUT",
+        "INPUT",
+        "INOUT",
+    ]
+    assert 'orch.submit_next_level(callables["write"], _ta_0, config, worker=0)' in source
+    assert 'orch.submit_next_level(callables["write$inout$1"], _ta_1, config, worker=1)' in source
+    assert 'orch.submit_next_level(callables["write$inout$1"], _ta_2,' in source
+
+
+def test_pod_host_overwrites_keep_python_callable():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def node(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return out
+
+        @pl.function(level=pl.Level.POD, role=pl.Role.Orchestrator)
+        def pod(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            updated = self.node(dst, worker=0)
+            self.node(updated, worker=1)
+
+    source, variants = _host_overwrite_source(Program)
+    assert not variants
+    assert re.findall(r"TensorArgType\.(\w+)", source) == ["OUTPUT_EXISTING", "INOUT"]
+    assert source.count('orch.submit_next_level(callables["node"],') == 2
+
+
+def test_host_subworker_overwrites_order_writes_without_chip_variants():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
+        def write(out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, dst: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]]):
+            self.write(dst[0])
+            self.write(dst[0])
+
+    source, variants = _host_overwrite_source(Program)
+    # SubWorkers can run concurrently. The second tag must find the first
+    # writer in TensorMap while both calls reuse the same Python callback.
+    assert not variants
+    assert re.findall(r"TensorArgType\.(\w+)", source) == ["OUTPUT_EXISTING", "INOUT"]
+    assert 'orch.submit_sub(sub_ids["write"], _ta_0)' in source
+    assert 'orch.submit_sub(sub_ids["write"], _ta_1)' in source
+
+
+def test_host_spmd_output_variants_preserve_implicit_dependencies():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
+        def seed(out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def write(
+            self,
+            a: pl.Out[pl.Tensor[[8], pl.FP32]],
+            rank: pl.Scalar[pl.INDEX],
+            x: pl.Tensor[[8], pl.FP32],
+            b: pl.Out[pl.Tensor[[8], pl.FP32]],
+        ):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            a: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            x: pl.Tensor[[8], pl.FP32],
+            b: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+        ):
+            self.seed(a[0])
+            with pld.spmd(2) as _first:
+                r = pld.rank_idx()
+                self.write(a[r], r, x, b[r])
+            with pld.spmd(2) as _second:
+                r = pld.rank_idx()
+                self.write(a[r], r, x, b[r])
+            with pld.spmd([1, 0]) as _third:
+                r = pld.rank_idx()
+                self.write(a[r], r, x, b[r])
+            self.write(a[0], 0, x, b[0], worker=0)
+
+    source, variants = _host_overwrite_source(Program)
+    # The SUB writes only a. Later groups overwrite both outputs. Worker 0
+    # must also wait for worker 1's writes to row 0 in the reversed group.
+    assert variants == {"write$inout$0": [0], "write$inout$0$2": [0, 2]}
+    assert source.count('callables["write$inout$0"]') == 1
+    assert source.count('callables["write$inout$0$2"]') == 3
+    assert 'orch.submit_next_level(callables["write$inout$0$2"],' in source
+    assert "TaskCompletion" not in source and ".wait(" not in source
+    assert "add_dep_wait(" not in source
+
+
+def test_host_no_dep_preserves_single_and_group_tensor_directions():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            dst: pl.Out[pl.Tensor[[8], pl.FP32]],
+            shards: pl.Out[pl.Tensor[[2, 8], pl.FP32]],
+        ):
+            self.chip(pl.no_dep(x), pl.no_dep(dst), worker=0)
+            with pld.spmd(2):
+                r = pld.rank_idx()
+                shard = pl.slice(shards, [1, 8], [r, 0], drop_dims=[0])
+                self.chip(pl.no_dep(x), pl.no_dep(shard))
+
+    source = _host_spmd_source(Program)
+    assert source.count("TensorArgType.INPUT, no_dep=True") == 2
+    assert source.count("TensorArgType.OUTPUT_EXISTING, no_dep=True") == 2
+    assert "TensorArgType.NO_DEP" not in source
+    assert source.count("with orch.scope():") == 2
+    assert "$inout$" not in source
 
 
 @pytest.mark.parametrize(

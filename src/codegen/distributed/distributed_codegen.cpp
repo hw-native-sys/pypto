@@ -154,6 +154,7 @@ std::string DistributedCodegen::Generate(
   tuple_element_task_handles_.clear();
   emitted_builtin_variants_.clear();
   builtin_next_level_specs_.clear();
+  chip_inout_variants_.clear();
 
   comm_domain_stack_.clear();
 
@@ -388,6 +389,9 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   emitter_.SetIndentLevel(prefix.GetIndentLevel());
   VisitStmt(func->body_);
   std::swap(prefix, emitter_);
+  if (local_names_.count("TensorArgType")) {
+    emitter_.EmitLine("from simpler.task_interface import " + ImportAs("TensorArgType"));
+  }
   emitter_.AppendRaw(spmd_helpers_.GetCode());
   // Dynamic dimensions retain their source names after SSA and can shadow
   // builtins used by window guards (min) and CPU views (sum, zip).
@@ -423,8 +427,10 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   emitter_.EmitLine("        access = " + capability + ".DIRECT_STORE if write else " + capability +
                     ".DIRECT_LOAD");
   emitter_.EmitLine("        " + registry + ".require(backing.identity, access)");
+  const auto tag = LocalImportName("TensorArgType");
+  emitter_.EmitLine("        tag = " + tag + ".OUTPUT_EXISTING if write else " + tag + ".INPUT");
   emitter_.EmitLine("        mapped = " + LocalImportName("MappedArg") +
-                    "(backing, t.byte_offset, t.shapes, t.strides, t.dtype)");
+                    "(backing, t.byte_offset, t.shapes, t.strides, t.dtype, tag)");
   emitter_.EmitLine("        span = 1 + " + builtins + ".sum((n - 1) * s for n, s in " + builtins +
                     ".zip(mapped.shapes, mapped.strides))");
   emitter_.EmitLine("        return " + LocalImportName("torch") +
@@ -1104,6 +1110,7 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
 
 void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   local_names_.clear();
+  local_names_.insert(func->name_);
   if (func->body_) {
     ir::var_collectors::VarDefUseCollector collector;
     collector.VisitStmt(func->body_);
@@ -1612,7 +1619,10 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   CHECK_SPAN(is_sub || !rank_expr.empty(), call->span_)
       << "Dispatch to '" << callee->name_ << "' requires an explicit worker= argument";
 
-  // Build TaskArgs from callee's parameter directions
+  // Single-worker dispatches follow the same overwrite rules as HOST SPMD.
+  std::vector<size_t> promoted;
+  const auto directions = call->GetArgDirections();
+  bool may_snapshot = false;
   emitter_.EmitLine(ta_var + " = TaskArgs()");
 
   // TaskArgs requires tensors before scalars. Preserve the callee order within each list.
@@ -1629,17 +1639,18 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     std::string arg_str = current_expr_value_;
     current_expr_value_ = "";
 
+    const bool no_dep = i < directions.size() && directions[i] == ir::ArgDirection::NoDep;
+    const bool needs_inout = i < directions.size() && directions[i] == ir::ArgDirection::InOut;
+
     // DistributedTensorType formals derive an address-free wire Tensor from
     // the owning comm-domain Buffer. ``As<DistributedTensorType>`` is strict
     // ObjectKind match, so plain TensorType falls through to the worker-aware
     // pre-bound tensor path.
     if (auto dist_type = ir::As<ir::DistributedTensorType>(call->args_[i]->GetType())) {
-      ++tensor_index;
       CHECK_SPAN(!is_sub, call->span_) << "Distributed tensors require a CHIP dispatch";
-      std::string tag = "TensorArgType.INOUT";
-      if (i < callee->param_directions_.size()) {
-        tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
-      }
+      const auto dir =
+          i < callee->param_directions_.size() ? callee->param_directions_[i] : ir::ParamDirection::InOut;
+      const auto tag = DispatchTensorTag(dir, no_dep, needs_inout, tensor_index++, promoted);
       const auto arg = ir::AsVarLike(call->args_[i]);
       const auto external = external_windows_.find(arg.get());
       std::string domain, slot;
@@ -1664,10 +1675,10 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
 
     // Plain TensorType formal — existing path.
     if (std::dynamic_pointer_cast<const ir::TensorType>(call->args_[i]->GetType())) {
-      std::string tag = "TensorArgType.INPUT";
-      if (i < callee->param_directions_.size()) {
-        tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
-      }
+      const auto dir =
+          i < callee->param_directions_.size() ? callee->param_directions_[i] : ir::ParamDirection::In;
+      const auto tag = DispatchTensorTag(dir, no_dep, needs_inout, tensor_index, promoted);
+      may_snapshot |= dir == ir::ParamDirection::In;
       const auto arg = "tensors[\"" + arg_str + "\"]";
       const auto slots = host_tensor_indices_.find(callee->name_);
       const bool host =
@@ -1799,7 +1810,18 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
       options = ", ccu_bindings=" + FormatCcuBindings(regs);
     }
-    const auto submit_expr = ChipSubmitExpr(callee->name_, ta_var, rank_expr, options);
+    // A CHIP submission may snapshot ready HOST inputs. Drop its scope
+    // reference without waiting so completed tasks can release that storage
+    // before the outer HOST callback finishes submitting the graph.
+    if (may_snapshot) {
+      emitter_.EmitLine("with orch.scope():");
+      emitter_.IncreaseIndent();
+    }
+    // A POD can dispatch a Python HOST orchestrator through this path.
+    // Only ChipCallable registrations have signature variants.
+    const bool is_chip = ir::LevelToLinquLevel(callee->level_.value_or(ir::Level::CHIP)) < 3;
+    const auto callable = is_chip ? ChipDispatchName(callee->name_, promoted) : callee->name_;
+    const auto submit_expr = ChipSubmitExpr(callable, ta_var, rank_expr, options);
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
       // tuple (the parser builds ``TupleType([*callee returns, Scalar[TASK_ID]])``).
@@ -1819,6 +1841,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     } else {
       emitter_.EmitLine(submit_expr);
     }
+    if (may_snapshot) emitter_.DecreaseIndent();
   }
 
   if (!mapped_tensor_params.empty()) {
@@ -2214,16 +2237,39 @@ bool DistributedCodegen::IsSubWorker(const ir::FunctionPtr& func) const {
   return ir::LevelToLinquLevel(*func->level_) >= 3;
 }
 
+std::string DistributedCodegen::DispatchTensorTag(ir::ParamDirection dir, bool no_dep, bool needs_inout,
+                                                  size_t tensor_index, std::vector<size_t>& promoted) const {
+  // NoDep skips inference without changing the declared access or explicit waits.
+  if (no_dep) return ParamDirectionToTensorArgType(dir) + ", no_dep=True";
+  if (dir == ir::ParamDirection::Out && needs_inout) {
+    dir = ir::ParamDirection::InOut;
+    promoted.push_back(tensor_index);
+  }
+  return ParamDirectionToTensorArgType(dir);
+}
+
+std::string DistributedCodegen::ChipDispatchName(const std::string& name,
+                                                 const std::vector<size_t>& promoted) {
+  // Simpler checks the signature at submission. Only CHIP dispatches need
+  // a separate callable for each set of slots promoted to INOUT.
+  if (promoted.empty()) return name;
+  auto variant = name + "$inout";
+  for (auto index : promoted) variant += "$" + std::to_string(index);
+  chip_inout_variants_.try_emplace(variant, promoted);
+  return variant;
+}
+
 std::string DistributedCodegen::ParamDirectionToTensorArgType(ir::ParamDirection dir) const {
+  const auto tag = LocalImportName("TensorArgType");
   switch (dir) {
     case ir::ParamDirection::In:
-      return "TensorArgType.INPUT";
+      return tag + ".INPUT";
     case ir::ParamDirection::Out:
-      return "TensorArgType.OUTPUT_EXISTING";
+      return tag + ".OUTPUT_EXISTING";
     case ir::ParamDirection::InOut:
-      return "TensorArgType.INOUT";
+      return tag + ".INOUT";
   }
-  return "TensorArgType.INPUT";
+  return tag + ".INPUT";
 }
 
 std::string DistributedCodegen::SanitizeName(const std::string& name) const {

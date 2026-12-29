@@ -33,6 +33,7 @@ from simpler.task_interface import (
     DataType,
     TaskArgs,
     Tensor,
+    TensorArgType,
     scalar_to_uint64,
 )
 from simpler.worker import Worker, WorkerSpec
@@ -77,6 +78,7 @@ __all__ = [
     "DataType",
     "TaskArgs",
     "Tensor",
+    "TensorArgType",
     "Worker",
     "WorkerSpec",
     "device_tensor_to_chip_tensor",

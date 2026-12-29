@@ -14,7 +14,8 @@ import importlib
 import json
 import shutil
 import stat
-from functools import cache
+from collections.abc import Callable
+from functools import cache, partial
 from glob import escape
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -376,6 +377,40 @@ def _read_ccu_modules(
         ]
 
 
+def _spmd_signatures(name: str, config: dict[str, Any], signature: list[str]) -> dict[str, list[str]]:
+    """Only promote declared OUT slots. Each HOST invocation must match its CHIP signature."""
+    variants = config.get("spmd_inout_slots", [])
+    if not isinstance(variants, list):
+        raise ValueError("Invalid SPMD output variants")
+    result: dict[str, list[str]] = {}
+    for slots in cast("list[Any]", variants):
+        if not isinstance(slots, list) or not slots:
+            raise ValueError("Invalid SPMD output slots")
+        promoted = signature.copy()
+        variant = name + "$inout"
+        for slot in cast("list[Any]", slots):
+            if type(slot) is not int or not 0 <= slot < len(promoted) or promoted[slot] != "OUT":
+                raise ValueError(f"Invalid SPMD output slot {slot!r} for {name}")
+            promoted[slot] = "INOUT"
+            variant += f"${slot}"
+        result[variant] = promoted
+    return result
+
+
+def _assemble_spmd_variants(
+    name: str,
+    config: dict[str, Any],
+    signature: list[str],
+    direction: type[Any],
+    build_chip: Callable[..., Any],
+) -> dict[str, Any]:
+    """Reuse one compiled payload for all HOST dispatch signatures."""
+    return {
+        key: build_chip(signature=[getattr(direction, d) for d in directions])
+        for key, directions in _spmd_signatures(name, config, signature).items()
+    }
+
+
 def _read_chip(
     root: Path, platform: str, validated_files: dict[Path, dict[str, Any]] | None
 ) -> dict[str, Any]:
@@ -410,7 +445,7 @@ def _read_chip(
     for name in ("function_name", "display_name"):
         if not isinstance(orch[name], str) or not orch[name] or "\x00" in orch[name]:
             raise ValueError(f"Invalid prebuilt orchestration {name}: {root}")
-    _signature(orch["signature"])
+    _spmd_signatures(root.name, config, _signature(orch["signature"]))
     orch["binary"] = _binary(root, orch["binary"], validated_files, binary_cache)
     _read_kernels(root, record["kernels"], validated_files, binary_cache)
     _read_ccu_modules(root, record, validated_files, binary_cache)
@@ -574,15 +609,20 @@ def load_prebuilt(
             for kernel in record["kernels"]
         ]
         orch = record["orchestration"]
-        callable_ = ChipCallable.build(
-            signature=[getattr(ArgDirection, v) for v in orch["signature"]],
+        build_chip = partial(
+            ChipCallable.build,
             func_name=orch["function_name"],
             binary=orch["binary"],
             children=kernels,
             **({"ccu_modules": record["ccu_modules"]} if record.get("ccu_modules") else {}),
         )
         register_callable_identity(orch["binary"], orch["display_name"])
-        result[name] = (callable_, record["runtime_name"], record["runtime_config"])
+        config = record["runtime_config"]
+        chip = build_chip(signature=[getattr(ArgDirection, v) for v in orch["signature"]])
+        result[name] = (chip, record["runtime_name"], config)
+        variants = _assemble_spmd_variants(name, config, orch["signature"], ArgDirection, build_chip)
+        for key, variant in variants.items():
+            result[key] = (variant, record["runtime_name"], config)
     return result
 
 

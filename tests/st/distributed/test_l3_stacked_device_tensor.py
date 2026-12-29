@@ -109,6 +109,21 @@ def array_spmd(
         chip_add(a[1 - r], b[r], f[r])
 
 
+@pl.jit.host
+def array_spmd_overwrite(
+    a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
+    f: pl.Out[pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]]],
+) -> None:
+    # The same CHIP runs with OUT then INOUT. No explicit wait connects them.
+    with pld.spmd([1, 0]) as _first:
+        r = pld.rank_idx()
+        chip_add(a[r], b[r], f[r])
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip_add(a[1 - r], b[r], f[r])
+
+
 @pl.jit.incore
 def nz_product(
     x: pl.Tensor[[16, 64], pl.FP16],
@@ -238,11 +253,28 @@ class TestL3StackedDeviceTensor:
     @st.cases(_ARRAY_SPMD_CASE)
     def test_spmd_array(self, case_run):
         """Reverse host rows, then add independently placed resident weights."""
+        self._check_spmd_array(case_run.compiled)
+
+    @st.cases(st.case(array_spmd_overwrite, name="l3_array_spmd_overwrite"))
+    def test_spmd_array_overwrite(self, case_run, monkeypatch):
+        """Two 128 KiB input snapshots must fit sequentially in a 192 KiB ring."""
+        from simpler.worker import Worker  # noqa: PLC0415
+
+        init = Worker.__init__
+
+        def small_heap(worker, *args, **kwargs):
+            init(worker, *args, **kwargs, heap_ring_size=192 * 1024)
+
+        monkeypatch.setattr(Worker, "__init__", small_heap)
+        self._check_spmd_array(case_run.compiled)
+
+    @staticmethod
+    def _check_spmd_array(compiled):
         shape = (N_RANKS, DIM, DIM)
         a = torch.arange(N_RANKS * DIM * DIM, dtype=torch.float32).reshape(shape).share_memory_()
         b = torch.stack([torch.full((DIM, DIM), value) for value in (11.0, 29.0)]).share_memory_()
         result = torch.zeros_like(a).share_memory_()
-        with case_run.compiled.prepare() as rt:
+        with compiled.prepare() as rt:
             weights = rt.alloc_stacked_tensor(b, worker_ids=[1, 0])
             outputs = rt.alloc_stacked_tensor(result, worker_ids=[1, 0])
             try:
