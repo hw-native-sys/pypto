@@ -188,9 +188,12 @@ A whole leading-axis selection uses `x[r]`, including when the loop also
 acquires communication windows. General slices preserve the source Buffer
 identity, byte offset and element strides. Generated HOST code uses Simpler's
 `orch.get_tensor_data` for scalar reads and `orch.host_view` for rank
-prefixes. HOST `pl.assemble` copies the valid region element by element
-using `orch.set_tensor_data`. The Worker manages storage access across
-calls. The dispatch frame keeps the backing storage alive through completion.
+prefixes. HOST `pl.assemble` writes the valid region element by element
+using `orch.set_tensor_data`. When the dtypes differ, it converts the
+entire valid region before the first write, using the same conversion
+rules as a Torch tensor assignment. Same-dtype copies skip this temporary
+allocation. The Worker manages storage access across calls. The dispatch
+frame keeps the backing storage alive through completion.
 
 Regenerate older HOST entries that construct `MappedArg` directly before
 replaying them with this Simpler revision. Its constructor now requires

@@ -116,13 +116,12 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::string ChipSubmitExpr(const std::string& name, const std::string& args,
                                            const std::string& rank, const std::string& options = "") const;
 
-  /// Use same-width integer storage for formats outside Simpler's Host element API.
-  [[nodiscard]] std::string HostStorage(const std::string& tensor, const DataType& dtype);
-  [[nodiscard]] std::string DecodeHostData(const std::string& value, const DataType& dtype,
-                                           bool sequence = false);
+  /// HOST reads must refer to an input of the current entry. Worker results need a completion fence.
+  void CheckHostRead(const ir::ExprPtr& tensor) const;
 
-  [[nodiscard]] std::string HostCopyValue(const std::string& value, const DataType& source,
-                                          const DataType& target);
+  /// Register imports and shared dtype constants for generated HOST operations.
+  void RequireImport(const std::string& module, std::initializer_list<std::string> names = {});
+  [[nodiscard]] std::string BindDType(const DataType& dtype);
 
   /// Resolve a dispatch call's ``worker=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
@@ -221,12 +220,9 @@ class DistributedCodegen : public CodegenBase {
                 const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& results);
 
   // Code structure emission
-  void RequireImport(const std::string& module, std::initializer_list<std::string> names = {});
   [[nodiscard]] std::string BindEnumMember(const std::string& type, const std::string& member,
                                            const std::string& prefix);
-  [[nodiscard]] std::string WindowDType(const DataType& dtype);
   [[nodiscard]] std::string ModulePreamble() const;
-  void CheckHostRead(const ir::ExprPtr& tensor) const;
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
@@ -320,7 +316,6 @@ class DistributedCodegen : public CodegenBase {
   void ClassifyFunctions();
   std::string FormatArgs(const std::vector<ir::ExprPtr>& args);
   [[nodiscard]] bool IsSubWorker(const ir::FunctionPtr& func) const;
-  [[nodiscard]] static std::string DataTypeToPythonDType(const DataType& dtype);
 
   /// Look up the innermost open CommDomainScopeStmt whose ``slots_`` contain
   /// ``wb`` (by shared_ptr identity — ``MaterializeCommDomainScopes`` shares
@@ -366,7 +361,6 @@ class DistributedCodegen : public CodegenBase {
   ir::FunctionPtr current_func_;
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
   bool has_capacity_guard_ = false;
-  bool needs_host_conversion_ = false;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;

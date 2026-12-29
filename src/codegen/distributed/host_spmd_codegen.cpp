@@ -32,6 +32,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/distributed/host_tensor_codegen.h"
 
 namespace pypto::codegen {
 namespace {
@@ -104,14 +105,10 @@ class SpmdScalars {
       const auto& indices = ir::As<ir::MakeTuple>(call->args_[1])->elements_;
       auto type = ir::As<ir::TensorType>(call->args_[0]->GetType());
       INTERNAL_CHECK_SPAN(type, call->span_) << "Expected a HOST tensor";
-      const auto storage = cg_.HostStorage(read_tensor, type->dtype_);
       if (type->shape_.size() == 1 && indices.size() == 1 && Analyze(indices.front()).IsRank()) {
         // Take one snapshot for this read, including when several scalar slots use it.
         const auto seq = prefix_ + "_read" + std::to_string(sequences_.size());
-        const auto view = seq + "_view";
-        body_.EmitLine("with orch.host_view(" + storage + ") as " + view + ":");
-        const auto values = view + "[:" + std::to_string(count_) + "].tolist()";
-        body_.EmitLine("    " + seq + " = " + cg_.DecodeHostData(values, type->dtype_, true));
+        host_tensor::EmitReadPrefix(cg_, body_, read_tensor, type->dtype_, count_, seq);
         sequences_.emplace(stmt->var_.get(), seq);
         rhs = seq + "[" + Rank() + "]";
       } else {
@@ -121,8 +118,7 @@ class SpmdScalars {
             index = offset.base;
           }
         }
-        rhs = cg_.DecodeHostData(
-            "orch.get_tensor_data(" + storage + ", " + cg_.FormatShapeTuple(coordinates) + ")", type->dtype_);
+        rhs = host_tensor::ReadElement(cg_, read_tensor, type->dtype_, coordinates);
       }
     } else {
       rhs = cg_.GetExprAsCode(info.Shared() ? info.base : value);
@@ -484,7 +480,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       contexts.push_back(domain);
       body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
                     workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", " +
-                    WindowDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
+                    BindDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";

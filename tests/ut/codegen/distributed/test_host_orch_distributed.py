@@ -3539,7 +3539,14 @@ def _host_spmd_source(program, *, host_read=False):
 
 @pytest.mark.parametrize(
     ("dtype", "out_dtype"),
-    [("FP32", "FP32"), ("FP16", "FP16"), ("BF16", "BF16"), ("BF16", "FP32"), ("FP32", "FP16")],
+    [
+        ("FP32", "FP32"),
+        ("FP16", "FP16"),
+        ("BF16", "BF16"),
+        ("BF16", "FP32"),
+        ("FP32", "FP16"),
+        ("INT32", "INT8"),
+    ],
 )
 def test_host_access_strided_assemble(host_orch_worker, dtype, out_dtype):
     """Use a HOST read to place only the valid rectangle in a strided output."""
@@ -3558,16 +3565,24 @@ class Program:
 """)
     code = _lower(program, convert_to_ssa=True)
     assert "ImportRegistry" not in code and "frombuffer" not in code
+    assert "torch.uint16" not in code
+    if dtype == out_dtype:
+        assert "import torch" not in code
     namespace = {}
     exec(code, namespace)
     dtypes = {
         "FP32": (torch.float32, DataType.FLOAT32),
         "FP16": (torch.float16, DataType.FLOAT16),
         "BF16": (torch.bfloat16, DataType.BFLOAT16),
+        "INT32": (torch.int32, DataType.INT32),
+        "INT8": (torch.int8, DataType.INT8),
     }
     torch_dtype, wire_dtype = dtypes[dtype]
     out_torch_dtype, out_wire_dtype = dtypes[out_dtype]
     src = torch.arange(12, dtype=torch_dtype).share_memory_()
+    # The second valid element must wrap to -128 on INT8 assignment. A scalar
+    # constructor would fail here after the first element was already written.
+    src[3] = 128 if dtype == "INT32" else -3
     dst = torch.full((2, 4, 10), -1, dtype=out_torch_dtype).share_memory_()
     positions = host_orch_worker.create_buffer(8)
     tensors = {
@@ -3589,6 +3604,67 @@ class Program:
         expected[1, 1:3, 1 + 2 * start : 1 + 2 * (start + 2) : 2] = src.reshape(2, 6)[:, 1:5:2]
         assert torch.equal(dst, expected)
     host_orch_worker.release_buffer(positions)
+
+
+@pytest.mark.parametrize("dtype", ["FP16", "BF16"])
+def test_host_spmd_low_precision_reads(host_orch_worker, monkeypatch, dtype):
+    """Ordinary scalar reads and the rank prefix must preserve signed bit patterns."""
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+    from simpler import task_interface as interface  # noqa: PLC0415
+
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, shared: pl.Scalar[pl.{dtype}], local: pl.Scalar[pl.{dtype}]):
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, values: pl.Tensor[[3], pl.{dtype}]):
+        shared = pl.read(values, [2])
+        with pld.spmd([0, 1]):
+            local = pl.read(values, [pld.rank_idx()])
+            self.chip(shared, local)
+""")
+    code = _host_spmd_source(program, host_read=True)
+    assert "torch.uint16" not in code
+    assert "orch.get_tensor_data(" in code and "with orch.host_view(" in code
+    namespace = {}
+    plan = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, "GroupTaskArgs", lambda: plan)
+        exec(code, namespace)
+    torch_dtype, wire_dtype = {
+        "FP16": (torch.float16, interface.DataType.FLOAT16),
+        "BF16": (torch.bfloat16, interface.DataType.BFLOAT16),
+    }[dtype]
+    # Use a Worker-owned buffer so the test also runs on Torch 2.2, without
+    # relying on the storage APIs used by Simpler for shared Torch inputs.
+    data = torch.tensor([0, -0.5, 0, 1.25, 0, -2], dtype=torch_dtype)
+    buffer = host_orch_worker.create_buffer(data.numel() * data.element_size())
+    with buffer.host_view() as raw:
+        torch.frombuffer(raw, dtype=torch_dtype).copy_(data)
+    wire = buffer.tensor((6,), wire_dtype)[1::2]
+
+    def graph(orch, args, config):
+        namespace["host"](
+            Mock(wraps=orch, submit_next_level_group=Mock()),
+            args,
+            config,
+            tensors={"values__ssa_v0": wire},
+            callables={"chip": object()},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+
+    entry = host_orch_worker.register(graph, kind="orch")
+    host_orch_worker.run(entry)
+    host_orch_worker.release_buffer(buffer)
+    shared, local = plan.add_scalar.call_args_list
+    assert shared.args == (-2.0,)
+    assert local.args == ([-0.5, 1.25],)
 
 
 def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
