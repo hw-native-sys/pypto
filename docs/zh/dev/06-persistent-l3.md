@@ -61,6 +61,20 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 模式与普通模式遵循相同的有界异步分发约定：PyPTO 最多发布两个 metadata frame，
 实际可重叠的 device run 数量由 backend 协商出的 depth 决定。
 
+## 显式绑定张量
+
+无论是否启用持久化，`worker.bind_tensors(compiled, *tensors)` 都会使用已注册的
+HOST 参数元数据绑定描述符，无需占用派发帧。调用方传入张量时跳过普通标量。
+若有外部窗口，绑定时会打包入口 `TaskArgs` 模板，普通标量对应的槽位填零。
+绑定持有输入对象和去重后的外部通信域。调用方负责管理绑定的生命周期和适用范围，
+详见[执行指南](../user/distributed/03-execution.md#跨次分发复用张量绑定)。
+
+`worker.submit(compiled, binding, *scalars)` 在选中的派发帧中保留绑定引用。
+该帧独立的 HOST 字典包含本帧的临时缓冲区、已绑定的描述符和本次 Python 标量值。
+若有外部窗口，每次执行都使用独立的入口参数对象。没有普通标量时由 Simpler 复制模板。
+有普通标量时 PyPTO 整体替换标量数组，保留窗口索引和通信域上下文后缀。
+每次执行仍检查通信域的存活状态，并运行 HOST 编排，重新构造组任务参数和依赖。
+
 ## 初始化后动态注册与热替换
 
 在已经完成初始化的 `DistributedWorker`（包括 `persistent=True`）上，可以不重建
@@ -104,7 +118,8 @@ buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次�
 8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。
 每次运行通过当前 orchestrator 查询各个不同的 ref，按成员取命名 buffer 和设备 ctx。
 HOST 编排从命名 buffer 的起点传递分布式窗口。
-两个派发帧可以引用同一窗口。PyPTO 在提交时校验外部通信域引用。对每个持久程序，
+两个派发帧可以引用同一窗口。PyPTO 在绑定或普通提交时校验窗口参数，每次提交时
+检查通信域的存活状态。对每个持久程序，
 首次创建内部通信域的派发成功后，其他派发才能复用这些域。就绪后，程序沿用原来的
 通信域前缀。每次派发重新构建 HOST 图并直接提交给 Simpler。
 

@@ -102,6 +102,8 @@ with compiled.prepare() as rt:
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
+| `rt.bind_tensors(compiled, *tensors)` | 一次性校验并绑定全部非标量 HOST 参数，返回 `TensorBinding`。 |
+| `rt.submit(compiled, binding, *scalars)` | 复用张量描述符，传入本次分发的全部普通标量。`rt.run` 接受相同的参数并等待执行完成。 |
 | `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | 在 worker 初始化之后动态注册兼容程序。 |
 | `rt.unregister_program(compiled)` | 排空派发、释放该程序作用域内的持久域并注销 callable；未注册时返回 `False`。 |
 | `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 原子地注册 `new_compiled` 并复用 `old_compiled` 的 fork 前中间张量帧，可选注销 `old_compiled`。 |
@@ -206,6 +208,29 @@ with compiled.prepare() as rt:
 
 当 worker 或通信域的 `with` 代码块因异常退出时，PyPTO 仍会排空待处理任务。
 次生错误会记入日志，调用方收到原始异常。正常退出时，排空任务时发现的错误会直接抛给调用方。
+
+### 跨次分发复用张量绑定
+
+当缓冲区及其视图固定时，调用一次 `bind_tensors`，按声明顺序传入所有非标量参数，
+包括输出和外部窗口。一个张量数组算一个参数。只有一个元素的张量也按张量传入。
+每次提交时，按普通标量在声明中的先后顺序传入全部普通标量。没有标量时省略 `*scalars`。
+
+以 HOST 签名 `decode(tokens, seq_len, weights, window, scale, output)` 为例，
+其中 `seq_len` 和 `scale` 是标量。在 `prepare()` 之前分配好共享 HOST 张量，
+并从同一个 worker 获取 `weights` 和 `window`。
+
+```python
+binding = rt.bind_tensors(compiled, tokens, weights, window, output)
+for step, batch in enumerate(batches, start=1):
+    tokens.copy_(batch)
+    rt.submit(compiled, binding, step, 0.5).result()
+```
+
+每次提交仍会执行 HOST 编排，跳过张量校验和描述符构造。绑定只能用于同一个 worker
+和同一次注册的程序。调用方须保证缓冲区和通信域在执行完成前一直有效。
+原地更新缓冲区内容后可直接复用绑定。更换存储、形状、步长、数据类型、数组成员
+或窗口时，请重新绑定并丢弃旧绑定。worker 不跟踪绑定是否失效。
+若多个请求重叠执行且使用不同的可写缓冲区，请分别绑定。
 
 ### 常驻张量的所有权
 
