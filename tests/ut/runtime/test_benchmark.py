@@ -337,6 +337,25 @@ def test_mean_effective_distinguishes_rejected_phases_from_legacy(
     assert mean.effective_us == expected_mean
 
 
+def test_mean_effective_averages_legacy_windows_before_phases(span_root):
+    wall = f"{span_root}.runner_run.device_wall"
+    lines = []
+    for i, (orch, sched) in enumerate(((0, 9_000), (9_000, 0))):
+        lines.extend(
+            [
+                _strace_line(i, span_root, 20_000),
+                _strace_line(i, wall, 10_000, dev=True, ts=0),
+                _strace_line(i, wall + ".orch", 1_000, dev=True, ts=orch),
+                _strace_line(i, wall + ".sched", 1_000, dev=True, ts=sched),
+            ]
+        )
+    stats = _parse_stats_from_strace("\n".join(lines), rounds=2, warmup=0)
+    assert stats.per_round("effective") == [10.0, 10.0]
+    mean = stats.mean_invocation()
+    assert mean is not None
+    assert mean.effective_us == 10.0
+
+
 def test_mean_device_duration_is_independent_of_timestamp_rounding(span_root):
     if not hasattr(sys.modules["simpler_setup.tools.strace_timing"], "device_phases"):
         pytest.skip("runtime predates declared device phases")

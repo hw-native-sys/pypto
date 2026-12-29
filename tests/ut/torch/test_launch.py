@@ -167,6 +167,30 @@ def test_failed_poll_retries_checked_wait(eager_env, observation, prepared, monk
     assert env.events.index("wait") < env.events.index("observe") < env.events.index("close")
 
 
+def test_close_observes_stream_after_transfer_error(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    ticket = env.state._submissions[0]
+    token = ticket.submission
+    token.run.complete = True
+    error = RuntimeError("cleanup failed after transfer")
+    retire = token._retire_framework
+
+    def retire_with_error():
+        assert retire()
+        token._native_submission._framework_transferred = True
+        raise error
+
+    monkeypatch.setattr(token, "_retire_framework", retire_with_error)
+    with pytest.raises(RuntimeError) as caught:
+        env.state.close()
+    assert caught.value is error
+    assert ticket.retired and not observation
+    assert env.events.count("observe") == 1
+    assert env.events.index("observe") < env.events.index("close")
+
+
 def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observation, prepared):
     env = eager_env
     _invoke(env, prepared)

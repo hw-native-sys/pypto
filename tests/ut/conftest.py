@@ -547,6 +547,7 @@ def eager_env(monkeypatch, fake_worker_spec):
             self.model_released = False
             self._native_submission = SimpleNamespace(
                 _submission=self,
+                _framework_transferred=False,
                 _register_model_destroy_notice=lambda anchor=None: self._register_model_destroy_notice(
                     anchor._submission if anchor is not None else None
                 ),

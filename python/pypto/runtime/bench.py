@@ -554,7 +554,7 @@ def _mean_with_durations(
     mean = TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
     if mean_parents is not None:
         mean._mean_parents = mean_parents
-        mean._mean_effective_us = statistics.fmean(effective_samples) if effective_samples else 0.0
+    mean._mean_effective_us = statistics.fmean(effective_samples) if effective_samples else 0.0
     return mean, durs
 
 

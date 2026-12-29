@@ -115,6 +115,14 @@ class PendingTicket:
                         self.submission.wait(timeout=timeout)
             except BaseException as error:
                 try:
+                    # Native cleanup can report an error after transferring stream observation.
+                    if (
+                        self.framework_stream is not None
+                        and self.submission is not None
+                        and self.submission.safe_to_release
+                        and self.submission._native_submission._framework_transferred
+                    ):
+                        self.framework_stream.pending = True
                     self._release_if_safe()
                 except BaseException as cleanup_error:
                     raise error from cleanup_error
