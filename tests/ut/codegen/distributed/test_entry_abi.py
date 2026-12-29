@@ -96,7 +96,6 @@ def test_domain_prefix_survives_host_bindings(dim_name):
                 scalar=MagicMock(side_effect=[3]),
             ),
             None,
-            tensors={},
             callables={},
             sub_ids={},
             _keep=[],
@@ -148,7 +147,6 @@ def test_rdma_config_reaches_generated_domain_acquisition(persistent):
         # A zero world size exercises domain acquisition without launching CHIP work.
         dispatch = _make_dispatch_orchestration(
             module["host"],
-            {},
             {},
             {},
             None,
@@ -247,17 +245,18 @@ def test_entry_unpacks_each_slot_once_before_repeated_dispatch(host_wire):
             for i in pl.range(3):
                 self.chip(orch, n, scale, worker=i)
 
-    params, _, _ = _extract_func_param_infos(Mixed.get_function("host"), host_entry=True)
+    host = Mixed.get_function("host")
+    assert host is not None
+    params, _, _ = _extract_func_param_infos(host, host_entry=True)
     packed, _ = pack_entry_args(params, [host_wire, -7, 1.25])
     entry_args = MagicMock(wraps=packed)
     module = {}
     source = codegen.DistributedCodegen().generate(Mixed)
+    assert "tensors" not in source and "_intermediate_specs" not in source
     exec(source, module)
     module["TaskArgs"] = MagicMock
     orch = MagicMock()
-    module["host"](
-        orch, entry_args, None, tensors={}, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=3
-    )
+    module["host"](orch, entry_args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=3)
     entry_args.tensor.assert_called_once_with(0)
     assert entry_args.scalar.call_args_list == [mock_call(0), mock_call(1)]
     assert orch.submit_next_level.call_count == 3
@@ -326,7 +325,6 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref, host_
             orch,
             entry_args,
             None,
-            tensors={},
             callables={"chip": 1},
             sub_ids={},
             _keep=[],
@@ -356,7 +354,6 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref, host_
                     orch,
                     invalid_args,
                     None,
-                    tensors={},
                     callables={"chip": 1},
                     sub_ids={},
                     _keep=[],
@@ -507,7 +504,7 @@ def test_external_parameter_and_local_scratch_have_separate_bindings():
     entry_args = MagicMock()
     entry_args.scalar.side_effect = (0, *encode_domain_ref(domain_ref)).__getitem__
     bound = _make_dispatch_orchestration(
-        module["host"], {}, {"chip": 1}, {}, None, 1, [], persistent=True, domain_prefix="p:"
+        module["host"], {"chip": 1}, {}, None, 1, [], persistent=True, domain_prefix="p:"
     )
     bound(orch, entry_args, None)
     orch.get_domain.assert_called_once_with(domain_ref)

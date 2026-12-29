@@ -278,7 +278,7 @@ def patched_setup():
         patch(f"{mod}._assemble_chip_callables", return_value=chip_callables) as assemble,
         patch(
             f"{mod}._load_orch_entry",
-            return_value=(MagicMock(name="entry_fn"), None),
+            return_value=MagicMock(name="entry_fn"),
         ) as load_entry,
         patch(f"{mod}._load_sub_worker_fns", return_value={}) as load_subs,
         patch(f"{mod}._load_required_callbacks", return_value=set()) as load_required,
@@ -598,7 +598,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
 def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
     compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    patched_setup["load_entry"].return_value[0]._requires_group_task_args = spmd
+    patched_setup["load_entry"].return_value._requires_group_task_args = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
         with patch.object(rt, "_next_dispatch_frame") as reserve:
@@ -746,19 +746,8 @@ class TestAsyncDispatchHandle:
         third.result()
         rt.close()
 
-    def test_in_flight_dispatches_use_distinct_host_scratch(self, patched_setup):
+    def test_in_flight_dispatches_use_independent_entry_args(self, patched_setup):
         m = patched_setup
-        allocated: list[object] = []
-
-        def alloc_intermediates(tensors):
-            scratch = object()
-            allocated.append(scratch)
-            tensors["scratch"] = scratch
-
-        m["load_entry"].return_value = (
-            MagicMock(name="entry_fn"),
-            alloc_intermediates,
-        )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         natives = [_ControlledNativeHandle(), _ControlledNativeHandle()]
         m["submit_dispatch"].side_effect = natives
@@ -768,11 +757,10 @@ class TestAsyncDispatchHandle:
         first = rt.submit(compiled, arg)
         second = rt.submit(compiled, arg)
 
-        assert len(allocated) == 2
-        first_tensors = m["submit_dispatch"].call_args_list[0].kwargs["scratch"]
-        second_tensors = m["submit_dispatch"].call_args_list[1].kwargs["scratch"]
-        assert first_tensors["scratch"] is allocated[0]
-        assert second_tensors["scratch"] is allocated[1]
+        first_call, second_call = m["submit_dispatch"].call_args_list
+        assert first_call.args[2] is not second_call.args[2]
+        assert first_call.args[2].tensor(0) is second_call.args[2].tensor(0) is arg.buffer
+        assert "scratch" not in first_call.kwargs
         natives[0].complete()
         natives[1].complete()
         first.result()
@@ -887,7 +875,7 @@ class TestAsyncDispatchHandle:
 class TestWorkerRingSizing:
     """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
-    # ``_submit_dispatch(root, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
+    # ``_submit_dispatch(root, entry_fn, entry_args, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
     def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
@@ -2450,7 +2438,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([param], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=spmd), None)
+        patched_setup["load_entry"].return_value = SimpleNamespace(_requires_group_task_args=spmd)
 
         with DistributedWorker(compiled, l2_transport=transport):
             assert patched_setup["construct"].call_args.kwargs["l2_transport"] == transport
@@ -2461,7 +2449,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([_param("x", [2, 8])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=True), None)
+        patched_setup["load_entry"].return_value = SimpleNamespace(_requires_group_task_args=True)
 
         _execute_distributed(compiled, [torch.zeros(2, 8)])
 
@@ -2554,7 +2542,7 @@ class TestWorkerConstruction:
         entry = SimpleNamespace(_requires_host_domain=True, _has_internal_domains=True)
         if peer:
             entry._requires_sdma = True
-        patched_setup["load_entry"].return_value = (entry, None)
+        patched_setup["load_entry"].return_value = entry
 
         if one_shot:
             _execute_distributed(compiled, [])
@@ -2562,7 +2550,7 @@ class TestWorkerConstruction:
             # Host peer access on the second program must still permit a shared MPI worker.
             first = _fake_compiled([], [])
             first.platform = compiled.platform
-            patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
+            patched_setup["load_entry"].side_effect = [SimpleNamespace(), entry]
             with DistributedWorker([first, compiled]):
                 assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
         assert "enable_sdma" not in patched_setup["construct"].call_args.kwargs
@@ -2737,9 +2725,8 @@ class TestLoadOrchEntry:
             "    return 'ok'\n\n\n"
             "moe_ep_l3._pypto_distributed_entry = True\n",
         )
-        entry_fn, alloc_fn = _load_orch_entry(root)
+        entry_fn = _load_orch_entry(root)
         assert entry_fn.__name__ == "moe_ep_l3"
-        assert alloc_fn is None
 
     @pytest.mark.parametrize("initialized", [False, True])
     def test_host_capabilities_checked_at_load_not_dispatch(self, tmp_path, monkeypatch, initialized):
@@ -2757,32 +2744,11 @@ class TestLoadOrchEntry:
             f"host._window_source_keys = {('table',) if initialized else ()!r}\n",
         )
         with patch("pypto.runtime.distributed_runner.validate_host_domain_runtime") as check:
-            entry, _ = _load_orch_entry(root)
+            entry = _load_orch_entry(root)
             check.assert_called_once_with(orch_type, initialized=initialized)
             for _ in range(3):
                 assert entry(None, None, None) == "ok"
             assert check.call_count == 1
-
-    def test_allocates_shared_scratch_from_intermediate_specs(self, tmp_path):
-        from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
-
-        root = self._write_orch(
-            tmp_path,
-            "def host_orch(orch, _args, config, **kw):\n"
-            "    return 'ok'\n\n\n"
-            "host_orch._pypto_distributed_entry = True\n\n\n"
-            "def _intermediate_specs():\n"
-            "    yield 'scratch', (4,), 'int32'\n",
-        )
-        entry_fn, alloc_fn = _load_orch_entry(root)
-        assert entry_fn.__name__ == "host_orch"
-        assert alloc_fn is not None
-        tensors = {}
-        alloc_fn(tensors)
-        assert set(tensors) == {"scratch"}
-        scratch = tensors["scratch"]
-        assert scratch.is_shared()
-        torch.testing.assert_close(scratch, torch.zeros(4, dtype=torch.int32))
 
     def test_no_marker_raises(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
@@ -2839,7 +2805,7 @@ class TestMultiProgram:
         # Distinct entry_fns per program so we can prove dispatch picks the
         # selected program's state, not the primary's.
         entry_a, entry_b = MagicMock(name="entry_a"), MagicMock(name="entry_b")
-        m["load_entry"].side_effect = [(entry_a, None), (entry_b, None)]
+        m["load_entry"].side_effect = [entry_a, entry_b]
         prog_a = _fake_compiled([_param("a", [4])], [])
         prog_b = _fake_compiled([_param("b", [8])], [])
         rt = DistributedWorker([prog_a, prog_b])
@@ -2935,7 +2901,7 @@ class TestMultiProgram:
 
         m = patched_setup
         entry_a, entry_b = MagicMock(name="entry_a"), MagicMock(name="entry_b")
-        m["load_entry"].side_effect = [(entry_a, None), (entry_b, None)]
+        m["load_entry"].side_effect = [entry_a, entry_b]
         prog_a = _fake_compiled([_param("a", [4])], [])
         prog_b = _fake_compiled([_param("b", [8])], [])
         rt = DistributedWorker([prog_a, prog_b])
@@ -3149,7 +3115,7 @@ def test_rdma_config_does_not_change_external_entry_arguments():
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
 
     entry = MagicMock()
-    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, {}, None, 2, [], rdma_config=object())
+    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, None, 2, [], rdma_config=object())
     dispatch(SimpleNamespace(), None, None)
     assert "_rdma_config" not in entry.call_args.kwargs
     assert "_domain_provider" not in entry.call_args.kwargs
@@ -4151,7 +4117,6 @@ def _persistent_entry(
         _args,
         config,
         *,
-        tensors,
         callables,
         sub_ids,
         _keep,
@@ -4159,7 +4124,7 @@ def _persistent_entry(
         persistent,
         domain_prefix,
     ):
-        del _args, config, tensors, callables, sub_ids, _keep
+        del _args, config, callables, sub_ids, _keep
         resource_kwargs = (
             {} if memory_source is None else {"memory_source": memory_source, "workspace_engines": ("urma",)}
         )
@@ -4189,7 +4154,7 @@ def test_window_sources_are_forwarded_only_at_runtime(patched_setup, persistent)
         seen.append(_window_sources)
 
     setattr(entry, "_window_source_keys", ("engram",))
-    m["load_entry"].return_value = (entry, None)
+    m["load_entry"].return_value = entry
     compiled = _fake_compiled([_param("a", [16, 16])], [])
     source = io.BytesIO(b"shard")
     files = [source]
@@ -4212,7 +4177,7 @@ def test_window_sources_validate_before_worker_init(patched_setup, bindings, pat
         pass
 
     setattr(entry, "_window_source_keys", ("engram",) if not bindings else ())
-    m["load_entry"].return_value = (entry, None)
+    m["load_entry"].return_value = entry
     compiled = _fake_compiled([_param("a", [16, 16])], [])
     with pytest.raises(ValueError, match=pattern):
         DistributedWorker(compiled, window_sources=bindings)
@@ -4241,7 +4206,7 @@ class TestPersistentDistributedWorker:
             return next(handles)
 
         setattr(entry, "_has_internal_domains", True)
-        patched_setup["load_entry"].return_value = (entry, None)
+        patched_setup["load_entry"].return_value = entry
         patched_setup["assemble"].return_value = ({"chip_orch": object()}, "tensormap_and_ringbuffer", False)
         worker.submit.side_effect = submit
         compiled = _fake_compiled([], [])
@@ -4281,9 +4246,8 @@ class TestPersistentDistributedWorker:
 
         m["worker"].submit.side_effect = worker_submit
         handles = []
-        m["load_entry"].return_value = (
-            _persistent_entry(256, handles, buffer_nbytes=(64, 192), memory_source="host"),
-            None,
+        m["load_entry"].return_value = _persistent_entry(
+            256, handles, buffer_nbytes=(64, 192), memory_source="host"
         )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
@@ -4338,7 +4302,7 @@ class TestPersistentDistributedWorker:
 
         setattr(entry, "_has_internal_domains", True)
         setattr(entry, "_window_source_keys", ("engram",))
-        m["load_entry"].return_value = (entry, None)
+        m["load_entry"].return_value = entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         with DistributedWorker(compiled, persistent=True, window_sources={"engram": [source]}) as rt:
             arg = _resident(rt, (16, 16))
@@ -4357,7 +4321,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         del m["worker"]._live_domains
         del m["worker"]._building_run_resources
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
 
         rt = DistributedWorker(compiled, persistent=True)
@@ -4383,9 +4347,8 @@ class TestPersistentDistributedWorker:
         m["worker"].submit.side_effect = worker_submit
         seen_handles: list[Any] = []
         window_size = (1 << 20) + 64
-        m["load_entry"].return_value = (
-            _persistent_entry(window_size, seen_handles, buffer_nbytes=(1 << 20, 64)),
-            None,
+        m["load_entry"].return_value = _persistent_entry(
+            window_size, seen_handles, buffer_nbytes=(1 << 20, 64)
         )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
@@ -4432,7 +4395,7 @@ class TestPersistentDistributedWorker:
 
         m["worker"].submit.side_effect = worker_submit
         seen_handles: list[Any] = []
-        m["load_entry"].return_value = (_persistent_entry(64, seen_handles), None)
+        m["load_entry"].return_value = _persistent_entry(64, seen_handles)
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4476,13 +4439,12 @@ class TestPersistentDistributedWorker:
             _args,
             config,
             *,
-            tensors,
             callables,
             sub_ids,
             _keep,
             world_size,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, world_size
+            del orch, _args, config, callables, sub_ids, world_size
             nonlocal task_args_ref
             task_args = TaskArgsSentinel()
             task_args_ref = weakref.ref(task_args)
@@ -4500,7 +4462,7 @@ class TestPersistentDistributedWorker:
             return native
 
         m["worker"].submit.side_effect = worker_submit
-        m["load_entry"].return_value = (entry, None)
+        m["load_entry"].return_value = entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
 
         rt = DistributedWorker(compiled, persistent=True)
@@ -4520,8 +4482,8 @@ class TestPersistentDistributedWorker:
         seen_a: list[Any] = []
         seen_b: list[Any] = []
         m["load_entry"].side_effect = [
-            (_persistent_entry(64, seen_a), None),
-            (_persistent_entry(128, seen_b), None),
+            _persistent_entry(64, seen_a),
+            _persistent_entry(128, seen_b),
         ]
         compiled_a = _fake_compiled([_param("a", [16, 16])], [])
         compiled_b = _fake_compiled([_param("b", [16, 16])], [])
@@ -4552,7 +4514,7 @@ class TestPersistentDistributedWorker:
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
         m["worker"].submit.side_effect = lambda fn, args: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         rt(_resident(rt, (16, 16)))
@@ -4582,7 +4544,7 @@ class TestPersistentDistributedWorker:
             raise RuntimeError("persistent dispatch failed")
 
         setattr(failing_entry, "_has_internal_domains", True)
-        m["load_entry"].return_value = (failing_entry, None)
+        m["load_entry"].return_value = failing_entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4612,7 +4574,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         orch = _PersistentOrch(m["worker"])
         m["worker"].submit.side_effect = orch.run_with_abandoned_finalization
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4653,15 +4615,14 @@ class TestPersistentDistributedWorker:
             _args,
             config,
             *,
-            tensors,
             callables,
             sub_ids,
             _keep,
             world_size,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, _keep, world_size
+            del orch, _args, config, callables, sub_ids, _keep, world_size
 
-        m["load_entry"].return_value = (persistent_entry, None)
+        m["load_entry"].return_value = persistent_entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -5266,7 +5227,7 @@ def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_
     compiled.platform = "a2a3"
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
     patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {0: (True, (), "mapped")}
 
     monkeypatch.setitem(
@@ -5321,7 +5282,7 @@ def external_window_worker(patched_setup, tmp_path, request):
     compiled = _fake_compiled([param], [])
     compiled.output_dir = tmp_path
     compiled.platform = "a2a3"
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {0: (True, (), None)}
     patched_setup["worker"]._accepted_run_handles = set()
     patched_setup["worker"]._abandoned_run_handles = []
@@ -5378,7 +5339,7 @@ def test_bound_windows_replace_only_scalar_slots(patched_setup, monkeypatch):
         _ParamInfo("scale", ParamDirection.In, None, DataType.FP32),
     ]
     compiled = _fake_compiled(params, [])
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in (0, 3)}
     submit = patched_setup["submit_dispatch"]
     with DistributedWorker(compiled) as rt:
@@ -5441,7 +5402,7 @@ def test_a5_mixed_windows_wait_only_for_first_internal_creation(patched_setup):
     seen: list[Any] = []
     entry = _persistent_entry(64, seen)
     setattr(entry, "_window_requirements", {0: (True, (), None)})
-    patched_setup["load_entry"].return_value = (entry, None)
+    patched_setup["load_entry"].return_value = entry
     patched_setup["assemble"].return_value = ({"chip_orch": object()}, "host_build_graph", False)
     patched_setup["submit_dispatch"].side_effect = _submit_dispatch
     native = patched_setup["worker"]
@@ -5561,7 +5522,7 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
 
 def test_failed_internal_domain_creation_prevents_reuse(patched_setup):
     compiled = _fake_compiled([_param("a", [16, 16])], [])
-    patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+    patched_setup["load_entry"].return_value = _persistent_entry(64, [])
     failed = _ControlledNativeHandle()
     submit = patched_setup["submit_dispatch"]
     submit.side_effect = [failed, _ImmediateNativeHandle()]
@@ -5583,7 +5544,7 @@ def test_releasing_second_domain_leaves_unrelated_error_on_first_handle(patched_
     ]
     compiled = _fake_compiled(params, [])
     compiled.platform = "a2a3"
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in range(2)}
     failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
     patched_setup["submit_dispatch"].side_effect = [failed, successor, _ImmediateNativeHandle()]
@@ -5619,7 +5580,7 @@ def test_shared_window_never_implies_reuse_of_another_program_internal_domain(
     source, target = (_fake_compiled([param], []) for _ in range(2))
     source.platform = target.platform = "a5"
     patched_setup["load_entry"].side_effect = [
-        (MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=internal), None)
+        MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=internal)
         for internal in (source_internal, not source_internal)
     ]
     native = _ControlledNativeHandle()

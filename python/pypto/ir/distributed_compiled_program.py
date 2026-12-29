@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, cast, overload
 
 import torch
 
@@ -73,7 +73,7 @@ _EXTERNAL_META_SCHEMA = 13
 _TENSOR_ARRAY_META_SCHEMA = 14
 
 if TYPE_CHECKING:
-    from _task_interface import ChipCallable
+    from _task_interface import ChipCallable, TaskArgs
     from simpler.worker import CallableHandle
 
     from pypto.runtime._artifact_runtime import ArtifactRuntime
@@ -86,7 +86,6 @@ class SimplerHostCallable:
     """Generated HOST entry and the dependencies needed by a Simpler caller."""
 
     entry: Callable[..., None]
-    alloc_intermediates: Callable[[dict[str, Any]], None] | None
     parameter_names: tuple[str, ...]
     chip_callables: Mapping[str, "ChipCallable"]
     sub_workers: Mapping[str, Callable[..., None]]
@@ -110,10 +109,32 @@ class SimplerHostCallable:
 
         return _bind_sub_workers(dict(self.sub_workers), dict(callbacks or {}), set(self.required_callbacks))
 
+    def pack_args(self, worker: Any, *args: Any) -> "TaskArgs":
+        """Pack a public HOST signature for an initialized Simpler Worker.
+
+        Pass shared CPU tensors or Simpler descriptors in declaration order.
+        Retain the underlying storage until the run completes. External windows
+        require the owning DistributedWorker or a caller-built TaskArgs.
+        """
+        from pypto.runtime.distributed_args import bind_tensor_array, pack_entry_args  # noqa: PLC0415
+        from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
+
+        def descriptor(value: Any) -> Any:
+            return _bind_host_tensor(worker, value) if isinstance(value, torch.Tensor) else value
+
+        def bind(info: _ParamInfo, value: Any) -> Any:
+            if info.array_extent is None:
+                return descriptor(value)
+            if isinstance(value, (tuple, list)):
+                value = tuple(descriptor(element) for element in cast(Sequence[Any], value))
+            return bind_tensor_array(info, value)
+
+        packed, _ = pack_entry_args(self._params, args, bind_tensor=bind)
+        return packed
+
     def bind(
         self,
         *,
-        tensors: dict[str, Any],
         callables: Mapping[str, "CallableHandle"],
         sub_ids: Mapping[str, "CallableHandle"],
         keepalive: list[Any],
@@ -122,17 +143,11 @@ class SimplerHostCallable:
         domain_prefix: str = "",
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     ) -> Callable[..., None]:
-        """Bind caller-owned arguments to a root orchestration callback.
+        """Bind the registered callables and execution options for a root callback.
 
-        Register the result with worker.register(callback, kind="orch") and
-        pass that handle to worker.run() or worker.submit().
-
-        Supply Simpler descriptors and the handles returned by the caller's Worker
-        registration. For CPU tensors and generated scratch, call
-        ``pypto.runtime.distributed_runner.bind_host_tensors(worker, tensors)``
-        after Worker initialization and pass its result here. The binding preserves
-        the generated tensor transfer contracts and logical dispatch order.
-        Keep tensors and temporary arguments live through completion.
+        Register the result with worker.register(callback, kind="orch").
+        Pass the handle and the result of pack_args to worker.run or worker.submit.
+        Keep argument storage and the keepalive list live through completion.
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
@@ -150,17 +165,8 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
-        if any(p.array_extent is not None for p in self._params):
-            from pypto.runtime.distributed_args import bind_tensor_arrays  # noqa: PLC0415
-
-            # Preserve each bind's ordered descriptor snapshot through completion,
-            # even when the caller mutates its dict or input lists after submission.
-            tensors = dict(tensors)
-            bind_tensor_arrays(self._params, tensors)
-            keepalive.append(tensors)
         return _make_dispatch_orchestration(
             self.entry,
-            tensors,
             dict(callables),
             dict(sub_ids),
             None,
@@ -559,8 +565,8 @@ class DistributedCompiledProgram:
     def get_simpler_callable(self, entry: str | None = None) -> SimplerHostCallable | SimplerCallable:
         """Export the generated HOST entry or a named CHIP entry for Simpler.
 
-        Omitting the name loads the HOST entry, its optional intermediate
-        allocator, the CHIP callables, and the SubWorker dependencies. Passing
+        Omitting the name loads the HOST entry, the CHIP callables, and the
+        SubWorker dependencies. Passing
         a name exports the CHIP callable and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
@@ -573,7 +579,7 @@ class DistributedCompiledProgram:
                 _requires_sdma,
             )
 
-            host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
+            host_entry = _load_orch_entry(self.output_dir)
             chips, runtime_name, chip_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
             params, _, _ = self._get_metadata()
             required = _load_required_callbacks(self.output_dir)
@@ -583,7 +589,6 @@ class DistributedCompiledProgram:
                 sub_workers.pop(name, None)
             return SimplerHostCallable(
                 entry=host_entry,
-                alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
                 chip_callables=chips,
                 sub_workers=sub_workers,

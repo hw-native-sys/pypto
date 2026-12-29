@@ -253,9 +253,8 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(
         tmp_path / "orchestration/host_orch.py",
-        "def _intermediate_specs(): yield 'scratch', (2,), 'int32'\n"
-        "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
-        "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
+        "def entry(orch, args, config, *, callables, sub_ids, _keep, world_size):\n"
+        "    orch.record(args, config, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
     )
     _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
@@ -281,27 +280,23 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     callback = Mock()
     bound = exported.bind_sub_workers({"inspect": callback})
     assert bound == {"record": exported.sub_workers["record"], "inspect": callback}
-    assert exported.alloc_intermediates is not None
-    tensors: dict[str, Any] = {}
-    exported.alloc_intermediates(tensors)
-    assert tensors["scratch"].tolist() == [0, 0]
+    assert not hasattr(exported, "alloc_intermediates")
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
     keepalive: list[Any] = []
     with pytest.raises(ValueError, match="SubWorker handles.*inspect"):
         exported.bind(
-            tensors=tensors,
             callables=chips,
             sub_ids={"record": subs["record"]},
             keepalive=keepalive,
             world_size=2,
         )
-    run = exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
+    run = exported.bind(callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
     orch = SimpleNamespace(record=Mock())
     args, config = object(), object()
     run(orch, args, config)
-    orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
+    orch.record.assert_called_once_with(args, config, chips, subs, keepalive, 2)
 
 
 def test_export_single_hbg_chip_preserves_host_tensor_callable(tmp_path, fake_runtime):
@@ -2990,9 +2985,7 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     dynamic._with_calendar_pgo_disabled.assert_not_called()
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
-    run = exported.bind(
-        tensors={}, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
-    )
+    run = exported.bind(callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2)
     orch = Mock()
     config = SimpleNamespace(output_prefix="")
     for count in (1, 0, 2):

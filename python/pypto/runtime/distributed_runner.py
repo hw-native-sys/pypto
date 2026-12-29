@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast
 
@@ -146,7 +146,7 @@ class _BoundHostView(NamedTuple):
 
 @dataclass
 class _DispatchFrame:
-    """One of two reusable, pre-fork dispatch metadata frames."""
+    """One of two reusable dispatch metadata frames."""
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
@@ -497,26 +497,6 @@ def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
     )
 
 
-def bind_host_tensors(worker: Any, allocations: Mapping[str, Any]) -> dict[str, Any]:
-    """Bind pre-fork inputs and scratch for a generated HOST entry.
-
-    Call after initializing the owning Simpler Worker. Scalars and pre-bound
-    descriptors pass through.
-    """
-    # A descriptor does not own its pre-fork storage. Retain the original
-    # allocations even when the caller passes a temporary mapping.
-    bound: dict[str, Any] = {".keepalive": tuple(allocations.values())} if allocations else {}
-    for name, value in allocations.items():
-        if isinstance(value, torch.Tensor):
-            bound[name] = _bind_host_tensor(worker, value)
-        elif isinstance(value, list):
-            views = cast(list[torch.Tensor], value)
-            bound[name] = tuple(_bind_host_tensor(worker, view) for view in views)
-        else:
-            bound[name] = value
-    return bound
-
-
 def _assemble_chip_callables(
     compiled: DistributedCompiledProgram,
     *,
@@ -596,15 +576,12 @@ def _assemble_chip_callables(
 _ENTRY_MARKER = "_pypto_distributed_entry"
 
 
-def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
-    """Load the generated ``host_orch.py`` and return ``(entry_fn, alloc_fn)``.
+def _load_orch_entry(output_dir: Path) -> Callable[..., None]:
+    """Load the generated HOST orchestration callback.
 
     The dispatch entry is the unique module-level function carrying the
     ``_pypto_distributed_entry`` marker emitted by codegen — resolution never
     depends on the function's Python name (issue #1678).
-
-    The optional allocator materializes the entry's scratch specifications
-    before Worker initialization.
     """
     orch_path = output_dir / "orchestration" / "host_orch.py"
     if not orch_path.exists():
@@ -643,25 +620,13 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             Orchestrator, initialized=bool(getattr(entry_fn, "_window_source_keys", ()))
         )
 
-    specs = getattr(orch_module, "_intermediate_specs", None)
-    return entry_fn, partial(_allocate_host_scratch, specs) if specs else None
+    return entry_fn
 
 
 def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
     """Combine L2 prefetch and L3 domain requirements before worker startup."""
     # External windows are bound later and may need an explicit request from the caller.
     return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
-
-
-def _allocate_host_scratch(specs: Any, tensors: dict[str, Any]) -> None:
-    """Materialize generated scratch specs before the Worker starts its children."""
-
-    for name, shape, dtype_name in specs():
-        dtype = getattr(torch, dtype_name)
-        if dtype_name == "float4_e2m1fn_x2":
-            tensors[name] = torch.zeros(shape, dtype=torch.uint8).view(dtype).share_memory_()
-        else:
-            tensors[name] = torch.zeros(shape, dtype=dtype).share_memory_()
 
 
 def _load_sub_worker_fns(output_dir: Path) -> dict[str, Any]:
@@ -1541,7 +1506,6 @@ def _is_simpler_tensor(arg: Any) -> bool:
 
 def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and execution options
     entry_fn: Any,
-    tensors: dict[str, Any],
     chip_cids: dict[str, Any],
     sub_ids: dict[str, Any],
     call_config: Any,
@@ -1573,7 +1537,6 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
             orch,
             args,
             cfg if call_config is None else call_config,
-            tensors=tensors,
             callables=chip_cids,
             sub_ids=sub_ids,
             _keep=keepalive,
@@ -1627,7 +1590,6 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     device_nums: int,
     keepalive: list[Any],
     *,
-    scratch: dict[str, Any],
     persistent: bool = False,
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
@@ -1636,7 +1598,6 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     """Submit one orchestration closure and return Simpler's run handle."""
     orch_fn = _make_dispatch_orchestration(
         entry_fn,
-        scratch,
         chip_cids,
         sub_ids,
         call_config,
@@ -1658,8 +1619,6 @@ def _dispatch(
     sub_ids: dict[str, Any],
     call_config: Any,
     device_nums: int,
-    *,
-    scratch: dict[str, Any],
 ) -> None:
     """Blocking compatibility composition of submit plus result."""
     keepalive: list[Any] = []
@@ -1672,7 +1631,6 @@ def _dispatch(
         call_config,
         device_nums,
         keepalive,
-        scratch=scratch,
     )
     native_handle.result()
 
@@ -1741,7 +1699,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     output_dir = compiled.output_dir
 
     chip_callables, runtime_name, _ = _assemble_chip_callables(compiled)
-    entry_fn, alloc_fn = _load_orch_entry(output_dir)
+    entry_fn = _load_orch_entry(output_dir)
 
     # The one-shot API uses torch.Tensor for both kinds of arguments. Unbox
     # scalar slots before prebinding turns tensors into Simpler descriptors.
@@ -1759,12 +1717,6 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
         if not arg.is_shared():
             arg.share_memory_()
         values.append(arg)
-
-    # Pre-fork: allocate HOST-level intermediate tensors so the POSIX
-    # shared-memory mappings exist before w.init() forks child processes.
-    scratch: dict[str, Any] = {}
-    if alloc_fn is not None:
-        alloc_fn(scratch)
 
     sub_worker_fns = _load_sub_worker_fns(output_dir)
     # The one-shot path cannot supply callbacks; if the program declares any
@@ -1809,7 +1761,6 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 sub_ids,
                 call_config,
                 len(dc.device_ids),
-                scratch=bind_host_tensors(w, scratch),
             )
             if swimlane:
                 _label_dispatches(dfx_base, chip_cids)
@@ -2120,9 +2071,7 @@ class DistributedWorker(Worker):
         # inlined and guarded against the partially-constructed state.
         self._w: Any = None
         try:
-            # Phase 1 (pre-fork): load + validate every program's artifacts and
-            # allocate its HOST-level scratch tensors. All shared-memory mappings
-            # must exist before ``init()`` forks so the children inherit them.
+            # Phase 1 validates the program artifacts before creating the Worker.
             runtime_name: str | None = None
             num_sub = 0
             # (program, chip_callables, sub_worker_fns) deferred to phase 2 so all
@@ -2141,7 +2090,7 @@ class DistributedWorker(Worker):
                 self._check_compatible(prog, primary)
                 chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(prog)
                 runtime_name = self._unify_runtime(runtime_name, prog_runtime)
-                entry_fn, alloc_fn = _load_orch_entry(prog.output_dir)
+                entry_fn = _load_orch_entry(prog.output_dir)
                 enable_sdma = enable_sdma or _requires_sdma(entry_fn, chip_sdma)
                 source_keys = set(getattr(entry_fn, "_window_source_keys", ()))
                 missing_sources = sorted(source_keys - window_sources.keys())
@@ -2155,18 +2104,11 @@ class DistributedWorker(Worker):
                     loaded_subs, prog_callbacks, _load_required_callbacks(prog.output_dir)
                 )
                 num_sub = max(num_sub, prog._distributed_config.num_sub_workers, len(sub_worker_fns))
-                base_tensor_frames: list[dict[str, Any]] = []
-                for _frame in self._dispatch_frames:
-                    base_tensors: dict[str, Any] = {}
-                    if alloc_fn is not None:
-                        alloc_fn(base_tensors)
-                    base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
                 self._states[prog] = {
                     "window_requirements": entry_window_requirements(entry_fn, infos),
                     "entry_fn": entry_fn,
                     "window_sources": {key: window_sources[key] for key in source_keys},
-                    "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
@@ -2206,8 +2148,6 @@ class DistributedWorker(Worker):
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
             self._register_and_start_worker(loaded, config, disabled_names)
             self._root = _RootOrchestration(self._w)
-
-            self._bind_intermediates()
 
             # ``Worker.init()`` eagerly starts the chip/sub-worker hierarchy, so
             # the device-memory API is ready before the first dispatch without a
@@ -2435,7 +2375,7 @@ class DistributedWorker(Worker):
         state: dict[str, Any],
         entry_args: TaskArgs,
         call_config: Any,
-        frame: _DispatchFrame,
+        keepalive: list[Any],
     ) -> Any:
         """Delegate domain allocation and lifetime to the generated HOST entry and Simpler."""
         if self._persistent_error is not None:
@@ -2448,8 +2388,7 @@ class DistributedWorker(Worker):
             state["sub_ids"],
             call_config,
             state["device_nums"],
-            frame.keepalive,
-            scratch=state["base_tensor_frames"][frame.slot_id],
+            keepalive,
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
             window_sources=state["window_sources"],
@@ -2487,7 +2426,9 @@ class DistributedWorker(Worker):
         """Install or recover the native handle for one published frame."""
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(state, entry_args, call_config, frame)
+            handle._native_handle = self._submit_prepared_native(
+                state, entry_args, call_config, frame.keepalive
+            )
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
@@ -3251,14 +3192,6 @@ class DistributedWorker(Worker):
             )
         return self._run_compiled(self._compiled, *args, config=config)
 
-    def _bind_intermediates(self) -> None:
-        """Register scratch once per Worker and asynchronous frame."""
-        for state in self._states.values():
-            state["base_tensor_layout"] = state["base_tensor_frames"][0]
-            state["base_tensor_frames"] = tuple(
-                bind_host_tensors(self._w, frame) for frame in state["base_tensor_frames"]
-            )
-
     @cached_property
     def _validated_shards(self) -> dict[tuple[int, int], _ValidatedShards]:
         # Prepared programs have a fixed set of parameter objects. Keep at most one
@@ -3777,21 +3710,6 @@ class DistributedWorker(Worker):
         with self._dispatch_submit_mu:
             return self._submit_compiled(compiled, *args, config=config)
 
-    @staticmethod
-    def _match_tensor_meta(lhs: Any, rhs: Any) -> bool:
-        return (
-            isinstance(lhs, torch.Tensor)
-            and isinstance(rhs, torch.Tensor)
-            and tuple(lhs.shape) == tuple(rhs.shape)
-            and lhs.dtype == rhs.dtype
-        )
-
-    @staticmethod
-    def _match_base_tensors(probe: dict[str, Any], candidate: dict[str, Any]) -> bool:
-        return probe.keys() == candidate.keys() and all(
-            DistributedWorker._match_tensor_meta(value, candidate[key]) for key, value in probe.items()
-        )
-
     def _sync_dispatch_selection(self) -> None:
         """Keep single/multi-program dispatch mode and primary target aligned with ``_states``."""
         self._multi_program = len(self._states) > 1
@@ -3819,37 +3737,6 @@ class DistributedWorker(Worker):
         if unused_sources:
             raise ValueError(f"window_sources keys are not used by this program: {unused_sources}")
         return {key: window_sources_map[key] for key in source_keys}
-
-    def _prepare_dynamic_base_tensors(
-        self,
-        alloc_fn: Any,
-        reuse_base_tensors_from: DistributedCompiledProgram | None,
-    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
-        """Validate pre-fork FORK_SHM intermediate layout and inherit donor dispatch frames."""
-        probe_tensors: dict[str, Any] = {}
-        if alloc_fn is not None:
-            alloc_fn(probe_tensors)
-        if not probe_tensors:
-            return tuple({} for _ in self._dispatch_frames), {}
-        if reuse_base_tensors_from is not None:
-            donor = self._states.get(reuse_base_tensors_from)
-            if donor is not None and not donor.get("_unregistering"):
-                donor_layout = cast(
-                    "dict[str, Any]",
-                    donor.get("base_tensor_layout", donor["base_tensor_frames"][0]),
-                )
-                if self._match_base_tensors(probe_tensors, donor_layout):
-                    # Pre-fork FORK_SHM buffers live in the worker's two global _DispatchFrame
-                    # slots; probe_tensors are post-fork and must never reach dispatch. Aliasing
-                    # donor frames stays valid across dispatches and after donor unregistration
-                    # because _dispatch_submit_mu serializes frame reuse and the inherited
-                    # mappings outlive any single program entry.
-                    return cast("tuple[dict[str, Any], ...]", donor["base_tensor_frames"]), donor_layout
-        raise RuntimeError(
-            "Post-init DistributedWorker.register_program cannot create new pre-fork FORK_SHM "
-            f"intermediate tensors {sorted(probe_tensors)} without a compatible "
-            "reuse_base_tensors_from program"
-        )
 
     def _rollback_registered_handles(self, handles: Sequence[Any], primary_exc: BaseException) -> None:
         """Best-effort unregister for partially registered handles without dropping errors."""
@@ -3901,7 +3788,6 @@ class DistributedWorker(Worker):
         *,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
-        reuse_base_tensors_from: DistributedCompiledProgram | None = None,
     ) -> None:
         self._require_open("register_program")
         if self._closing:
@@ -3923,7 +3809,7 @@ class DistributedWorker(Worker):
                 f"got {prog_runtime!r}"
             )
 
-        entry_fn, alloc_fn = _load_orch_entry(compiled.output_dir)
+        entry_fn = _load_orch_entry(compiled.output_dir)
         if _requires_sdma(entry_fn, chip_sdma) and not self._enable_sdma:
             raise ValueError(
                 "DistributedWorker.register_program cannot register a program requiring enable_sdma=True "
@@ -3945,9 +3831,6 @@ class DistributedWorker(Worker):
         window_reqs = entry_window_requirements(entry_fn, infos)
 
         world_size = len(compiled._distributed_config.device_ids)
-        base_tensor_frames, base_tensor_layout = self._prepare_dynamic_base_tensors(
-            alloc_fn, reuse_base_tensors_from
-        )
         sub_ids, chip_cids = self._register_program_callables(sub_worker_fns, chip_callables)
 
         program_index = self._next_persistent_index
@@ -3956,8 +3839,6 @@ class DistributedWorker(Worker):
             "window_requirements": window_reqs,
             "entry_fn": entry_fn,
             "window_sources": bound_sources,
-            "base_tensor_frames": base_tensor_frames,
-            "base_tensor_layout": base_tensor_layout,
             "param_infos": tuple(infos),
             "device_nums": world_size,
             "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
@@ -3972,7 +3853,6 @@ class DistributedWorker(Worker):
         *,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
-        reuse_base_tensors_from: DistributedCompiledProgram | None = None,
     ) -> None:
         """Dynamically register *compiled* onto an already-initialized DistributedWorker.
 
@@ -3985,7 +3865,6 @@ class DistributedWorker(Worker):
                 compiled,
                 callbacks=callbacks,
                 window_sources=window_sources,
-                reuse_base_tensors_from=reuse_base_tensors_from,
             )
 
     def _collect_program_domains(self, state: dict[str, Any], domain_prefix: str) -> list[Any]:
@@ -4086,13 +3965,12 @@ class DistributedWorker(Worker):
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         unregister_old: bool = False,
     ) -> None:
-        """Register *new_compiled* reusing compatible pre-fork intermediate frames from *old_compiled*."""
+        """Register *new_compiled* and optionally unregister *old_compiled* after success."""
         with self._dispatch_submit_mu:
             self._register_program_locked(
                 new_compiled,
                 callbacks=callbacks,
                 window_sources=window_sources,
-                reuse_base_tensors_from=old_compiled,
             )
             if unregister_old and old_compiled is not new_compiled:
                 self._unregister_program_locked(old_compiled)

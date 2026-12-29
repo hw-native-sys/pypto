@@ -96,7 +96,6 @@ def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
 def _wire_mocks(
     monkeypatch: pytest.MonkeyPatch,
     simpler_worker: Any,
-    alloc_map: dict[Path, Callable[..., Any]],
     sub_map: dict[Path, dict[str, Callable[..., Any]]],
     *,
     required_map: dict[Path, set[str]] | None = None,
@@ -123,20 +122,19 @@ def _wire_mocks(
         chip_sdma = bool((chip_sdma_map or {}).get(prog.output_dir, False))
         return {f"chip_{prog.output_dir.name}": object()}, "tensormap_and_ringbuffer", chip_sdma
 
-    def fake_load_orch(output_dir: Path) -> tuple[Callable[..., Any], Callable[..., Any] | None]:
+    def fake_load_orch(output_dir: Path) -> Callable[..., Any]:
         def entry_fn(*a: Any, **kw: Any) -> None:
             del a, kw
             simpler_worker.submitted_entries.append(output_dir.name)
 
         for attr, val in (entry_attrs_map or {}).get(output_dir, {}).items():
             setattr(entry_fn, attr, val)
-        alloc_fn = alloc_map.get(output_dir)
-        return entry_fn, alloc_fn
+        return entry_fn
 
     def fake_submit_dispatch(
         w: Any,
         entry_fn: Callable[..., Any],
-        tensors: dict[str, Any],
+        entry_args: Any,
         chip_cids: dict[str, Any],
         sub_ids: dict[str, Any],
         call_config: Any,
@@ -144,7 +142,7 @@ def _wire_mocks(
         keepalive: list[Any],
         **kwargs: Any,
     ) -> SimpleNamespace:
-        del w, tensors, chip_cids, sub_ids, call_config, device_nums, keepalive, kwargs
+        del w, entry_args, chip_cids, sub_ids, call_config, device_nums, keepalive, kwargs
         entry_fn()
         return SimpleNamespace(done=True, result=lambda timeout=None: None)
 
@@ -154,55 +152,27 @@ def _wire_mocks(
     monkeypatch.setattr(distributed_runner, "_submit_dispatch", fake_submit_dispatch)
 
 
-def test_match_base_tensors_validation() -> None:
-    t1 = torch.zeros((1,), dtype=torch.int32)
-    t2 = torch.zeros((1,), dtype=torch.int32)
-    t_bad_shape = torch.zeros((2,), dtype=torch.int32)
-    t_bad_dtype = torch.zeros((1,), dtype=torch.float32)
-    assert DistributedWorker._match_base_tensors({"s": t1}, {"s": t2})
-    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_shape})
-    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_dtype})
-    assert not DistributedWorker._match_base_tensors({"s": t1}, {"other": t2})
-    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t2, "other": t2})
-
-
-def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_after_startup_does_not_need_a_scratch_donor(monkeypatch: pytest.MonkeyPatch) -> None:
     p0 = _make_compiled("p0")
     p1 = _make_compiled("p1")
-    p2_bad = _make_compiled("p2_bad")
-
-    def alloc_common(tensors: dict[str, Any]) -> None:
-        tensors["scratch"] = torch.zeros((1,), dtype=torch.int32)
-
-    def alloc_mismatch(tensors: dict[str, Any]) -> None:
-        tensors["new_shm"] = torch.zeros((4,), dtype=torch.int32)
-
     dummy_w = _DummySimplerWorker()
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {p0.output_dir: alloc_common, p1.output_dir: alloc_common, p2_bad.output_dir: alloc_mismatch},
         {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
     )
 
     dw = DistributedWorker([p0])
     try:
-        # Without reuse_base_tensors_from, non-empty alloc_fn fails closed.
-        with pytest.raises(RuntimeError, match="reuse_base_tensors_from"):
-            dw.register_program(p1)
-
-        # Incompatible intermediate layout fails closed even when reuse_base_tensors_from is supplied.
-        with pytest.raises(RuntimeError, match="reuse_base_tensors_from"):
-            dw.register_program(p2_bad, reuse_base_tensors_from=p0)
-
-        # Compatible replacement succeeds and reuses pre-fork base_tensor_frames.
-        dw.replace_program(p0, p1, unregister_old=False)
+        dw.register_program(p1)
         assert p1 in dw._states
-        assert dw._states[p1]["base_tensor_frames"] is dw._states[p0]["base_tensor_frames"]
+        assert "base_tensor_frames" not in dw._states[p1]
+        dw.run(p1)
+        assert dummy_w.submitted_entries == ["fake_p1"]
 
         # Idempotent second registration is a no-op.
         before_count = len(dummy_w.registered)
-        dw.register_program(p1, reuse_base_tensors_from=p0)
+        dw.register_program(p1)
         assert len(dummy_w.registered) == before_count
 
         assert dw.unregister_program(p0) is True
@@ -221,7 +191,7 @@ def test_single_program_dispatch_sync_across_replace_and_re_register(
     p2 = _make_compiled("p2")
     p3 = _make_compiled("p3")
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {})
+    _wire_mocks(monkeypatch, dummy_w, {})
 
     dw = DistributedWorker([p0])
     try:
@@ -273,7 +243,6 @@ def test_internal_domains_monotonic_prefix_and_live_domains_release(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {},
         entry_attrs_map={
             p0.output_dir: {"_has_internal_domains": True},
@@ -329,7 +298,6 @@ def test_register_program_host_sdma_check(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch,
         dummy_w,
         {},
-        {},
         entry_attrs_map={p_host_sdma.output_dir: {"_requires_sdma": True}},
         chip_sdma_map={p_host_sdma.output_dir: False},
     )
@@ -358,7 +326,6 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {
             p0.output_dir: {"sub0": lambda args: None},
             p_concrete.output_dir: {"sub0": lambda args: None},
@@ -399,7 +366,6 @@ def test_mpi_registration_accepts_external_windows_and_internal_domains(
         monkeypatch,
         worker,
         {},
-        {},
         entry_attrs_map={
             current.output_dir: {"_window_requirements": windows},
             replacement.output_dir: {"_has_internal_domains": True},
@@ -424,7 +390,6 @@ def test_register_program_window_sources_snapshot_and_validation(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {},
         entry_attrs_map={
             p_win.output_dir: {"_window_source_keys": ("weights",)},
@@ -469,7 +434,7 @@ def test_unregister_program_rejects_closing_and_abandoned_frame(
 ) -> None:
     p0 = _make_compiled("p0")
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {p0.output_dir: {"sub0": lambda args: None}})
+    _wire_mocks(monkeypatch, dummy_w, {p0.output_dir: {"sub0": lambda args: None}})
 
     dw = DistributedWorker([p0])
     try:
@@ -498,7 +463,6 @@ def test_partial_unregister_failure_retains_state_for_retry(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
     )
 
@@ -538,7 +502,6 @@ def test_partial_domain_release_failure_retains_state_for_retry(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {},
         entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
     )
@@ -580,7 +543,6 @@ def test_register_program_atomic_rollback_on_worker_error(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
     )
 
@@ -607,7 +569,6 @@ def test_register_program_atomic_rollback_succeeds_cleanly(
     _wire_mocks(
         monkeypatch,
         dummy_w,
-        {},
         {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
     )
 
@@ -627,7 +588,7 @@ def test_replace_program_holds_submit_lock_across_register_and_unregister(
     p0 = _make_compiled("p0")
     p1 = _make_compiled("p1")
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {})
+    _wire_mocks(monkeypatch, dummy_w, {})
 
     dw = DistributedWorker([p0])
     lock_states: list[tuple[str, bool]] = []
@@ -660,7 +621,7 @@ def test_register_program_respects_explicit_pgo_policy(
     p0.platform = "a5sim"
     p1.platform = "a5sim"
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {}, stub_chip_assembly=False)
+    _wire_mocks(monkeypatch, dummy_w, {}, stub_chip_assembly=False)
 
     # Use the artifact loader on both paths. The live program introduces a
     # second host reader whose PGO policy is independent of the shared name.

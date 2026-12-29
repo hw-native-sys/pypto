@@ -612,7 +612,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   }
 
   // Build function signature
-  // Orchestrators: def func(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size):
+  // Orchestrators: def func(orch, _args, config, *, callables, sub_ids, _keep, world_size):
   // HOST entries pass the program namespace and retention policy to Simpler.
   // SubWorkers are not emitted as Python functions (they run on device or as registered callables)
   if (is_sub_worker) {
@@ -624,7 +624,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // with ``len(DistributedConfig.device_ids)``. ``pld.system.world_size()``
   // lowers to a bare reference to this kwarg.
   std::ostringstream sig;
-  sig << "def " << func->name_ << "(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size";
+  sig << "def " << func->name_ << "(orch, _args, config, *, callables, sub_ids, _keep, world_size";
   const bool is_host = ir::LevelToLinquLevel(func->level_.value_or(ir::Level::AIV)) >= 3;
   if (is_host) {
     sig << ", _window_sources=None, domain_prefix='', persistent=True, _rdma_config=None";
@@ -1142,7 +1142,7 @@ void DistributedCodegen::EmitEntryFunction() {
   current_func_ = entry_func_;
 
   // Entry function signature
-  emitter_.EmitLine("def entry(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size):");
+  emitter_.EmitLine("def entry(orch, _args, config, *, callables, sub_ids, _keep, world_size):");
   emitter_.IncreaseIndent();
 
   ReserveLocalNames(entry_func_);
@@ -1169,8 +1169,8 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
 void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   local_names_.clear();
   var_names_.clear();
-  local_names_ = {func->name_, "orch",  "_args",           "config", "tensors", "callables",
-                  "sub_ids",   "_keep", "_window_sources", "range",  "len",     "ValueError"};
+  local_names_ = {func->name_,       "orch",  "_args", "config",    "callables", "sub_ids", "_keep",
+                  "_window_sources", "range", "len",   "ValueError"};
   // Assign in definition order so distinct Vars with the same Python spelling
   // (including names that differ only by dots) get stable, distinct locals.
   auto reserve = [this](const ir::Var* var) {
@@ -1473,7 +1473,7 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
         // Orchestrator-to-orchestrator calls: emit as direct function call
         current_expr_value_ = callee->name_ +
                               "(orch, _args, config, "
-                              "tensors=tensors, callables=callables, sub_ids=sub_ids, _keep=_keep, "
+                              "callables=callables, sub_ids=sub_ids, _keep=_keep, "
                               "world_size=" +
                               world_size_var_;
         const bool caller_is_host =
