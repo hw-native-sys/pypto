@@ -280,12 +280,15 @@ Pass MaterializeCommDomainScopes();
  * in both directions because the executing lane may change.
  *
  * A second stage stamps each submission's completion mode and gives an event-only
- * ``pld.system.wait_event`` the session its transfer was issued on.
+ * ``pld.system.wait_event`` the session its transfer was issued on. Each physical
+ * URMA queue with tile submissions gets a private Vec tile for WQE staging.
+ * Each RDMA constructor binds its explicit Vec tile or receives a new one.
+ * All Tile PUTs and GETs reference their physical session's tile.
  */
 Pass MaterializeAsyncSessions();
 
 /**
- * @brief Lower HOST collectives to per-rank dispatches. Mesh and ring AllReduce
+ * @brief Lower each HOST collective to one HOST SPMD group. Mesh and ring AllReduce
  * accept a static core_num. Ring uses one group of P signal columns per block.
  */
 Pass LowerHostTensorCollectives();
@@ -294,9 +297,8 @@ Pass LowerHostTensorCollectives();
  * @brief Lower managed collectives written in a CHIP/L2 orchestration body into
  *        one local builtin AIV task.
  *
- * The CHIP counterpart of ``LowerHostTensorCollectives``: instead of fanning the
- * collective out into one chip dispatch per device (a nested L2 orchestration
- * task), it rewrites the call into a call to a synthesized AIV kernel backed by
+ * The CHIP counterpart of ``LowerHostTensorCollectives`` rewrites the collective
+ * inside the CHIP orchestration into a call to a synthesized AIV kernel backed by
  * the same hand-written builtin template source. The kernel joins the caller's
  * own task DAG, so ``compute -> collective -> consume`` is ordered by ordinary
  * TensorMap dependencies and the host dispatches one pipeline per rank.
@@ -857,11 +859,10 @@ Pass ExpandMixedKernel();
 Pass LowerAutoVectorSplit();
 
 /**
- * @brief Materialize per-dispatch GM workspace for cross-core pipes and URMA Scatter.
+ * @brief Materialize per-dispatch GM workspace for cross-core pipes.
  *
- * Ascend910 pipes use __gm_pipe_buffer. Ascend950 Scatter GET uses per-sender
- * descriptor storage. Orchestration allocates the workspace and passes it
- * through the callee chain, including members of a shared MIX payload.
+ * Ascend910 pipes use __gm_pipe_buffer. Orchestration allocates the workspace
+ * and passes it through the callee chain, including members of a shared MIX payload.
  *
  * Must run after ExpandMixedKernel.
  */

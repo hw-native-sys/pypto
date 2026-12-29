@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -103,6 +104,9 @@ class DistributedCodegen : public CodegenBase {
   /// codegen functions that emit their own submit path.
   [[nodiscard]] std::string NextTaskArgsVar();
 
+  /// Keep runtime helpers distinct from names bound in the HOST program.
+  [[nodiscard]] std::string LocalImportName(std::string name) const;
+
   /// Format the call shared by regular and builtin CHIP submissions.
   [[nodiscard]] std::string ChipSubmitExpr(const std::string& name, const std::string& args,
                                            const std::string& rank, const std::string& options = "") const;
@@ -118,11 +122,9 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::pair<std::string, int> ResolveCcuRegistration(const ir::CallPtr& call,
                                                                    const std::string& chip_callee) const;
 
-  /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
-  /// the runtime device_ctx expression for the current dispatch rank.
-  /// External HOST contexts contribute their domain to the ordering-token list.
+  /// Emit the scalar argument, binding a domain context on its target L2.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                              const ir::Span& span, std::vector<size_t>& external_args) const;
+                                              const ir::Span& span) const;
 
   /// Return the emitted Python handle variable for the comm domain that owns
   /// ``wb``.
@@ -210,12 +212,18 @@ class DistributedCodegen : public CodegenBase {
                 const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& results);
 
   // Code structure emission
-  void EmitImports();
+  void RequireImport(const std::string& module, std::initializer_list<std::string> names = {});
+  [[nodiscard]] std::string BindEnumMember(const std::string& type, const std::string& member,
+                                           const std::string& prefix);
+  [[nodiscard]] std::string WindowDType(const DataType& dtype);
+  [[nodiscard]] std::string ModulePreamble() const;
   std::string MappedHostView(const std::string& descriptor, const DataType& dtype, bool write);
   std::string ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor = "");
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
+  [[nodiscard]] std::string DomainRanksExpr(const std::string& domain) const;
+  void EmitExternalDomainResolver();
   void EmitExternalWindowArgs(const ir::FunctionPtr& func);
   void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);
@@ -228,13 +236,15 @@ class DistributedCodegen : public CodegenBase {
   // Call-site lowering
   void EmitCallToWorker(const ir::CallPtr& call, const ir::FunctionPtr& callee,
                         const ir::SubmitPtr& submit = nullptr);
+  // Resolve a template-backed CHIP target for a HOST SPMD dispatch.
+  std::string ResolveBuiltinCollective(const ir::CallPtr& op);
+  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   /**
    * @brief Emit a same-level worker / next-level orchestrator call if @p expr
    *        is one. Returns true if it emitted; false if @p expr is not a
    *        hierarchy call (caller should fall back to standard lowering).
    *        Triggers UNREACHABLE if the call targets an invalid level/role.
    */
-  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
@@ -293,9 +303,9 @@ class DistributedCodegen : public CodegenBase {
 
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string LocalImportName(std::string name) const;
+  [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
+  [[nodiscard]] std::string TensorTagArg(ir::ParamDirection dir, bool no_dep = false);
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
   void ClassifyFunctions();
   std::string FormatArgs(const std::vector<ir::ExprPtr>& args);
@@ -318,6 +328,9 @@ class DistributedCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
+  // Only bind the imports and enum members used by this generated module.
+  std::map<std::string, std::set<std::string>> module_imports_;
+  std::map<std::string, std::string> module_constants_;
   // Nested helpers are defined once per HOST invocation, outside dispatch loops.
   CodeEmitter spmd_helpers_;
 

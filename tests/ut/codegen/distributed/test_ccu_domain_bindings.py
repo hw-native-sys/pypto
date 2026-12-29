@@ -140,7 +140,9 @@ def test_spmd_context_slots_and_ccu_registrations_follow_worker_ids(tmp_path):
     assert "members=[0, 2]" in host
     assert "_workers = [2, 0]" in host
     assert host.count(".add_domain_context(__comm_d0)") == 3
-    assert host.count("add_order_tokens(") == 1
+    assert host.count(".add_tensor(") == 3
+    assert "add_order_tokens" not in host
+    assert "__comm_d0_ord" not in host
     assert host.count('get_or_register_ccu(callables["chip"]') == 2
     assert "0: [_ccu_registration_1]" in host
     assert "2: [_ccu_registration_0]" in host

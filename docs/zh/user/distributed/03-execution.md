@@ -5,7 +5,7 @@
 > `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
 
 一次性的编译并派发调用足以应付快速测试。生产代码则会将设置成本——
-fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 上的多次
+启动 chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 上的多次
 派发中。
 
 HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 worker，即使只使用一张卡。
@@ -45,12 +45,16 @@ Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始�
 用 `callback = exported.bind(...)` 绑定张量和注册句柄。通过
 `entry = worker.register(callback, kind="orch")` 注册根编排，调用 `worker.run(entry)`，
 并保留注册直到所有相关运行完成。
-使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
+使用由 fork 继承的共享 HOST 张量时，如果提供了中间张量分配函数，请在初始化前调用
+`exported.alloc_intermediates(tensors)`。它会将临时张量写入传入的字典。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
 直接执行新生成的 HOST 入口时，同一 Worker 上的多次运行会复用内部通信域。
-如果程序包含这类域，直接创建 Simpler 本机 L3 Worker 时指定 `transport="mailbox"`，以便按卡访问本地窗口。
+首次运行时创建窗口并派发计算。Simpler 按 Run 跟踪对通信域的引用。
+Direct MPI 父进程按逻辑 Worker ID 解析窗口，目标 L2 绑定设备上下文。
+集合通信使用完整的域成员数，父进程可以没有本地设备上下文。
+调用方负责安排跨 Run 的读写顺序，在所有对端读完后再覆盖同一块数据。
 Simpler 每次校验域名、成员和布局。多个独立程序共用 Worker 时，为每个包含内部通信域的程序
 在 `exported.bind(...)` 中指定不同的非空 `domain_prefix`，例如 `"decode:"` 对应
 `decode:comm_d0`。没有内部通信域的程序请省略 `domain_prefix`。
@@ -68,9 +72,15 @@ runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledPr
 将该拓扑作为首个参数传给 Simpler Worker。将导出结果的 `callable` 注册到 Worker，在初始化后绑定任务参数和通信域，
 完成派发与回收。导出操作不会执行编译生成的 HOST 入口。
 
+在 A5 HBG 上，如果导出的 CHIP 读取 HOST 张量且没有合适的 Calendar 键，
+请在编排中调用 `pl.system.set_outer_calendar_hash(key)` 并重新编译，
+或使用 `worker.register(exported.callable, disable_pgo=True)` 注册。
+若导出了整个 HOST 编排，对受影响的 CHIP 分别调用
+`worker.register(exported.chip_callables[name], disable_pgo=True)`。
+
 ## DistributedWorker
 
-通过 `compiled.prepare()` 获得。设置（fork、通信引导、kernel 组装）仅执行一次；
+通过 `compiled.prepare()` 获得。设置（启动 worker、通信引导、kernel 组装）仅执行一次；
 分发可执行多次。
 
 ```python
@@ -88,10 +98,12 @@ with compiled.prepare() as rt:
 
 | 方法 | 描述 |
 | ---- | ---- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, rdma_config=None, l2_transport=None)` | 创建 worker、启动芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
+| `rt.bind_tensors(compiled, *tensors)` | 一次性校验并绑定全部非标量 HOST 参数，返回 `TensorBinding`。 |
+| `rt.submit(compiled, binding, *scalars)` | 复用张量描述符，传入本次分发的全部普通标量。`rt.run` 接受相同的参数并等待执行完成。 |
 | `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | 在 worker 初始化之后动态注册兼容程序。 |
 | `rt.unregister_program(compiled)` | 排空派发、释放该程序作用域内的持久域并注销 callable；未注册时返回 `False`。 |
 | `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 原子地注册 `new_compiled` 并复用 `old_compiled` 的 fork 前中间张量帧，可选注销 `old_compiled`。 |
@@ -109,13 +121,18 @@ with compiled.prepare() as rt:
 
 ### 值得了解的 `prepare()` 参数
 
-在 Linux 上，当 Simpler 绑定支持 MPI 且已安装可选的 `mpi4py` 包时，独立的 A3 tensor-map L3 默认使用 Direct MPI。
+在 Linux 上，当 Simpler 绑定支持 MPI 且已安装可选的 `mpi4py` 包时，独立的 A3 tensor-map 和 host-build-graph L3 默认使用 Direct MPI。
 其他操作系统以及缺少 MPI 支持的环境使用 mailbox。
 两条路径的 `rt.alloc_tensor()` 都返回 `DeviceTensor`。Direct MPI 张量持有 Buffer 句柄和逻辑
 `worker_id`，可传给 `rt.copy_to(device, host)`、
 `rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
-使用连续的 CPU 张量。使用继承的 Host 张量、生成的内部通信域、外部窗口来源或依赖、SubWorker
-或 SDMA 时走 mailbox，返回带设备指针的张量。
+使用连续的 CPU 张量。继承的 Host 张量使用 mailbox，返回带设备指针的张量。
+指定回调时仍沿用常规的传输选择规则。两种传输都会序列化回调，包括闭包捕获的张量。
+通过显式可写的任务参数返回结果，让调度器能追踪生产者和消费者之间的依赖。
+使用 `compiled.prepare(l2_transport="mpi")` 可以指定 Direct MPI。
+每个 MPI SubWorker 任务的 Host 数据暂存和写回
+各限 1 MiB。本机回调超出该限制时，应选择 mailbox。
+A3 Host 窗口及使用 SDMA 或 RDMA 工作区的通信域要求在实卡上使用 `tensormap_and_ringbuffer`，且所有成员均位于 L3 所在主机。
 原先用 `MpiDeviceTensor` 判断类型的调用方可改用 `tensor.is_mpi`。只有指针型张量提供 `tensor.data_ptr`。
 需要设备指针或可导出分配时，使用 `compiled.prepare(l2_transport="mailbox")`。
 如果 Direct MPI 启动失败，PyPTO 会报告底层错误，并提示可显式选择 mailbox 进行本机执行。
@@ -124,15 +141,17 @@ mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量�
 - **`config`** 为同一 Worker 上的所有程序设置[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)。
   将 `RunConfig` 传给 `compiled.prepare`。后续派发可省略容量字段或重复传入相同值。
   修改容量需重新准备 Worker。诊断和 Calendar 模式在派发时指定。
-- **`disable_pgo=True`** 为整个 Worker 关闭在线 Calendar PGO，供 A5 真机或仿真的
-  `host_build_graph` 运行时排查问题。若只关闭指定芯片函数的 PGO，可用
-  `compiled.prepare(disable_pgo_for=["decode"])`。名称对应 `next_levels/<name>/`，
-  主程序和 `extra_compiled` 中的同名函数都会生效。找不到名称时，Worker 启动前会抛出
-  `ValueError`。这些设置在准备阶段确定，不影响 SubWorker。
+- **`disable_pgo=True`** 在 A5 真机或仿真的 `host_build_graph` 运行时上为整个 Worker
+  关闭 Calendar 缓存和训练。读取 HOST 控制张量时，缓存默认仍然开启。
+  若只有 `decode` 无法保证同一桶内的调度兼容，可用
+  `compiled.prepare(disable_pgo_for=["decode"])`。每个名称都必须匹配主程序或
+  `extra_compiled` 中的 `next_levels/<name>/`，否则 Worker 启动前会抛出
+  `ValueError`。该设置也适用于后续注册程序中的同名函数。
+  这些设置在准备阶段确定，不影响 SubWorker。
 - **`persistent=True`** 在多次 Run 之间保留通信域及窗口内容。程序负责信号复用和数据有效性。
   默认情况下 Simpler 在每轮结束后释放通信域。详见 `docs/zh/dev/06-persistent-l3.md`。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。
-- **`startup_timeout_s`**——可选地覆盖 Simpler 对 fork worker 层级报告
+- **`startup_timeout_s`**——可选地覆盖 Simpler 对 worker 层级报告
   启动就绪状态所设置的正有限秒数期限。保持为 `None` 时使用 Simpler
   默认值；对于确实较慢的冷启动，应增大该期限，而不是取消期限约束。
 
@@ -157,10 +176,18 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
+同一次 HOST 编排中，Simpler 根据张量及其读写方式推导依赖。仅共享通信域不会产生依赖。
+如果通信协议还要求本地派发遵循特定顺序，请用
+[`pl.submit(..., deps=[...])`](../tasks/02-submit.md) 显式声明。
+跨 rank 同步仍由调用方保证。
+
 复用外部 `DomainTensor` 窗口或持久内部通信域时，PyPTO 不会自动等待上一轮所有 rank
 成功完成。A5 上某张卡开始下一轮时，另一张卡可能仍在读取上一轮的窗口。只有通信协议
 允许这样复用时，调用方才能重叠提交。首次复用持久内部通信域前，PyPTO 会确认创建它的
 那一轮已成功完成。
+
+多个线程可以提交使用同一个 Direct MPI Fabric 持久域的任务。Simpler 会保留窗口直到所有相关任务结束。
+调用方负责安排有冲突的读写顺序。
 
 如果下一轮会覆盖仍在使用的数据、需要上一轮回传到 host 的结果，或要求上一轮成功，
 请在**准备下一轮之前**等待。例如，连续写入同一窗口的调用方可以改成下面的写法。
@@ -181,6 +208,29 @@ with compiled.prepare() as rt:
 
 当 worker 或通信域的 `with` 代码块因异常退出时，PyPTO 仍会排空待处理任务。
 次生错误会记入日志，调用方收到原始异常。正常退出时，排空任务时发现的错误会直接抛给调用方。
+
+### 跨次分发复用张量绑定
+
+当缓冲区及其视图固定时，调用一次 `bind_tensors`，按声明顺序传入所有非标量参数，
+包括输出和外部窗口。一个张量数组算一个参数。只有一个元素的张量也按张量传入。
+每次提交时，按普通标量在声明中的先后顺序传入全部普通标量。没有标量时省略 `*scalars`。
+
+以 HOST 签名 `decode(tokens, seq_len, weights, window, scale, output)` 为例，
+其中 `seq_len` 和 `scale` 是标量。在 `prepare()` 之前分配好共享 HOST 张量，
+并从同一个 worker 获取 `weights` 和 `window`。
+
+```python
+binding = rt.bind_tensors(compiled, tokens, weights, window, output)
+for step, batch in enumerate(batches, start=1):
+    tokens.copy_(batch)
+    rt.submit(compiled, binding, step, 0.5).result()
+```
+
+每次提交仍会执行 HOST 编排，跳过张量校验和描述符构造。绑定只能用于同一个 worker
+和同一次注册的程序。调用方须保证缓冲区和通信域在执行完成前一直有效。
+原地更新缓冲区内容后可直接复用绑定。更换存储、形状、步长、数据类型、数组成员
+或窗口时，请重新绑定并丢弃旧绑定。worker 不跟踪绑定是否失效。
+若多个请求重叠执行且使用不同的可写缓冲区，请分别绑定。
 
 ### 常驻张量的所有权
 
@@ -360,12 +410,12 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
 - **兼容性校验**：动态注册的程序必须与当前 worker 的 `platform`、`device_ids`
   和 `runtime` 一致，所需 `num_sub_workers` 不超过 worker 已初始化的容量，满足
   `enable_sdma` 要求（包括 HOST 域 SDMA），并提供合法的 `callbacks` 和
-  `window_sources`。Direct MPI 模式初始化的 worker 会拒绝需要内部通信域或
-  window sources 的程序。
+  `window_sources`。Direct MPI worker 支持动态注册和替换使用内部通信域或外部窗口的程序。
+  注册前请重新编译旧版 HOST 产物，确保 HOST 参数与 CHIP 签名使用相同的 ABI。
 - **`reuse_base_tensors_from` 限制**：`DistributedWorker` 在 `prepare()` /
   `__init__()` 阶段完成子进程 fork，因此初始化之后无法新建 fork 前
-  `FORK_SHM` host 中间张量（包括按 rank 分配的通信排序 token）。不含 host
-  中间张量的程序可直接注册；含 host 中间张量的程序必须通过
+  `FORK_SHM` host 中间张量。不含 host 中间张量的程序可直接注册。
+  含 host 中间张量的程序必须通过
   `reuse_base_tensors_from=donor`（或使用 `replace_program`）指定一个当前仍在
   注册表中且中间张量键名、形状、dtype 完全匹配的基准程序，否则会抛出
   `RuntimeError`。
@@ -408,10 +458,9 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。除在构�
 
 ## 配套示例
 
-`examples/runtime/distributed_callback.py` 为函数体写成 `...` 的 HOST 级 `SubWorker`
-绑定 Python 回调。Simpler 会将回调序列化后交给子进程。即使父进程调用过
-`share_memory_()`，闭包捕获的张量也会被复制。需要回写结果时，通过任务参数传递
-输出张量，或在回调中重新打开显式共享的映射。
+`examples/runtime/distributed_callback.py` 为函数体写成 `...` 的 HOST 级 `SubWorker` 绑定 Python 回调。
+回调读取 CHIP 计算结果，通过显式输出 Tensor 回传指标。`prepare()` 和调用方自行创建的
+Simpler Worker 可以使用同一个回调。
 
 ## 相关链接
 
@@ -456,16 +505,16 @@ with DistributedWorker([prefill, decode]) as worker:
 `members` 按域内 rank 顺序列出本地 worker 下标。窗口在建域的 worker 上使用。
 默认的 `memory_source="device"` 通过 CHIP 任务填充窗口，无需传入 `window_sources`。
 退出域的 `with` 块时会等待已接受的调用完成并释放分配。
+即使任务只使用 Host 张量，mailbox 和 Direct MPI 都可能持有窗口直到对应的 Run 完成。
 
 在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，如果程序通过
 `pld.alloc_window_buffer(..., memory_source="host")` 声明窗口，并用 `pld.tile.remote_load`
 等操作读取其他 rank 的窗口，即使未使用预取，编译器也会自动为通信域请求 SDMA。
 
-需要访问 worker 启动后创建的外部 Host 域中的远端窗口时，给 `DistributedWorker`
-或 `compiled.prepare()` 传入 `enable_sdma=True` 以选择 mailbox 传输。
-编译时已声明 SDMA 需求的程序会自动选择 mailbox。给 `create_comm_domain()`
-传入 `workspace_engines=("sdma",)` 以映射远端窗口。通信域共享 Simpler
-初始化的设备工作区。仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。
+外部 Host 域需要访问远端窗口时，给 `create_comm_domain()` 传入
+`workspace_engines=("sdma",)`。Simpler 初始化设备工作区。仅用 `pl.load`
+读取本地 Host 窗口无需映射远端窗口。原有参数 `enable_sdma` 不再选择传输方式。
+需要通过 fork 继承内存时，显式指定 `l2_transport="mailbox"`。
 
 A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底层运行时要求
 成员从 worker 0 开始连续排列。

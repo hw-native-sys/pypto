@@ -309,7 +309,6 @@ def _run_registered_rdma_events(
 def _close_rejected_rdma(worker, domain):
     """Observe normal close without force-freeing an unconfirmed failed run."""
     native = domain._native
-    tokens = dict(domain._tokens)
     release_error = None
     expected = "communication domain release has not completed"
     try:
@@ -327,13 +326,14 @@ def _close_rejected_rdma(worker, domain):
                 raise
     if domain._state is DomainState.RELEASED:
         assert native.freed and worker._close_complete
+        assert domain.ref not in worker._external_domains
         return "reclaimed"
     # A poisoned lane currently cannot confirm domain reclamation. Test this
     # fail-closed state explicitly; do not misreport it as successful cleanup.
     assert release_error is not None
     assert domain._state is DomainState.CLEANUP_FAILED
     assert not native.freed and not worker._close_complete
-    assert domain._tokens == tokens and len(tokens) == 2
+    assert worker._external_domains[domain.ref] is domain and domain._native is native
     _RETAINED_FAILED_RUNS.append((worker, domain))
     return "retained; tracked by hw-native-sys/simpler#2823"
 

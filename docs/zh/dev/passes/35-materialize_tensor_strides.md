@@ -27,7 +27,7 @@ PyPTO IR 上 `TensorType.tensor_view_` 当前可以处于两种等价形态：
 
 **Produces**：
 
-- `TensorViewCanonical` —— `PassPipeline` 在 Pass 之后自动用 registry 中的**严格模式** verifier 校验（拒绝 `view.has_value() && stride.empty()` —— 正是本 Pass 负责消除的状态）
+- `TensorViewCanonical` —— `PassPipeline` 在 Pass 之后自动用 registry 中的**严格模式** verifier 校验，要求每个 `TensorView` 的每个维度都有对应的 stride。
 
 **默认 pipeline 中的位置**（自 RFC #1300 P6 起激活）：[`CanonicalizeIOOrder`](34-canonicalize_io_order.md) 与 [`InitMemRef`](44-init_memref.md) 之间。这是 codegen-prep 边界 —— 所有 layout-mutating pass（`ResolveBackendOpLayouts` / `ExpandMixedKernel` / `SplitVectorKernel`）已结束，`InitMemRef` 是第一个依赖显式 stride 的消费者。
 
@@ -110,7 +110,8 @@ ND 情况下公式退化为标准行主序 packed stride。
 
 | Layout | 公式 |
 | ------ | ---- |
-| `ND` | `stride[n-1] = 1; stride[k] = stride[k+1] * shape[k+1]`，`k = n-2 .. 0` |
+| `ND`（`n = 0`） | `stride = []` |
+| `ND`（`n ≥ 1`） | `stride[n-1] = 1; stride[k] = stride[k+1] * shape[k+1]`，`k = n-2 .. 0` |
 | `DN`（`n ≥ 2`） | `stride[n-2] = 1`；`stride[n-1] = shape[n-2]`；`stride[n-3] = shape[n-2] * shape[n-1]`；`stride[k] = stride[k+1] * shape[k+1]`，`k = n-4 .. 0` |
 | `NZ` | 对*分块* shape 求行主序 —— 与 ND 规则相同。对 `[B, C/c0, R/16, 16, c0]` 求行主序精确复现 pto-isa 的 `BaseShape2D<..., Layout::NZ>`，因此 NZ 不需要自己的规则。未分块的 NZ shape 在此之前已被拒绝。 |
 
@@ -118,7 +119,7 @@ ND 情况下公式退化为标准行主序 packed stride。
 
 ## 与 verifier 的协同
 
-由于 Pass 声明 `produced = {... ∪ TensorViewCanonical}`，`PassPipeline` 在 Pass 完成后自动调用 registry 中的 `TensorViewCanonical` verifier。registry 默认是**严格模式** verifier（RFC #1300 §2.4 codegen 入口契约）：它拒绝 `view.has_value() && stride.empty()` —— 因为本 Pass 就是负责物化这些 stride 的。裸 `TensorType`（`!view.has_value()`）仍然接受 —— 隐式 ND-packed 自然 canonical。同一 verifier 也可通过 `passes.verify_tensor_view_canonical(program, require_materialized=True)` 显式调用；传 `require_materialized=False` 切换到弱模式（用于物化之前的解析期 / 前期 pass 窗口）。
+由于 Pass 声明 `produced = {... ∪ TensorViewCanonical}`，`PassPipeline` 在 Pass 完成后自动调用 registry 中的 `TensorViewCanonical` verifier。**严格模式** verifier（RFC #1300 §2.4）拒绝正秩视图的空 stride。零秩 ND 视图没有维度，因此物化后的 stride 为空。裸 `TensorType`（`!view.has_value()`）仍然接受 —— 隐式 ND-packed 自然 canonical。同一 verifier 也可通过 `passes.verify_tensor_view_canonical(program, require_materialized=True)` 显式调用；传 `require_materialized=False` 切换到弱模式（用于物化之前的解析期 / 前期 pass 窗口）。
 
 verifier 是配对复核，而不是唯一的强制点。验证本身可配置（`PYPTO_VERIFY_LEVEL` / `PassContext`），随时可能关闭，因此 Pass 声明产出的每条不变量都由 Pass 自己建立 —— 上面的 NZ 拒绝也在其中。verifier 随后再复核一遍，用于捕捉本 Pass 以及下游任何改写 tensor 类型的代码引入的回归。
 

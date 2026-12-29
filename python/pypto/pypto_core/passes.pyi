@@ -747,8 +747,7 @@ def inject_gm_pipe_buffer() -> Pass:
     On backends whose cross-core pipe rides through GM (currently Ascend910), adds a
     ``__gm_pipe_buffer`` Out-tensor parameter to functions that issue ``initialize_pipe``
     ops and propagates it through callers. Orchestration functions materialize the
-    buffer locally via ``tensor.create``. Ascend950 uses the same mechanism for its
-    per-dispatch URMA Scatter descriptor scratch.
+    buffer locally via ``tensor.create``.
     """
 
 def split_vector_kernel() -> Pass:
@@ -857,7 +856,8 @@ def materialize_async_sessions() -> Pass:
     group can share a visible ``pld.system.make_session`` result on the same AIV.
     Without HOST bindings, reuse requires the same originating window. Configured
     URMA sessions share a queue with a warning and keep their own policies. RDMA sessions
-    stay separate.
+    stay separate and bind explicit or compiler-allocated Vec scratch. Tile PUTs
+    and GETs reference the scratch of their physical RDMA or URMA session.
 
     Branches and loops may reuse outer sessions. Sessions created inside stay
     local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both
@@ -871,7 +871,7 @@ def materialize_async_sessions() -> Pass:
     """
 
 def lower_host_tensor_collectives() -> Pass:
-    """Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths."""
+    """Lower each HOST collective to one HOST SPMD group with a template-backed CHIP entry."""
 
 def legalize_spmd_launches() -> Pass:
     """Guard potentially empty SPMD launches, requiring preallocated outputs."""
@@ -880,9 +880,8 @@ def legalize_spmd_launches() -> Pass:
 def lower_l2_tensor_collectives() -> Pass:
     """Lower managed collectives written in a CHIP/L2 orchestration body.
 
-    The CHIP counterpart of :func:`lower_host_tensor_collectives`: instead of
-    fanning the collective out into one chip dispatch per device (a nested L2
-    orchestration task), the call is rewritten into a call to a synthesized AIV
+    The CHIP counterpart of :func:`lower_host_tensor_collectives` rewrites the
+    collective inside the CHIP orchestration into a call to a synthesized AIV
     kernel backed by the same hand-written builtin template source. The kernel
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.

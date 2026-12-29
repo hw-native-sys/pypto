@@ -19,8 +19,8 @@ form instead. The printer nevertheless renders them as
 ``pl.builtin.<category>.<op>``, so the parser must read that spelling back or
 IR past those passes stops round-tripping.
 
-End-to-end coverage of the printed lowering (kwargs, ``device`` /
-``arg_directions`` attrs, every collective) lives in
+End-to-end coverage of the printed lowering (kwargs and argument
+directions for every collective) lives in
 :file:`tests/ut/ir/transforms/test_lower_host_tensor_collectives.py`; this
 module covers the namespace's own parse behaviour and diagnostics.
 """
@@ -63,8 +63,7 @@ class P:
     def host_orch(self):
         signal_buf: pl.Ptr = pld.tensor.alloc_window_buffer(pl.const(16, pl.INDEX))
         signal: pld.DistributedTensor[[4], pl.INT32] = pld.tensor.window(signal_buf, [4], dtype=pl.INT32)
-        for r in pl.range(pld.system.world_size()):
-            {call}
+        {call}
         return 0
 """
 
@@ -73,7 +72,7 @@ def _barrier_program(call: str) -> str:
     return _BARRIER_SRC.format(call=call)
 
 
-_PRINTED_BARRIER = 'pl.builtin.tensor.barrier(signal, attrs={"device": r, "arg_directions": [pl.adir.inout]})'
+_PRINTED_BARRIER = 'pl.builtin.tensor.barrier(signal, attrs={"arg_directions": [pl.adir.inout]})'
 
 
 def test_builtin_op_parses_to_the_internal_registry_op():
@@ -105,9 +104,7 @@ def test_builtin_op_carries_machine_only_attrs():
     ]
     assert len(barriers) == 1
     call = barriers[0]
-    assert set(call.attrs.keys()) == {"worker", "arg_directions"}
-    assert isinstance(call.attrs["worker"], ir.Var)
-    assert call.attrs["worker"].name_hint == "r"
+    assert set(call.attrs.keys()) == {"arg_directions"}
     assert list(call.attrs["arg_directions"]) == [ir.ArgDirection.InOut]
 
 
@@ -145,34 +142,24 @@ def test_builtin_op_reports_deduction_failures_against_its_own_name():
         pl.parse_program(_barrier_program(two_args))
 
 
-def test_hand_written_builtin_call_without_device_is_a_user_error():
-    """A bare `pl.builtin.tensor.barrier(signal)` is rejected at parse time.
-
-    Orchestration codegen resolves the dispatching rank from the `worker` attr
-    behind an `INTERNAL_CHECK`, so accepting a hand-written call without it
-    would turn bad user input into a compiler-bug diagnostic much later. The
-    printer always stamps the attr, so requiring it costs the round-trip
-    nothing.
-    """
-    with pytest.raises(InvalidOperationError) as excinfo:
-        pl.parse_program(_barrier_program("pl.builtin.tensor.barrier(signal)"))
-    assert "worker" in str(excinfo.value)
+@pytest.mark.parametrize("placement", ['"worker": 0', '"device": 0', '"workers": [0]'])
+def test_hand_written_builtin_cannot_split_the_group(placement):
+    with pytest.raises(InvalidOperationError, match="communication domain") as excinfo:
+        pl.parse_program(_barrier_program(_PRINTED_BARRIER.replace("attrs={", "attrs={" + placement + ", ")))
     assert excinfo.value.hint is not None
     assert "pld.tensor.barrier" in excinfo.value.hint
 
 
 def test_hand_written_builtin_call_without_arg_directions_is_a_user_error():
-    """`arg_directions` is the other invariant codegen reads back internally."""
+    """`arg_directions` determines each operand’s runtime access mode."""
     with pytest.raises(InvalidOperationError, match="arg_directions"):
-        pl.parse_program(_barrier_program('pl.builtin.tensor.barrier(signal, attrs={"device": r})'))
+        pl.parse_program(_barrier_program("pl.builtin.tensor.barrier(signal)"))
 
 
 def test_builtin_call_arg_directions_must_cover_every_arg():
     """One direction per positional arg — codegen asserts the two lengths match."""
     with pytest.raises(InvalidOperationError, match="arg_directions entries"):
-        pl.parse_program(
-            _barrier_program('pl.builtin.tensor.barrier(signal, attrs={"device": r, "arg_directions": []})')
-        )
+        pl.parse_program(_barrier_program('pl.builtin.tensor.barrier(signal, attrs={"arg_directions": []})'))
 
 
 def test_public_collective_still_lowers_through_pld_surface():

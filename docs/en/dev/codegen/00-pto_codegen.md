@@ -505,7 +505,7 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 
 | PyPTO Type | MLIR Parameter Type | Post-processing |
 | ---------- | ------------------- | --------------- |
-| `TensorType` | `!pto.ptr<dtype>` | Generate `pto.make_tensor_view` |
+| `TensorType` | `!pto.ptr<dtype>` | Use the pointer directly for rank zero. Otherwise generate `pto.make_tensor_view` as needed. |
 | `ScalarType` | `dtype` (e.g., `f32`) | Direct usage as `%argN` |
 | `TileType` | Not allowed as parameter | Must be computed internally |
 
@@ -513,8 +513,9 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 
 ### Tensor View Generation
 
-Tile and Buffer codegen prepare entry views for referenced GM tensors, excluding raw workspace pointers.
-The emitter materializes `pto.make_tensor_view` operands from the prepared shape, strides, and layout:
+Tile and Buffer codegen skip entry views for raw workspace pointers and rank-zero GM tensors.
+For rank-zero tensors, `pl.read(t, [])` and `pl.write(t, [], value)` use the parameter pointer at offset zero.
+For other referenced GM tensors, the emitter uses the prepared shape, strides, and layout to build the view.
 
 ```mlir
 %0 = pto.make_tensor_view %arg0,

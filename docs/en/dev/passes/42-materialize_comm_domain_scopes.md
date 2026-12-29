@@ -23,8 +23,9 @@ External HOST parameters receive their buffer slot and domain from the entry ABI
 
 For HOST SPMD the outer launch supplies the worker set. The launch retains
 its original order, so a group on `[2, 0]` can use a domain with members `[0, 2]`.
-Lookup uses the worker ID. Codegen emits one ordering token slot per domain
-and one context slot per distributed CHIP formal, including repeated contexts.
+Lookup uses the worker ID. Codegen emits one context slot per distributed
+CHIP formal, including repeated contexts. Sharing a domain adds no tensor
+argument or dependency between launches.
 CCU registrations refer to the underlying CHIP callable and are indexed by worker.
 All participants in a CCU collective must be present.
 
@@ -40,11 +41,14 @@ codegen traces the materialized context parameter back to its paired window. An
 external window that also needs MTE is rejected even if HOST allocates other windows.
 
 A3 RDMA event transfers require both endpoint windows in the same RDMA domain.
-On A5, Tensor `put_async`/`get_async` and Scatter `pld.tensor.get_async_event` require URMA on
-the remote operand. A5 Gather `pld.tensor.put_async_event` requires URMA on the destination window. A local source window can belong to any domain. Its other uses determine its engine requirements. The Gather session uses the destination window's domain. `remote_load`/
-`remote_store` and `put`/`get` require MTE on their remote operand, including
-lowered tile forms. An allocation requiring both is rejected, regardless of
-peer rank; two views of one allocation cannot be separated into different domains.
+On A5, `pld.tensor.put_async` and `pld.tensor.put_async_event` require URMA on the
+destination window. `pld.tensor.get_async` and `pld.tensor.get_async_event` require
+URMA on the source window. An explicit session uses the remote window's domain.
+The local endpoint can belong to any domain. Its other uses determine its engine requirements.
+
+`remote_load`/`remote_store` and `put`/`get` require MTE on their remote operand,
+including lowered tile forms. An allocation requiring both MTE and URMA is rejected
+regardless of peer rank. Two views of one allocation cannot be separated into different domains.
 MTE is an internal classification, not a runtime workspace-engine name.
 
 Domains are grouped by **device coverage, memory source and engine**. MTE, URMA,
@@ -274,17 +278,19 @@ coverage and memory source: Host and Device allocations never share a physical d
 
 Host codegen requests `AddressSpace.HOST` from Simpler. Host and Device buffers
 use the same per-allocation engine analysis and grouping rules described above.
-Host backing alone does not request URMA. The per-rank `device_context(rank)` accessor
-uses the engines already provisioned on the domain and tracks context lifetime.
+Host backing alone does not request URMA. HOST maps each target worker to its
+domain rank and passes the handle through `add_domain_context`. Simpler binds
+the context on the target L2 using the engines provisioned for that domain.
 
 On A2/A3, when an operation such as `pld.tile.remote_load` reads a peer's
 compiler-owned Host window, the pass requests `workspace_engines=("sdma",)`
 for that domain to map peer windows. The access still uses MTE.
 Local reads with `pl.load` and peer reads from Device
 windows do not request SDMA. When a Host domain requests SDMA, codegen marks
-the entry in `host_orch.py` with `_requires_sdma = True`. Both one-shot and
-prepared L3 workers combine this flag with L2 prefetch requirements before
-selecting the transport and starting Simpler.
+the entry in `host_orch.py` with `_requires_sdma = True`. A prepared worker
+combines this flag with CHIP prefetch requirements and the caller's
+`enable_sdma` setting to check programs registered later. SDMA requirements
+alone do not select the L2 transport.
 [Externally created domains](../../user/distributed/03-execution.md#sharing-an-external-table-between-programs)
 bind their memory source after startup and still use explicit settings.
 

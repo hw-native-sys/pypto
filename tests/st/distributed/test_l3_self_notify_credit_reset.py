@@ -165,6 +165,7 @@ class TestL3SelfNotifyCreditReset:
     @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
     def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
+        from pypto.runtime.distributed_runner import local_l2_transport  # noqa: PLC0415
         from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
         compiled = case_run.compiled
@@ -172,7 +173,7 @@ class TestL3SelfNotifyCreditReset:
         outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
         tensors = {exported.parameter_names[0]: outputs}
         if exported.alloc_intermediates is not None:
-            exported.alloc_intermediates(tensors, world_size=2)
+            exported.alloc_intermediates(tensors)
 
         device_ids = compiled._distributed_config.device_ids
         children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
@@ -180,7 +181,7 @@ class TestL3SelfNotifyCreditReset:
             WorkerSpec(3, children=children),
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            transport="mailbox",
+            transport=local_l2_transport() or "auto",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()

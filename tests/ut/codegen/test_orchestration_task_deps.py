@@ -479,8 +479,11 @@ def test_compiler_derived_deps_for_mixed_group_call_capture_task_id_when_hoisted
             x: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
         ) -> pl.Tensor[[16, 16], pl.FP16]:
-            tile = pl.load(x, [0, 0], [16, 16])
-            updated = pl.store(tile, [0, 0], out)
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.MemorySpace.Mat)
+            lhs = pl.move(mat, target_memory=pl.MemorySpace.Left)
+            rhs = pl.move(mat, target_memory=pl.MemorySpace.Right)
+            acc = pl.matmul(lhs, rhs)
+            updated = pl.store(acc, [0, 0], out)
             return updated
 
         @pl.function(type=pl.FunctionType.AIV)

@@ -258,13 +258,13 @@ def _build_multicore_allreduce_signal_reuse(
             core_num=cores,
         )
         for rank in pl.range(pld.world_size()):
-            consume_orch(data, outputs[0, rank], device=rank)
+            # Finish reading the local result before reusing its data window.
+            _out, read_done = pl.submit(consume_orch, data, outputs[0, rank], worker=rank)
+            next_data = pld.window(data_buf, [1, sz], dtype=pl.FP32)
+            _data, _published = pl.submit(
+                publish_orch, inputs[1, rank], next_data, worker=rank, deps=[read_done]
+            )
 
-        # Round 2 — reuse the same signal; stale credits from round 1 would
-        # make this call's ready barrier pass spuriously.
-        for rank in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [1, sz], dtype=pl.FP32)
-            publish_orch(inputs[1, rank], data, device=rank)
         data = pld.window(data_buf, [1, sz], dtype=pl.FP32)
         data = pld.tensor.allreduce(
             data,

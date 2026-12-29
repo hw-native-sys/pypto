@@ -5,8 +5,8 @@
 `LowerHostTensorCollectives` 将 host orchestrator 中的
 `pld.tensor.allreduce`、`pld.tensor.barrier`、`pld.tensor.broadcast`、
 `pld.tensor.reduce_scatter`、`pld.tensor.allgather`、
-`pld.tensor.all_to_all` 和 `pld.tensor.all_to_all_v` 调用改写为编译器内部的
-builtin chip dispatch。它在 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 之后运行，
+`pld.tensor.all_to_all` 和 `pld.tensor.all_to_all_v` 改写为对编译器生成的 HOST SPMD 包装函数的调用。
+它在 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 之后运行，
 因此 window 绑定的 data tensor 和用户显式传入或编译器合成的 signal tensor 已经带有
 `WindowBuffer` 反向引用，并属于推断出的通信域。
 
@@ -56,13 +56,22 @@ data = pld.tensor.all_to_all_v(input, target, signal, send_counts, recv_counts)
 两两互不相同（任意一对发生别名都是跨进程竞争，无论是 data 与 data、
 data 与 control，还是 control 与 control 之间）。
 
-本 pass 会为每个参与设备生成对应的 `builtin.tensor.*` 调用（如
-`builtin.tensor.allreduce`、`builtin.tensor.allreduce_ring`、
-`builtin.tensor.barrier`、`builtin.tensor.broadcast`、
-`builtin.tensor.reduce_scatter`、`builtin.tensor.allgather`、
-`builtin.tensor.all_to_all`、`builtin.tensor.all_to_all_v`）。若外层
-comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生成顺序
-`for r in pld.system.world_size()` 循环。
+本 pass 直接构造[提取后的 HOST SPMD 形式](11-outline_cluster_scopes.md#host-spmd-下发)。
+外层调用携带窗口实参、读写方向和 data 或 target 所在通信域的有序 worker 列表。
+barrier 使用 signal 所在的域。静态子组保留实际 worker ID。编译器生成的集合通信调用
+用空的 `workers` 列表表示运行时的 `range(world_size)`。用户编写的 `pld.spmd`
+仍需指定非空静态 worker 列表。
+
+每个 `FunctionType.Spmd` 包装函数都带有 `dispatch_level="HOST"`，内部只有一次
+`builtin.tensor.*` 调用。包装函数将只读张量排在可写张量之前，再按内核的参数顺序传给
+builtin。原地写入后，调用方仍可使用原窗口句柄。通用 HOST SPMD 代码生成器组装一份
+`GroupTaskArgs`，调用一次 `orch.submit_next_level_group`。builtin 决定 CHIP 入口模板
+和标量布局。通信上下文按内核中远端操作数的顺序传递，共享同一个域的操作数各占一个槽位。
+
+Simpler 将整个 Group 作为一个依赖节点调度。例如 rank 0 还在等待集合通信 A
+的输入，而独立的集合通信 B 已经就绪。如果 B 先下发，所有参与的 rank 都先执行 B，
+避免一张卡先进入 A、另一张卡先进入 B 而互相等待。阻塞式 builtin 因此具有一致的
+派发顺序，无需各卡同时进入 kernel。
 
 每个生成的 builtin call 携带来源 `pld.tensor.*` 调用中 collective 特定的
 参数和 kwarg 属性。窗口绑定的 INOUT tensor 原样传递；标量 kwarg 值
@@ -71,7 +80,7 @@ comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生�
 `target.shape[0] / nranks`（运行时通信域大小），因此不再需要按 `MAX_RECV`
 进行代码生成的 variant 混入，块布局也始终与实际运行的设备数一致。
 
-若用户代码使用赋值形式，pass 会在生成的 builtin 调用之后追加
+若用户代码使用赋值形式，pass 会在 HOST SPMD 调用之后追加
 `<result> = <original expr>`，保留 public API 的 rebind 语义。
 
 ### HOST 内核分块选择 {#host-kernel-tile-selection}
@@ -103,21 +112,16 @@ printer 仍然需要打印它们，因此把它们放在 `pl.builtin` 命名空�
 非 `pld` 注册算子加 `pl.` 前缀的规则一致：
 
 ```python
-for r_1 in pl.range(pl.const(0, pl.INT64), pld.system.world_size(), pl.const(1, pl.INT64)):
-    pl.builtin.tensor.allreduce(
-        data, signal, op=0, dtype=pl.FP32, core_num=1,
-        attrs={"op": 0, "dtype": pl.FP32, "core_num": 1, "device": r_1,
-               "arg_directions": [pl.adir.inout, pl.adir.inout]},
-    )
+pl.builtin.tensor.allreduce(
+    data, signal, op=0, dtype=pl.FP32, core_num=1,
+    attrs={"op": 0, "dtype": pl.FP32, "core_num": 1,
+           "arg_directions": [pl.adir.inout, pl.adir.inout]},
+)
 ```
 
-Parser 能读回这种拼写（`ast_parser._parse_builtin_op`），因此 lowering 产生的
-dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine-only）的表面，
-限定在真正注册于 `builtin.` 下的名字，并且只接受 printer 能写出的形式：
-`device` 与 `arg_directions` 两个 attr 是必需的，因为 orchestration codegen 会在
-内部检查（internal check）后读回它们。手写调用若省略这些 attr，会在 parse 阶段
-按用户错误拒绝，而不是在 codegen 阶段表现为编译器 bug 诊断。用户代码请改写复合
-形式 `pld.tensor.*`。
+`parse_builtin_op` 只接受已注册 builtin 的内部打印形式。每个操作数都必须在
+`arg_directions` 中有一个对应项。外层 SPMD 调用指定 Group 成员，解析器会拒绝
+内层 builtin 的 `device`、`worker` 和 `workers` 属性。用户代码请使用 `pld.tensor.*`。
 
 完整程序的 print/parse round-trip 通过
 [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 中的私有 dump 语法
@@ -126,9 +130,8 @@ dispatch 可以完成 print -> parse 往返。它是仅供机器使用（machine
 ## 检查
 
 该 pass 要求已经 materialize 的 `DistributedTensorType` view。每个远端操作数使用
-自己的通信上下文（context），包括 signal 和 send counts。data/target 的域决定启动 rank；
-纯 barrier 使用 signal 的域。域兼容性由调用者保证。dispatch 为访问到的每个域追加
-ordering token，包括只在本地访问的输入/输出域。
+自己的通信上下文（context），包括 signal 和 send counts。调用方保证域兼容性和通信协议要求的执行顺序。
+派发时传入集合通信实际使用的张量及其读写方式。共享通信域不会在派发之间增加依赖。
 
 HOST mesh AllReduce 内置算子支持 FP16、FP32 上的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`，
 元素数量可以是任意正整数。无论采用哪种分块宽度，内核都将尾块读取长度

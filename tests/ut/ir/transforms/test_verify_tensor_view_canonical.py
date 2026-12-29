@@ -15,8 +15,8 @@ the canonical (shape, stride, layout) form per RFC #1300 §2.2.
 
 Two modes are tested:
 - weak (default): empty stride is accepted as implicitly packed canonical.
-- strict (``require_materialized=True``): empty stride is rejected — the
-  contract enforced at codegen entry once P3's MaterializeTensorStrides runs.
+- strict (``require_materialized=True``): each dimension needs a stride
+  at codegen entry. A rank-zero tensor has no dimensions.
 """
 
 import pytest
@@ -84,8 +84,7 @@ def test_bare_tensor_passes_weak():
 def test_bare_tensor_passes_strict():
     # In strict mode the verifier still passes for bare tensors — they are
     # treated as implicitly ND-packed and the materialization pass will fill
-    # the explicit stride. Strict mode only rejects ``view.has_value() &&
-    # stride.empty()``, not the absence of a view altogether.
+    # the explicit stride if a view is present.
     t = ir.TensorType(_shape(8, 16), DataType.FP32)
     diags = _verify(_program_with_param_type(t), require_materialized=True)
     assert diags == [], [d.message for d in diags]
@@ -127,6 +126,30 @@ def test_strided_dn_inherited_subview_passes():
 # ============================================================================
 # Empty stride — weak vs strict mode boundary
 # ============================================================================
+
+
+@pytest.mark.parametrize("pad", [ir.PadValue.null, ir.PadValue.zero])
+def test_rank_zero_empty_stride_passes_strict(pad):
+    # TensorType drops a default empty ND view. Padding keeps the explicit
+    # view alive so the strict verifier must check its zero-length stride.
+    view = ir.TensorView([], ir.TensorLayout.ND, pad=pad)
+    tensor = ir.TensorType([], DataType.FP32, None, view)
+    if pad == ir.PadValue.zero:
+        assert tensor.tensor_view is not None
+    program = _program_with_param_type(tensor)
+    assert _verify(program, require_materialized=True) == []
+
+    props = _passes.IRPropertySet()
+    props.insert(_passes.IRProperty.TensorViewCanonical)
+    assert _passes.PropertyVerifierRegistry.verify(props, program) == []
+
+
+def test_rank_zero_dn_rejected():
+    view = ir.TensorView([], ir.TensorLayout.DN)
+    program = _program_with_param_type(ir.TensorType([], DataType.FP32, None, view))
+    diags = _verify(program, require_materialized=True)
+    assert len(diags) == 1
+    assert "DN layout requires rank >= 2" in diags[0].message
 
 
 def test_empty_stride_passes_weak():
@@ -284,7 +307,7 @@ def test_registry_returns_strict_verifier():
     """The registry's TensorViewCanonical entry uses strict mode (RFC #1300
     §2.4 — codegen-entry contract). MaterializeTensorStrides produces this
     property, so the auto-verify after it enforces explicit stride. Empty
-    stride on an explicit TensorView is rejected (the state
+    stride on a positive-rank explicit TensorView is rejected (the state
     MaterializeTensorStrides is responsible for eliminating)."""
     view = ir.TensorView([], ir.TensorLayout.DN)
     t = ir.TensorType(_shape(4, 8), DataType.FP32, None, view)
@@ -301,8 +324,7 @@ def test_registry_returns_strict_verifier():
 
 def test_registry_accepts_bare_tensor_type():
     """Bare TensorTypes (``!view.has_value()``) are implicitly ND-packed and
-    accepted by both weak and strict modes — only ``view.has_value() &&
-    stride.empty()`` is flagged."""
+    accepted by both weak and strict modes."""
     t = ir.TensorType(_shape(4, 8), DataType.FP32)
     program = _program_with_param_type(t)
 

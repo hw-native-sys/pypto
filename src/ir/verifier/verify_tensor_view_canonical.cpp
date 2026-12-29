@@ -113,7 +113,13 @@ class TensorViewCanonicalVisitor : public IRVisitor {
       return;
     }
 
-    if (view.stride.empty()) {
+    // An empty stride is fully materialized for rank zero. DN still needs
+    // two axes, which CheckCanonicalView's empty-shape shortcut would miss.
+    if (tensor_type->shape_.empty() && view.layout == TensorLayout::DN) {
+      Emit(span, "TensorView non-canonical: DN layout requires rank >= 2");
+      return;
+    }
+    if (!tensor_type->shape_.empty() && view.stride.empty()) {
       if (require_materialized_) {
         Emit(span,
              "TensorView.stride is empty (must be materialized via MaterializeTensorStrides "

@@ -1201,7 +1201,7 @@ def test_collective_logical_result_is_explicit_before_lowering(op_name, result_i
             else ir.ArgDirection.InOut
             for index, arg in enumerate(args)
         ]
-        call = ir.set_call_attrs(call, {"device": 0, "arg_directions": directions})
+        call = ir.set_call_attrs(call, {"arg_directions": directions})
     else:
         call = ir.create_op_call(op_name, args, kwargs, span)
     params = [arg for arg in args if isinstance(arg, ir.Var)]

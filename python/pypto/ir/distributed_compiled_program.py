@@ -66,9 +66,11 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_artifact_metadata`` (both feed the build-kind marker table there) and is
 # re-exported here, where the rest of the L3 metadata contract lives. Bump
 # ``_META_SCHEMA`` on any incompatible format change.
-_META_SCHEMA = 3
-_EXTERNAL_META_SCHEMA = 4
-_TENSOR_ARRAY_META_SCHEMA = 5
+# Generated HOST code in each format can import Simpler's GroupTaskArgs API
+# and shares the scratch allocator and window binding ABI.
+_META_SCHEMA = 12
+_EXTERNAL_META_SCHEMA = 13
+_TENSOR_ARRAY_META_SCHEMA = 14
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable
@@ -84,7 +86,7 @@ class SimplerHostCallable:
     """Generated HOST entry and the dependencies needed by a Simpler caller."""
 
     entry: Callable[..., None]
-    alloc_intermediates: Callable[..., None] | None
+    alloc_intermediates: Callable[[dict[str, Any]], None] | None
     parameter_names: tuple[str, ...]
     chip_callables: Mapping[str, "ChipCallable"]
     sub_workers: Mapping[str, Callable[..., None]]
@@ -135,6 +137,7 @@ class SimplerHostCallable:
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
+        Order conflicting accesses to shared windows across all readers and writers.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
             _make_dispatch_orchestration,
@@ -561,8 +564,6 @@ class DistributedCompiledProgram:
         a name exports the CHIP callable and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
-        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
-
         if entry is None:
             from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
                 _assemble_chip_callables,
@@ -584,12 +585,7 @@ class DistributedCompiledProgram:
                 entry=host_entry,
                 alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
-                chip_callables={
-                    name: chip_for_export(
-                        chip, self.platform, runtime_name, bool(chips.host_tensor_indices.get(name))
-                    )
-                    for name, chip in chips.items()
-                },
+                chip_callables=chips,
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
@@ -610,14 +606,13 @@ class DistributedCompiledProgram:
             raise KeyError(f"Unknown CHIP entry {entry!r}; available entries: {', '.join(chips)}")
 
         if self._artifact_runtime is not None:
-            chip, runtime, config = self._artifact_runtime.load()[entry]
+            chip, runtime, _ = self._artifact_runtime.load()[entry]
         elif (self.output_dir / BINARY_MANIFEST).is_file():
-            chip, runtime, config = load_prebuilt(self.output_dir, self.platform, kind)[entry]
+            chip, runtime, _ = load_prebuilt(self.output_dir, self.platform, kind)[entry]
         else:
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-            chip, runtime, config = _compile_and_assemble(chips[entry], self.platform)
-        chip = chip_for_export(chip, self.platform, runtime, bool(config.get("host_tensor_indices")))
+            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
         return SimplerCallable(chip, runtime)
 
     @property
@@ -792,8 +787,7 @@ class DistributedCompiledProgram:
         Per-call inputs and outputs are reused-in-place **shared-memory** host
         ``torch.Tensor`` buffers (allocated before ``prepare()``) and/or
         worker-resident ``DeviceTensor`` arguments. Non-shared host tensors are
-        rejected as direct dispatch arguments because the forked chip worker
-        cannot see a buffer allocated after the fork. Explicit
+        rejected as direct dispatch arguments on both transports. Explicit
         ``alloc_tensor(init=...)``, ``copy_to`` and ``copy_from`` operations may
         still use ordinary contiguous CPU tensors: the runtime stages them
         through an owned POSIX shared-memory ``Buffer``.
@@ -818,11 +812,12 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Select mailbox transport for A2/A3 Host domains created
-                later with ``workspace_engines=("sdma",)``. Simpler owns the device
-                workspace. Compiled SDMA requirements also select mailbox transport.
+            enable_sdma: Set to True to allow later registration of programs
+                requiring SDMA if the initial programs do not require it.
+                Request peer access with workspace_engines=("sdma",) on the
+                domain and select the transport with l2_transport.
             disable_pgo: Disable Calendar caching and training for every chip function on
-                an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
+                an A5 or A5 simulator ``host_build_graph`` worker.
             disable_pgo_for: Disable Calendar caching and training for selected chip functions
                 on the same targets. Each name matches a ``next_levels/<name>``
                 directory in one or more prepared programs, including
@@ -834,9 +829,9 @@ class DistributedCompiledProgram:
                 also replace a concrete SubWorker's generated body. Each name
                 must be a sub-worker the program declares; an unknown name
                 raises ``ValueError``. In multi-program mode the callbacks apply
-                to every prepared program. Serialization copies tensors in
-                the closure even after ``share_memory_()``. Return results via
-                task arguments or a shared mapping reopened in the callback.
+                to every prepared program. Both transports serialize callbacks.
+                Return results through explicit writable task arguments or reopen
+                a shared mapping in the callback.
             sub_worker_overrides: Deprecated alias for ``callbacks``.
             inherited_host_tensors: Host ranges that predate the fork and that
                 the caller **guarantees** are visible across processes — a
@@ -853,12 +848,14 @@ class DistributedCompiledProgram:
                 shared but not writable, which makes ``copy_from`` into it raise
                 instead of faulting in the forked child.
             startup_timeout_s: Optional positive finite bound, in seconds, for
-                the forked worker hierarchy to report startup readiness. ``None``
+                the worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
             rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
                 applied to generated, persistent and external RDMA DEVICE domains.
                 External domains may override it in ``create_comm_domain``.
-            l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
+            l2_transport: Use ``"mailbox"`` for local device pointers and
+                ``"mpi"`` to require Direct MPI on a supported A2/A3 Worker.
+                Callbacks follow the same transport selection as other tasks.
 
         Returns:
             A :class:`DistributedWorker`; use it as a context manager or call

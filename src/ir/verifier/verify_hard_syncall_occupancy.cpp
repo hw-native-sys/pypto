@@ -25,10 +25,9 @@
 // exists for partial occupancy. This verifier turns both runtime footguns into
 // compile-time errors.
 //
-// It runs after ExpandMixedKernel, where each launched kernel's FunctionType is
-// resolved (AIV / AIC / Group), which is what lets us map SPMD blocks to physical
-// cores per launch shape. It covers every SPMD launch site whose block count it
-// can classify (see below):
+// It runs after SplitVectorKernel, once each launched kernel's FunctionType
+// (AIV / AIC / Group) and final dual_aiv_dispatch geometry are settled, which
+// lets us match the exact dispatch shape orchestration codegen emits:
 //   - a `Call` dispatch carrying the launch spec (scope-based `with/for pl.spmd`
 //     and `pl.cluster()`-nested `pl.spmd`, both outlined by
 //     OutlineClusterScopes)                                                    [core_num Call attr]
@@ -48,18 +47,24 @@
 //     when more cores are available, too many when fewer are (which the runtime
 //     rejects outright);
 //   - a closed resource expression — full occupancy must be proven for a hard barrier;
-//   - anything else (for example, an opaque host scalar) — not classifiable, not checked.
+//   - anything else (for example, an opaque host scalar) — occupancy/sync_start is
+//     not checked, though width-independent impossibilities (mismatched single-core
+//     barrier or missing mixed-Group lane participation) are still rejected.
 //
 // Given a launch site's width and its direct callee kernel K:
-//   - K standalone AIV  + aiv_only  -> #VECTOR cores, queried by available_aiv_count
-//   - K standalone AIC  + aic_only  -> #CUBE cores,   queried by available_cluster_count
+//   - K standalone single-AIV + aiv_only -> #VECTOR cores, queried by available_aiv_count
+//   - K standalone dual-AIV   + aiv_only -> #CUBE clusters (2 AIVs/block), queried by available_cluster_count
+//   - K standalone AIC        + aic_only -> #CUBE cores,   queried by available_cluster_count
 //   - K standalone AIV/AIC + a *different* core_type (incl. the default `mix`) ->
 //     unsatisfiable: the other core type has zero participants in a single-core
-//     launch, so the barrier can never complete regardless of the width.
+//     launch (even for a dual-AIV MixedKernels{INVALID, id, id} launch), so the
+//     barrier can never complete regardless of the width.
+//   - K Group (AIV-only / AIC-only) -> delegated to its lone sub-kernel.
 //   - K Group (mixed AIC+AIV kernel) -> #CUBE core-groups (1 AIC each), queried by
-//     available_cluster_count, for any barrier core_type; the hard syncall lives
-//     in the AIC/AIV sub-kernels (a `mix` barrier is duplicated into both lanes
-//     -> reported once).
+//     available_cluster_count, for any barrier core_type; additionally, hard `mix`
+//     barriers require both AIC and AIV sub-kernels to participate (when non-external)
+//     and hard `mix`/`aiv_only` barriers require `dual_aiv_dispatch=True` on AIV so
+//     AIV1 is actually launched.
 // A literal N != required is an error (partial *and* over-occupancy), as is a
 // query for the other core type. Independently, a launch that is exactly full
 // but lacks sync_start is also an error.
@@ -204,6 +209,7 @@ std::string WrongQueryMessage(const std::string& detail, LaunchWidthKind used, L
 std::optional<std::string> OccupancyGateMessage(const LaunchWidth& width, LaunchWidthKind matching_query,
                                                 int64_t required, bool sync_start, const std::string& detail,
                                                 const std::string& requirement) {
+  if (width.kind == LaunchWidthKind::Unknown) return std::nullopt;
   if (width.kind == LaunchWidthKind::ResourceExpression) {
     const std::string units = matching_query == LaunchWidthKind::AivCount ? "AIV cores" : "clusters";
     std::string message = "hard pl.system.syncall" + detail + " requires all available " + units + ". ";
@@ -289,7 +295,6 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
           }
         }
       }
-      if (width.kind == LaunchWidthKind::Unknown) return;
       for (const auto& callee : site.kernels) {
         CheckLaunchedKernel(callee, width, site.sync_start, total_vector, total_cube, program, &syncall_cache,
                             diagnostics);
@@ -319,25 +324,30 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
                                   SyncallCache* syncalls, std::vector<Diagnostic>& diagnostics) {
     if (!kernel) return;
 
-    // Standalone AIV kernel: 1 block = 1 AIV core. Only an aiv_only barrier is
-    // satisfiable; a mix / aic_only barrier waits for CUBE cores that no AIV-only
-    // launch provides. (A dual-AIV-dispatched AIV kernel is a mixed-kernel lane
-    // reached via Group, handled by the Group branch — not a standalone launch.)
-    //
-    // Read the VALUE, not just the key: ``kAttrDualAivDispatch`` is declared bool
-    // and ``HasAttr`` ignores the value, so an explicit ``dual_aiv_dispatch=False``
-    // would suppress this check on a kernel that is NOT dual-dispatched. Every
-    // other reader of the key (both codegens, SplitVectorKernel) already reads the
-    // value; this arm was the one that did not.
-    if (kernel->func_type_ == FunctionType::AIV && !kernel->GetAttr<bool>(kAttrDualAivDispatch, false)) {
+    // Standalone AIV kernel:
+    //  - plain (!dual_aiv_dispatch): rt_submit_aiv_task, 1 block = 1 AIV core.
+    //  - dual-AIV (dual_aiv_dispatch=True, e.g. standalone pl.split_aiv):
+    //    MixedKernels{INVALID, id, id}, 1 block = 1 cluster (2 AIV lanes, 0 AIC).
+    // Neither shape provides any AIC cores, so mix / aic_only barriers can never
+    // complete; aiv_only requires filling all VECTOR cores (via AivCount or
+    // ClusterCount depending on single vs dual dispatch).
+    if (kernel->func_type_ == FunctionType::AIV) {
+      const bool dual = kernel->GetAttr<bool>(kAttrDualAivDispatch, false);
+      const auto expected_query = dual ? LaunchWidthKind::ClusterCount : LaunchWidthKind::AivCount;
+      const int64_t required = dual ? total_cube : total_vector;
+      const std::string detail = dual ? "(core_type=\"aiv_only\") in dual-AIV kernel '" + kernel->name_ + "'"
+                                      : "(core_type=\"aiv_only\")";
+      const std::string requirement =
+          dual ? "fill all " + std::to_string(total_cube) +
+                     " clusters (one dual-AIV block per cluster, i.e. all " + std::to_string(total_vector) +
+                     " AIV cores)"
+               : "fill all " + std::to_string(total_vector) + " AIV cores (one block per physical core)";
       for (const auto& hs : HardSyncallsCached(kernel, syncalls)) {
         if (hs.core_type != "aiv_only") {
           diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0,
                                    UnsatisfiableMessage(hs.core_type, "vector-only (AIV)", "CUBE"), hs.span);
-        } else if (auto msg = OccupancyGateMessage(width, LaunchWidthKind::AivCount, total_vector, sync_start,
-                                                   "(core_type=\"aiv_only\")",
-                                                   "fill all " + std::to_string(total_vector) +
-                                                       " AIV cores (one block per physical core)")) {
+        } else if (auto msg = OccupancyGateMessage(width, expected_query, required, sync_start, detail,
+                                                   requirement)) {
           diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0, *msg, hs.span);
         }
       }
@@ -360,28 +370,86 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
       return;
     }
 
-    // Mixed kernel: launched as a Group of {AIC, AIV} sub-kernels. One block maps
-    // to one core-group (1 AIC each), so full occupancy fills all core-groups =
-    // #CUBE blocks, which fills every AIC and AIV core. This holds for any barrier
-    // core_type (mix/aiv_only/aic_only). The hard syncall lives in the sub-kernels
-    // (mix is duplicated into both AIC and AIV lanes) — report once per launch.
+    // Group kernel: delegate AIV-only / AIC-only Groups to their single member
+    // (orchestration emits BuildSingleKernelSubmit for them). Mixed Groups
+    // launch one cluster per block (#CUBE core-groups), and additionally require
+    // symmetric AIC/AIV participation on hard `mix` barriers and dual-AIV
+    // dispatch (`dual_aiv_dispatch=True`) on AIV for any hard `mix`/`aiv_only`
+    // barrier so AIV1 actually launches and arrives.
     if (kernel->func_type_ == FunctionType::Group) {
+      FunctionPtr aic;
+      FunctionPtr aiv;
+      for (const auto& sub : DirectCallees(kernel, program)) {
+        if (!sub) continue;
+        if (sub->func_type_ == FunctionType::AIC && !aic) aic = sub;
+        if (sub->func_type_ == FunctionType::AIV && !aiv) aiv = sub;
+      }
+      if (!aic && aiv) {
+        CheckLaunchedKernel(aiv, width, sync_start, total_vector, total_cube, program, syncalls, diagnostics);
+        return;
+      }
+      if (aic && !aiv) {
+        CheckLaunchedKernel(aic, width, sync_start, total_vector, total_cube, program, syncalls, diagnostics);
+        return;
+      }
+      if (!aic || !aiv) return;
+
+      const auto& aic_syncalls = HardSyncallsCached(aic, syncalls);
+      const auto& aiv_syncalls = HardSyncallsCached(aiv, syncalls);
+      if (aic_syncalls.empty() && aiv_syncalls.empty()) return;
+
+      const auto find_first = [](const std::vector<HardSyncall>& list,
+                                 const std::string& core_type) -> const HardSyncall* {
+        for (const auto& hs : list) {
+          if (hs.core_type == core_type) return &hs;
+        }
+        return nullptr;
+      };
+      const HardSyncall* aic_mix = find_first(aic_syncalls, "mix");
+      const HardSyncall* aiv_mix = find_first(aiv_syncalls, "mix");
+      const HardSyncall* aiv_only = find_first(aiv_syncalls, "aiv_only");
+
+      bool missing_peer_mix = false;
+      if (aic_mix && !aiv_mix && !aiv->HasAttr(kAttrExternalSource)) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0,
+                                 "hard pl.system.syncall(core_type=\"mix\") in mixed kernel '" +
+                                     kernel->name_ + "' requires both AIC ('" + aic->name_ + "') and AIV ('" +
+                                     aiv->name_ + "') sub-kernels to participate, but AIV sub-kernel '" +
+                                     aiv->name_ + "' has no hard mix syncall.",
+                                 aic_mix->span);
+        missing_peer_mix = true;
+      }
+      if (aiv_mix && !aic_mix && !aic->HasAttr(kAttrExternalSource)) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0,
+                                 "hard pl.system.syncall(core_type=\"mix\") in mixed kernel '" +
+                                     kernel->name_ + "' requires both AIC ('" + aic->name_ + "') and AIV ('" +
+                                     aiv->name_ + "') sub-kernels to participate, but AIC sub-kernel '" +
+                                     aic->name_ + "' has no hard mix syncall.",
+                                 aiv_mix->span);
+        missing_peer_mix = true;
+      }
+
+      const HardSyncall* vec_barrier = aiv_mix ? aiv_mix : (aiv_only ? aiv_only : aic_mix);
+      if (!missing_peer_mix && vec_barrier && !aiv->GetAttr<bool>(kAttrDualAivDispatch, false)) {
+        diagnostics.emplace_back(
+            DiagnosticSeverity::Error, "HardSyncallOccupancy", 0,
+            "hard pl.system.syncall(core_type=\"" + vec_barrier->core_type + "\") in mixed kernel '" +
+                kernel->name_ + "' requires both AIV sub-lanes to participate, but AIV sub-kernel '" +
+                aiv->name_ +
+                "' is not dual-AIV dispatched (AIV1 is never launched, so the FFTS barrier deadlocks on "
+                "device). Remove dual_aiv_dispatch=False, enable dual_aiv_dispatch=True on external AIV "
+                "kernels, or use mode=\"soft\".",
+            vec_barrier->span);
+      }
+
       auto msg = OccupancyGateMessage(width, LaunchWidthKind::ClusterCount, total_cube, sync_start,
                                       " in mixed kernel '" + kernel->name_ + "'",
                                       "fill all " + std::to_string(total_cube) +
                                           " core-groups (one block per core-group, i.e. all " +
                                           std::to_string(total_cube) + " AIC cores)");
-      if (!msg) return;  // both guarantees satisfied
-      for (const auto& sub : DirectCallees(kernel, program)) {
-        if (!sub || (sub->func_type_ != FunctionType::AIC && sub->func_type_ != FunctionType::AIV)) {
-          continue;
-        }
-        const auto& hard_syncalls = HardSyncallsCached(sub, syncalls);
-        if (!hard_syncalls.empty()) {
-          diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0, *msg,
-                                   hard_syncalls.front().span);
-          return;
-        }
+      if (msg) {
+        const Span span = !aic_syncalls.empty() ? aic_syncalls.front().span : aiv_syncalls.front().span;
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "HardSyncallOccupancy", 0, *msg, span);
       }
     }
   }

@@ -17,6 +17,7 @@ Per-dispatch structural expectations separately pin builtin arguments and attrs.
 
 """
 
+import textwrap
 from typing import Any, cast
 
 import pypto.language as pl
@@ -24,13 +25,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.pypto_core import backend as _backend
-from pypto.pypto_core import ir, passes
-
-# Builtin names are validated at import via the registry getter (raises on a
-# typo) and matched by name at runtime — see operator-identity-checks.md.
-_BUILTIN_BARRIER = ir.get_op("builtin.tensor.barrier").name
-_BUILTIN_BROADCAST = ir.get_op("builtin.tensor.broadcast").name
-_BUILTIN_REDUCE_SCATTER = ir.get_op("builtin.tensor.reduce_scatter").name
+from pypto.pypto_core import codegen, ir, passes
 
 
 def _get_func(program: ir.Program, name: str) -> ir.Function:
@@ -39,31 +34,49 @@ def _get_func(program: ir.Program, name: str) -> ir.Function:
     return program.functions[gvar]
 
 
-def _as_call(expr: ir.Expr) -> ir.Call:
-    assert isinstance(expr, ir.Call)
-    return expr
-
-
 def _as_var(expr: ir.Expr) -> ir.Var:
     assert isinstance(expr, ir.Var)
     return expr
 
 
-def _collect_for_stmts(stmt: ir.Stmt) -> list[ir.ForStmt]:
-    found: list[ir.ForStmt] = []
+def _group_call(program: ir.Program, builtin_name: str) -> tuple[ir.Call, ir.Call, list[ir.Expr]]:
+    """Find one HOST SPMD group outside rank loops and recover its operands in kernel order."""
+    found: list[ir.Call] = []
 
     def walk(s: ir.Stmt) -> None:
-        if isinstance(s, ir.ForStmt):
-            found.append(s)
-            walk(s.body.stmts)
+        if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and "workers" in s.expr.attrs:
+            found.append(s.expr)
         if isinstance(s, ir.SeqStmts):
             for child in s.stmts:
                 walk(child)
         if isinstance(s, ir.ScopeStmt):
             walk(s.body)
 
-    walk(stmt)
-    return found
+    walk(_get_func(program, "host_orch").body)
+    assert len(found) == 1, f"expected one {builtin_name} group dispatch, found {len(found)}"
+    group = found[0]
+    assert isinstance(group.op, ir.GlobalVar)
+    assert "worker" not in group.attrs
+    wrapper = _get_func(program, group.op.name)
+    assert wrapper.func_type == ir.FunctionType.Spmd
+    assert wrapper.attrs["dispatch_level"] == "HOST"
+    assert isinstance(wrapper.body, ir.EvalStmt)
+    builtin = wrapper.body.expr
+    assert isinstance(builtin, ir.Call) and builtin.op.name == ir.get_op(builtin_name).name
+    assert not {"worker", "workers"}.intersection(builtin.attrs)
+    # Read-only parameters precede writable ones even when the kernel ABI
+    # interleaves them (e.g. send_counts in AllToAllV).
+    resolved: list[ir.Expr] = []
+    for arg, direction in zip(builtin.args, builtin.arg_directions, strict=True):
+        if isinstance(arg, ir.ConstInt):
+            resolved.append(arg)
+            continue
+        slot = next(i for i, param in enumerate(wrapper.params) if param is arg)
+        if isinstance(arg.type, ir.DistributedTensorType):
+            assert arg.type.window_buffer is None
+            assert group.arg_directions[slot] == direction
+        resolved.append(group.args[slot])
+    return group, builtin, resolved
 
 
 def _collect_assign_stmts(stmt: ir.Stmt) -> list[ir.AssignStmt]:
@@ -136,14 +149,6 @@ def _assert_builtin_dispatch(
     program must rebuild the same dispatch. Matching both sides against one set
     of expectations keeps the two halves from drifting.
 
-    Whole-program ``assert_structural_equal`` cannot be used for that half:
-    ``MaterializeCommDomainScopes`` (which must run first) synthesizes
-    ``CommDomainScopeStmt`` and the ``WindowBuffer`` back-references on
-    ``DistributedTensorType``, and neither has a DSL surface — the scope prints
-    as a leading comment and the back-reference is not printed at all. Hence
-    ``window_bound_args=False`` on the re-parsed side; everything the lowering
-    itself produces is still matched exactly.
-
     Returns the dispatch call from the lowered (non-re-parsed) program.
     """
     expectations: dict[str, Any] = {
@@ -153,24 +158,21 @@ def _assert_builtin_dispatch(
         "attrs": attrs,
         "trailing_scalar_const": trailing_scalar_const,
     }
-    call = _match_builtin_dispatch(_get_func(result, "host_orch").body, builtin_name, **expectations)
+    call = _match_builtin_dispatch(result, builtin_name, **expectations)
     reparsed = pl.parse_program(ir.python_print(result, format=False))
     assert isinstance(reparsed, ir.Program)
-    _match_builtin_dispatch(
-        _get_func(reparsed, "host_orch").body, builtin_name, window_bound_args=False, **expectations
-    )
+    _match_builtin_dispatch(reparsed, builtin_name, **expectations)
     return call
 
 
 def _match_builtin_dispatch(
-    host_body: ir.Stmt,
+    program: ir.Program,
     builtin_name: str,
     *,
     arg_names: list[str],
     arg_directions: list[ir.ArgDirection],
     kwargs: dict[str, object],
     attrs: dict[str, object] | None = None,
-    window_bound_args: bool = True,
     trailing_scalar_const: int | None = None,
 ) -> ir.Call:
     """Assert the host body dispatches ``builtin_name`` exactly once and pin the
@@ -181,64 +183,25 @@ def _match_builtin_dispatch(
     materialize_comm_domain_scopes module — at the granularity of the pass's
     comparable output product: the builtin dispatch. The helper pins:
 
-    * exactly one ``for r in pl.range(pld.system.world_size())`` loop whose body
-      is exactly the builtin EvalStmt (extra or missing surrounding statements
-      fail the match),
-    * every argument as the expected window-bound DistributedTensor, in order
-      (a reordered arg or a wrong window view for an arg fails),
-    * the exact arg directions, and
-    * the complete kwarg dict and attr set, with ``worker`` bound to the loop
-      var.
+    * one group call for the whole launch domain,
+    * every original window operand in order with its exact direction,
+    * the complete kwarg dict and attr set.
     """
-
-    op_name = ir.get_op(builtin_name).name
-    loops = _collect_for_stmts(host_body)
-    dispatch = [
-        loop
-        for loop in loops
-        if len(loop.body.stmts.stmts) == 1
-        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
-        and isinstance(call_stmt.expr, ir.Call)
-        and call_stmt.expr.op.name == op_name
-    ]
-    assert len(dispatch) == 1, f"expected exactly one {builtin_name} dispatch loop, found {len(dispatch)}"
-    loop = dispatch[0]
-
-    # The dispatch loop iterates exactly the distributed world size.
-    world_size_name = ir.get_op("pld.system.world_size").name
-    stop = loop.stop
-    if isinstance(stop, ir.Var):
-        # CSE / NormalizeStmtStructure can hoist the bound to a temp
-        # ``t = pld.system.world_size(); for r in pl.range(t):``.
-        stop = next(
-            (assign.value for assign in _collect_assign_stmts(host_body) if assign.var is stop),
-            stop,
-        )
-    assert isinstance(stop, ir.Call) and stop.op.name == world_size_name, (
-        "dispatch loop bound must be pld.system.world_size()"
-    )
-
-    (body,) = loop.body.stmts
-    assert isinstance(body, ir.EvalStmt)
-    call = _as_call(body.expr)
-
-    # The worker attr binds the loop induction variable.
-    assert call.attrs["worker"] is loop.loop_var
+    _, call, operands = _group_call(program, builtin_name)
 
     # every leading argument is the expected window-bound DistributedTensor, in
     # order; an optional trailing scalar (e.g. all_to_all_v's core_num) is
     # checked separately below, not as a window-bound Var.
     expected_len = len(arg_names) + (1 if trailing_scalar_const is not None else 0)
-    assert len(call.args) == expected_len, f"expected {expected_len} args, got {len(call.args)}"
-    tensor_args = call.args[:-1] if trailing_scalar_const is not None else call.args
+    assert len(operands) == expected_len, f"expected {expected_len} args, got {len(operands)}"
+    tensor_args = operands[:-1] if trailing_scalar_const is not None else operands
     for actual, expected in zip(tensor_args, arg_names):
         var = _as_var(actual)
         assert var.name_hint == expected, f"expected arg window var {expected!r}, got {var.name_hint!r}"
         assert isinstance(var.type, ir.DistributedTensorType)
-        if window_bound_args:
-            assert var.type.window_buffer is not None, f"arg {expected!r} must be window-bound"
+        assert var.type.window_buffer is not None, f"arg {expected!r} must be window-bound"
     if trailing_scalar_const is not None:
-        scalar_arg = call.args[-1]
+        scalar_arg = operands[-1]
         assert isinstance(scalar_arg, ir.ConstInt), (
             f"expected a trailing scalar const arg, got {type(scalar_arg).__name__}"
         )
@@ -253,8 +216,8 @@ def _match_builtin_dispatch(
     # complete kwarg dict
     assert dict(call.kwargs) == kwargs, f"kwargs mismatch: {dict(call.kwargs)} != {kwargs}"
 
-    # Exact attr key set plus op-specific values (worker / arg_directions above).
-    expected_attr_keys = {"worker", "arg_directions", *(attrs or {})}
+    # Exact attr key set plus op-specific values (arg_directions above).
+    expected_attr_keys = {"arg_directions", *(attrs or {})}
     assert set(call.attrs.keys()) == expected_attr_keys, (
         f"attr key mismatch: {set(call.attrs.keys())} != {expected_attr_keys}"
     )
@@ -263,7 +226,7 @@ def _match_builtin_dispatch(
     return call
 
 
-def test_host_allreduce_lowers_to_builtin_world_size_loop():
+def test_host_allreduce_lowers_to_builtin_group():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -513,20 +476,8 @@ def test_host_allreduce_resolves_non_innermost_comm_domain_scope():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-
-    loops = _collect_for_stmts(host.body)
-    builtin_loops = [
-        loop
-        for loop in loops
-        if len(loop.body.stmts.stmts) == 1
-        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
-        and isinstance(call_stmt.expr, ir.Call)
-        and call_stmt.expr.op.name == ir.get_op("builtin.tensor.allreduce").name
-    ]
-    assert len(builtin_loops) == 1
-    assert isinstance(builtin_loops[0].stop, ir.Call)
-    assert builtin_loops[0].stop.op.name == ir.get_op("pld.system.world_size").name
+    group, _, _ = _group_call(result, "builtin.tensor.allreduce")
+    assert group.attrs["workers"] == []  # All workers, despite the nested one-worker domain.
 
 
 def test_host_allreduce_rejects_static_signal_smaller_than_explicit_device_count():
@@ -698,7 +649,7 @@ def test_host_allreduce_rejects_core_num_above_backend_capacity(ascend_backend):
 
 @pytest.mark.parametrize("cols", [8, 12, 6, 9, 0])
 def test_host_allreduce_ring_multicore_signal(cols):
-    """For two ranks, each block needs two columns even with a dynamic HOST loop."""
+    """For two ranks, each block needs two columns even with a dynamic HOST domain."""
 
     @pl.program
     class P:
@@ -800,7 +751,7 @@ def test_host_barrier_rejects_external_signal_without_local_scope():
         passes.lower_host_tensor_collectives()(program)
 
 
-def test_host_barrier_lowers_to_builtin_world_size_loop():
+def test_host_barrier_lowers_to_builtin_group():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -856,20 +807,10 @@ def test_host_barrier_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    loops = _collect_for_stmts(host.body)
-    builtin_loops = [
-        loop
-        for loop in loops
-        if len(loop.body.stmts.stmts) == 1
-        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
-        and isinstance(call_stmt.expr, ir.Call)
-        and call_stmt.expr.op.name == _BUILTIN_BARRIER
-    ]
-    assert len(builtin_loops) == 1
+    _group_call(result, "builtin.tensor.barrier")
 
 
-def test_host_broadcast_lowers_to_builtin_world_size_loop():
+def test_host_broadcast_lowers_to_builtin_group():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -926,20 +867,10 @@ def test_host_broadcast_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    loops = _collect_for_stmts(host.body)
-    builtin_loops = [
-        loop
-        for loop in loops
-        if len(loop.body.stmts.stmts) == 1
-        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
-        and isinstance(call_stmt.expr, ir.Call)
-        and call_stmt.expr.op.name == _BUILTIN_BROADCAST
-    ]
-    assert len(builtin_loops) == 1
+    _group_call(result, "builtin.tensor.broadcast")
 
 
-def test_host_reduce_scatter_lowers_to_builtin_world_size_loop():
+def test_host_reduce_scatter_lowers_to_builtin_group():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -998,17 +929,7 @@ def test_host_reduce_scatter_accepts_rank1_signal_through_lowering():
 
     program = passes.materialize_comm_domain_scopes()(P)
     result = passes.lower_host_tensor_collectives()(program)
-    host = _get_func(result, "host_orch")
-    loops = _collect_for_stmts(host.body)
-    builtin_loops = [
-        loop
-        for loop in loops
-        if len(loop.body.stmts.stmts) == 1
-        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
-        and isinstance(call_stmt.expr, ir.Call)
-        and call_stmt.expr.op.name == _BUILTIN_REDUCE_SCATTER
-    ]
-    assert len(builtin_loops) == 1
+    _group_call(result, "builtin.tensor.reduce_scatter")
 
 
 def test_host_broadcast_rejects_aliased_target_signal_windows():
@@ -1140,6 +1061,68 @@ def test_host_allgather_lowers_to_namesake_builtin():
         kwargs={"dtype": pl.FP32},
         attrs={"dtype": pl.FP32},
     )
+
+
+@pytest.mark.parametrize("kind", ["allgather", "all_to_all", "all_to_all_v"])
+def test_host_collective_deduplicates_composite_dynamic_window_shapes(kind: str):
+    """Separate pld.window sites with structurally equal composite shapes share one dim Var."""
+    inp_rows = 1 if kind == "allgather" else 2
+    calls = {
+        "allgather": "pld.tensor.allgather(inp, data, signal)",
+        "all_to_all": "pld.tensor.all_to_all(inp, data, signal)",
+        "all_to_all_v": "pld.tensor.all_to_all_v(inp, data, signal, counts, recv)",
+    }
+    parsed = cast(
+        ir.Program,
+        pl.parse(
+            textwrap.dedent(f"""
+        import pypto.language as pl
+        import pypto.language.distributed as pld
+
+        N = pl.dynamic("N")
+
+        @pl.program
+        class P:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def chip(
+                self,
+                inp: pld.DistributedTensor[[{inp_rows}, N * 2], pl.FP32],
+                data: pld.DistributedTensor[[2, N * 2], pl.FP32],
+                sig: pld.DistributedTensor[[2, 1], pl.INT32],
+                counts: pld.DistributedTensor[[2, 1], pl.INT32],
+                recv: pld.DistributedTensor[[2, 1], pl.INT32],
+            ):
+                return data
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host_orch(self, x: pl.Tensor[[N], pl.FP32]):
+                inp_buf = pld.alloc_window_buffer({inp_rows} * (N * 2) * pl.FP32.get_byte())
+                data_buf = pld.alloc_window_buffer(2 * (N * 2) * pl.FP32.get_byte())
+                sig_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                counts_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                recv_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+                inp = pld.window(inp_buf, [{inp_rows}, N * 2], dtype=pl.FP32)
+                data = pld.window(data_buf, [2, N * 2], dtype=pl.FP32)
+                signal = pld.window(sig_buf, [2, 1], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [2, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [2, 1], dtype=pl.INT32)
+                for r in pl.range(2):
+                    self.chip(inp, data, signal, counts, recv, worker=r)
+                {calls[kind]}
+                return 0
+        """)
+        ),
+    )
+    program = cast(ir.Program, passes.materialize_comm_domain_scopes()(parsed))
+    result = cast(ir.Program, passes.lower_host_tensor_collectives()(program))
+    _, builtin, _ = _group_call(result, f"builtin.tensor.{kind}")
+    first_type, second_type = builtin.args[0].type, builtin.args[1].type
+    assert isinstance(first_type, ir.DistributedTensorType)
+    assert isinstance(second_type, ir.DistributedTensorType)
+    assert first_type.shape[1] is second_type.shape[1]
+    dist_program = cast(ir.Program, passes.materialize_dist_tensor_ctx()(result))
+    source = codegen.DistributedCodegen().generate(dist_program)
+    assert f'callables["builtin.tensor.{kind}__' in source
 
 
 def test_host_allgather_rejects_aliased_input_target_windows():
@@ -1550,7 +1533,7 @@ def test_host_all_to_all_v_accepts_signal_wider_than_one_lane():
 
     The lane count S has to cover this op's admitted block count B, and B comes
     from the runtime rank count, so no compile-time check can bound it. The
-    device-list and loop paths therefore accept any S and leave the S >= B
+    static and dynamic domains therefore accept any S and leave the S >= B
     reject to the runtime entry.
     """
 

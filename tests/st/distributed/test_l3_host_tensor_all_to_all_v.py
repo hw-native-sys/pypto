@@ -27,9 +27,7 @@ push-based TPUT pattern with FIVE window-bound resources:
      per-destination send counts into ``counts_buf``. This staging step only
      exists because the HOST builtin narrows ``send_counts`` from the InCore
      composite's ``Tensor``-or-``DistributedTensor`` contract down to a strict
-     window-bound ``DistributedTensor`` — ``EmitBuiltinWindowCollectiveDispatch``
-     has no dispatch path for a plain ``Tensor`` arg. A real ergonomic cost of
-     the narrowing, not a test artifact.
+     window-bound ``DistributedTensor`` so peers can read it.
   3. **All-to-all-v** (``builtin.tensor.all_to_all_v``): the kernel pushes only
      ``rows = clamp(send_counts[dest], 0, MAX_RECV)`` rows per destination into
      ``data_buf`` — the padding up to ``MAX_RECV`` never crosses the wire —
@@ -46,10 +44,8 @@ push-based TPUT pattern with FIVE window-bound resources:
      how many rows each source actually sent, then reads back only those valid
      rows from ``data_buf``.
 
-``input_buf``, ``data_buf``, ``signal_buf``, ``counts_buf``, and ``recv_buf``
-must all be allocated inside the SAME host_orch comm-domain scope —
-``EmitBuiltinWindowCollectiveDispatch`` requires every window-bound arg of one
-builtin call to share a comm-domain handle.
+The target domain selects the HOST SPMD group. Each remote operand supplies
+its own context, with matching participants and rank order.
 
 The HOST kernel derives ``MAX_RECV`` at entry from the runtime rank count
 (``target.shape[0] / nranks``), so the per-destination block size is always

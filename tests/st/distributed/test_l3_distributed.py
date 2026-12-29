@@ -31,6 +31,8 @@ from harness import st
 from pypto.pypto_core import passes
 from pypto.runtime import RunConfig
 
+from examples.runtime.distributed_callback import InspectProgram
+
 SIZE = 128 * 128
 
 
@@ -154,6 +156,46 @@ class TestL3Dependency:
 @pytest.mark.stages("compile")
 class TestL3SubWorkerOverride:
     """``prepare(sub_worker_overrides=...)`` swaps a generated sub-worker for a closure."""
+
+    @pytest.mark.platforms("a2a3sim", reason="Compare explicit SubWorker outputs across local transports")
+    @pytest.mark.parametrize("transport", ["mailbox", "mpi"])
+    @st.cases(
+        st.case(
+            InspectProgram,
+            name="l3_callback_output",
+            inputs={
+                "a": st.full((128, 128), 2.0, pl.FP32),
+                "b": st.full((128, 128), 3.0, pl.FP32),
+                "f": st.zeros((128, 128), pl.FP32),
+                "observed": st.zeros((1,), pl.FP32),
+            },
+        )
+    )
+    def test_callback_writes_explicit_output(self, case_run, transport):
+        from pypto.runtime.distributed_runner import (  # noqa: PLC0415
+            _tensor_from_continuous,
+            local_l2_transport,
+        )
+
+        if transport == "mpi" and local_l2_transport() is not None:
+            pytest.skip("requires Linux, mpi4py and MPI-enabled Simpler")
+
+        def inspect_result(args):
+            value = _tensor_from_continuous(args[0])
+            observed = _tensor_from_continuous(args[1])
+            observed[0] = value[0, 0]
+
+        a = torch.full((128, 128), 2.0).share_memory_()
+        b = torch.full((128, 128), 3.0).share_memory_()
+        f = torch.zeros_like(a).share_memory_()
+        result = torch.full((1,), float("nan")).share_memory_()
+        with case_run.compiled.prepare(
+            callbacks={"inspect_result": inspect_result}, l2_transport=transport
+        ) as rt:
+            assert rt._uses_direct_mpi == (transport == "mpi")
+            rt(a, b, f, result)
+        assert torch.equal(f, a + b)
+        assert result.item() == 5.0
 
     @st.cases(_L3_DEP_CASE)
     def test_prepare_overrides_verify_sub_worker(self, case_run, tmp_path, request):

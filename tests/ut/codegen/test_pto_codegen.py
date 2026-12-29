@@ -47,6 +47,7 @@ from pypto.ir import OptimizationStrategy, PassManager
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tensor as tensor_ops
 from pypto.ir.op import tile
+from pypto.language.diagnostics import InvalidOperationError
 
 PTOCodegen = codegen.PTOCodegen
 
@@ -1228,6 +1229,158 @@ def test_scalar_device_poll_break_exits_before_next_load():
     assert mlir.count("func.call @__pypto_ld_dev") == 1
 
 
+def _verify_scalar_ptoas(mlir: str, name: str, tmp_path) -> None:
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    cpp = pto_backend._compile_pto_module(mlir, name, str(tmp_path))
+    assert name in cpp
+
+
+@pytest.mark.ptoas_compile
+def test_rank_zero_tensor_inputs_ptoas(tmp_path):
+    """Issue #3413: only the rank-one output needs a view in the division kernel."""
+
+    @pl.program
+    class FusedDiv:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mlir_fused_div_15(
+            self,
+            x: pl.Tensor[[], pl.FP32],
+            divisor: pl.Tensor[[], pl.INT64],
+            out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        ) -> pl.Tensor[[1], pl.FP32]:
+            n = pl.read(divisor, [])
+            scale = pl.cast(pl.cast(n, pl.INT32), pl.FP32)
+            value = pl.read(x, [])
+            pl.write(out, [0], value / scale)
+            return out
+
+    mlir = _generate_default_mlir(FusedDiv)
+    lines = _get_mlir_lines(mlir)
+    assert "pto.make_tensor_view %arg2," in _single_line(lines, "pto.make_tensor_view")
+    assert "pto.load %arg0[%c0_index] : !pto.ptr<f32>" in mlir
+    assert "pto.load %arg1[%c0_index] : !pto.ptr<i64>" in mlir
+    assert "arith.divf" in mlir
+    assert ", %arg2[%c0_index]" in _single_line(lines, "pto.store ")
+    _verify_scalar_ptoas(mlir, "mlir_fused_div_15", tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_rank_zero_tensor_output_ptoas(tmp_path):
+    """A scalar tensor write needs only the pointer and zero offset, with no unit stride."""
+
+    @pl.program
+    class WriteScalar:
+        @pl.function(type=pl.FunctionType.InCore)
+        def write_scalar(
+            self, out: pl.Out[pl.Tensor[[], pl.FP32]], value: pl.Scalar[pl.FP32]
+        ) -> pl.Tensor[[], pl.FP32]:
+            pl.write(out, [], value)
+            return out
+
+    mlir = _generate_default_mlir(WriteScalar)
+    assert "pto.make_tensor_view" not in mlir
+    assert "arith.constant 1 : index" not in mlir
+    assert "pto.store %arg1, %arg0[%c0_index] : !pto.ptr<f32>" in mlir
+    _verify_scalar_ptoas(mlir, "write_scalar", tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_rank_zero_tensor_alias_and_control_flow_ptoas(tmp_path):
+    """Keep the plain alias and tensor yields intact by going directly to codegen."""
+    span = ir.Span.unknown()
+    ty = ir.TensorType([], DataType.FP32)
+    ib = IRBuilder()
+    with ib.function("update_scalar", type=ir.FunctionType.InCore) as f:
+        state = f.param("state", ty)
+        out = f.param("out", ty)
+        flag = f.param("flag", ir.ScalarType(DataType.BOOL))
+        f.return_type(ty)
+        alias = ib.let("alias", state)
+        i = ib.var("i", ir.ScalarType(DataType.INDEX))
+        with ib.for_loop(i, 0, 2, 1) as loop:
+            current = loop.iter_arg("current", alias)
+            result = loop.return_var("result")
+            with ib.if_stmt(flag) as branch:
+                branch.return_var("merged", ty)
+                one = ir.ConstFloat(1.0, DataType.FP32, span)
+                updated = ib.let("updated", tensor_ops.write(current, [], one))
+                ib.set_yield([updated], span)
+                branch.else_()
+                ib.set_yield([current], span)
+            ib.set_yield([branch.output()], span)
+        value = ib.let("value", tensor_ops.read(result, []))
+        stored = ib.let("stored", tensor_ops.write(out, [], value))
+        ib.return_stmt(stored)
+
+    mlir = _generate_mlir(ir.Program([f.get_result()], "UpdateScalar", span))
+    assert "pto.make_tensor_view" not in mlir
+    assert "scf.for" in mlir and "scf.if" in mlir
+    assert "pto.load %arg0[%c0_index]" in mlir
+    stores = _find_lines(_get_mlir_lines(mlir), "pto.store ")
+    assert len(stores) == 2
+    assert ", %arg0[%c0_index]" in stores[0]
+    assert ", %arg1[%c0_index]" in stores[1]
+    _verify_scalar_ptoas(mlir, "update_scalar", tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_rank_zero_tensor_while_ptoas(tmp_path):
+    """Only the counter needs an SSA loop carry. The tensor keeps its original pointer."""
+
+    @pl.program
+    class WhileScalar:
+        @pl.function(type=pl.FunctionType.InCore)
+        def increment_scalar(
+            self, state: pl.InOut[pl.Tensor[[], pl.INT32]], n: pl.Scalar[pl.INT32]
+        ) -> pl.Tensor[[], pl.INT32]:
+            while n > pl.const(0, pl.INT32):
+                value = pl.read(state, [])
+                state = pl.write(state, [], value + pl.const(1, pl.INT32))
+                n = n - pl.const(1, pl.INT32)
+            return state
+
+    mlir = _generate_default_mlir(WhileScalar)
+    assert "pto.make_tensor_view" not in mlir
+    assert "(i32) -> (i32)" in _single_line(_get_mlir_lines(mlir), "scf.while")
+    assert "pto.load %arg0[%c0_index]" in mlir
+    assert ", %arg0[%c0_index]" in _single_line(_get_mlir_lines(mlir), "pto.store ")
+    _verify_scalar_ptoas(mlir, "increment_scalar", tmp_path)
+
+
+def test_rank_zero_tensor_rejects_tile_load_and_store():
+    """Rank-zero GM tensors have no entry view and must fail clearly before codegen."""
+    with pytest.raises(InvalidOperationError, match=r"tile\.load requires a source tensor with rank >= 1"):
+        pl.parse("""import pypto.language as pl
+
+@pl.program
+class LoadRankZero:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        x: pl.Tensor[[], pl.FP32],
+        out: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> pl.Tensor[[1], pl.FP32]:
+        t = pl.load(x, [0], [1])
+        return pl.store(t, [0], out)
+""")
+
+    with pytest.raises(InvalidOperationError, match=r"tile\.store requires an output tensor with rank >= 1"):
+        pl.parse("""import pypto.language as pl
+
+@pl.program
+class StoreRankZero:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        x: pl.Tensor[[1], pl.FP32],
+        out: pl.Out[pl.Tensor[[], pl.FP32]],
+    ) -> pl.Tensor[[], pl.FP32]:
+        t = pl.load(x, [0], [1])
+        return pl.store(t, [0], out)
+""")
+
+
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
 def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     """Tensor scalar accesses emit the explicit PTOAS pointer offset type."""
@@ -1253,10 +1406,7 @@ def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     assert "pto.load_scalar" not in mlir
     assert "pto.store_scalar" not in mlir
 
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    cpp = pto_backend._compile_pto_module(mlir, "scalar_copy", str(tmp_path))
-    assert "scalar_copy" in cpp
+    _verify_scalar_ptoas(mlir, "scalar_copy", tmp_path)
 
 
 def _scalar_floor_mod_mlir(

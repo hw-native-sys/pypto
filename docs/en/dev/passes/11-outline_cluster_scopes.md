@@ -193,7 +193,7 @@ The wrapper captures complete tensor arrays and input views. Window declarations
 whose operands come from HOST move next to their allocations. The logical rank,
 element selections, scalar arithmetic and reads of read-only HOST inputs stay
 inside. Codegen emits a Python helper that binds the captures and prepares one
-`SpmdTaskArgs`. The HOST caller attaches explicit dependencies and CCU bindings
+`GroupTaskArgs`. The HOST caller attaches explicit dependencies and CCU bindings
 and calls `submit_next_level_group` once. A captured TaskId denotes completion
 of every member.
 

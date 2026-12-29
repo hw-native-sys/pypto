@@ -218,13 +218,16 @@ def _build_host_all_to_all_v_multicore_reuse_program(
         recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=cores)
         for r in pl.range(pld.world_size()):
-            consume_orch(data, recv, outputs[0, r], recv_outputs[0, r], device=r)
+            (_out, _recv), read_done = pl.submit(
+                consume_orch, data, recv, outputs[0, r], recv_outputs[0, r], worker=r
+            )
+            # The next collective can write this rank's data and receive counts
+            # only after its local consumer has finished reading both windows.
+            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
+            _stage, _staged = pl.submit(stage_orch, inputs[1, r], stage, worker=r, deps=[read_done])
 
         # Round 2 — the SAME signal, never reset. Stale credits from round 1
         # would let this call's barrier fall through early.
-        for r in pl.range(pld.world_size()):
-            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
-            stage_orch(inputs[1, r], stage, device=r)
         stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf, [total, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [nr, stride], dtype=pl.INT32)

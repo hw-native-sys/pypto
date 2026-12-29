@@ -658,7 +658,24 @@ def test_get_then_put_on_distinct_remote_parameters(ascend_backend, default_pass
             _dst, outgoing = pld.tensor.put_async_event(b, 1, data, write_session)
             pld.system.defer_wait_event(outgoing, write_session)
 
-    assert str(default_pass_manager.run_passes(P)).count("pld.system.make_session(") == 2
+    lowered = default_pass_manager.run_passes(P)
+    kernel = _get_func(lowered, "kernel")
+    make_session = ir.get_op("pld.system.make_session").name
+    scratch_by_session = {
+        stmt.var: stmt.value.args[1]
+        for stmt in _iter_stmts(kernel.body)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == make_session
+    }
+    assert len(scratch_by_session) == 2
+    get = _find_async_call(lowered, "pld.tile.get_async")
+    put = _find_async_call(lowered, "pld.tile.put_async")
+    assert get.args[4] is not put.args[4]
+    for transfer in (get, put):
+        session, scratch = transfer.args[3:]
+        assert isinstance(session, ir.Var)
+        assert scratch_by_session[session] is scratch
 
 
 @pytest.mark.parametrize("backedge_window", ["a", "b"])

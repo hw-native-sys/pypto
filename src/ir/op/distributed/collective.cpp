@@ -1346,12 +1346,8 @@ TypePtr DeduceBuiltinTensorAllToAllVType(const std::vector<ExprPtr>& args,
       << " input and target must be different windows, but the same expression was "
          "passed for both";
 
-  // input: narrowed from the composite's AsTensorTypeLike (Tensor OR window)
-  // down to a STRICT window-bound DistributedTensor. EmitBuiltinWindowCollectiveDispatch
-  // only knows how to emit dispatch code for DistributedTensorType or TileType
-  // args — there is no supported arg kind for a plain TensorType at this
-  // layer. Mirrors the identical narrowing builtin.tensor.all_to_all already
-  // applies to its own `input`.
+  // The HOST SPMD wrapper binds one window member per worker. Its input
+  // must be a DistributedTensor, just like the fixed-size AllToAll input.
   auto input_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK(input_type) << kOpName << " input must be a DistributedTensor (window-bound), got "
                     << args[0]->GetType()->TypeName();

@@ -10,16 +10,17 @@
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
+
+from pypto.ir.param_info import _DATATYPE_TO_CTYPE, ParamInfo
 
 from .comm_domain import CommDomain, DomainTensor
 
 if TYPE_CHECKING:
     from simpler.comm_domain import CommDomainRef
     from simpler.task_interface import TaskArgs
-
-    from pypto.ir.param_info import ParamInfo
 
     from .distributed_runner import DistributedWorker
 
@@ -75,14 +76,12 @@ def validate_window_use(
         raise ValueError(f"window {name!r} requires an RDMA-only DEVICE domain")
 
 
-def bind_domain_tokens(domains: Sequence[CommDomain]) -> dict["CommDomainRef", dict[int, Any]]:
-    """Bind each ordering token once, preserving sparse logical worker IDs."""
-    from simpler.task_interface import DataType  # noqa: PLC0415
-
-    return {
-        domain.ref: {rank: token.tensor((1,), DataType.INT32) for rank, token in domain._tokens.items()}
-        for domain in domains
-    }
+def _typed_scalar(info: ParamInfo, value: Any) -> Any:
+    """Preserve the declared width when Simpler encodes a Python number."""
+    ctype = _DATATYPE_TO_CTYPE.get(str(info.dtype))
+    if ctype is not None and isinstance(value, (int, float)):
+        return ctype(value)
+    return value
 
 
 def pack_window_args(
@@ -93,8 +92,6 @@ def pack_window_args(
 ) -> tuple["TaskArgs", tuple[CommDomain, ...]]:
     """Pack scalar values and the context suffix for the existing HOST callback argument."""
     from simpler.task_interface import TaskArgs  # noqa: PLC0415
-
-    from pypto.ir.param_info import _DATATYPE_TO_CTYPE  # noqa: PLC0415
 
     entry_args = TaskArgs()
     contexts: list[int] = []
@@ -124,13 +121,48 @@ def pack_window_args(
         elif isinstance(value, DomainTensor):
             raise TypeError(f"parameter {info.name!r} does not accept a DomainTensor")
         elif info.shape is None:
-            ctype = _DATATYPE_TO_CTYPE.get(str(info.dtype))
-            if ctype is not None and isinstance(value, (int, float)):
-                value = ctype(value)
-            entry_args.add_scalar(value)
+            entry_args.add_scalar(_typed_scalar(info, value))
     for scalar in contexts:
         entry_args.add_scalar(scalar)
     return entry_args, tuple(owners.values())
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class TensorBinding:
+    """Reusable tensor arguments created by ``DistributedWorker.bind_tensors``.
+
+    The caller owns the binding and keeps the worker, program and storage
+    valid. Each dispatch retains the binding until its handle retires.
+    """
+
+    _tensors: dict[str, Any]
+    _keepalive: tuple[Any, ...]
+    _domains: tuple[CommDomain, ...]
+    _entry_args: "TaskArgs | None"
+    _scalar_template: tuple[int, ...]
+    _scalar_slots: tuple[tuple[int, ParamInfo], ...]
+
+    def _apply(self, tensors: dict[str, Any], scalars: tuple[Any, ...]) -> "TaskArgs | None":
+        # HOST code writes temporary aliases into its frame. The binding stays
+        # independent of those writes and of the frame's per-slot scratch.
+        tensors.update(self._tensors)
+        if not self._scalar_slots:
+            return None if self._entry_args is None else self._entry_args._copy_for_submit()
+
+        if self._entry_args is None:
+            for (_, info), value in zip(self._scalar_slots, scalars, strict=True):
+                tensors[info.name] = value
+            return None
+
+        from simpler.task_interface import scalar_to_uint64  # noqa: PLC0415
+
+        # Simpler replaces the entire vector, including window indices and
+        # the context suffix. Only the ordinary scalars vary between calls.
+        values = list(self._scalar_template)
+        for (index, info), value in zip(self._scalar_slots, scalars, strict=True):
+            tensors[info.name] = value
+            values[index] = scalar_to_uint64(_typed_scalar(info, value))
+        return self._entry_args._with_scalar_values(values)
 
 
 @cache

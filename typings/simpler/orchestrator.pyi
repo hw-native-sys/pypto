@@ -14,13 +14,13 @@ from typing import Any
 
 from _task_interface import TaskHandle
 
-from .task_interface import CallConfig, SpmdTaskArgs, TaskArgs
+from .task_interface import CallConfig, GroupTaskArgs, TaskArgs
 
 class Orchestrator:
     def submit_next_level_group(
         self,
         callable_handle: Any,
-        args_list: list[TaskArgs] | SpmdTaskArgs,
+        args_list: list[TaskArgs] | GroupTaskArgs,
         config: CallConfig | None = None,
         *,
         workers: list[int],

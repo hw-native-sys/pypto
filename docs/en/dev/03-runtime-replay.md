@@ -182,7 +182,7 @@ loudly. Artifact trees are never deleted — only these markers.
 
 ## Replaying an L3 / distributed build
 
-The worker binds inputs, outputs, scratch and ordering tokens to Simpler
+The worker binds inputs, outputs and scratch tensors to Simpler
 descriptors before calling the entry. Dynamic extents come from `x.shapes`.
 A whole leading-axis selection uses `x[r]`, including when the loop also
 acquires communication windows. General slices preserve the source Buffer
@@ -204,26 +204,51 @@ view metadata triggers rebinding. After dispatch completes, updating values
 in place with `copy_()` preserves the binding. Unregistering a program drops
 its cached HOST descriptors.
 
-Regenerate builds whose HOST entry expects PyTorch tensors before replaying them.
+Recompile saved distributed programs before replay. The HOST entry no longer
+takes per-domain ordering tensors, and its scratch allocator takes no rank
+count. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
+schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays.
 
-The generated `host_orch.py` uses Simpler directly. It describes shared scratch
-in `_intermediate_specs` so the caller can allocate it before Worker startup.
-The entry passes descriptors to `TaskArgs.add_tensor` and calls
-`orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
+The generated `host_orch.py` imports Simpler helpers at module load and binds
+only the window data types and non-default tensor tags used by the program.
+For input tensors, both `TaskArgs.add_tensor` and `GroupTaskArgs.add_tensor`
+default to `TensorArgType.INPUT`. Each HOST invocation builds fresh task
+arguments. The module's `_intermediate_specs()`
+lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
+caller can allocate it before Worker startup. Every dimension of a HOST
+`pl.create_tensor` must be a compile-time constant. For a shape that depends
+on the current call, pass the tensor as a HOST argument instead.
+
+Within one HOST invocation, external windows with the same owner instance,
+domain ID and generation share a domain handle and a worker-to-rank map.
+Each window keeps its own buffer index and context argument. The next
+invocation resolves the domains again so Simpler records their use in that run.
+
+For a CHIP task targeting one explicit logical worker, the entry passes
+descriptors to `TaskArgs.add_tensor` and calls `orch.submit_next_level`.
+For a window argument, it maps the worker ID to the member's rank within
+the communication domain before calling `domain.member(rank)`.
+The compiler emits `transfer=TensorTransfer.NONE`
 for HOST control slots using the same tensor indices as the CHIP manifest.
 The compiler infers which slots need HOST access from the CHIP orchestration.
 The entry checks their actual Buffer address space at runtime. Ordinary slots
 use Simpler's default transfer for the supplied Buffer, H2D for HOST and NONE
-for DEVICE. HOST-to-CHIP calls and submits require an explicit logical worker.
-The generated entry forwards that worker directly to Simpler. Same-level
-SubWorker calls use `orch.submit_sub` without a chip selector.
+for DEVICE.
 
-On A5 `host_build_graph`, including simulation, the top-level CHIP entry
-selects the outer Calendar bucket with `rt_set_outer_calendar_hash(uint64_t)`
-on each bind. Generated HOST modules submit groups directly. Rebuild older
-HOST modules and CHIP libraries together because Simpler changed both
-`CallConfig` and `OrchOps`. PyPTO still disables caching when registering or
-exporting CHIP callables that read HOST control tensors.
+For a HOST builtin collective, the entry takes the workers
+from the communication domain and submits one `GroupTaskArgs` through
+`orch.submit_next_level_group`. Same-level SubWorker calls use
+`orch.submit_sub` without a chip selector.
+
+On A5 `host_build_graph`, including simulation, each top-level CHIP entry
+with Calendar caching enabled calls `rt_set_outer_calendar_hash(uint64_t)`
+once per bind. Generated HOST modules submit groups directly.
+HOST tensor indices control argument transfers. Reading HOST control tensors
+does not change the cache policy when registering, replacing or exporting a
+CHIP callable. The caller must
+[choose compatible buckets or explicitly disable caching](../user/execution/01-run.md).
+Rebuild older HOST modules and CHIP libraries together because Simpler changed
+both `CallConfig` and `OrchOps`.
 
 A prepared worker reuses one registered root orchestration until teardown.
 Each `submit` builds its graph synchronously, then releases the callback for
@@ -288,7 +313,8 @@ counterpart, through the same loader: it is written atomically, removed
 whenever the program compiled into that directory has no signature to record,
 and validated field by field on load — including the `distributed_config` block
 — so a hand-edited or truncated sidecar fails with one `ValueError` naming the
-file and the recompile that regenerates it.
+file and the recompile that regenerates it. Recompile saved HOST entries when
+upgrading to the Simpler `GroupTaskArgs` API.
 
 L3 replay forwards runtime DFX fields from `RunConfig` through each chip
 dispatch. Artifacts are written under
@@ -298,7 +324,7 @@ correctness re-checks and L3 runtime diagnostics.
 
 ### Rebinding arrays after reload
 
-For a HOST signature containing tensor arrays, schema 5 of `distributed_meta.json`
+For a HOST signature containing tensor arrays, schema 14 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
 direction. Dynamic dimensions are stored as `-1`. The entry digest covers
 the generated HOST source, including ordered worker lists,

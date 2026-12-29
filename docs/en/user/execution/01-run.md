@@ -216,7 +216,12 @@ def repeat_increment(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar
 Within one registration, choose distinct keys when the order, task count,
 kernel, launch width, dependencies or Graph positions are incompatible.
 A Graph has its own independent [`calendar_hash`](../language/01-functions.md).
-PyPTO retains the cache opt-out for registrations that read HOST control tensors.
+
+Reading a HOST control tensor leaves Calendar caching enabled by default.
+If a value read with `pl.read` changes the schedule, use it to select the
+appropriate bucket. For example, if the loop count above comes from a HOST
+tensor, use the current count as the key even when the tensor address stays
+the same.
 
 Move any previous `outer_calendar_hash=` dispatch setting from `RunConfig`,
 eager calls, HOST calls or `pl.submit` into the CHIP body. Rebuild saved
@@ -231,12 +236,12 @@ reuses the static plan while it remains cached. Choose a new bucket to train
 a fresh plan. This setting leaves compilation and other runtimes unchanged.
 For eager kernels, set the mode once in `pypto.torch.init()` or use the default.
 
-For temporary diagnostics on A5 or A5 simulation with `runtime="host_build_graph"`,
-use `ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` to
-disable Calendar caching and training for the entire worker. To compare the same program
-with and without PGO on a default worker, call `worker.register(compiled)` and
-`worker.register(compiled, disable_pgo=True)`. The two handles keep separate
-registrations. `worker.run(compiled, ...)` and direct calls to `compiled(...)`
+If you cannot guarantee schedule compatibility within a bucket, disable
+Calendar caching and training explicitly. Use
+`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` for
+the entire worker or `worker.register(compiled, disable_pgo=True)` for one
+registration. The latter returns a separate handle from the default
+`worker.register(compiled)`. `worker.run(compiled, ...)` and calls to `compiled(...)`
 inside the worker context use the default registration. A dispatch mode cannot
 re-enable PGO disabled by the worker or registration. See also
 [distributed execution](../distributed/03-execution.md) for L3 workers.

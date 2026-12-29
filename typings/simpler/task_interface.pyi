@@ -30,7 +30,7 @@ from _task_interface import (
     get_element_size,
     scalar_to_uint64,
 )
-from _task_interface import SpmdTaskArgs as _SpmdTaskArgs
+from _task_interface import GroupTaskArgs as _GroupTaskArgs
 
 from .buffer import Buffer, Tensor, TensorTransfer
 
@@ -38,6 +38,7 @@ __all__ = [
     "MAX_TENSOR_DIMS",
     "AddressSpace",
     "CommBufferSpec",
+    "CommDomainHandle",
     "ArgDirection",
     "Buffer",
     "CallConfig",
@@ -46,8 +47,8 @@ __all__ = [
     "ChipTensor",
     "CoreCallable",
     "DataType",
+    "GroupTaskArgs",
     "RuntimeEnv",
-    "SpmdTaskArgs",
     "TaskArgs",
     "Tensor",
     "TensorArgType",
@@ -58,9 +59,7 @@ __all__ = [
 
 MAX_TENSOR_DIMS: int
 
-class CommDomainHandle: ...
-
-class SpmdTaskArgs(_SpmdTaskArgs):
+class GroupTaskArgs(_GroupTaskArgs):
     def add_domain_context(self, domain: CommDomainHandle) -> None: ...
 
 @dataclass
@@ -71,3 +70,22 @@ class CommBufferSpec:
     nbytes: int
     load_from_host: bool = False
     store_to_host: bool = False
+
+class GlobalDomainMember:
+    buffers: dict[str, Buffer]
+
+class GlobalDomainBuffer:
+    name: str
+    nbytes: int
+    count: int
+
+class CommDomainHandle:
+    workers: tuple[int, ...]
+    name: str
+    buffers: tuple[GlobalDomainBuffer, ...]
+    @property
+    def released(self) -> bool: ...
+    @property
+    def freed(self) -> bool: ...
+    def member(self, domain_rank: int) -> GlobalDomainMember: ...
+    def release(self) -> None: ...

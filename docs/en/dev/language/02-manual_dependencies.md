@@ -51,8 +51,10 @@ producer resources) instead of `set_dependencies`. Only `deps=` is supported
 there: `core_num`, `sync_start`, `allow_early_resolve` and `predicate=` are
 rejected, `pl.spmd_submit` is unavailable, and every callee argument
 (including `Out` / `InOut`) must be passed because L3 does not allocate
-output tensors. Explicit edges add to the automatic per-rank comm ordering
-chain the distributed codegen maintains.
+output tensors. Simpler infers dependencies from the submitted tensors and
+their access modes. Sharing a communication domain alone creates no edge.
+Use `deps=` for additional ordering between dispatches in the same HOST
+graph. The caller still supplies any required cross-rank synchronization.
 
 Plain `out = self.kernel(...)` is **fire-and-forget**: it returns no task
 id, and `deps=` is rejected on it (the parser raises, hinting "use

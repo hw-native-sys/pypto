@@ -150,6 +150,9 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   CHECK(tensor_type) << "The operator " << op_name
                      << " requires first argument to be a TensorType or DistributedTensorType, but got "
                      << args[0]->GetType()->TypeName();
+  CHECK_SPAN(!tensor_type->shape_.empty(), args[0]->span_)
+      << "The operator " << op_name
+      << " requires a source tensor with rank >= 1; use tensor.read (pl.read(tensor, [])) for rank-0 tensors";
 
   CHECK_SPAN(!tensor_type->tensor_view_ || !IsConvTensorLayout(tensor_type->tensor_view_->layout),
              args[0]->span_)
@@ -582,6 +585,10 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
+  CHECK_SPAN(!output_tensor_type->shape_.empty(), args[2]->span_)
+      << "The operator " << op_name
+      << " requires an output tensor with rank >= 1; use tensor.write (pl.write(tensor, [], value)) for "
+         "rank-0 tensors";
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
   const auto& dst_view = output_tensor_type->tensor_view_;
   const bool conv = dst_view && IsConvTensorLayout(dst_view->layout);
@@ -1948,6 +1955,14 @@ REGISTER_OP("tile.alloc")
     // author wrote it: they neither pack other tiles into it nor move its
     // tiles elsewhere.
     .set_attr<bool>("pinned")
+    // `shared_id` links an owner's `tile.alloc` and peer cores' remote proxy
+    // `tile.alloc` for the same group-scoped MemRef (`<group>::<base>`).
+    // Omitted on ordinary allocations.
+    .set_attr<std::string>("shared_id")
+    // `is_remote` marks a proxy `tile.alloc` that aliases a peer core's physical
+    // SRAM (resolved via `shared_id`) rather than allocating local memory.
+    // Omitted on ordinary allocations.
+    .set_attr<bool>("is_remote")
     .no_memory_spec()
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {

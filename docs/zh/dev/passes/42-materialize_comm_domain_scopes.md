@@ -22,8 +22,8 @@ HOST 的外部形参通过入口 ABI 取得 buffer 槽位和域。仅在本地�
 
 HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 因此 `[2, 0]` 的 Group 可以使用成员顺序为 `[0, 2]` 的域。资源按 Worker ID 查询。
-代码生成为每个域追加一个保序 Token 槽位，为每个 CHIP 分布式形参追加一个上下文槽位，
-允许上下文重复。CCU 注册指向底层 CHIP Callable，按 Worker 索引。
+代码生成为每个 CHIP 分布式形参追加一个上下文槽位，允许上下文重复。
+共享通信域不会增加张量参数或派发之间的依赖。CCU 注册指向底层 CHIP Callable，按 Worker 索引。
 执行 CCU 集合通信时，Group 必须包含所有参与者。
 
 ## 异步工作区引擎
@@ -36,11 +36,12 @@ HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 即使 HOST 另外分配了本地窗口，编译也会报错。
 
 A3 RDMA 事件传输要求两个端点窗口处于同一个 RDMA 域。
-在 A5 上，Tensor 层的 `put_async`、`get_async` 和 Scatter `pld.tensor.get_async_event` 要求远端操作数使用 URMA。
-A5 Gather `pld.tensor.put_async_event` 要求目标窗口使用 URMA。本地源窗口可属于任意通信域，其引擎需求取决于该窗口参与的其他操作。
-Gather session 使用目标窗口所属的通信域。`remote_load`/`remote_store` 和
-`put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。同一分配同时需要两者
-时直接报错，不分析 peer rank；同一分配的两个 view 不能靠拆域解决冲突。
+在 A5 上，`pld.tensor.put_async` 和 `pld.tensor.put_async_event` 要求目标窗口使用 URMA，
+`pld.tensor.get_async` 和 `pld.tensor.get_async_event` 要求源窗口使用 URMA。
+显式 session 使用远端窗口所属的通信域。本地端点可属于任意通信域，其引擎需求取决于参与的其他操作。
+
+`remote_load`/`remote_store` 和 `put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。
+同一分配同时需要 MTE 和 URMA 时直接报错，与 peer rank 无关。同一分配的两个 view 不能靠拆域解决冲突。
 MTE 只是编译器内部分类，不是运行时 workspace engine 名称。
 
 通信域按 **设备覆盖范围、内存来源和引擎** 分组。MTE、URMA、CCU_SCHED 和 CCU_MS
@@ -228,14 +229,16 @@ pass 运行之后：
 
 Host 代码生成向 Simpler 请求 `AddressSpace.HOST`。Host 与 Device buffer 使用上文相同的
 按分配分析引擎及分组规则；仅使用 Host 存储不会申请 URMA。
-各 rank 的 `device_context(rank)` 使用通信域已配置的引擎，并跟踪上下文生命周期。
+HOST 将目标 worker 映射到域内 rank，通过 `add_domain_context` 传递通信域句柄。
+Simpler 使用该域已配置的引擎，在目标 L2 绑定上下文。
 
 在 A2/A3 上，用 `pld.tile.remote_load` 等操作读取编译器创建的 Host 域中其他 rank 的窗口时，
 Pass 会为该域申请 `workspace_engines=("sdma",)` 以映射远端窗口。访问本身仍使用
 MTE。用 `pl.load` 读取本地窗口、读取远端 Device 窗口均不会触发 SDMA 申请。
 只要有 Host 域请求 SDMA，代码生成就会给 `host_orch.py` 中的入口函数标记
-`_requires_sdma = True`。单次执行和预创建 L3 worker 都会在选择传输方式、启动 Simpler
-之前合并该标记和 L2 预取需求。[外部创建的通信域](../../user/distributed/03-execution.md#在程序之间共享外部表)
+`_requires_sdma = True`。预创建的 worker 综合该标记、CHIP 预取需求和调用方传入的
+`enable_sdma`，校验后续注册的程序。SDMA 需求本身不决定 L2 传输方式。
+[外部创建的通信域](../../user/distributed/03-execution.md#在程序之间共享外部表)
 在 worker 启动后才绑定内存来源，仍需显式配置。
 
 运行时 API 能力在 worker 初始化加载入口时检查一次，需要初始化时也检查 `initializer`

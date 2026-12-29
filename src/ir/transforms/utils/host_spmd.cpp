@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -61,6 +63,19 @@ HostSpmdPlan InspectHostSpmd(const FunctionPtr& wrapper, const ProgramPtr& progr
     auto expr = assign ? assign->value_ : eval->expr_;
     CHECK_SPAN(!IsA<Submit>(expr), stmt->span_) << "Nested pl.submit is not supported inside pld.spmd";
     auto call = As<Call>(expr);
+    const auto roles =
+        call && !IsA<GlobalVar>(call->op_) ? GetCollectiveOperandRoles(call->op_) : std::nullopt;
+    if (roles && OpRegistry::GetInstance().GetEntry(call->op_->name_).IsInternalOnly()) {
+      // LowerHostTensorCollectives forwards whole windows in ABI order. In
+      // particular there are no per-rank expressions for a runtime-sized group.
+      CHECK_SPAN(eval && !plan.dispatch && plan.preparation.empty(), stmt->span_)
+          << "A HOST collective wrapper must contain exactly one builtin dispatch";
+      CHECK_SPAN(!call->HasAttr(kAttrWorker) && !call->HasAttr(kAttrWorkers), stmt->span_)
+          << "Collective placement belongs to the enclosing HOST SPMD call";
+      plan.dispatch = call;
+      plan.collective = roles;
+      continue;
+    }
     if (call && IsA<GlobalVar>(call->op_)) {
       CHECK_SPAN(!plan.dispatch, stmt->span_) << "pld.spmd requires exactly one CHIP call";
       plan.dispatch = call;

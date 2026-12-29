@@ -233,7 +233,8 @@ inline std::optional<MemRefPtr> RemapPinnedMemRefExprs(const std::optional<MemRe
   const auto& old = *memref;
   return std::make_optional<MemRefPtr>(
       std::make_shared<MemRef>(old->name_hint_, old->base_, old->byte_offset_, old->size_, old->span_,
-                               old->is_pinned_, old->slot_count_, std::make_optional(std::move(new_index))));
+                               old->is_pinned_, old->slot_count_, std::make_optional(std::move(new_index)),
+                               old->declared_space_, old->scope_, old->slot_bytes_));
 }
 
 template <typename RemapExprFn>
@@ -339,6 +340,8 @@ inline ExprPtr MakeAbsoluteMemRefAddress(uint64_t buffer_base, const MemRefPtr& 
     return std::make_shared<ConstInt>(static_cast<int64_t>(buffer_base) + relative->value_, DataType::INT64,
                                       Span::unknown());
   }
+  // Keep the resolved buffer base on the left operand of Add so downstream
+  // verifiers (e.g. cross-core base-address checks) can recover it cleanly.
   auto base = std::make_shared<ConstInt>(static_cast<int64_t>(buffer_base), DataType::INDEX, Span::unknown());
   return std::make_shared<Add>(base, relative_offset, DataType::INDEX, Span::unknown());
 }
@@ -429,7 +432,9 @@ inline std::optional<uint64_t> ExtractNameCounter(const std::string& name) {
 /// each slot MemRef is sized to its own slot (so its byte range stays inside the
 /// slot), while the allocation has to cover every slot.
 inline StmtPtr CreateAllocStatement(const MemRefPtr& memref, MemorySpace memory_space, bool pinned = false,
-                                    std::optional<uint64_t> alloc_size = std::nullopt) {
+                                    std::optional<uint64_t> alloc_size = std::nullopt,
+                                    std::optional<std::string> shared_id = std::nullopt,
+                                    bool is_remote = false) {
   std::string op_name = (memory_space == MemorySpace::DDR) ? "tensor.alloc" : "tile.alloc";
   auto alloc_op = std::make_shared<Op>(op_name);
 
@@ -439,10 +444,12 @@ inline StmtPtr CreateAllocStatement(const MemRefPtr& memref, MemorySpace memory_
                                               DataType::INDEX, Span::unknown());
 
   std::vector<ExprPtr> alloc_args = {memspace_expr, size_expr};
-  // Only emit the kwarg when set, so ordinary compiler allocations print and
-  // compare exactly as before.
+  // Only emit optional kwargs when set, so ordinary compiler allocations print
+  // and compare byte-for-byte identically to before.
   std::vector<std::pair<std::string, std::any>> alloc_kwargs;
   if (pinned) alloc_kwargs.emplace_back("pinned", true);
+  if (shared_id && !shared_id->empty()) alloc_kwargs.emplace_back("shared_id", *shared_id);
+  if (is_remote) alloc_kwargs.emplace_back("is_remote", true);
   auto alloc_call =
       std::make_shared<Call>(alloc_op, alloc_args, std::move(alloc_kwargs), GetPtrType(), Span::unknown());
 
@@ -472,15 +479,72 @@ inline StmtPtr InsertAllocsIntoBody(const StmtPtr& body, const std::vector<StmtP
   return SeqStmts::Flatten(std::move(new_seq_stmts), span);
 }
 
+/// Match an `AssignStmt` whose RHS is a `tile.alloc` or `tensor.alloc` call.
+inline std::pair<AssignStmtPtr, CallPtr> MatchAllocStmt(const StmtPtr& stmt) {
+  auto assign = As<AssignStmt>(stmt);
+  if (!assign) return {nullptr, nullptr};
+  auto call = As<Call>(assign->value_);
+  if (!call || !call->op_) return {nullptr, nullptr};
+  if (!IsOp(call, "tile.alloc") && !IsOp(call, "tensor.alloc")) return {nullptr, nullptr};
+  return {assign, call};
+}
+
 /// The base Ptr an alloc statement declares when it is a user-owned (pinned)
 /// buffer, else null. Null for every compiler-created allocation.
 inline VarPtr GetPinnedAllocBase(const StmtPtr& stmt) {
-  auto assign = As<AssignStmt>(stmt);
-  if (!assign) return nullptr;
-  auto call = As<Call>(assign->value_);
-  if (!call || !call->op_) return nullptr;
-  if (!IsOp(call, "tile.alloc") && !IsOp(call, "tensor.alloc")) return nullptr;
+  auto [assign, call] = MatchAllocStmt(stmt);
+  if (!call) return nullptr;
   return call->GetKwarg<bool>("pinned", false) ? assign->var_ : nullptr;
+}
+
+/// Return the cross-core `shared_id` attached to an alloc statement, or nullopt
+/// if the statement is not an alloc or carries no non-empty `shared_id`.
+inline std::optional<std::string> GetSharedAllocId(const StmtPtr& stmt) {
+  auto [assign, call] = MatchAllocStmt(stmt);
+  if (!call) return std::nullopt;
+  auto id = call->GetKwarg<std::string>("shared_id", "");
+  if (id.empty()) return std::nullopt;
+  return id;
+}
+
+/// Whether @p stmt is a `tile.alloc` / `tensor.alloc` proxy aliasing a peer
+/// core's physical SRAM rather than reserving local space.
+inline bool IsRemoteAllocStmt(const StmtPtr& stmt) {
+  auto [assign, call] = MatchAllocStmt(stmt);
+  return call && call->GetKwarg<bool>("is_remote", false);
+}
+
+/// The base Ptr an alloc statement declares when it is a remote proxy alloc,
+/// else null.
+inline VarPtr GetRemoteAllocBase(const StmtPtr& stmt) {
+  auto [assign, call] = MatchAllocStmt(stmt);
+  if (!call) return nullptr;
+  return call->GetKwarg<bool>("is_remote", false) ? assign->var_ : nullptr;
+}
+
+/// The base Ptr an alloc statement declares when it participates in cross-core
+/// sharing (either owner `shared_id` or peer `is_remote`), else null.
+inline VarPtr GetCrossCoreAllocBase(const StmtPtr& stmt) {
+  auto [assign, call] = MatchAllocStmt(stmt);
+  if (!call || !assign || !assign->var_) return nullptr;
+  if (!call->GetKwarg<std::string>("shared_id", "").empty() || call->GetKwarg<bool>("is_remote", false)) {
+    return assign->var_;
+  }
+  return nullptr;
+}
+
+/// The base Ptr an alloc statement declares when it carries an explicit
+/// storage-identity contract (`pinned=True`, `shared_id`, or `is_remote=True`),
+/// else null. InitMemRef clears `MemRef::is_pinned_` after resolving bindings,
+/// so downstream passes consult these hoisted alloc kwargs instead.
+inline VarPtr GetExplicitAllocBase(const StmtPtr& stmt) {
+  auto [assign, call] = MatchAllocStmt(stmt);
+  if (!call || !assign || !assign->var_) return nullptr;
+  if (call->GetKwarg<bool>("pinned", false) || !call->GetKwarg<std::string>("shared_id", "").empty() ||
+      call->GetKwarg<bool>("is_remote", false)) {
+    return assign->var_;
+  }
+  return nullptr;
 }
 
 // ============================================================================
@@ -508,7 +572,8 @@ inline ExprPtr AddByteOffsets(const ExprPtr& lhs, const ExprPtr& rhs) {
   return std::make_shared<Add>(lhs, rhs, DataType::INDEX, Span::unknown());
 }
 
-/// Derive an alias window from its current source, preserving allocation-slot identity.
+/// Derive an alias window from its current source, preserving allocation-slot identity
+/// and cross-core declaration metadata.
 /// The offset is relative to the source, never the alias's previous absolute offset.
 inline MemRefPtr MakeAliasingMemRef(const MemRefPtr& source, const ExprPtr& relative_offset, uint64_t size,
                                     const Span& span = Span::unknown()) {
@@ -516,7 +581,8 @@ inline MemRefPtr MakeAliasingMemRef(const MemRefPtr& source, const ExprPtr& rela
   auto zero = As<ConstInt>(relative_offset);
   if (zero && zero->value_ == 0 && size == source->size_) return source;
   return std::make_shared<MemRef>(source->base_, AddByteOffsets(source->byte_offset_, relative_offset), size,
-                                  span, source->is_pinned_, source->slot_count_, source->slot_index_);
+                                  span, source->is_pinned_, source->slot_count_, source->slot_index_,
+                                  source->declared_space_, source->scope_, source->slot_bytes_);
 }
 
 /// Create a multiply expression: lhs * rhs.

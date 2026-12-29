@@ -14,17 +14,16 @@ In a recorded Graph, a runtime limit must be available at the Graph boundary. Th
 computes the admitted block count and includes it in the Graph configuration.
 
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
-solves the same problem one level up, and differently: it fans the collective
-out into one `builtin.tensor.*` chip dispatch *per device*. Each such dispatch is
-a whole extra L2 orchestration task whose only job is to submit one AIV kernel,
-so a `compute -> collective -> consume` sequence costs three L3 -> L2 round
-trips per rank. On this rail it costs one.
+submits one `builtin.tensor.*` Group across all participating workers. Each
+member runs an L2 orchestration task that submits one AIV kernel. A
+`compute -> collective -> consume` sequence therefore uses three L3 -> L2
+dispatches per rank. The CHIP rail needs only one.
 
 ```text
 HOST rail                                CHIP rail (this pass)
 ─────────                                ─────────────────────
 L3 -> L2  stage task                     L3 -> L2  chip_pipeline
-L3 -> L2  builtin collective dispatch              ├── stage         (AIV task)
+L3 -> L2  builtin collective Group                 ├── stage         (AIV task)
           └── rt_submit_aiv_task                   ├── collective    (AIV task)
 L3 -> L2  consume task                             └── consume       (AIV task)
 ```

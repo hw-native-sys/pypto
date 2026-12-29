@@ -291,7 +291,7 @@ class TestDistributedCodegen:
 
         assert "orch.submit_next_level" in code
         assert "submit_sub" in code
-        assert "TensorArgType.INPUT" in code
+        assert re.search(r'\.add_tensor\(tensors\["[^"]+"\]\)', code)
 
     def test_for_loop_codegen(self):
         """ForStmt in function body produces Python for loop."""
@@ -333,7 +333,7 @@ class TestDistributedCodegen:
         code = cg.generate(program)
 
         assert "from simpler.task_interface import " in code
-        assert "TaskArgs" in code and "TensorArgType" in code
+        assert "TaskArgs" in code and "TensorArgType" not in code
         assert "pypto.runtime" not in code
 
     def test_tensor_arg_type_tags(self):
@@ -374,8 +374,10 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert "TensorArgType.INPUT" in code
-        assert "TensorArgType.OUTPUT_EXISTING" in code
+        assert len(re.findall(r'\.add_tensor\(tensors\["[^"]+"\]\)', code)) == 2
+        assert code.count("TensorArgType.") == 1
+        assert "_TENSOR_OUTPUT_EXISTING = TensorArgType.OUTPUT_EXISTING" in code
+        assert code.count(", _TENSOR_OUTPUT_EXISTING)") == 1
 
     def test_bool_constants(self):
         """Boolean constants use Python True/False, not C++ true/false."""
@@ -574,7 +576,7 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert '", (64,), "float32", None' in code
+        assert any(line.endswith('", (64,), "float32"') for line in code.splitlines())
         assert "torch" not in code
 
     @pytest.mark.parametrize(
@@ -632,8 +634,8 @@ class TestDistributedCodegen:
         namespace = {}
         exec(code[code.index("def _intermediate_specs") : code.index("def host_orch(")], namespace)
         specs = namespace["_intermediate_specs"]
-        [(name, shape, dtype_name, count)] = list(specs())
-        assert (shape, dtype_name, count) == ((size,), torch_name, None)
+        [(name, shape, dtype_name)] = list(specs())
+        assert (shape, dtype_name) == ((size,), torch_name)
 
         expected_dtype = getattr(torch, torch_name, None)
         if expected_dtype is None:
@@ -765,7 +767,7 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        alloc_idx = code.find("def _intermediate_specs(world_size=1):")
+        alloc_idx = code.find("def _intermediate_specs():")
         host_idx = code.find("def host_orch(")
         assert alloc_idx >= 0, f"Missing _intermediate_specs in:\n{code}"
         assert host_idx >= 0, f"Missing host_orch in:\n{code}"
@@ -776,7 +778,7 @@ class TestDistributedCodegen:
 
         # Allocation lives in _intermediate_specs only. SSA renames the local
         # so match by structure rather than the literal source name.
-        match = re.search(r'yield "([^"]+)", \(64,\), "float32", None', alloc_block)
+        match = re.search(r'yield "([^"]+)", \(64,\), "float32"$', alloc_block, re.MULTILINE)
         assert match is not None, alloc_block
         hoisted_name = match.group(1)
 
@@ -819,9 +821,9 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert "def _intermediate_specs(world_size=1):" in code
+        assert "def _intermediate_specs():" in code
         # Body returns an empty iterable since there are no allocations to hoist.
-        alloc_idx = code.find("def _intermediate_specs(world_size=1):")
+        alloc_idx = code.find("def _intermediate_specs():")
         host_idx = code.find("def host_orch(")
         alloc_block = code[alloc_idx:host_idx]
         assert "    return ()" in alloc_block
@@ -861,7 +863,7 @@ class TestDistributedCodegen:
         # orch.submit_next_level dispatch emitted for chip_orch (comm-less, chip resolved at dispatch)
         assert "orch.submit_next_level" in code
         # Two OUTPUT_EXISTING args for the two Out params
-        assert code.count("TensorArgType.OUTPUT_EXISTING") == 2
+        assert code.count(", _TENSOR_OUTPUT_EXISTING)") == 2
 
     def test_tuple_return_builtin_tuple(self):
         """Tuple-return worker (builtin tuple[...]) also produces per-element aliases."""
@@ -896,7 +898,7 @@ class TestDistributedCodegen:
         # Must produce identical structure as the pl.Tuple variant
         assert code.count('tensors["') >= 2
         assert "orch.submit_next_level" in code
-        assert code.count("TensorArgType.OUTPUT_EXISTING") == 2
+        assert code.count(", _TENSOR_OUTPUT_EXISTING)") == 2
 
 
 def test_distributed_loop_yields_update_scalar_carries():
@@ -1034,9 +1036,9 @@ def test_chip_tensor_transfer_slots_ignore_scalar_parameters(tmp_path):
     code = (tmp_path / "orchestration/host_orch.py").read_text()
     assert '"host_tensor_indices": [1]' in (tmp_path / "next_levels/chip/kernel_config.py").read_text()
     assert "pypto.runtime" not in code
-    assert re.search(r'\.add_tensor\(tensors\["data[^"]*"\], TensorArgType.INPUT\)', code)
+    assert re.search(r'\.add_tensor\(tensors\["data[^"]*"\]\)', code)
     assert re.search(
-        r'\.add_tensor\(tensors\["gate[^"]*"\], TensorArgType.INOUT, transfer=TensorTransfer.NONE\)', code
+        r'\.add_tensor\(tensors\["gate[^"]*"\], _TENSOR_INOUT, transfer=TensorTransfer.NONE\)', code
     )
     assert code.count("transfer=TensorTransfer.NONE") == 1
     assert code.count(".add_scalar(") == 1
@@ -1099,7 +1101,7 @@ class ReturnBinding:
         re.findall(r'tensors\["(value\d+)(?:__ssa_v\d+)?"\] = tensors\["(\w+?)(?:__ssa_v\d+)?"\]', code)
     )
     assert aliases == dict(zip(values, returned, strict=True)), code
-    assert code.count("TensorArgType.INOUT") == 1, code
+    assert code.count(", _TENSOR_INOUT)") == 1, code
     if submit:
         assert re.search(r"_handle = orch.submit_next_level", code), code
     compile(code, "host_orch.py", "exec")

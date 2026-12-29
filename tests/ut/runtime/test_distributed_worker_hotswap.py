@@ -22,7 +22,7 @@ import pytest
 import torch
 from pypto.ir import DistributedConfig
 from pypto.runtime import distributed_runner
-from pypto.runtime.distributed_runner import DistributedWorker, _ChipCallables
+from pypto.runtime.distributed_runner import DistributedWorker
 
 
 class _DummyDomainHandle:
@@ -84,22 +84,6 @@ class _DummySimplerWorker:
         pass
 
 
-class _LegacySimplerWorker(_DummySimplerWorker):
-    """Test worker simulating an older Simpler release without ``live_domains``."""
-
-    @property
-    def live_domains(self) -> dict[str, _DummyDomainHandle]:  # type: ignore[override]
-        raise AttributeError("live_domains is not supported on legacy worker")
-
-
-class _PinnedSimplerWorker(_LegacySimplerWorker):
-    """Test worker modeling pinned Simpler with ``_live_domains`` dict only."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._live_domains: dict[str, _DummyDomainHandle] = {}
-
-
 def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
     prog = MagicMock(name=f"Compiled_{name}")
     prog.platform = "a2a3sim"
@@ -118,6 +102,7 @@ def _wire_mocks(
     required_map: dict[Path, set[str]] | None = None,
     entry_attrs_map: dict[Path, dict[str, Any]] | None = None,
     chip_sdma_map: dict[Path, bool] | None = None,
+    stub_chip_assembly: bool = True,
 ) -> None:
     monkeypatch.setattr(distributed_runner, "_construct_worker", lambda *a, **kw: simpler_worker)
     monkeypatch.setattr(distributed_runner, "_make_call_config", lambda *a, **kw: object())
@@ -134,11 +119,9 @@ def _wire_mocks(
     )
     monkeypatch.setattr(distributed_runner, "_load_sub_worker_fns", lambda d: dict(sub_map.get(d, {})))
 
-    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
-        c = _ChipCallables()
-        c[f"chip_{prog.output_dir.name}"] = object()
+    def fake_assemble(prog: Any) -> tuple[dict[str, Any], str, bool]:
         chip_sdma = bool((chip_sdma_map or {}).get(prog.output_dir, False))
-        return c, "tensormap_and_ringbuffer", chip_sdma
+        return {f"chip_{prog.output_dir.name}": object()}, "tensormap_and_ringbuffer", chip_sdma
 
     def fake_load_orch(output_dir: Path) -> tuple[Callable[..., Any], Callable[..., Any] | None]:
         def entry_fn(*a: Any, **kw: Any) -> None:
@@ -165,7 +148,8 @@ def _wire_mocks(
         entry_fn()
         return SimpleNamespace(done=True, result=lambda timeout=None: None)
 
-    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
+    if stub_chip_assembly:
+        monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
     monkeypatch.setattr(distributed_runner, "_load_orch_entry", fake_load_orch)
     monkeypatch.setattr(distributed_runner, "_submit_dispatch", fake_submit_dispatch)
 
@@ -175,13 +159,11 @@ def test_match_base_tensors_validation() -> None:
     t2 = torch.zeros((1,), dtype=torch.int32)
     t_bad_shape = torch.zeros((2,), dtype=torch.int32)
     t_bad_dtype = torch.zeros((1,), dtype=torch.float32)
-    assert DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2]})
     assert DistributedWorker._match_base_tensors({"s": t1}, {"s": t2})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_shape]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_dtype]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"other": [t2]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2, t2]})
-    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": t2})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_shape})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t_bad_dtype})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"other": t2})
+    assert not DistributedWorker._match_base_tensors({"s": t1}, {"s": t2, "other": t2})
 
 
 def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,11 +171,10 @@ def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPa
     p1 = _make_compiled("p1")
     p2_bad = _make_compiled("p2_bad")
 
-    def alloc_common(tensors: dict[str, Any], world_size: int = 1) -> None:
-        tensors["comm_ord"] = [torch.zeros((1,), dtype=torch.int32) for _ in range(world_size)]
+    def alloc_common(tensors: dict[str, Any]) -> None:
+        tensors["scratch"] = torch.zeros((1,), dtype=torch.int32)
 
-    def alloc_mismatch(tensors: dict[str, Any], world_size: int = 1) -> None:
-        del world_size
+    def alloc_mismatch(tensors: dict[str, Any]) -> None:
         tensors["new_shm"] = torch.zeros((4,), dtype=torch.int32)
 
     dummy_w = _DummySimplerWorker()
@@ -340,57 +321,6 @@ def test_internal_domains_monotonic_prefix_and_live_domains_release(
         dw.close()
 
 
-def test_unregister_tolerates_worker_without_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    p0 = _make_compiled("p0")
-    legacy_w = _LegacySimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        legacy_w,
-        {},
-        {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
-    )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        assert not hasattr(legacy_w, "live_domains")
-        assert not hasattr(legacy_w, "_live_domains")
-        assert dw.unregister_program(p0) is True
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
-def test_unregister_falls_back_to_private_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    p0 = _make_compiled("p0")
-    pinned_w = _PinnedSimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        pinned_w,
-        {},
-        {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
-    )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        prefix0 = dw._states[p0]["domain_prefix"]
-        dom = _DummyDomainHandle(f"{prefix0}comm_d0")
-        ext_dom = _DummyDomainHandle("external:0")
-        pinned_w._live_domains = {dom.name: dom, ext_dom.name: ext_dom}
-        assert not hasattr(pinned_w, "live_domains")
-        assert dw.unregister_program(p0) is True
-        assert dom.released is True
-        assert ext_dom.released is False
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
 def test_register_program_host_sdma_check(monkeypatch: pytest.MonkeyPatch) -> None:
     p0 = _make_compiled("p0")
     p_host_sdma = _make_compiled("p_host_sdma")
@@ -453,6 +383,35 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
         assert dw._states[p_abstract]["sub_ids"]["sampler_cb"].kind == "sub"
     finally:
         dw.close()
+
+
+def test_mpi_registration_accepts_external_windows_and_internal_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _make_compiled("primary")
+    current = _make_compiled("current")
+    replacement = _make_compiled("replacement")
+    current._get_metadata.return_value = ([SimpleNamespace(is_distributed=True)], [], [])
+    worker = _DummySimplerWorker()
+    monkeypatch.setattr(worker, "_pypto_uses_direct_mpi", True, raising=False)
+    windows = {0: (True, (), None)}
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={
+            current.output_dir: {"_window_requirements": windows},
+            replacement.output_dir: {"_has_internal_domains": True},
+        },
+    )
+    with DistributedWorker([primary]) as dw:
+        dw.register_program(current)
+        assert dw._states[current]["window_requirements"] == windows
+        dw.replace_program(current, replacement, unregister_old=True)
+        assert current not in dw._states
+        assert dw._states[replacement]["domain_prefix"]
+        assert dw.unregister_program(replacement)
 
 
 def test_register_program_window_sources_snapshot_and_validation(
@@ -692,42 +651,37 @@ def test_replace_program_holds_submit_lock_across_register_and_unregister(
         dw.close()
 
 
-def test_register_program_preserves_calendar_and_pgo_opt_out(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("disable_pgo_for", [(), ("shared_chip",)])
+def test_register_program_respects_explicit_pgo_policy(
+    monkeypatch: pytest.MonkeyPatch, disable_pgo_for: tuple[str, ...]
 ) -> None:
     p0 = _make_compiled("p0")
     p1 = _make_compiled("p1")
     p0.platform = "a5sim"
     p1.platform = "a5sim"
     dummy_w = _DummySimplerWorker()
-    _wire_mocks(monkeypatch, dummy_w, {}, {})
+    _wire_mocks(monkeypatch, dummy_w, {}, {}, stub_chip_assembly=False)
 
-    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
-        c = _ChipCallables()
-        if prog is p0:
-            c["shared_chip"] = object()
-            c["other_chip"] = object()
-            return c, "host_build_graph", False
-        c.uses_calendar = True
-        c["shared_chip"] = object()
-        c["hbg_chip"] = object()
-        c["plain_chip"] = object()
-        c.host_tensor_indices["hbg_chip"] = frozenset({0})
-        return c, "host_build_graph", False
+    # Use the artifact loader on both paths. The live program introduces a
+    # second host reader whose PGO policy is independent of the shared name.
+    p0._artifact_runtime = SimpleNamespace(
+        load=lambda: {"shared_chip": (object(), "host_build_graph", {"host_tensor_indices": [0]})}
+    )
+    p1._artifact_runtime = SimpleNamespace(
+        load=lambda: {
+            "shared_chip": (object(), "host_build_graph", {"host_tensor_indices": [0]}),
+            "new_reader": (object(), "host_build_graph", {"host_tensor_indices": [1]}),
+            "plain_chip": (object(), "host_build_graph", {}),
+        }
+    )
 
-    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
-
-    dw = DistributedWorker([p0], disable_pgo_for=("shared_chip",))
-    try:
+    with DistributedWorker([p0], disable_pgo_for=disable_pgo_for) as dw:
         dw.register_program(p1)
-        chip_cids = dw._states[p1]["chip_cids"]
-        assert chip_cids.uses_calendar is True
-        assert chip_cids.host_tensor_indices == {"hbg_chip": frozenset({0})}
-        assert chip_cids["shared_chip"].disable_pgo is True
-        assert chip_cids["hbg_chip"].disable_pgo is True
-        assert chip_cids["plain_chip"].disable_pgo is False
-    finally:
-        dw.close()
+        shared_disabled = "shared_chip" in disable_pgo_for
+        for program in (p0, p1):
+            assert dw._states[program]["chip_cids"]["shared_chip"].disable_pgo is shared_disabled
+        assert dw._states[p1]["chip_cids"]["new_reader"].disable_pgo is False
+        assert dw._states[p1]["chip_cids"]["plain_chip"].disable_pgo is False
 
 
 if __name__ == "__main__":

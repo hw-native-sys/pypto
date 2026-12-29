@@ -63,6 +63,7 @@ from . import shmem_gloo
 from .bench import BenchmarkStats, TraceInvocation, TraceSpan, benchmark
 from .comm_domain import CommDomain, DomainBufferSpec, DomainTensor
 from .device_tensor import DeviceTensor, StackedDeviceTensor
+from .distributed_args import TensorBinding
 from .distributed_runner import (
     DistributedRunHandle,
     DistributedWorker,
@@ -114,6 +115,7 @@ __all__ = [
     "ChipWorker",
     "DeviceTensor",
     "StackedDeviceTensor",
+    "TensorBinding",
     "DistributedWorker",
     "CommDomain",
     "DomainBufferSpec",

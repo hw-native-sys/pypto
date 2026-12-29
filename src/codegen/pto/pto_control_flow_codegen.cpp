@@ -108,10 +108,8 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
     // only scalar yields, so this does not affect their lowering.
     if (ir::AsTensorTypeLike(expr->GetType())) {
       if (auto tensor_var = ir::AsVarLike(expr)) {
-        // Only normalize when a tensor_view is actually registered. Some
-        // tensors (e.g. return-value / loop phis without a make_tensor_view)
-        // have no view at yield time; for those fall through to the default
-        // expr lowering rather than hard-failing in GetOrCreateTensorView.
+        // Rank-zero tensors have no view. Default expression lowering below
+        // yields their base pointer, including through aliases and loop carries.
         if (std::string view = TryGetTensorView(tensor_var); !view.empty()) {
           // Cache view → base ptr so an IfStmt rebinding its phi return_var to
           // this shared view can also restore the base ptr (else
@@ -698,7 +696,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       const auto& return_var = op->return_vars_[i];
       const bool is_array = As<ir::ArrayType>(return_var->GetType()) != nullptr;
-      const bool is_tensor = ir::AsTensorTypeLike(return_var->GetType()) != nullptr;
+      const auto tensor_type = ir::AsTensorTypeLike(return_var->GetType());
+      const bool is_tensor = tensor_type != nullptr;
       const bool is_distributed = As<ir::DistributedTensorType>(return_var->GetType()) != nullptr;
       if (!is_array && !is_tensor) continue;
       INTERNAL_CHECK_SPAN(!inplace_return_ssa[i].empty(), op->span_)
@@ -706,12 +705,17 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           << "' has no branch-yield SSA";
       BindVarToMlir(return_var, inplace_return_ssa[i]);
       if (is_tensor) {
-        BindTensorView(return_var, inplace_return_ssa[i]);
-        // Restore the base ptr too, so element-wise pl.read / pl.write on the
-        // merged tensor resolve to the backing pointer rather than the view SSA.
-        auto base_it = fs_->views.view_ssa_to_base_ptr.find(inplace_return_ssa[i]);
-        if (base_it != fs_->views.view_ssa_to_base_ptr.end()) {
-          RegisterBasePtr(return_var, base_it->second);
+        if (tensor_type->shape_.empty()) {
+          // Rank-zero branches yield the raw pointer itself, never a view.
+          RegisterBasePtr(return_var, inplace_return_ssa[i]);
+        } else {
+          BindTensorView(return_var, inplace_return_ssa[i]);
+          // Restore the base ptr too, so element-wise pl.read / pl.write on the
+          // merged tensor resolve to the backing pointer rather than the view SSA.
+          auto base_it = fs_->views.view_ssa_to_base_ptr.find(inplace_return_ssa[i]);
+          if (base_it != fs_->views.view_ssa_to_base_ptr.end()) {
+            RegisterBasePtr(return_var, base_it->second);
+          }
         }
         if (is_distributed) {
           INTERNAL_CHECK_SPAN(!inplace_return_comm_ctx[i].empty(), op->span_)
@@ -740,11 +744,15 @@ std::vector<size_t> PTOCodegen::PrepareLoopCarries(const ir::LoopStmt& loop) {
     // result must keep the initializer's storage, even for zero iterations.
     const auto& return_var = loop.return_vars_[i];
     std::string init_mlir_name;
+    std::string init_view;
     auto tensor_type = ir::AsTensorTypeLike(type);
     auto init_var = AsVarLike(iter_arg->initValue_);
     if (tensor_type) {
       INTERNAL_CHECK_SPAN(init_var, loop.span_) << "Tensor-like iter_arg init value must be a Var or IterArg";
-      init_mlir_name = GetOrCreateTensorView(init_var);
+      init_view = TryGetTensorView(init_var);
+      INTERNAL_CHECK_SPAN(!init_view.empty() || tensor_type->shape_.empty(), loop.span_)
+          << "Tensor view not found for parameter: " << init_var->name_hint_;
+      init_mlir_name = init_view.empty() ? GetTensorBasePtr(init_var) : init_view;
     } else {
       VisitExpr(iter_arg->initValue_);
       init_mlir_name = fs_->core.current_expr_value;
@@ -755,8 +763,10 @@ std::vector<size_t> PTOCodegen::PrepareLoopCarries(const ir::LoopStmt& loop) {
     BindVarToMlir(return_var, init_mlir_name);
 
     if (tensor_type) {
-      BindTensorView(iter_arg, init_mlir_name);
-      BindTensorView(return_var, init_mlir_name);
+      if (!init_view.empty()) {
+        BindTensorView(iter_arg, init_view);
+        BindTensorView(return_var, init_view);
+      }
       InheritTensorBasePtr(iter_arg, init_var);
       InheritTensorBasePtr(return_var, init_var);
       const auto comm_ctx = GetCommCtxSSAFor(init_var.get());

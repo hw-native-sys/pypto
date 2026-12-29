@@ -814,10 +814,10 @@ output handle directly to make its defining store visible to the analysis.
 | Property | Value |
 | -------- | ----- |
 | Required | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitLoweredValid |
-| Produced | SSAForm, MixedKernelExpanded, NormalizedStmtStructure, HardSyncallOccupancyValid, AccCompactValid |
+| Produced | SSAForm, MixedKernelExpanded, NormalizedStmtStructure, AccCompactValid |
 | Invalidated | AccCompactValid, AivSplitLoweredValid |
 
-`HardSyncallOccupancyValid` is produced here not by anything this pass rewrites, but because resolving each kernel's `FunctionType` to AIV/AIC/Group is the precondition the hard-syncall occupancy verifier depends on. That verifier fires once, right after this pass.
+`HardSyncallOccupancyValid` is produced after `SplitVectorKernel` once both kernel `FunctionType` resolution and final `dual_aiv_dispatch` geometry are settled. When a hand-written mixed `Group` shares an unsplit AIV member carrying hard `MIX`/`AIV` barriers with another caller, `group_abi.cpp` clones a Group-private adapter so `SplitVectorKernel` does not mutate standalone callers.
 
 `AccCompactValid` is invalidated and re-produced because the Cube->Vector boundary `tile.move` is rebuilt here as a tpush/tpop pair with a freshly built consumer type, so the Acc compact contract has to be re-checked on that new IR rather than trusted from `InferTileMemorySpace`.
 

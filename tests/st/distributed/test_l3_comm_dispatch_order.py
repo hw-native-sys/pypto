@@ -24,8 +24,8 @@ This test preserves that exact shape on two ranks:
 
 Both ranks explicitly make WAIT depend on their own SEND. The dependency is
 declared with ``pl.submit(..., deps=[send_task])`` and lowers to the L3
-``TaskArgs.add_dep_wait`` interface, on top of the automatic per-rank comm
-ordering token, so the two mechanisms must coexist on one dispatch.
+``TaskArgs.add_dep_wait`` interface. The communication domain itself imposes
+no ordering between the two dispatches.
 """
 
 import sys
@@ -223,6 +223,7 @@ def test_split_send_wait_dispatch_order(case_run):
     dep_waits = [line for line in orch_src.splitlines() if ".add_dep_wait(" in line]
     assert len(dep_waits) == P, orch_src
     assert all("send_task" in line for line in dep_waits), dep_waits
+    assert '_ord"' not in orch_src
     assert "_last_task" not in orch_src
 
 

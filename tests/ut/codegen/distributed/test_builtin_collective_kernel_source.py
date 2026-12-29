@@ -316,6 +316,7 @@ def test_both_rails_render_a_byte_identical_builtin_kernel(tmp_path, dtype_name)
     assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["3", "1", "2"]
     config = (host_dir / "kernel_config.py").read_text()
     assert '"signature": [_D.IN, _D.IN, _D.INOUT, _D.INOUT, _D.INOUT]' in config
+    assert 'ORCHESTRATION["signature"].extend(' not in config
 
 
 def _chip_orchestration_sources(output_dir) -> str:
@@ -1032,16 +1033,14 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     )
     host_orch = (result.output_dir / "orchestration" / "host_orch.py").read_text()
 
-    # The dispatch really is shared: one TaskArgs carries the sibling domain's
-    # ``plain`` window alongside the indexed domain's operands, plus one
-    # ordering token per domain. Only the indexed buffers receive the URMA requirement.
+    # The seven window arguments span two domains. Only the indexed buffers require URMA.
     mixed = host_orch.split('orch.submit_next_level(callables["chip_mixed"]', 1)[0]
     mixed = mixed[mixed.rindex("= TaskArgs()") :]
     domains = _buffer_domains(host_orch)
     for name in ("plain_buf", "input_buf", "data_buf"):
         handle = domains[name][0]
-        assert f'{handle}[0].buffers["{name}' in mixed, host_orch
-        assert f"{handle}_ord" in mixed, host_orch
+        assert f'{handle}.member({handle}_ranks[0]).buffers["{name}' in mixed, host_orch
+    assert mixed.count(".add_tensor(") == 7, mixed
 
     assert host_orch.count('workspace_engines=("urma",)') == 1, host_orch
     domains = _buffer_domains(host_orch)
@@ -1276,7 +1275,7 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
     assert host_orch.count('workspace_engines=("urma",)') == 1
     if memory_source == "host":
         assert "memory_source=AddressSpace.HOST" in host_orch
-        assert "__comm_d0.device_context(0)" in host_orch
+        assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in host_orch
     # No synchronous fallback may be introduced by the lowering.
     assert "DmaEngine" not in host_orch, host_orch
     if skip_ptoas:
@@ -1299,7 +1298,7 @@ def _buffer_domains(source):
     return result
 
 
-def _host_collective_operands(kind, *, async_operand=None):
+def _host_collective_operands(kind, *, async_operand=None, runtime_width=False):
     input_rows = 1 if kind == "allgather" else 2
     calls = {
         "barrier": "pld.tensor.barrier(sig)",
@@ -1336,6 +1335,9 @@ def _host_collective_operands(kind, *, async_operand=None):
         local_parameter = f", local: pl.InOut[pl.Tensor[{shape}, pl.{dtype}]]"
         host_parameter = local_parameter
         local_argument = ", local"
+    if runtime_width:
+        host_parameter += ", width: pl.Scalar[pl.INDEX]"
+        calls["all_to_all_v"] = "pld.tensor.all_to_all_v(inp, data, sig, counts, recv, core_num=width)"
     return pl.parse_program(f"""
 @pl.program
 class OperandDomains:
@@ -1367,6 +1369,52 @@ class OperandDomains:
 """)
 
 
+def _collective_spmd_args(source: str, kind: str) -> str:
+    # The SPMD argument helper precedes the HOST body. Match the submitted
+    # variable so unrelated CHIP calls between its definition and use are excluded.
+    submit = re.search(
+        rf'orch\.submit_next_level_group\(callables\["builtin\.tensor\.{kind}__[^"]+"\], (\w+),', source
+    )
+    assert submit and 'orch.submit_next_level(callables["builtin.' not in source
+    args = submit.group(1)
+    _, start, body = source.partition(f"def {args}_spmd(")
+    body, end, _ = body.partition(f"return {args}")
+    assert start and end and f"{args} = GroupTaskArgs()" in body
+    return body
+
+
+def test_all_to_all_v_spmd_forwards_runtime_limit_after_contexts(ascend_backend):
+    program = passes.materialize_comm_domain_scopes()(
+        _host_collective_operands("all_to_all_v", runtime_width=True)
+    )
+    program = passes.lower_host_tensor_collectives()(program)
+    program = passes.materialize_dist_tensor_ctx()(program)
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program, format=False)))
+    source = codegen.DistributedCodegen().generate(program)
+    helper = _collective_spmd_args(source, "all_to_all_v")
+    # send_counts moves before the writable parameters in the wrapper
+    # signature. Both the tensors and contexts must retain kernel ABI order.
+    # A missing tag is INPUT in GroupTaskArgs.add_tensor.
+    assert re.findall(r'_DTYPE_\w+\)(?:, _TENSOR_(\w+))?, name="(\w+)"', helper) == [
+        ("", "inp"),
+        ("INOUT", "data"),
+        ("INOUT", "sig"),
+        ("", "counts"),
+        ("INOUT", "recv"),
+    ]
+    _, width = helper.partition("):")[0].split(", ")
+    domains = _buffer_domains(source)
+    data = domains["data_buf"][0]
+    assert re.search(r"_spmd\(\w+, width\)", source)
+    assert re.findall(r"\.add_(scalar|domain_context)\((.*)\)", helper) == [
+        ("scalar", f"builtins.len({data}.members)"),
+        ("domain_context", data),
+        ("domain_context", domains["signal_buf"][0]),
+        ("domain_context", domains["counts_buf"][0]),
+        ("scalar", width),
+    ]
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -1394,13 +1442,27 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     data, signal = domains["data_buf"][0], domains["signal_buf"][0]
     assert data != signal
     assert not any(urma for _, urma in domains.values())
-    dispatch = source.split(f'orch.submit_next_level(callables["builtin.tensor.{kind}', 1)[0]
-    dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
-    assert f".add_scalar({signal}.device_context(" in dispatch
-    if kind != "barrier":
-        assert f".add_scalar({data}[" in dispatch and "].device_ctx)" in dispatch
-        assert f"{data}_ord" in dispatch and f"{signal}_ord" in dispatch
-    kernel = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*/kernels/aiv/*.cpp"))
+    dispatch = _collective_spmd_args(source, kind)
+    contexts = re.findall(r"\.add_domain_context\((\w+)\)", dispatch)
+    expected = [signal] if kind == "barrier" else [data, signal]
+    if kind == "all_to_all_v":
+        expected.append(domains["counts_buf"][0])
+    assert contexts == expected
+    assert ".domain_size" not in dispatch
+    if kind == "all_to_all":
+        assert ".members)" not in dispatch
+    else:
+        assert f".add_scalar(builtins.len({expected[0]}.members))" in dispatch
+    # The builtin accepts only its window operands and declared scalars, even across domains.
+    tensors = {"barrier": 1, "allgather": 3, "all_to_all": 3, "all_to_all_v": 5}.get(kind, 2)
+    assert dispatch.count(".add_tensor(") == tensors, dispatch
+    scalars = dispatch.count(".add_scalar(") + len(contexts)
+    if kind == "all_to_all_v":
+        assert scalars == 5, dispatch
+    level = next((result.output_dir / "next_levels").glob(f"builtin.tensor.{kind}*"))
+    entry = _sole_file(level / "orchestration", "*.cpp").read_text()
+    assert f".expected_arg_count = {tensors + scalars}," in entry
+    kernel = _sole_file(level / "kernels/aiv", "*.cpp")
     kernel_source = kernel.read_text()
     if kind != "barrier":
         assert "signal_ctx" in kernel_source
@@ -1421,11 +1483,11 @@ def test_host_allgather_accepts_urma_local_input(tmp_path):
     domains = _buffer_domains(source)
     assert domains["input_buf"][1]
     assert not domains["data_buf"][1] and not domains["signal_buf"][1]
-    dispatch = source.split('orch.submit_next_level(callables["builtin.tensor.allgather', 1)[0]
-    dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
-    for handle, _ in domains.values():
-        if handle in {domains[name][0] for name in ("input_buf", "data_buf", "signal_buf")}:
-            assert f"{handle}_ord" in dispatch
+    dispatch = _collective_spmd_args(source, "allgather")
+    assert dispatch.count(".add_tensor(") == 3
+    for name in ("input_buf", "data_buf", "signal_buf"):
+        assert f".add_tensor(window_members({domains[name][0]}, " in dispatch
+        assert f'"{name}' in dispatch
 
 
 @pytest.mark.parametrize("kind", ["barrier", "allreduce", "allgather", "all_to_all_v"])
@@ -1621,7 +1683,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
-        assert host_source.count(".add_scalar(") == 3, host_source
+        assert host_source.count(".add_domain_context(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index(
             "orch.submit_next_level(callables["

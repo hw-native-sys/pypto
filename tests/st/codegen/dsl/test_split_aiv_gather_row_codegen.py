@@ -152,7 +152,7 @@ def test_oversized_ring_depth_reports_the_reserved_bytes():
     """An 8-slot ring overflows L1, and the diagnostic must attribute the bytes and
     name the knob rather than reporting a bare number the author cannot act on.
 
-    The reserve-buffer overflow is caught by AllocateMemoryAddresses' in-pass
+    The reserve-buffer overflow is caught by the PyPTO planner's in-pass
     ``CHECK`` (``pypto::ValueError`` -> a builtin ``ValueError``), not by the
     ``AllocatedMemoryAddr`` verifier — which is why both carry the same note.
     """

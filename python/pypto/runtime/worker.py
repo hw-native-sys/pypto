@@ -59,7 +59,6 @@ from .runtime_base import (
     Worker,
     allocate_simpler_buffer,
     release_simpler_buffer,
-    uses_calendar,
     validate_disable_pgo,
 )
 
@@ -154,7 +153,7 @@ class ChipWorker(Worker):
         enable_sdma: Accepted for compatibility. Simpler provisions the SDMA
             workspace for every owned program worker.
         disable_pgo: Disable Calendar caching and training for every registration on
-            this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
+            this A5 or A5 simulator ``host_build_graph`` worker.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
     """
@@ -609,13 +608,7 @@ class ChipWorker(Worker):
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(
-            compiled.chip_callable,
-            orch_args,
-            cfg,
-            host_tensor_indices=compiled.runtime_config.get("host_tensor_indices", ()),
-            cid=cid,
-        )
+        self._run_chip(compiled.chip_callable, orch_args, cfg, cid=cid)
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -650,11 +643,7 @@ class ChipWorker(Worker):
         self._require_initialized("register")
         self._check_binding(compiled)
         validate_disable_pgo(disable_pgo, self.platform, self._runtime)
-        cid = self._register_chip(
-            compiled.chip_callable,
-            compiled.runtime_config.get("host_tensor_indices", ()),
-            disable_pgo=disable_pgo,
-        )
+        cid = self._register_chip(compiled.chip_callable, disable_pgo=disable_pgo)
         handle = RegistrationHandle(self, compiled, cid)
         self._handles.add(handle)
         return handle
@@ -663,12 +652,7 @@ class ChipWorker(Worker):
     # Internal hook for the runner reuse path
     # ------------------------------------------------------------------
 
-    def _register_chip(
-        self, chip_callable: Any, host_tensor_indices: Sequence[int], *, disable_pgo: bool = False
-    ) -> Any:
-        # A host control tensor can change the schedule within a single Calendar bucket.
-        if host_tensor_indices and uses_calendar(self.platform, self.runtime):
-            disable_pgo = True
+    def _register_chip(self, chip_callable: Any, *, disable_pgo: bool = False) -> Any:
         key = (chip_callable, disable_pgo)
         if key not in self._cid_cache:
             self._cid_cache[key] = (
@@ -684,7 +668,6 @@ class ChipWorker(Worker):
         orch_args: Any,
         cfg: Any,
         *,
-        host_tensor_indices: Sequence[int] = (),
         cid: Any = None,
     ) -> None:
         """Dispatch *chip_callable* on the underlying simpler ``Worker``.
@@ -697,7 +680,7 @@ class ChipWorker(Worker):
         if not self._initialized:
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
         if cid is None:
-            cid = self._register_chip(chip_callable, host_tensor_indices)
+            cid = self._register_chip(chip_callable)
         self._impl.run(cid, orch_args, cfg)
 
     # ------------------------------------------------------------------

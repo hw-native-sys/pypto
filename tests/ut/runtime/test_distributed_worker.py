@@ -38,7 +38,7 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo, _validate_stacked_tensor
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import DeviceTensor, StackedDeviceTensor, TensorBinding, tensor_arg
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -414,6 +414,99 @@ class TestSetupOnce:
         rt.close()
 
 
+def test_bind_tensors_reuses_descriptors_and_isolates_dispatch_frames(patched_setup, stack_wires):
+    params = [
+        _array_param("weights", 2, [4]),
+        _ParamInfo("n", ParamDirection.In, None, DataType.INT32),
+        _array_param("io", 2, [4]),
+        _param("resident", [4]),
+    ]
+    compiled = _fake_compiled(params, [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    submit = patched_setup["submit_dispatch"]
+    with DistributedWorker(compiled) as rt:
+        shards = [_resident(rt, (4,), worker_id=i) for i in (1, 0)]
+        stack = StackedDeviceTensor(shards, (2, 4), [1, 0])
+        io_array = [stack_wires(None, shard) for shard in reversed(shards)]
+        scratch = ({"scratch": object()}, {"scratch": object()})
+        rt._states[compiled]["base_tensor_frames"] = scratch
+        with pytest.raises(ValueError, match="expects 2 elements"):
+            rt.bind_tensors(compiled, stack, io_array[:1], shards[1])
+        misplaced = StackedDeviceTensor(shards, (2, 4), [0, 1])
+        with pytest.raises(ValueError, match="shard 0"):
+            rt.bind_tensors(compiled, misplaced, io_array, shards[1])
+        binding = rt.bind_tensors(compiled, stack, io_array, shards[1])
+        assert isinstance(binding, TensorBinding)
+        assert not rt._validated_shards
+        assert not any(frame.in_use for frame in rt._dispatch_frames)
+        submit.assert_not_called()
+
+        with patch.object(rt, "_bind_prepared_dispatch_arg", side_effect=AssertionError("rebound")):
+            first = rt.submit(compiled, binding, -1)
+            a = submit.call_args.args[2]
+            assert "entry_args" not in submit.call_args.kwargs
+            a["temporary"] = a["resident"]  # A generated HOST alias belongs to one invocation.
+            second = rt.submit(compiled, binding, 2)
+            b = submit.call_args.args[2]
+            assert a["n"] == -1 and b["n"] == 2
+            assert a["scratch"] is scratch[0]["scratch"]
+            assert b["scratch"] is scratch[1]["scratch"]
+            assert "temporary" not in b
+            assert a["weights"] is b["weights"]
+            assert [t.buffer for t in a["weights"]] == [s.buffer for s in shards]
+            assert a["io"] is b["io"] and a["io"] == tuple(io_array)
+            assert a["resident"] is b["resident"]
+            first.result()
+            second.result()
+            rt.run(compiled, binding, 3)
+        # Ordinary calls still take the full interleaved signature.
+        rt.run(compiled, stack, 4, io_array, shards[1])
+        assert submit.call_count == 4
+
+
+def test_bind_tensors_checks_inputs_and_scalar_arity_before_admission(patched_setup):
+    scalar = _ParamInfo("n", ParamDirection.In, None, DataType.INT32)
+    compiled = _fake_compiled([scalar, _param("x", [4])], [])
+    with DistributedWorker(compiled) as rt, patch.object(rt, "_next_dispatch_frame") as reserve:
+        with pytest.raises(TypeError, match="expects 1 arguments"):
+            rt.bind_tensors(compiled, 3, torch.zeros(4))
+        with pytest.raises(TypeError, match="shared memory"):
+            rt.bind_tensors(compiled, torch.zeros(4))
+        with pytest.raises(TypeError, match="shape"):
+            rt.bind_tensors(compiled, _resident(rt, (2,)))
+        with pytest.raises(TypeError, match=r"StackedDeviceTensor.*pl\.Array"):
+            rt.bind_tensors(compiled, StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0]))
+        binding = rt.bind_tensors(compiled, _resident(rt, (4,)))
+        for scalars in ((), (1, 2)):
+            with pytest.raises(TypeError, match="expects 1 scalar"):
+                rt.submit(compiled, binding, *scalars)
+        reserve.assert_not_called()
+    with pytest.raises(RuntimeError, match="after close"):
+        rt.bind_tensors(compiled)
+
+
+def test_bound_dispatch_keeps_source_alive_until_retirement(patched_setup):
+    compiled = _fake_compiled([_param("x", [4])], [])
+    native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].return_value = native
+    host = torch.ones(4).share_memory_()
+    ref = weakref.ref(host)
+    with DistributedWorker(compiled) as rt:
+        binding = rt.bind_tensors(compiled, host)
+        assert not rt._bound_host_views
+        handle = rt.submit(compiled, binding)
+        patched_setup["submit_dispatch"].reset_mock()
+        del binding, host
+        gc.collect()
+        try:
+            assert ref() is not None
+        finally:
+            native.complete()
+        handle.result()
+        gc.collect()
+        assert ref() is None
+
+
 def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
     """Two in-flight submissions retain separate snapshots even after list mutation."""
     from pypto.runtime import distributed_args  # noqa: PLC0415
@@ -472,7 +565,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
 def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
     compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    patched_setup["load_entry"].return_value[0]._requires_spmd = spmd
+    patched_setup["load_entry"].return_value[0]._requires_group_task_args = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
         with patch.object(rt, "_next_dispatch_frame") as reserve:
@@ -488,8 +581,10 @@ def test_stacked_tensor_requires_array_signature_before_submission(patched_setup
 def test_spmd_preflight_requires_template_support(tmp_path, patched_setup):
     entry = tmp_path / "orchestration" / "host_orch.py"
     entry.parent.mkdir()
-    entry.write_text("def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_spmd = True\n")
-    with pytest.raises(RuntimeError, match="SpmdTaskArgs"):
+    entry.write_text(
+        "def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_group_task_args = True\n"
+    )
+    with pytest.raises(RuntimeError, match="GroupTaskArgs"):
         _load_orch_entry(tmp_path)
     patched_setup["construct"].assert_not_called()
 
@@ -622,7 +717,7 @@ class TestAsyncDispatchHandle:
         m = patched_setup
         allocated: list[object] = []
 
-        def alloc_intermediates(tensors, *, world_size):
+        def alloc_intermediates(tensors):
             scratch = object()
             allocated.append(scratch)
             tensors["scratch"] = scratch
@@ -2011,7 +2106,8 @@ class TestLifecycle:
 
 
 class TestCallbacks:
-    def test_callback_reaches_register(self, patched_setup):
+    @pytest.mark.parametrize("transport", [None, "mpi", "mailbox"])
+    def test_callback_reaches_register(self, patched_setup, transport):
         m = patched_setup
         placeholder = object()
 
@@ -2021,7 +2117,8 @@ class TestCallbacks:
         m["load_subs"].return_value = {"sample_and_prepare": placeholder}
         compiled = _fake_compiled([_param("a", [8, 8])], [])
 
-        rt = DistributedWorker(compiled, callbacks={"sample_and_prepare": real})
+        rt = DistributedWorker(compiled, callbacks={"sample_and_prepare": real}, l2_transport=transport)
+        assert m["construct"].call_args.kwargs["l2_transport"] == transport
 
         # _register_callables(w, sub_worker_fns, chip_callables): arg[1] is the bound set.
         passed = m["register"].call_args.args[1]
@@ -2037,6 +2134,7 @@ class TestCallbacks:
         rt = DistributedWorker(compiled)
 
         assert m["register"].call_args.args[1] == loaded
+        assert m["construct"].call_args.kwargs["l2_transport"] is None
         rt.close()
 
     def test_callback_unknown_name_raises(self, patched_setup):
@@ -2069,6 +2167,7 @@ class TestCallbacks:
             rt = DistributedWorker(compiled, sub_worker_overrides={"sample_and_prepare": real})
 
         assert m["register"].call_args.args[1] == {"sample_and_prepare": real}
+        assert m["construct"].call_args.kwargs["l2_transport"] is None
         rt.close()
 
 
@@ -2174,7 +2273,7 @@ class TestOneShotRegression:
             _execute_distributed(compiled, [DeviceTensor(0x1000, (8, 8), torch.float32)])
         patched_setup["assemble"].assert_not_called()
 
-    def test_one_shot_enables_sdma_when_a_chip_requires_it(self, patched_setup):
+    def test_one_shot_chip_sdma_allows_default_transport(self, patched_setup):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         patched_setup["assemble"].return_value = ({"chip_orch": object()}, "rt_name", True)
@@ -2182,7 +2281,7 @@ class TestOneShotRegression:
 
         _execute_distributed(compiled, [torch.zeros(8, 8, dtype=torch.float32)])
 
-        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is True
+        assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
 
     def test_one_shot_retries_incomplete_worker_cleanup(self, patched_setup):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
@@ -2202,6 +2301,7 @@ class TestWorkerConstruction:
         factory = MagicMock(name="simpler.Worker", return_value=SimpleNamespace())
         module = SimpleNamespace(Worker=factory, WorkerSpec=fake_worker_spec)
         monkeypatch.setitem(sys.modules, "simpler.worker", module)
+        monkeypatch.setitem(sys.modules, "_task_interface", SimpleNamespace())
         return factory
 
     @pytest.mark.parametrize("native_mpi", [False, True])
@@ -2214,29 +2314,46 @@ class TestWorkerConstruction:
         binding = SimpleNamespace(_MpiDirectProgress=object()) if native_mpi else SimpleNamespace()
         monkeypatch.setitem(sys.modules, "_task_interface", binding)
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if has_mpi4py else None)
-        worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", "tensormap_and_ringbuffer", 0)
         use_mpi = host == "linux" and native_mpi and has_mpi4py
-        assert worker_cls.call_args.kwargs["transport"] == ("mpi" if use_mpi else "mailbox")
-        assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
+        for runtime, num_sub in (
+            ("tensormap_and_ringbuffer", 0),
+            ("tensormap_and_ringbuffer", 1),
+            ("host_build_graph", 0),
+        ):
+            worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", runtime, num_sub)
+            assert worker_cls.call_args.kwargs["transport"] == ("mpi" if use_mpi else "mailbox")
+            spec = worker_cls.call_args.args[0]
+            assert spec.level == 3
+            assert [c.kind for c in spec.children] == ["worker"] + ["sub"] * num_sub
+            assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
-    @pytest.mark.parametrize("enable_sdma", [False, True])
+        dc = DistributedConfig(device_ids=[0])
+        _construct_worker(dc, "a2a3", "host_build_graph", 1, l2_transport="mailbox")
+        assert worker_cls.call_args.kwargs["transport"] == "mailbox"
+        if use_mpi:
+            _construct_worker(dc, "a2a3", "host_build_graph", 1, l2_transport="mpi")
+            assert worker_cls.call_args.kwargs["transport"] == "mpi"
+        else:
+            with pytest.raises(ValueError, match="MPI-enabled Simpler"):
+                _construct_worker(dc, "a2a3", "host_build_graph", 1, l2_transport="mpi")
+
     @pytest.mark.parametrize(
         ("platform", "runtime"), [("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")]
     )
-    def test_sdma_requirement_stays_local_to_transport_selection(
-        self, monkeypatch, worker_cls, fake_worker_spec, platform, runtime, enable_sdma
+    def test_transport_uses_runtime_managed_sdma(
+        self, monkeypatch, worker_cls, fake_worker_spec, platform, runtime
     ):
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setitem(sys.modules, "_task_interface", SimpleNamespace(_MpiDirectProgress=object()))
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
         dc = DistributedConfig(device_ids=[0, 1])
 
-        _construct_worker(dc, platform, runtime, 0, enable_sdma=enable_sdma)
+        _construct_worker(dc, platform, runtime, 0)
 
         devices = [fake_worker_spec(2, device_id=0), fake_worker_spec(2, device_id=1)]
         worker_cls.assert_called_once_with(
             fake_worker_spec(3, children=devices),
-            transport="mpi" if platform == "a2a3" and not enable_sdma else "mailbox",
+            transport="mpi" if platform == "a2a3" else "mailbox",
             platform=platform,
             runtime=runtime,
             disable_pgo=False,
@@ -2289,7 +2406,7 @@ class TestWorkerConstruction:
     def test_distributed_worker_rejects_unsupported_transport(self, patched_setup):
         compiled = _fake_compiled([], [])
 
-        with pytest.raises(ValueError, match=r"l2_transport must be None .* or 'mailbox', got 'mpich'"):
+        with pytest.raises(ValueError, match=r"l2_transport must be None, 'mailbox' or 'mpi', got 'mpich'"):
             DistributedWorker(compiled, l2_transport="mpich")
 
         patched_setup["construct"].assert_not_called()
@@ -2317,10 +2434,10 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([param], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=spmd), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=spmd), None)
 
         with DistributedWorker(compiled, l2_transport=transport):
-            assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (transport is None)
+            assert patched_setup["construct"].call_args.kwargs["l2_transport"] == transport
 
     def test_one_shot_spmd_uses_default_transport(self, patched_setup):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
@@ -2328,13 +2445,22 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([_param("x", [2, 8])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=True), None)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=True), None)
 
         _execute_distributed(compiled, [torch.zeros(2, 8)])
 
-        assert patched_setup["construct"].call_args.kwargs.get("use_direct_mpi") is None
+        assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
 
-    def test_prepare_enables_sdma_before_transport_selection(self, patched_setup):
+    def test_inherited_host_tensors_require_mailbox(self, patched_setup):
+        compiled = _fake_compiled([], [])
+        inherited = [torch.zeros(4).share_memory_()]
+        with DistributedWorker(compiled, inherited_host_tensors=inherited):
+            assert patched_setup["construct"].call_args.kwargs["l2_transport"] == "mailbox"
+        with pytest.raises(ValueError, match="inherited_host_tensors"):
+            DistributedWorker(compiled, l2_transport="mpi", inherited_host_tensors=inherited)
+        patched_setup["construct"].assert_called_once()
+
+    def test_prepare_sdma_flag_does_not_force_mailbox(self, patched_setup):
         from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
 
         compiled = _fake_compiled([], [])
@@ -2343,8 +2469,8 @@ class TestWorkerConstruction:
 
         with DistributedCompiledProgram.prepare(compiled, enable_sdma=True):
             options = patched_setup["construct"].call_args.kwargs
-            assert options["enable_sdma"] is True
-            assert options["use_direct_mpi"] is False
+            assert "enable_sdma" not in options
+            assert options["l2_transport"] is None
 
     def test_prepare_disables_calendar_pgo_for_worker(self, patched_setup):
         from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
@@ -2409,7 +2535,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([], [])
         compiled.platform = "a2a3"
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        entry = SimpleNamespace(_requires_host_domain=True)
+        entry = SimpleNamespace(_requires_host_domain=True, _has_internal_domains=True)
         if peer:
             entry._requires_sdma = True
         patched_setup["load_entry"].return_value = (entry, None)
@@ -2417,15 +2543,13 @@ class TestWorkerConstruction:
         if one_shot:
             _execute_distributed(compiled, [])
         else:
-            # Only the second program has a Host domain. Its requirements must
-            # affect the shared worker before the transport is chosen.
+            # Host peer access on the second program must still permit a shared MPI worker.
             first = _fake_compiled([], [])
             first.platform = compiled.platform
             patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
             with DistributedWorker([first, compiled]):
-                use_mpi = sys.platform == "linux" and not peer
-                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is use_mpi
-        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is peer
+                assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
+        assert "enable_sdma" not in patched_setup["construct"].call_args.kwargs
 
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
@@ -2623,7 +2747,7 @@ class TestLoadOrchEntry:
                 assert entry(None, None, None) == "ok"
             assert check.call_count == 1
 
-    def test_allocates_shared_tokens_from_intermediate_specs(self, tmp_path):
+    def test_allocates_shared_scratch_from_intermediate_specs(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
 
         root = self._write_orch(
@@ -2631,17 +2755,18 @@ class TestLoadOrchEntry:
             "def host_orch(orch, _args, config, **kw):\n"
             "    return 'ok'\n\n\n"
             "host_orch._pypto_distributed_entry = True\n\n\n"
-            "def _intermediate_specs(world_size):\n"
-            "    yield 'tokens', (1,), 'int32', world_size\n",
+            "def _intermediate_specs():\n"
+            "    yield 'scratch', (4,), 'int32'\n",
         )
         entry_fn, alloc_fn = _load_orch_entry(root)
         assert entry_fn.__name__ == "host_orch"
         assert alloc_fn is not None
         tensors = {}
-        alloc_fn(tensors, world_size=4)
-        assert len(tensors["tokens"]) == 4
-        assert len({t.data_ptr() for t in tensors["tokens"]}) == 4
-        assert all(t.is_shared() and t.item() == 0 for t in tensors["tokens"])
+        alloc_fn(tensors)
+        assert set(tensors) == {"scratch"}
+        scratch = tensors["scratch"]
+        assert scratch.is_shared()
+        torch.testing.assert_close(scratch, torch.zeros(4, dtype=torch.int32))
 
     def test_no_marker_raises(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
@@ -2742,25 +2867,17 @@ class TestMultiProgram:
         assert m["construct"].call_args.args[3] == 2
         rt.close()
 
-    def test_enables_sdma_when_any_program_requires_it(self, patched_setup):
-        m = patched_setup
-        m["assemble"].side_effect = [
-            ({"chip_a": object()}, "rt_name", False),
-            ({"chip_b": object()}, "rt_name", True),
+    @pytest.mark.parametrize("chip_sdma", [False, True])
+    def test_multi_program_chip_sdma_uses_default_transport(self, patched_setup, chip_sdma):
+        patched_setup["assemble"].side_effect = [
+            ({"chip_a": object()}, "tensormap_and_ringbuffer", False),
+            ({"chip_b": object()}, "tensormap_and_ringbuffer", chip_sdma),
         ]
-        prog_a = _fake_compiled([_param("a", [4])], [])
-        prog_b = _fake_compiled([_param("b", [8])], [])
-
-        rt = DistributedWorker([prog_a, prog_b])
-
-        assert m["construct"].call_args.kwargs["enable_sdma"] is True
-        rt.close()
-
-    def test_single_program_preserves_default_sdma_capability(self, patched_setup):
-        rt = DistributedWorker(_fake_compiled([_param("a", [4])], []))
-
-        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is False
-        rt.close()
+        programs = [_fake_compiled([_param(name, [4])], []) for name in ("a", "b")]
+        for program in programs:
+            program.platform = "a2a3"
+        with DistributedWorker(programs):
+            assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
 
     def test_single_program_list_keeps_call_shortcut(self, patched_setup):
         # A one-element list is what ``compiled.prepare()`` builds; the
@@ -2973,9 +3090,12 @@ class TestAssembleChipCallables:
         assert enable_sdma is True
 
     @pytest.mark.parametrize("artifact_cached", [False, True])
-    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-    def test_host_control_disables_pgo_on_a5_hbg_registration(
-        self, tmp_path, stub_device_runner, artifact_cached, platform
+    @pytest.mark.parametrize(
+        ("platform", "disable_pgo_for"),
+        [("a2a3sim", ()), ("a5sim", ()), ("a5sim", ("chip_a",))],
+    )
+    def test_host_control_respects_explicit_pgo_policy(
+        self, tmp_path, stub_device_runner, artifact_cached, platform, disable_pgo_for
     ):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
         compiled.platform = platform
@@ -2989,11 +3109,15 @@ class TestAssembleChipCallables:
             stub_device_runner._compile_and_assemble.side_effect = list(chips.values())
         callables, _, _ = _assemble_chip_callables(compiled)
         worker = MagicMock()
-        _, registered = _register_callables(worker, {}, callables)
+        # A host read can feed the program's own Calendar key. Its metadata
+        # alone must not override the caller's per-chip PGO selection.
+        _, registered = _register_callables(worker, {}, callables, disable_pgo_for=frozenset(disable_pgo_for))
         assert set(registered) == set(chips)
-        options = {"disable_pgo": True} if platform == "a5sim" else {}
-        worker.register.assert_any_call(chips["chip_a"][0], **options)
-        worker.register.assert_any_call(chips["chip_b"][0])
+        options = {"disable_pgo": True} if "chip_a" in disable_pgo_for else {}
+        assert worker.register.call_args_list == [
+            call(chips["chip_a"][0], **options),
+            call(chips["chip_b"][0]),
+        ]
 
     def test_raises_on_inconsistent_runtime(self, tmp_path, stub_device_runner):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
@@ -4089,6 +4213,52 @@ class TestPersistentDistributedWorker:
     def _use_real_submit(self, patched_setup):
         patched_setup["submit_dispatch"].side_effect = _submit_dispatch
 
+    def test_mpi_domain_cross_thread_submission_and_timeout(self, patched_setup, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")
+        worker = patched_setup["worker"]
+        worker._pypto_uses_direct_mpi = True
+        first = _ControlledNativeHandle()
+        second = _ControlledNativeHandle()
+        handles = iter((_ImmediateNativeHandle(), first, second))
+
+        def entry(orch, args, config, *, domain_prefix, persistent, **options):
+            assert persistent
+            orch.get_or_allocate_domain(name=domain_prefix + "comm_d0", retain_after_run=persistent)
+
+        def submit(fn):
+            fn(worker._orch, None, None)
+            return next(handles)
+
+        setattr(entry, "_has_internal_domains", True)
+        patched_setup["load_entry"].return_value = (entry, None)
+        patched_setup["assemble"].return_value = ({"chip_orch": object()}, "tensormap_and_ringbuffer", False)
+        worker.submit.side_effect = submit
+        compiled = _fake_compiled([], [])
+        with DistributedWorker(compiled, persistent=True) as rt:
+            assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
+            # A cold persistent domain must complete its first Run before sharing windows.
+            rt.submit(compiled).result()
+            pending = rt.submit(compiled)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    successor = pool.submit(rt.submit, compiled).result(timeout=10)
+                    assert not first.done
+                    assert "success_predecessor" not in worker.submit.call_args.kwargs
+                    with pytest.raises(TimeoutError):
+                        successor.result(timeout=0)
+                    second.complete(RuntimeError("failed task"))
+                    with pytest.raises(RuntimeError, match="failed task"):
+                        successor.result()
+                finally:
+                    first.complete()
+                    if not second.done:
+                        second.complete()
+            pending.result()
+            worker.run.assert_not_called()
+            assert worker._orch.get_or_allocate_domain.call_count == 3
+            assert sum(c.kwargs.get("kind") == "orch" for c in worker.register.call_args_list) == 1
+            assert rt._root._callback is None
+
     def test_host_domain_reuse_preserves_window_contents(self, patched_setup):
         m = patched_setup
         m["worker"]._live_domains = {}
@@ -5102,7 +5272,7 @@ def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_
     native.release.side_effect = lambda: setattr(native, "freed", True)
 
     with DistributedWorker(compiled, enable_sdma=True) as worker:
-        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is True
+        assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
         with worker.create_comm_domain(
             members=[0, 1],
             buffers=[DomainBufferSpec("table", (4,), DataType.FP32)],
@@ -5115,7 +5285,7 @@ def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_
             patched_setup["submit_dispatch"].assert_called_once()
 
 
-def _external_window_domain(worker, domain_id):
+def _external_window_domain(worker, domain_id, names=("table",)):
     from pypto.runtime.comm_domain import (  # noqa: PLC0415
         CommDomain,
         DomainBufferSpec,
@@ -5123,13 +5293,12 @@ def _external_window_domain(worker, domain_id):
         build_domain_layout,
     )
 
-    slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
+    slots, _ = build_domain_layout([DomainBufferSpec(name, (4,), DataType.FP32) for name in names])
     domain = CommDomain(worker, (0,), slots, "device", ())
     domain._native = MagicMock(freed=False)
     domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
     domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=domain_id, generation=1)
     domain._state = DomainState.LIVE
-    domain._tokens[0] = MagicMock()
     worker._external_domains[domain.ref] = domain
     return domain
 
@@ -5150,6 +5319,84 @@ def external_window_worker(patched_setup, tmp_path, request):
         yield worker, compiled, _external_window_domain(worker, 10)
 
 
+def test_bound_static_windows_copy_entry_and_track_release(
+    patched_setup, external_window_worker, monkeypatch
+):
+    rt, compiled, domain = external_window_worker
+    with pytest.raises(TypeError, match="requires DomainTensor"):
+        rt.bind_tensors(compiled, torch.zeros(4).share_memory_())
+    copies = [object(), object(), object()]
+    template = MagicMock()
+    template._copy_for_submit.side_effect = copies
+    monkeypatch.setattr(sys.modules["simpler.task_interface"], "TaskArgs", lambda: template)
+    binding = rt.bind_tensors(compiled, domain.tensor("table"))
+    submit = patched_setup["submit_dispatch"]
+    with patch("pypto.runtime.distributed_runner.pack_window_args", side_effect=AssertionError("repacked")):
+        first = rt.submit(compiled, binding)
+        second = rt.submit(compiled, binding)
+        assert [c.kwargs["entry_args"] for c in submit.call_args_list] == copies[:2]
+        domain.release()
+        assert first.done and second.done
+        with pytest.raises(RuntimeError, match="released"):
+            rt.submit(compiled, binding)
+    assert submit.call_count == 2
+    assert not any(frame.in_use for frame in rt._dispatch_frames)
+
+
+def test_bound_windows_replace_only_scalar_slots(patched_setup, monkeypatch):
+    # The mock native boundary records the complete uint64 vector. In particular,
+    # a negative int32 occupies only the low 32 bits of its slot.
+    task_interface = sys.modules["simpler.task_interface"]
+    template = MagicMock()
+    words: list[int] = []
+
+    def encode(value):
+        return value if isinstance(value, int) else int.from_bytes(bytes(value), sys.byteorder)
+
+    template.add_scalar.side_effect = lambda value: words.append(encode(value))
+    template.scalar_count.side_effect = lambda: len(words)
+    template.scalar.side_effect = words.__getitem__
+    template._with_scalar_values.side_effect = tuple
+    monkeypatch.setattr(task_interface, "TaskArgs", lambda: template)
+    monkeypatch.setattr(task_interface, "scalar_to_uint64", encode, raising=False)
+    params = [
+        _ParamInfo("a", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True),
+        _ParamInfo("n", ParamDirection.In, None, DataType.INT32),
+        _param("x", [4]),
+        _ParamInfo("b", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True),
+        _ParamInfo("scale", ParamDirection.In, None, DataType.FP32),
+    ]
+    compiled = _fake_compiled(params, [])
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {i: (True, (), None) for i in (0, 3)}
+    submit = patched_setup["submit_dispatch"]
+    with DistributedWorker(compiled) as rt:
+        a = _external_window_domain(rt, 10, ("other", "table"))
+        b = _external_window_domain(rt, 11)
+        binding = rt.bind_tensors(compiled, a.tensor("table"), _resident(rt, (4,)), b.tensor("table"))
+        owner = int.from_bytes(b"instance", "little")
+        suffix = (owner, 10, 1, owner, 11, 1)
+        assert tuple(words) == (1, 0, 0, 0, *suffix)
+        with pytest.raises(TypeError):
+            rt.submit(compiled, binding, 1.5, 1.25)  # An int32 slot cannot encode a float.
+        submit.assert_not_called()
+        assert not any(frame.in_use for frame in rt._dispatch_frames)
+        first = rt.submit(compiled, binding, -7, 1.25)
+        second = rt.submit(compiled, binding, 5, -0.5)
+        for invocation, n, scale in zip(submit.call_args_list, (-7, 5), (1.25, -0.5), strict=True):
+            assert invocation.args[2]["n"] == n and invocation.args[2]["scale"] == scale
+            assert invocation.kwargs["entry_args"] == (
+                1,
+                n & 0xFFFFFFFF,
+                0,
+                encode(ctypes.c_float(scale)),
+                *suffix,
+            )
+        assert tuple(words) == (1, 0, 0, 0, *suffix)
+        second.result()
+        first.result()
+
+
 @pytest.mark.parametrize("external_window_worker", [ParamDirection.In, ParamDirection.InOut], indirect=True)
 def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, external_window_worker):
     worker, compiled, domain = external_window_worker
@@ -5168,10 +5415,8 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             assert submit.call_args_list[1].kwargs == {}
             for handle in (first, second):
                 assert handle._frame is not None
-                assert (
-                    handle._frame.tensors[".domain_tokens"][domain.ref][0]
-                    is domain._tokens[0].tensor.return_value
-                )
+                assert handle._frame.external_domains == (domain,)
+                assert not handle._frame.tensors
         finally:
             native.complete()
     domain.release()
@@ -5296,12 +5541,12 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
             other_submit.result(timeout=2).result()
             assert patched_setup["submit_dispatch"].call_args.kwargs.get("success_predecessor") is None
             assert not release.done()
-            patched_setup["worker"].release_buffer.assert_not_called()
+            domain._native.release.assert_not_called()
         finally:
             native.complete()
         release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
 
 
 def test_failed_internal_domain_creation_prevents_reuse(patched_setup):
@@ -5416,6 +5661,30 @@ def test_shared_window_exit_preserves_first_run_error(
     assert domain._native.freed
 
 
+@pytest.mark.parametrize("direct_mpi", [False, True], ids=["mailbox", "mpi"])
+def test_release_waits_for_implicit_l2_hold(patched_setup, external_window_worker, direct_mpi):
+    worker, compiled, domain = external_window_worker
+    worker._uses_direct_mpi = direct_mpi
+    other = _external_window_domain(worker, 11)
+    domain._native.released = False
+    domain._native.release.side_effect = lambda: setattr(domain._native, "released", True)
+    pending = _ControlledNativeHandle(on_result=lambda: setattr(domain._native, "freed", True))
+    patched_setup["submit_dispatch"].return_value = pending
+    run = worker.submit(compiled, other.tensor("table"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        release = pool.submit(domain.release)
+        try:
+            assert pending.result_started.wait(timeout=10)
+            assert domain._native.released and not domain._native.freed
+            patched_setup["worker"].release_buffer.assert_not_called()
+        finally:
+            pending.complete()
+        release.result(timeout=10)
+    assert run.done and domain._native.freed
+    domain._native.release.assert_called_once()
+    patched_setup["worker"].release_buffer.assert_not_called()
+
+
 def test_external_release_drains_other_users_after_a_failed_run(patched_setup, external_window_worker):
     worker, compiled, domain = external_window_worker
     failed, pending = _ControlledNativeHandle(), _ControlledNativeHandle()
@@ -5428,12 +5697,12 @@ def test_external_release_drains_other_users_after_a_failed_run(patched_setup, e
         release = pool.submit(domain.release)
         try:
             assert pending.result_started.wait(timeout=2)
-            patched_setup["worker"].release_buffer.assert_not_called()
+            domain._native.release.assert_not_called()
         finally:
             pending.complete()
         with pytest.raises(RuntimeError, match="first run failed"):
             release.result(timeout=2)
-    patched_setup["worker"].release_buffer.assert_called_once()
+    domain._native.release.assert_called_once()
 
 
 @pytest.mark.parametrize("scope", ["worker", "domain"])
@@ -5506,10 +5775,10 @@ def test_terminal_interrupt_precedes_retryable_release_failure(patched_setup, ex
     assert raised.value is error
     assert "release has not completed" in str(error.__context__)
     assert worker._external_domains[domain.ref] is domain
-    patched_setup["worker"].release_buffer.assert_not_called()
+    domain._native.release.assert_not_called()
     domain.release()
     assert domain.ref not in worker._external_domains
-    patched_setup["worker"].release_buffer.assert_called_once()
+    domain._native.release.assert_called_once()
 
 
 @pytest.mark.parametrize("stage", ["building", "accepted", "published"])
@@ -5586,12 +5855,11 @@ def test_external_release_fences_interrupted_submission(patched_setup, external_
         try:
             assert native.result_started.wait(timeout=2)
             domain._native.release.assert_not_called()
-            patched_setup["worker"].release_buffer.assert_not_called()
         finally:
             native.complete()
         release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
     with pytest.raises(RuntimeError, match="released"):
         worker.submit(compiled, table)
 
@@ -5691,7 +5959,7 @@ def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup,
             with pytest.raises(RuntimeError, match="run failed"):
                 release.result(timeout=2)
     domain._native.release.assert_called_once()
-    patched_setup["worker"].release_buffer.assert_called_once()
+    assert domain.ref not in worker._external_domains
 
 
 @pytest.mark.parametrize(

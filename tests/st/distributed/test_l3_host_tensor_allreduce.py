@@ -17,6 +17,8 @@ import pypto.language.distributed as pld
 import pytest
 import torch
 from harness import st
+from pypto import passes
+from pypto.runtime.distributed_runner import local_l2_transport
 
 SIZE = 256
 NR = pl.dynamic("NR")
@@ -316,21 +318,18 @@ def _build_host_allreduce_signal_reuse():
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[0, r], device=r)
+            # Finish reading the local result before reusing its data window.
+            _out, read_done = pl.submit(consume_orch, data, outputs[0, r], worker=r)
+            next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            _data, _published = pl.submit(publish_orch, inputs[1, r], next_data, worker=r, deps=[read_done])
 
-        # Round 2 — reuse the same signal.
-        for r in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[1, r], data, device=r)
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[1, r], device=r)
+            _out, read_done = pl.submit(consume_orch, data, outputs[1, r], worker=r)
+            next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            _data, _published = pl.submit(publish_orch, inputs[2, r], next_data, worker=r, deps=[read_done])
 
-        # Round 3 — reuse the same signal again.
-        for r in pl.range(pld.world_size()):
-            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[2, r], data, device=r)
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
         for r in pl.range(pld.world_size()):
@@ -393,14 +392,21 @@ def _build_host_allreduce_loop(rounds: int = 3):
         # Every iteration's allreduce is implicit-signal; one shared signal
         # is synthesized for this buffer's lineage and reused across
         # iterations.
+        for r in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+            publish_orch(inputs[0, r], data, worker=r)
+
         for it in pl.range(ROUNDS):
-            for r in pl.range(pld.world_size()):
-                data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-                publish_orch(inputs[it, r], data, device=r)
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)
             for r in pl.range(pld.world_size()):
-                consume_orch(data, outputs[it, r], device=r)
+                _out, read_done = pl.submit(consume_orch, data, outputs[it, r], worker=r)
+                # Finish reading this rank's result before overwriting its window.
+                if it + 1 < ROUNDS:
+                    next_data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
+                    _data, _published = pl.submit(
+                        publish_orch, inputs[it + 1, r], next_data, worker=r, deps=[read_done]
+                    )
 
         return outputs
 
@@ -510,6 +516,36 @@ def _make_fp32_length_case(size: int) -> st.Case:
         rtol=0.0,
         atol=0.0,
     )
+
+
+@pytest.mark.platforms("a2a3sim", reason="Exercise Direct MPI with two simulated A2/A3 chips")
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@pytest.mark.stages("compile")
+@st.cases(_make_allreduce_sum_param(2))
+def test_direct_mpi_allreduce_reuses_domain(case_run: st.CaseRun) -> None:
+    """The controller has descriptors for both ranks and no local device contexts."""
+    case_run.assert_passed()
+    if local_l2_transport() is not None:
+        pytest.skip("requires Linux, mpi4py and MPI-enabled Simpler")
+
+    compiled = case_run.compiled
+    inputs = _make_rank_inputs(2).share_memory_()
+    outputs = torch.empty_like(inputs).share_memory_()
+    with compiled.prepare(persistent=True, l2_transport="mpi") as worker:
+        assert worker._uses_direct_mpi
+        domains = []
+        for offset in (0.0, 10000.0):
+            inputs.copy_(_make_rank_inputs(2, round_offset=offset))
+            expected = _expected_allreduce(inputs)
+            outputs.fill_(float("nan"))
+            # Both runs write the same data and signal windows. Retire the first before reusing them.
+            worker.submit(compiled, inputs, outputs).result()
+            torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
+            (domain,) = worker._w.live_domains.values()
+            assert len(domain.members) == 2 and not domain.contexts
+            domains.append(domain)
+        assert domains[0] is domains[1]
+    assert domains[0].freed
 
 
 class TestL3HostTensorAllReduce:

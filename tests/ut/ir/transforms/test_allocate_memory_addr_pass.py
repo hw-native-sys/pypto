@@ -67,6 +67,43 @@ def test_allocate_memory_addr_simple():
     ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_writeback_remaps_call_attributes(planner):
+    """A debug reference must follow the same rewritten tile as both operands."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, x: pl.Tensor[[8, 16], pl.FP32], out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+        ) -> pl.Tensor[[8, 16], pl.FP32]:
+            _prefix = pl.system.reserve_buffer(name="prefix", size=4096, attrs={"marker": 3})
+            a = pl.load(x, [0, 0], [8, 16], target_memory=pl.Mem.Vec)
+            b = pl.tile.add(a, a, attrs={"dump_vars": [a], "marker": 7})
+            y = pl.store(b, [0, 0], out)
+            return y
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+        after = passes.allocate_memory_addr()(prepared)
+
+    body = next(iter(after.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    definitions = {s.var.name_hint: s for s in body.stmts if isinstance(s, ir.AssignStmt)}
+    reservation = definitions["_prefix"].value
+    assert isinstance(reservation, ir.Call)
+    assert reservation.kwargs["base"] == 0
+    assert reservation.attrs["marker"] == 3
+    tile = definitions["a"].var.type
+    assert isinstance(tile, ir.TileType) and tile.memref is not None
+    address = tile.memref.byte_offset_
+    assert isinstance(address, ir.ConstInt) and address.value == 4096
+    call = definitions["b"].value
+    assert isinstance(call, ir.Call)
+    assert call.attrs["marker"] == 7
+    assert call.attrs["dump_vars"][0] is call.args[0] is call.args[1] is definitions["a"].var
+
+
 def test_allocate_memory_addr_multiple_tiles():
     """Three tiles each get their own MemRef at 32-byte aligned offsets 0, 16384, 32768."""
 
@@ -598,7 +635,7 @@ def _overflowing_mat_program(buffer_name, size=524288):
 def _overflow_message(program):
     """Run init_mem_ref + allocate_memory_addr and return the capacity diagnostic.
 
-    A reserve-buffer overflow is caught by AllocateMemoryAddresses' own in-pass
+    A reserve-buffer overflow is caught by the PyPTO planner's in-pass
     ``CHECK`` (it owns the only exact footprint), which raises ``pypto::ValueError``
     -> a builtin ``ValueError``. That is a different exception type from the
     ``AllocatedMemoryAddr`` verifier's ``pypto.Error`` used by the tile-only
@@ -699,6 +736,43 @@ def test_overflow_diagnostic_omits_ring_note_for_an_unrelated_space(ascend_backe
     message = _overflow_message(Before)
     assert re.search(r"Vec buffer usage .* exceeds platform limit", message)
     assert "reserved by system.reserve_buffer" not in message
+
+
+def test_dsa_rp_fallback_capacity_includes_mx_alignment_after_reservation():
+    """Both MX operands must fit after rounding the 512-byte prefix up to 1024 bytes."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            lhs: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+            rhs: pl.Tensor[[64, 32], pl.FP8E4M3FN],
+            sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+            sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+        ):
+            _prefix = pl.reserve_buffer(name="prefix", size=512)
+            a = pl.load(lhs, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+            b = pl.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+            _result = pl.tile.matmul_mx(a, sa, b, sb)
+
+    prior_type = get_backend_type() if is_backend_configured() else None
+    reset_for_testing()
+    try:
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+            after = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
+    finally:
+        reset_for_testing()
+        if prior_type is not None:
+            set_backend_type(prior_type)
+
+    memrefs = _tile_memrefs_by_name(after)
+    a, b = memrefs["a"], memrefs["b"]
+    assert isinstance(a.byte_offset_, ir.ConstInt)
+    assert isinstance(b.byte_offset_, ir.ConstInt)
+    start_a, start_b = a.byte_offset_.value, b.byte_offset_.value
+    assert all(offset >= 512 and offset % 1024 == 0 for offset in (start_a, start_b))
+    assert start_a + a.size_ <= start_b or start_b + b.size_ <= start_a
 
 
 def test_allocate_memory_addr_uses_default_policy_without_backend():

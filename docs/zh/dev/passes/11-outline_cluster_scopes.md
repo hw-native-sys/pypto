@@ -179,7 +179,7 @@ Orchestration 代码生成通过 `EffectiveLaunchSpec` 读取该规格：优先�
 
 包装函数捕获完整的 Tensor 数组和输入视图。由 HOST 提供全部操作数的窗口声明移到分配所在层。
 逻辑 Rank、元素选择、标量运算和对 HOST 只读输入的读取留在域内。代码生成器为包装函数
-生成 Python 函数，绑定捕获的实参并构造一份 `SpmdTaskArgs`。HOST 调用方添加显式依赖和
+生成 Python 函数，绑定捕获的实参并构造一份 `GroupTaskArgs`。HOST 调用方添加显式依赖和
 CCU 绑定，调用一次 `submit_next_level_group`。捕获的 TaskId 在所有成员完成后才就绪。
 
 代码生成器按 SSA 顺序传播共享值、仿射系数 `(b, a)` 和其他逐 Rank 标量。

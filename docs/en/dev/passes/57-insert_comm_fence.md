@@ -100,14 +100,16 @@ Both modes release outstanding payload writes, including A5 Vec-to-GM MTE3
 stores. On A2/A3 and A5, TNOTIFY publishes its own signal line. It adds no payload
 release requirement and leaves earlier pending writes intact.
 
-| Writes reaching the barrier | Markers immediately before `syncall` |
-| --------------------------- | ------------------------------------ |
+| Writes reaching the barrier | Release required before `syncall` |
+| --------------------------- | --------------------------------- |
 | None, or all writes already published | None |
 | DMA, FIXPIPE, or `DCACHE_BYPASS` scalar stores, including pushes to a GM-backed pipe | `system.fence()` |
 | Cached scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
 
 The pass joins the strongest outstanding requirement across branches, loop back
-edges and exits. An untagged whole-GM invalidate cleans pending scalar writes.
+edges and exits. A loop with barriers and no new GM writes can release incoming
+writes once before the loop. Each `syncall` stays in place.
+An untagged whole-GM invalidate cleans pending scalar writes.
 A GM fence then completes publication. A region invalidate or an elidable acquire
 cannot establish that all dirty lines have been cleaned.
 
@@ -119,9 +121,31 @@ its private counter with atomics on A5 and with device loads and single-line
 maintenance on A2/A3. Evaluating a scalar operand such as `used_cores` can still
 consume an earlier acquire.
 
-## Gather PUT source publication
+## Async PUT source publication
 
-Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores and `DCACHE_BYPASS` scalar stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass keeps one pending-write state per straight-line block rather than one per source buffer. Scoping the release to the buffer a PUT reads would require the written buffer and the source to be provably disjoint, and PyPTO has no runtime `noalias` contract: distinct SSA variables, MemRefs, or tensor parameters may all name one allocation, so a store to any of them may be the write this PUT has to publish. A write whose target cannot be named at all — an opaque or unregistered callee, or a Submit — is covered by the same state. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or cached Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
+Before an A5 `pld.tile.put_async` reads its local GM source, the pass checks
+which writes can reach the PUT. Because external tensor parameters can alias,
+a write to any GM buffer may affect that source. Vec-to-GM MTE3 stores and
+`DCACHE_BYPASS` scalar stores need a GM fence. Cached scalar stores and
+unknown writes need a whole-GM cache clean followed by a fence. Each release
+covers later PUTs on that path until another write. The ISA publishes WQEs
+separately.
+
+A read-only PUT loop releases incoming GM writes once before the loop. For
+example, a cached scalar write followed by 15 PUTs in a loop and a final PUT
+needs one cache clean and fence before the loop. If the source was already
+published, none of these PUTs needs a release.
+
+The pass checks nested loops, branches, loop operands and yielded values.
+A possible GM write keeps the release on the paths that reach a PUT. Explicit
+cache maintenance and lane-specific scopes can also prevent hoisting. When
+the trip count is dynamic, a hoisted release runs even on the skip path.
+A statically empty loop leaves the incoming writes pending for the next PUT.
+
+At joins, the strongest pending requirement wins. A write at the end of an
+iteration can reach the next iteration's first PUT and a PUT after the loop.
+`continue` carries writes to the loop test, `break` carries them only to the
+loop exit, and `return` ends the path. A known single iteration has no back edge.
 
 ## What the pass inserts
 
@@ -251,8 +275,8 @@ in cross-core publication when a later `syncall` can expose the write to other c
 
 `InsertCommMarkers` handles the producer side. It places each release next
 to the write, even when the corresponding notify occurs in another loop.
-`InsertSyncAllPublishes` and `InsertGatherPayloadFences` handle additional
-publication requirements before the consumer analysis runs.
+`InsertGmPublishes` tracks pending writes for asynchronous PUTs, then for
+`syncall` so the barrier can reuse releases already inserted for PUTs.
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify

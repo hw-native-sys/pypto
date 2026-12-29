@@ -87,6 +87,8 @@ EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_
       continue;
     }
     plan.abi_order.push_back(parameter);
+    // Rank-zero GM tensors use their ABI pointer directly at offset zero.
+    if (type->shape_.empty()) continue;
     if (body_vars.var_uses.count(parameter.get()) == 0) continue;
     // Outlining shares a public signature across cores. Unused parameters need
     // no view, and PTOAS cannot infer some unused layouts (e.g. MX).

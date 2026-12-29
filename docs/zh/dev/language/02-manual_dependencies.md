@@ -44,8 +44,9 @@ DSL 暴露**两套正交的机制**，用户可任意组合：
 （只约束顺序的边——不保留 producer 资源），而非 `set_dependencies`。那里只支持
 `deps=`：`core_num`、`sync_start`、`allow_early_resolve` 与 `predicate=`
 会被拒绝，`pl.spmd_submit` 不可用，且被调方每个实参（包括 `Out` / `InOut`）
-都必须传入，因为 L3 不分配输出张量。显式边叠加在分布式 codegen 自动维护的
-per-rank 通信排序链之上。
+都必须传入，因为 L3 不分配输出张量。Simpler 根据提交的张量及其读写方式推导依赖。
+仅共享通信域不会产生依赖。同一次 HOST 编排中，派发之间额外需要的执行顺序用
+`deps=` 声明。跨 rank 同步仍由调用方保证。
 
 普通的 `out = self.kernel(...)` 是 **fire-and-forget**：它不返回 task id，
 并且在它上面写 `deps=` 会被拒绝（parser 报错，提示 "use `pl.submit`"）。

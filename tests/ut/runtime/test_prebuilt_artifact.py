@@ -253,7 +253,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(
         tmp_path / "orchestration/host_orch.py",
-        "def _intermediate_specs(world_size): yield 'scratch', (1,), 'int32', world_size\n"
+        "def _intermediate_specs(): yield 'scratch', (2,), 'int32'\n"
         "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
         "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
@@ -283,8 +283,8 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     assert bound == {"record": exported.sub_workers["record"], "inspect": callback}
     assert exported.alloc_intermediates is not None
     tensors: dict[str, Any] = {}
-    exported.alloc_intermediates(tensors, world_size=2)
-    assert [value.item() for value in tensors["scratch"]] == [0, 0]
+    exported.alloc_intermediates(tensors)
+    assert tensors["scratch"].tolist() == [0, 0]
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
@@ -302,6 +302,23 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     args, config = object(), object()
     run(orch, args, config)
     orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
+
+
+def test_export_single_hbg_chip_preserves_host_tensor_callable(tmp_path, fake_runtime):
+    _generated(tmp_path, BuildKind.SINGLE_CHIP, platform="a5sim")
+    with (tmp_path / "kernel_config.py").open("a") as config:
+        config.write("\nRUNTIME_CONFIG.update(runtime='host_build_graph', host_tensor_indices=[0])\n")
+    chip = Mock()
+    fake_runtime.runner._compile_and_assemble.side_effect = None
+    fake_runtime.runner._compile_and_assemble.return_value = (
+        chip,
+        "host_build_graph",
+        {"host_tensor_indices": [0]},
+    )
+    compiled = CompiledProgram.from_dir(tmp_path)
+
+    assert compiled.get_simpler_callable().callable is chip
+    chip._with_calendar_pgo_disabled.assert_not_called()
 
 
 def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):
@@ -2927,7 +2944,7 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime, d
 
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runtime, platform):
+def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, platform):
     """External callers can register either a HOST dependency or a named CHIP directly."""
     _generated(
         tmp_path,
@@ -2966,11 +2983,11 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     fake_runtime.runner._compile_and_assemble.side_effect = lambda root, platform: chips[root.name]
     compiled = DistributedCompiledProgram.from_dir(tmp_path)
     exported = compiled.get_simpler_callable()
-    expected = dynamic._with_calendar_pgo_disabled.return_value if platform == "a5sim" else dynamic
-    assert exported.chip_callables["left"] is expected
+    assert exported.chip_callables["left"] is dynamic
     assert exported.chip_callables["right"] is fixed
-    assert compiled.get_simpler_callable("left").callable is expected
+    assert compiled.get_simpler_callable("left").callable is dynamic
     assert compiled.get_simpler_callable("right").callable is fixed
+    dynamic._with_calendar_pgo_disabled.assert_not_called()
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
     tensors = {"x": object(), "count": 1}

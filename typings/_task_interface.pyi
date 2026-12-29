@@ -24,6 +24,10 @@ Nanobind bindings for task_interface (DataType, Buffer/Tensor wire ABI, ChipTens
 import enum
 from collections.abc import Sequence
 from types import EllipsisType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simpler.task_interface import CommDomainHandle
 
 __build_commit__: str = "6e383fc57c12a8bd4dce045289b8b4f5d55a15f1"
 
@@ -273,7 +277,7 @@ class TensorArgType(enum.Enum):
 class TaskHandle:
     pass
 
-class SpmdTaskArgs:
+class GroupTaskArgs:
     """Snapshot one template for an ordered local CHIP group."""
 
     def __init__(self) -> None: ...
@@ -297,6 +301,9 @@ class SpmdTaskArgs:
 
 class TaskArgs:
     def __init__(self) -> None: ...
+    def _copy_for_submit(self) -> TaskArgs: ...
+    def _with_scalar_values(self, values: Sequence[int]) -> TaskArgs: ...
+    def add_domain_context(self, domain: CommDomainHandle, rank: int) -> None: ...
     def add_tensor(
         self, t: Tensor, tag: TensorArgType = TensorArgType.INPUT, *, transfer: TensorTransfer | None = ...
     ) -> None:

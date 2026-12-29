@@ -211,15 +211,19 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
         for r in pl.range(pld.world_size()):
             spin = pl.cast((pld.world_size() - 1 - r) * _SKEW_PER_CALL[0], pl.INT32)
-            consume_orch(data, recv, spin, scratch[0, r], outputs[0, r], recv_outputs[0, r], device=r)
+            (), read_done = pl.submit(
+                consume_orch, data, recv, spin, scratch[0, r], outputs[0, r], recv_outputs[0, r], worker=r
+            )
+            # The next collective can write this rank's data and receive counts
+            # only after its local consumer has finished reading both windows.
+            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
+            _stage, _staged = pl.submit(stage_orch, inputs[1, r], stage, worker=r, deps=[read_done])
+            counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
+            _counts, _filled = pl.submit(
+                fill_counts_orch, send_counts_in[1, r], counts, worker=r, deps=[read_done]
+            )
 
         # --- invocation 1: full MAX_RECV push ------------------------
-        for r in pl.range(pld.world_size()):
-            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
-            stage_orch(inputs[1, r], stage, device=r)
-        for r in pl.range(pld.world_size()):
-            counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
-            fill_counts_orch(send_counts_in[1, r], counts, device=r)
         stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf, [total, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
@@ -228,15 +232,17 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
         for r in pl.range(pld.world_size()):
             spin = pl.cast((pld.world_size() - 1 - r) * _SKEW_PER_CALL[1], pl.INT32)
-            consume_orch(data, recv, spin, scratch[1, r], outputs[1, r], recv_outputs[1, r], device=r)
+            (), read_done = pl.submit(
+                consume_orch, data, recv, spin, scratch[1, r], outputs[1, r], recv_outputs[1, r], worker=r
+            )
+            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
+            _stage, _staged = pl.submit(stage_orch, inputs[2, r], stage, worker=r, deps=[read_done])
+            counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
+            _counts, _filled = pl.submit(
+                fill_counts_orch, send_counts_in[2, r], counts, worker=r, deps=[read_done]
+            )
 
         # --- invocation 2: mixed / over-capacity counts --------------
-        for r in pl.range(pld.world_size()):
-            stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
-            stage_orch(inputs[2, r], stage, device=r)
-        for r in pl.range(pld.world_size()):
-            counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
-            fill_counts_orch(send_counts_in[2, r], counts, device=r)
         stage = pld.window(input_buf, [total, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf, [total, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)

@@ -166,9 +166,10 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     In a distributed HOST orchestrator, the returned TaskId is backed by the
     L3 runtime's opaque ``TaskHandle``. Each explicit ``deps=[producer]`` entry
     lowers to ``TaskArgs.add_dep_wait(producer)`` and therefore adds ordering
-    without extending the producer's resource lifetime, on top of the
-    automatically maintained per-rank communication ordering. This HOST form
-    accepts individual TaskIds and requires every callee argument, including
+    without extending the producer's resource lifetime. Sharing a communication
+    domain adds no dependency. Use explicit edges for protocol order that
+    tensor accesses do not express. This HOST form accepts individual
+    TaskIds and requires every callee argument, including
     Out/InOut tensors, because L3 does not allocate output tensors.
 
     The optional ``dumps=[...]`` kwarg is the submit-side selective tensor

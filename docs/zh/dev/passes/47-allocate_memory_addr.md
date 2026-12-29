@@ -30,7 +30,7 @@
 
 | C++ | Python | 级别 |
 | --- | ------ | ---- |
-| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | 函数级 |
+| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | 程序级 |
 
 **工厂函数**：
 
@@ -58,19 +58,30 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ## 算法
 
-1. **收集 MemRef**：遍历函数，收集唯一分配身份及其 view。
-2. **解析 reserve_buffer**：为 AUTO 预留区分配显式 base，并把这些范围从普通
-   放置中排除。
-3. **选择放置**：
-   - `PYPTO`：按名称排序 MemRef，并顺序分配对齐地址。
-   - `DSA_RP`：构建下述进程内问题并运行 canonical greedy。
-4. **原地更新**：使用 `MemRefUpdateMutator` 完成以下操作：
-   - 将变量类型（TileType/TensorType）中的旧 MemRef 引用替换为包含实际地址的新 MemRef
-   - 把 `system.reserve_buffer` 的 kwargs 改写为显式 `base`
+1. 解析 AUTO 预留区的基址，并将预留范围从普通放置中排除。
+2. 收集唯一的 MemRef 及其相对于分配基址的偏移量。
+3. 两种规划器都以基址变量 `Var` 的对象身份为键，为每个分配记录一个字节地址。
+   `PYPTO` 按分配策略确定的顺序和对齐要求放置缓冲区。`DSA_RP` 验证各内存空间的解，
+   并将该空间的局部缓冲区 ID 映射回分配基址变量。
+4. 所有内存空间均放置成功后，共用的写回逻辑为每个 MemRef 创建新对象，
+   地址为 `基址 + 相对偏移量`。视图保留符号偏移量和槽位元数据。
+   IR 改写器同步更新类型、操作数和调用属性中的引用，并将解析后的
+   `base` 写入 `system.reserve_buffer`。
+
+### 共享片上存储
+
+此 Pass 先在各核分配本地存储，按 `shared_id` 记录所有者的基址。`PYPTO` 和
+`DSA_RP` 都会从本地分配中排除远端代理。第二次遍历将所有者基址加上访问端各视图的
+相对偏移后回填。双向共享和访问端没有本地分配时也适用。
+
+例如，若 L1 起始处预留了 1,024 字节，则两侧看到的共享 Mat 首槽地址均不小于
+1,024 字节。预留区的类型化视图仍指向原基址。验证器核对所有者、容量、槽数以及
+可静态确定的地址边界。直接共享要求 A5 和编译器内置分配器。
 
 ### DSA-RP 策略
 
-每个片上内存空间都是独立的固定容量 arena。强制别名物化后的每个分配身份成为一个
+适配器为每个需要分配的片上内存空间构建一个独立的 `DsaProblem`，各自拥有容量、预留范围和局部 buffer ID。
+求解器只对该空间中的 buffer 排序和放置。强制别名物化后的每个分配身份成为一个
 buffer，带有字节大小、对齐和保守的半开生命周期。问题包含：
 
 - 生命周期干涉、预留范围、语义 no-alias、目标 hazard 和请求的流水线 stage
@@ -80,6 +91,10 @@ buffer，带有字节大小、对齐和保守的半开生命周期。问题包�
 - 对生命周期兼容的物理复用，如果内置 recognizer 将其识别为跨 pipe WAR 或 WAW
   handoff，则加入**单位权重软边**；
 - 硬 arena 容量。容量与正确性绝不会为了降低复用代价而放宽。
+
+如果后端未提供某个内存空间的容量，DSA-RP 从预留前缀的大小开始，使用饱和加法
+累加每个缓冲区的大小和最多 `alignment - 1` 字节的填充。这样无论放置顺序如何，
+每个缓冲区的基址都有足够的对齐空间。后端提供的容量仍是硬上限。
 
 识别规则是保守的：它要求完整访问信息、覆盖整个分配的 handoff 端点，以及经验证的
 首次写入。相同 pipe、部分 view 或不确定情形不加惩罚。当前 backend 根据算子、已解析的
@@ -97,21 +112,25 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 带权惩罚可以指定相对于两个 buffer 基址的成对字节窗口。放置后只要有一对窗口重叠，
 该记录就计入一次权重。不同记录的代价相加。窗口列表为空时使用完整 buffer 的重叠范围。
 
-Canonical greedy 尝试合法基址区间和惩罚窗口的对齐边界。在每种顺序内先最小化增量
-惩罚，再选最低地址。比较不同顺序时依次最小化复用代价、各池峰值之和以及最大单池峰值。
-可行的 first-fit 放置始终作为候选保留。如果 first-fit 和所有带权顺序都失败，求解器会忽略惩罚重试，
-并加入独立于权重生成的顺序。求解器按原始惩罚比较重试得到的所有可行放置，
-代价相同时仍按上述峰值规则择优。
+构造过程保证模型不变量。每个空间的容量必须为正，先添加 buffer 再添加关系。
+几何信息无效、端点未知、字节窗口无效或总权重溢出时，插入操作失败且问题保持不变。
+合法的问题仍可能无可行解。求解器直接使用构造完成的实例。
+
+唯一的优化目标是所有已触发的复用惩罚之和。求解器先按大小顺序尝试 first-fit。
+随后 canonical greedy 尝试合法基址区间和惩罚窗口的对齐边界。在每种顺序内先最小化增量
+惩罚，代价相同时选最低地址。比较完整放置时，只有代价严格更低的方案才会替换当前方案。
+峰值用量仅用于诊断。若所有尝试均失败，求解器会忽略惩罚重试，并加入独立于权重生成的顺序。
+重试得到的可行放置仍按原始惩罚及相同的平局规则比较。
 
 若所有构造顺序均失败，回溯搜索会枚举对齐地址，直到找到可行放置、证明某个池的所有放置
-都不可行（`kNoFit`），或达到候选预算（`kSearchExhausted`）。每次求解的所有池默认
-共享 100,000 个候选的预算。回溯仅检查可行性。分配器在写回前独立验证所选放置。
+都不可行（`kNoFit`），或达到候选预算（`kSearchExhausted`）。每个空间每次求解默认
+拥有 100,000 个候选的预算。回溯仅检查可行性。分配器在写回前独立验证所选放置。
 
-流水线意图采用先硬后软策略。
+各内存空间独立采用先硬后软的流水线策略。
 
 1. 将所有请求的流水线分离作为硬约束运行求解器。
 2. 若返回 `kNoFit` 或 `kSearchExhausted`，则仅放宽唯一理由为流水线意图的分离，
-   改为单位复用惩罚后再次求解。
+   改为单位复用惩罚后仅在该空间内再次求解。其他空间保留各自的严格约束和放置结果。
 3. 若最终放置重叠了放宽的 pair，发出 `PH-DSA-001` 性能诊断。语义和目标 hazard 分离
    始终是硬约束。若放宽后的搜索也失败，诊断会区分已证明该分配问题不可行和搜索预算耗尽。
 
@@ -126,8 +145,8 @@ Canonical greedy 尝试合法基址区间和惩罚窗口的对齐边界。在每
 ### 顺序 `PYPTO` 策略
 
 - 每个内存空间有独立的地址空间；如果该空间前面已有 `system.reserve_buffer` 保留窗口，则 tile 会从该窗口之后开始分配
-- 地址 32 字节对齐：`next_addr = align32(current_addr + size)`
-- MemRef 按名称排序以确保确定性的分配顺序
+- 默认策略按名称对 MemRef 排序。每个基址首次出现的位置决定其初始顺序，
+  随后 `SpaceFootprint` 根据 MX FP8 操作数等更严格的对齐要求调整顺序。
 - DDR MemRef 被跳过（地址由外部管理）
 
 **视图 MemRef（切片）共享同一个 slot**：
@@ -190,10 +209,10 @@ Pass AllocateMemoryAddr();
 
 - `memref_collectors::CollectMemRefsWithSpace` 收集用于地址分配的唯一 MemRef 及其内存空间。
   在 PTO 代码生成阶段，`PrepareTileStorage` 将地址分配后的 Tile 存储信息记录到 `TileStoragePlan` 中。
-- `AllocateMemoryAddresses` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
+- `PlanWithPyPTO` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
 - `dsa_adapter::BuildDsaAllocationPlan` 在
   `src/ir/transforms/dsa/allocation_plan.cpp` 中推导保守生命周期和强制 separation
-- `dsa_adapter::BuildProblem` 构建精简的进程内 DSA-RP 模型
+- `dsa_adapter::BuildProblems` 按内存空间划分分配信息和复用惩罚
 - `dsa::CanonicalGreedySolver` 搜索满足容量的放置，
   `dsa::ValidateSolution` 独立验证结果
 - `MemRefUpdateMutator` 在一次遍历中更新变量与表达式类型中的 MemRef，并改写已解析的
@@ -242,12 +261,12 @@ class MemoryAllocatorPolicy {
 | 方法 | 用途 | 默认行为 |
 | ---- | ---- | -------- |
 | `ShouldAllocate` | 过滤哪些内存空间需要分配地址 | 跳过 DDR；分配所有片上空间 |
-| `AlignAddress` | 对给定空间的原始地址进行对齐 | 32 字节对齐 |
+| `AlignAddress` | 对给定空间的原始地址进行对齐 | Cube 按各空间的要求对齐，其他空间按 32 字节对齐 |
 | `OrderMemRefs` | 在分配前对空间内的 MemRef 排序 | 按 `MemRef::name_hint_` 升序 |
 
 ### 默认策略
 
-`DefaultMemoryAllocatorPolicy` 保留了原始硬编码行为（跳过 DDR、32 字节对齐、按名称排序）。
+未配置后端时，由 `DefaultMemoryAllocatorPolicy` 提供上述默认行为。
 
 ### 后端覆盖
 
@@ -262,11 +281,12 @@ class MyBackend : public Backend {
 };
 ```
 
-当未配置后端时（例如在单元测试中），Pass 会自动回退到 `DefaultMemoryAllocatorPolicy`。
-
 ## 容量校验
 
-容量检查存在于两处：`AllocateMemoryAddresses` 自身的 in-pass `CHECK`（它掌握唯一精确的 footprint——会计入已声明分配中未绑定的 slot，且不依赖每个 tile 地址都是常量），以及 `AllocatedMemoryAddr` 属性校验器（按内存空间跟踪高水位 `addr + size`）。两者都与 `Backend::GetMemSize(space)` 比较，且都会输出下面这段说明——具体命中哪一个取决于配置，因此该措辞是共享的（`ReservedBytesNote`），而非只写在其中一处。
+写回前，`PlanWithPyPTO` 将完整占用量与后端容量上限比较，计入未绑定的槽位
+和含符号偏移量的缓冲区。`DSA_RP` 在各空间的问题中施加容量约束并验证求解结果。
+写回后，`AllocatedMemoryAddr` 属性校验器检查静态地址 Tile 的高水位
+（`addr + size`）。校验器和 `PlanWithPyPTO` 通过 `ReservedBytesNote` 共用下述预留区诊断。
 
 由于 `system.reserve_buffer` 预留的是一段前导窗口、其后所有 tile 才依次分配，这些字节会计入高水位，但它们**不是** MemRef——在作者能查看的逐 tile 账目中完全不可见。因此当溢出的空间正是为某个 reserve buffer 付费的那个空间时，诊断会显式指出这段窗口。它表述为分配**下界**（`reserved_end_by_space`，即 tile 被放置于其上的对齐后最大末地址），而非“这些 buffer 占用的字节数”：显式指定 base 的 buffer 或对齐空隙都会让下界超过各 buffer 大小之和，而计入本次溢出的正是这个下界。
 

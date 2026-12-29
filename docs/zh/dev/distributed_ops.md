@@ -51,7 +51,7 @@ SSA 值而存在。
 
 | 操作 | 结果 |
 | ---- | ---- |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 使用默认引擎。 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 为每个用于传输的物理 session 自动绑定一个 `[1, 2048]` UINT8 Vec tile。 |
 | `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 等价于 `s.set_config(...)`，原地替换 URMA 策略，不发布暂存请求。 |
 | `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
 | `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
@@ -75,7 +75,7 @@ L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
 在 A5 TMR 上，每个可等待的 Tensor PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
 两种完成操作都可以将发起传输的 session 作为第二个参数传入。
 
-- `wait_event(event)` 在当前核内等待原生 Gather PUT 或 Scatter GET 事件，返回成功标志。
+- `wait_event(event)` 在当前核内等待原生 PUT 或 GET 事件，返回成功标志。
 - `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
 
 在 A5 上通过 `s.set_config(...)` 配置后续 PUT 和 GET。仅隐式默认提交允许 `defer_wait_event`。
@@ -559,7 +559,7 @@ InCore 复合路径只接受编译期的 `core_num = 1`，其他取值会被直�
 [`39-lower_l2_tensor_collectives.md`](passes/39-lower_l2_tensor_collectives.md)。
 
 **HOST builtin**（`LowerHostTensorCollectives`）：同样的 5 参数调用，在
-`host_orch` 函数中发起时，会按设备下降为 `builtin.tensor.all_to_all_v`——
+`host_orch` 函数中发起时，会降为一个 `builtin.tensor.all_to_all_v` Group——
 一个内核内 TPUT 的 AIV builtin，遵循与 `builtin.tensor.all_to_all` 相同的模式。
 在这一层，`input` 与 `send_counts` 都必须是窗口绑定的 `DistributedTensor`（比
 composite 的 `AsTensorTypeLike` 更严格，这是 HOST 派发代码生成强制要求的——
@@ -633,8 +633,8 @@ InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32�
 
 #### HOST 和 CHIP 多核 AllReduce（`core_num`）
 
-`core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 为每个 rank 下发一个
-内置编排任务。在 CHIP 编排中，
+`core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 提交一个 Group，
+每个 rank 执行其中的一个内置编排任务。在 CHIP 编排中，
 [`LowerL2TensorCollectives`](passes/39-lower_l2_tensor_collectives.md#mesh-allreduce)
 将 mesh 或 [ring](passes/39-lower_l2_tensor_collectives.md#ring-allreduce) 内核作为一个任务插入当前流水线。CHIP 要求数据和信号使用独立、完整且连续的窗口。
 
@@ -816,7 +816,7 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
 标量写入后的 DCCI 会写回整条 64 字节缓存行，不应覆盖相邻 signal 槽位的 credit。
 该补齐同时满足 32 字节远端传输的对齐和尾部空间要求。
 随后 [`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) 会在最终
-`Simplify` 之前把 host-level tensor collectives 降为内部 builtin chip dispatch。
+`Simplify` 之前为每次 HOST 集合通信生成一个 builtin 调用。HOST 代码生成器将每个调用作为一个 Group 提交。
 
 ## 测试
 

@@ -149,8 +149,10 @@ def test_register_eager_invokes_simpler_register(fake_simpler_worker):
     w.close()
 
 
-def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
+@pytest.mark.parametrize("host_tensor_indices", [(), (0,)])
+def test_calendar_pgo_registrations_are_independent(fake_simpler_worker, host_tensor_indices):
     compiled = _fake_compiled("a5sim", "host_build_graph")
+    compiled.runtime_config["host_tensor_indices"] = host_tensor_indices
     cc = compiled.chip_callable
     args = MagicMock()
     compiled._build_orch_args.return_value = (args, [1, 2, 3], False)
@@ -349,17 +351,6 @@ def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_wo
     fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable)
 
 
-def test_hbg_host_tensor_branch_bypasses_plan_cache(fake_simpler_worker):
-    """The chip can read different loop bounds from the same HOST tensor."""
-    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
-    compiled.runtime_config["host_tensor_indices"] = (0,)
-    fake_simpler_worker.register.side_effect = None
-    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
-        handle = worker.register(compiled)
-        handle(1, 2, 3)
-    fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable, disable_pgo=True)
-
-
 def test_hbg_registration_keeps_the_original_callable_alive(fake_simpler_worker):
     """A registration using a private copy must not leave its identity cache key dangling."""
     compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
@@ -367,7 +358,7 @@ def test_hbg_registration_keeps_the_original_callable_alive(fake_simpler_worker)
     fake_simpler_worker.register = lambda target, *, disable_pgo: 77
     original = weakref.ref(compiled.chip_callable)
     with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
-        worker.run(compiled, 1, 2, 3)
+        worker.register(compiled, disable_pgo=True)
         del compiled.chip_callable
         gc.collect()
         assert original() is not None
