@@ -476,7 +476,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       contexts.push_back(domain);
       body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
                     workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", " +
-                    WindowDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
+                    TensorDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";

@@ -89,7 +89,7 @@ def _lower_host_collectives(program):
 # ---------------------------------------------------------------------------
 
 
-def test_host_orch_rejects_create_tensor_in_while():
+def test_host_orch_allocates_within_while_iteration():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
@@ -99,14 +99,16 @@ def test_host_orch_rejects_create_tensor_in_while():
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host(self, x: pl.Tensor[[4], pl.FP32]):
             for (count,) in pl.while_(init_values=(0,)):
-                pl.cond(count < 0)
-                _tmp = pl.create_tensor([4], dtype=pl.FP32)
+                pl.cond(count < 2)
+                tmp = pl.create_tensor([4], dtype=pl.FP32)
+                self.chip(tmp, worker=0)
                 _result = pl.yield_(count + 1)
-            # Even an unreachable yield would turn the entire callback into a generator.
             self.chip(x, worker=0)
 
-    with pytest.raises(ValueError, match="top-level.*while-loop"):
-        _lower(Prog, convert_to_ssa=True)
+    source = _lower(Prog, convert_to_ssa=True)
+    assert source.index("while ") < source.index("with orch.scope():") < source.index("orch.alloc(")
+    assert "yield " not in source
+    compile(source, "<host_orch>", "exec")
 
 
 def test_host_orch_subworker_returns_caller_output(tmp_path):

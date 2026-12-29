@@ -207,6 +207,21 @@ std::string DistributedCodegen::ResolveBuiltinCollective(const CallPtr& op) {
 }
 
 // ============================================================================
+// tensor.create — allocate at the IR statement, inside the active Run and
+// any enclosing control flow. The buffer and its descriptor share one shape.
+// ============================================================================
+REGISTER_DISTRIBUTED_OP(tensor_create, "tensor.create") {
+  auto& dist = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto type = ir::As<ir::TensorType>(op->GetType());
+  INTERNAL_CHECK_SPAN(type, op->span_) << "tensor.create must return a Tensor";
+  const auto shape = dist.LocalImportName("__alloc_shape");
+  const auto dtype = dist.TensorDType(type->dtype_);
+  codegen.Emit(shape + " = " + dist.FormatShapeTuple(type->shape_));
+  const auto args = "(" + shape + ", " + dtype + ")";
+  return "orch.alloc" + args + ".tensor" + args;
+}
+
+// ============================================================================
 // tensor.slice — emit Python tensor indexing.
 //
 // IR form:

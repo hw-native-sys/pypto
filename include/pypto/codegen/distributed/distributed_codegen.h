@@ -130,7 +130,10 @@ class DistributedCodegen : public CodegenBase {
   /// ``wb``.
   [[nodiscard]] std::string GetCommDomainHandleVar(const ir::WindowBufferPtr& wb) const;
 
-  /// Format a DistributedTensor's shape as a Python tuple literal.
+  /// Bind a Simpler dtype constant shared by allocation and dispatch.
+  [[nodiscard]] std::string TensorDType(const DataType& dtype);
+
+  /// Format a tensor shape as a Python tuple literal.
   [[nodiscard]] std::string FormatShapeTuple(const std::vector<ir::ExprPtr>& shape);
 
   /// Emit a dynamic capacity check at a window declaration. Statically fitting
@@ -215,7 +218,6 @@ class DistributedCodegen : public CodegenBase {
   void RequireImport(const std::string& module, std::initializer_list<std::string> names = {});
   [[nodiscard]] std::string BindEnumMember(const std::string& type, const std::string& member,
                                            const std::string& prefix);
-  [[nodiscard]] std::string WindowDType(const DataType& dtype);
   [[nodiscard]] std::string ModulePreamble() const;
   std::string MappedHostView(const std::string& descriptor, const DataType& dtype, bool write);
   std::string ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor = "");
@@ -248,17 +250,6 @@ class DistributedCodegen : public CodegenBase {
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
-  void EmitTensorCreateSpec(const ir::AssignStmtPtr& assign);
-
-  // Pre-init allocation hoisting for HOST orchestrator. tensor.create
-  // statements at the top level of the HOST orchestrator body are emitted
-  // into a separate `_intermediate_specs()` Python function so the
-  // simpler runtime can populate shared-memory tensors *before* w.init()
-  // forks subworker / chip-worker child processes. Allocations made after
-  // fork are not visible to inherited children.
-  void CollectHostOrchHoistableAllocs(const ir::FunctionPtr& host_orch);
-  void EmitIntermediateSpecs(const ir::FunctionPtr& host_orch);
-
   /// Collect AssignStmt defs from a HOST orchestrator body so comm-slot size
   /// lowering can unwrap CSE/SSA temps (e.g. ``t = pld.system.world_size()``)
   /// before the body walk reaches ``VisitStmt_(CommDomainScopeStmtPtr)``, which
@@ -373,11 +364,8 @@ class DistributedCodegen : public CodegenBase {
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 
-  // HOST orchestrator alloc-hoisting state. Populated by
-  // CollectHostOrchHoistableAllocs() before EmitFunction() runs on the HOST
-  // orchestrator; consulted by VisitStmt_(AssignStmt) to skip tensor.create
-  // assignments that have already been declared in _intermediate_specs.
-  std::unordered_set<const ir::AssignStmt*> hoisted_allocs_;
+  // The innermost loop in which a temporary can be reclaimed after each iteration.
+  std::unordered_set<const ir::ControlFlowBody*> allocation_scopes_;
 
   // Tuple-return support: maps (tuple_tmp_var_name, element_index) to the
   // actual Out/InOut parameter tensor local name.  Populated by
