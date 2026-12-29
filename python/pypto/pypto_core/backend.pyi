@@ -182,10 +182,12 @@ class AscendL0Spec:
 def get_ascend_l0_spec(backend: Backend | None = None) -> AscendL0Spec | None: ...
 
 class AscendUrmaSpec:
-    """Ascend URMA scatter scratch requirements."""
+    """Ascend URMA scratch requirements."""
 
     @property
-    def scatter_scratch_bytes(self) -> int: ...
+    def wqe_scratch_bytes(self) -> int:
+        """Size of the Vec tile used to stage WQEs per physical session."""
+        ...
 
 def get_ascend_urma_spec(backend: Backend | None = None) -> AscendUrmaSpec | None:
     """Return the target's Ascend URMA specification when available."""

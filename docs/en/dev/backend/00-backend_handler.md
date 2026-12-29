@@ -65,7 +65,7 @@ A null result means the target does not support that feature.
   and indexed operations, and `AscendLocalSoftwarePipelineSpec` for runtime-bound loops.
 - **950** registers `AscendSimtSpec` for block dimensions, thread limits, and
   register tiers, `AscendRegSpec` for RegScope, VF, and legal register types,
-  `AscendUrmaSpec` for descriptor scratch, `AscendMxSpec` for scale addressing, and `AscendFlatGatherSpec` for full-tile
+  `AscendUrmaSpec` for WQE staging in UB, `AscendMxSpec` for scale addressing, and `AscendFlatGatherSpec` for full-tile
   2D flat-index gather. Without the gather extension, lowering processes one row at a time.
 
 The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.

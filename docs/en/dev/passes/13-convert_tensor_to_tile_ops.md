@@ -547,11 +547,10 @@ validates the box grid of every `pto.alloc_tile` it emits.
 `pld.tile.put_async` and `pld.tile.get_async` ops. The endpoints stay in GM. The
 destination alias, event, session and submission controls are preserved.
 
-For RDMA, the pass inserts a `tile.create` for a `[1, 512]` UINT8 Vec tile at
-`make_session` if scratch is omitted. Each submission through that session or an
-SSA alias uses the same tile as its fifth operand. Both memory planners see the
-workspace lifetime before allocating UB. URMA keeps four operands. The later
-`MaterializeAsyncSessions` pass still handles session merging and event completion.
+For both RDMA and URMA, the transfer keeps its four operands
+`(dst, peer, src, session)`. The pass preserves `make_session` as written,
+including any explicit RDMA scratch. [MaterializeAsyncSessions](43-materialize_async_sessions.md)
+binds the fifth operand to the physical session's UB tile before memory planning.
 
 ## Transpose Lowering
 

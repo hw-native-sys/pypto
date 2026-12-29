@@ -672,13 +672,9 @@ def _build_self_peer(n_ranks: int):
 
 
 def _build_event_self_peer(n_ranks: int, *, use_get: bool):
-    """An explicit Tensor PUT (`pypto_urma_gather_put`) or GET (`pypto_urma_scatter_get`)
-    whose peer is the issuing rank.
+    """Both explicit Tensor transfers must reject the issuing rank as peer.
 
-    `pypto_urma_gather_put`'s guard checked `peer < 0 || peer >= rankNum` but
-    never `peer == rankId`, unlike `pypto_urma_transfer_impl` (the V1
-    adapter, see `_build_self_peer` above). `pypto_urma_scatter_get` (merged
-    #3572) had the identical pre-existing gap.
+    A range check alone would accept the local rank and allow a self-transfer.
     """
 
     @pl.jit.incore
@@ -704,7 +700,7 @@ def _build_event_self_peer(n_ranks: int, *, use_get: bool):
 
 
 def _build_event_session_reuse(n_ranks: int):
-    """Gather-PUT one row to two peers with one reusable session and two deferrals."""
+    """PUT one row to two peers with one reusable session and two deferrals."""
 
     @pl.jit.incore
     def publish(
@@ -798,7 +794,7 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         _fetched, fetch_event = pld.tensor.get_async_event(get_dst, peer, get_src, native)
         _fetch_ok = pld.system.wait_event(fetch_event)
 
-        # The payload under test: a deferred Gather PUT with the untouched default policy.
+        # The payload under test: a deferred PUT with the untouched default policy.
         src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         _after, event = pld.tensor.put_async_event(dst, peer, src, session)
@@ -1353,7 +1349,7 @@ def _make_exchange_case(n_ranks: int) -> st.Case:
 
 
 def _build_put_stress_program(source: str, tile_size: int):
-    return _build_local_async(f"gather_put_{source}_src", "store", tile_size=tile_size)
+    return _build_local_async(f"event_put_{source}_src", "store", tile_size=tile_size)
 
 
 _EXCHANGE_P2_CASE = _make_exchange_case(2)
@@ -1430,7 +1426,7 @@ class TestL3UrmaAsync:
         ),
     )
     def test_event_session_reuse_across_two_peers(self, case_run):
-        """One materialized session services two Gather PUT peers and both deferrals."""
+        """One materialized session services two PUT peers and both deferrals."""
         case_run.assert_passed()
 
     @pytest.mark.multi_card(2)
@@ -1475,12 +1471,12 @@ class TestL3UrmaAsync:
     @pytest.mark.stages("compile")
     @st.cases(*_PUT_STRESS_CASES)
     def test_put_barrier_stress(self, case_run, test_config):
-        """Store a fresh payload and submit Gather PUT in the same kernel.
+        """Store a fresh payload and submit PUT in the same kernel.
 
         Both tile sizes must observe the new payload in every round. Override
         PYPTO_PUT_STRESS_ROUNDS to run more rounds.
         """
-        _check_gather_put_payloads(case_run.compiled, test_config)
+        _check_put_payloads(case_run.compiled, test_config)
 
     @pytest.mark.multi_card(2)
     @pytest.mark.stages("compile")
@@ -1653,16 +1649,16 @@ class TestL3UrmaAsync:
         pytest.param(
             st.case(
                 functools.partial(_build_event_self_peer, 2, use_get=False),
-                name="urma_event_self_peer_gather_put_p2",
+                name="urma_event_self_peer_put_p2",
             ),
-            id="gather_put",
+            id="put",
         ),
         pytest.param(
             st.case(
                 functools.partial(_build_event_self_peer, 2, use_get=True),
-                name="urma_event_self_peer_scatter_get_p2",
+                name="urma_event_self_peer_get_p2",
             ),
-            id="scatter_get",
+            id="get",
         ),
     )
     def test_event_self_peer_fails_loudly(self, case_run, test_config, capfd):
@@ -2356,16 +2352,16 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
     return controlled_get
 
 
-def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, tile_size: int):
+def _build_put_from_scratch(window_rows: int, put_pattern: str, *, tile_size: int):
     """Build the plain-GM PUT cases, including source reuse after a successful wait."""
     SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
-    repeated_put = gather_pattern == "repeat"
-    readonly_put = gather_pattern == "readonly"
-    alias_put = gather_pattern == "alias"
-    wait_put = gather_pattern == "wait"
+    repeated_put = put_pattern == "repeat"
+    readonly_put = put_pattern == "readonly"
+    alias_put = put_pattern == "alias"
+    wait_put = put_pattern == "wait"
 
     @pl.jit.incore
-    def gather_put_from_scratch(
+    def put_from_scratch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         ready: pld.DistributedTensor[[2, 8], pl.INT32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
@@ -2398,20 +2394,20 @@ def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, til
             pld.system.defer_wait_event(next_event, session)
         return scratch, data
 
-    return gather_put_from_scratch
+    return put_from_scratch
 
 
-def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: int = SIZE):
+def _build_local_async(case: str, put_pattern: str = "store", *, tile_size: int = SIZE):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
-    registered_dst = case == "scatter_get_registered_dst"
+    registered_dst = case == "event_get_registered_dst"
     tensor_put = case == "tensor_put_event"
     tensor_get = case in ("tensor_get_event", "tensor_get_wait")
     native_get = case == "tensor_get_wait"
-    gather_from_scratch = case == "gather_put_plain_src"
-    gather = gather_from_scratch or case == "gather_put_registered_src"
-    repeated_put = gather_pattern == "repeat"
-    window_rows = 3 if repeated_put else (2 if registered_dst or gather else 1)
+    use_plain_src = case == "event_put_plain_src"
+    put_to_view = use_plain_src or case == "event_put_registered_src"
+    repeated_put = put_pattern == "repeat"
+    window_rows = 3 if repeated_put else (2 if registered_dst or put_to_view else 1)
     output_rows = 2 if repeated_put else 1
     readback_row = window_rows - output_rows
 
@@ -2476,13 +2472,13 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
             return pld.tensor.get_async(scratch, peer, data)
 
     fetch_local = (
-        _build_controlled_get(nocqe_prefix=case == "scatter_get_nocqe_final", tile_size=SIZE)
-        if case in ("scatter_get_nocqe_final", "scatter_get_batch_commit")
+        _build_controlled_get(nocqe_prefix=case == "event_get_nocqe_final", tile_size=SIZE)
+        if case in ("event_get_nocqe_final", "event_get_batch_commit")
         else get_local
     )
 
     @pl.jit.incore
-    def scatter_get_local(
+    def get_into_window(
         ready: pld.DistributedTensor[[2, 8], pl.INT32],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
@@ -2496,13 +2492,12 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         return data
 
     @pl.jit.incore
-    def gather_put_local(
+    def put_from_window(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         ready: pld.DistributedTensor[[2, 8], pl.INT32],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
-        # The mirror of scatter_get_local: PUT's window-bound endpoint is the
-        # destination, so the offset is taken from dst and re-based onto the peer.
+        # Write the local window's first row to the peer's second row.
         ctx = pld.get_comm_ctx(data)
         session = pld.system.make_session(ctx)
         src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
@@ -2513,7 +2508,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         pld.system.defer_wait_event(event, session)
         return data
 
-    gather_put_from_scratch = _build_gather_put_from_scratch(window_rows, gather_pattern, tile_size=SIZE)
+    put_from_scratch = _build_put_from_scratch(window_rows, put_pattern, tile_size=SIZE)
 
     @pl.jit.incore
     def readback(
@@ -2554,7 +2549,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         readback(transferred, done_signal, out)
 
     @pl.jit
-    def chip_scatter_get(
+    def chip_get_into_window(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
@@ -2564,12 +2559,12 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
     ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = scatter_get_local(ready_signal, initialized)
+        transferred = get_into_window(ready_signal, initialized)
         done_signal = rendezvous(transferred, done)
         readback(transferred, done_signal, out)
 
     @pl.jit
-    def chip_gather_put(
+    def chip_put_to_view(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
@@ -2580,10 +2575,10 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         # Seed a distinct payload so a stale read fails the correctness check.
         initialized = fill(scratch, data)
         ready_signal = rendezvous(initialized, ready)
-        if gather_from_scratch:
-            _, transferred = gather_put_from_scratch(inp, ready_signal, scratch, initialized)
+        if use_plain_src:
+            _, transferred = put_from_scratch(inp, ready_signal, scratch, initialized)
         else:
-            transferred = gather_put_local(inp, ready_signal, initialized)
+            transferred = put_from_window(inp, ready_signal, initialized)
         done_signal = rendezvous(transferred, done)
         readback(transferred, done_signal, out)
 
@@ -2593,11 +2588,11 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         "tensor_get_event": chip_get,
         "tensor_get_wait": chip_get,
         "get_plain_dst": chip_get,
-        "scatter_get_registered_dst": chip_scatter_get,
-        "scatter_get_nocqe_final": chip_get,
-        "scatter_get_batch_commit": chip_get,
-        "gather_put_registered_src": chip_gather_put,
-        "gather_put_plain_src": chip_gather_put,
+        "event_get_registered_dst": chip_get_into_window,
+        "event_get_nocqe_final": chip_get,
+        "event_get_batch_commit": chip_get,
+        "event_put_registered_src": chip_put_to_view,
+        "event_put_plain_src": chip_put_to_view,
     }[case]
 
     @pl.jit.host
@@ -2618,7 +2613,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
     return host_orch
 
 
-def _check_gather_put_payloads(compiled, test_config: RunConfig, *, check_source_reuse: bool = False) -> None:
+def _check_put_payloads(compiled, test_config: RunConfig, *, check_source_reuse: bool = False) -> None:
     """Check every peer payload over successive submissions to one prepared worker."""
     param_infos, _, _ = compiled._get_metadata()
     tile_size = int(param_infos[0].shape[2])
@@ -2654,17 +2649,17 @@ def _check_gather_put_payloads(compiled, test_config: RunConfig, *, check_source
     *[
         pytest.param(
             st.case(
-                functools.partial(_build_local_async, "gather_put_plain_src", pattern),
-                name=f"urma_gather_put_payload_control_{pattern}",
+                functools.partial(_build_local_async, "event_put_plain_src", pattern),
+                name=f"urma_put_payload_control_{pattern}",
             ),
             id=pattern,
         )
         for pattern in ("readonly", "repeat", "alias", "wait")
     ]
 )
-def test_gather_put_payload_control(case_run, test_config):
+def test_put_payload_control(case_run, test_config):
     """Check peer payloads across source aliasing, repeated reads and reuse after a native wait."""
-    _check_gather_put_payloads(
+    _check_put_payloads(
         case_run.compiled, test_config, check_source_reuse=case_run.case.name.endswith("_wait")
     )
 
@@ -2673,15 +2668,15 @@ _SCRATCH_DST_CASES = (
     "tensor_get_event",
     "tensor_get_wait",
     "get_plain_dst",
-    "scatter_get_nocqe_final",
-    "scatter_get_batch_commit",
+    "event_get_nocqe_final",
+    "event_get_batch_commit",
 )
 
 _PLAIN_LOCAL_ENDPOINT_NAMES = (
     "tensor_put_event",
     "put_plain_src",
-    "scatter_get_registered_dst",
-    "gather_put_registered_src",
+    "event_get_registered_dst",
+    "event_put_registered_src",
     *_SCRATCH_DST_CASES,
 )
 
@@ -2727,7 +2722,7 @@ def test_plain_local_async_endpoint(case_run, test_config):
             st.case(
                 functools.partial(
                     _build_controlled_put,
-                    nocqe_prefix=case == "gather_put_nocqe_final",
+                    nocqe_prefix=case == "event_put_nocqe_final",
                     row_loop=case == "session_put_rows",
                     merged_batch=case == "merged_session_batch",
                 ),
@@ -2736,15 +2731,15 @@ def test_plain_local_async_endpoint(case_run, test_config):
             id=case,
         )
         for case in (
-            "gather_put_nocqe_final",
-            "gather_put_batch_commit",
+            "event_put_nocqe_final",
+            "event_put_batch_commit",
             "session_put_rows",
             "merged_session_batch",
         )
     ]
 )
-def test_controlled_gather_put(case_run, test_config):
-    """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
+def test_controlled_put(case_run, test_config):
+    """Controlled contiguous PUT with NoCqe/Final commit and deferred batch publication.
 
     ``status`` is a separate GM buffer, not the transfer destination window, so
     the WAIT boolean is asserted independently of payload equality (issue #3808).

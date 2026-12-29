@@ -461,10 +461,10 @@ c_tile = pl.tile.matmul_acc(acc_tile, a_mat, b_mat)
 `pld.tile.put_async` 和 `pld.tile.get_async`。两端保持在 GM，目标别名、event、
 session 和提交控制参数均保持不变。
 
-RDMA 的 `make_session` 省略 scratch 时，Pass 在构造点插入 `tile.create`，
-创建一个 `[1, 512]` UINT8 Vec tile。通过该 session 或其 SSA 别名提交时，
-第五个操作数都引用同一个 tile，两种内存规划器都能在分配 UB 前看到其生命周期。
-URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 session 合并和事件完成。
+RDMA 和 URMA 都保留 `(dst, peer, src, session)` 四个操作数。
+本 Pass 保留原有的 `make_session` 调用及其显式传入的 RDMA scratch。
+后续由 [MaterializeAsyncSessions](43-materialize_async_sessions.md)
+在内存规划前将第五个操作数绑定到物理 session 的 UB tile。
 
 ## Transpose 下沉
 

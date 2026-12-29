@@ -14,11 +14,20 @@
 
 #include <cstdint>
 
+#include "pypto/ir/comm.h"
 #include "pypto/ir/op_registry.h"
 
 namespace pypto::ir {
 
 inline constexpr int64_t kRdmaScratchBytes = 512;
+// A physical URMA session can stage 32 single-SGE WQEs of 64 bytes each.
+// This also meets PTOAS's 1184-byte minimum for build_urma_session.
+inline constexpr int64_t kUrmaWqeScratchBytes = 2048;
+
+inline bool IsUrmaSession(const CallPtr& call) {
+  constexpr int urma = static_cast<int>(CommEngine::kURMA);
+  return IsOp(call, "pld.system.make_session") && call->GetKwarg<int>("engine", urma) == urma;
+}
 
 template <typename Op>
 inline bool IsTensorEventTransfer(const Op& op) {

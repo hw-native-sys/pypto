@@ -53,7 +53,7 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
 - **910** 注册 `AscendBufferIrSpec` 以支持 Buffer IR 选择、转换及索引操作，并注册
   `AscendLocalSoftwarePipelineSpec` 以支持运行时确定迭代次数的本地软件流水线。
 - **950** 注册 `AscendSimtSpec`（线程块维度、线程数上限及寄存器分档）、
-  `AscendRegSpec`（RegScope、VF 和合法寄存器类型）、`AscendUrmaSpec`（描述符临时空间）、
+  `AscendRegSpec`（RegScope、VF 和合法寄存器类型）、`AscendUrmaSpec`（UB 中暂存 WQE 的空间）、
   `AscendMxSpec`（缩放因子寻址）和 `AscendFlatGatherSpec`（使用扁平索引对整个二维 tile 做 gather）。
   缺少 gather 扩展时，降级过程逐行处理。
 

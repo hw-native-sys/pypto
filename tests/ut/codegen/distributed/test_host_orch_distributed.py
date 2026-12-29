@@ -3159,8 +3159,8 @@ def _primitive_engine_program(
 ):
     mte_source = memory_source if same_domain else ("device" if memory_source == "host" else "host")
     async_get = async_op == "get"
-    scatter_get = async_op == "scatter_get"
-    gather_put = async_op == "gather_put"
+    get_async_event = async_op == "get_async_event"
+    put_async_event = async_op == "put_async_event"
     session_only = async_op == "make_session"
     use_rank_peer = local_peer and rank_count != 1
     async_peer = 0 if rank_count == 1 else 1
@@ -3188,11 +3188,11 @@ def _primitive_engine_program(
             if enable_engines:
                 if session_only:
                     _session = pld.system.make_session(ctx)
-                elif gather_put:
+                elif put_async_event:
                     session = pld.system.make_session(ctx)
                     _, event = pld.tensor.put_async_event(async_window, async_peer, mte_window, session)
                     pld.system.defer_wait_event(event, session)
-                elif scatter_get:
+                elif get_async_event:
                     session = pld.system.make_session(ctx)
                     mte_window, event = pld.tensor.get_async_event(
                         mte_window, async_peer, async_window, session
@@ -3291,7 +3291,7 @@ def test_primitive_remote_engines_different_domains(mte_op, async_op):
     assert code.count("orch.get_or_allocate_domain(") == 2
 
 
-@pytest.mark.parametrize("async_op", ["get", "put", "scatter_get", "gather_put"])
+@pytest.mark.parametrize("async_op", ["get", "put", "get_async_event", "put_async_event"])
 @pytest.mark.parametrize("same_domain", [False, True])
 def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
     # The async local operand is also the MTE remote operand. Only the async
@@ -3308,7 +3308,7 @@ def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_scatter_get_requires_urma_only_on_source(tmp_path):
+def test_get_async_event_requires_urma_only_on_source(tmp_path):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)

@@ -36,11 +36,12 @@ HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 即使 HOST 另外分配了本地窗口，编译也会报错。
 
 A3 RDMA 事件传输要求两个端点窗口处于同一个 RDMA 域。
-在 A5 上，Tensor 层的 `put_async`、`get_async` 和 Scatter `pld.tensor.get_async_event` 要求远端操作数使用 URMA。
-A5 Gather `pld.tensor.put_async_event` 要求目标窗口使用 URMA。本地源窗口可属于任意通信域，其引擎需求取决于该窗口参与的其他操作。
-Gather session 使用目标窗口所属的通信域。`remote_load`/`remote_store` 和
-`put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。同一分配同时需要两者
-时直接报错，不分析 peer rank；同一分配的两个 view 不能靠拆域解决冲突。
+在 A5 上，`pld.tensor.put_async` 和 `pld.tensor.put_async_event` 要求目标窗口使用 URMA，
+`pld.tensor.get_async` 和 `pld.tensor.get_async_event` 要求源窗口使用 URMA。
+显式 session 使用远端窗口所属的通信域。本地端点可属于任意通信域，其引擎需求取决于参与的其他操作。
+
+`remote_load`/`remote_store` 和 `put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。
+同一分配同时需要 MTE 和 URMA 时直接报错，与 peer rank 无关。同一分配的两个 view 不能靠拆域解决冲突。
 MTE 只是编译器内部分类，不是运行时 workspace engine 名称。
 
 通信域按 **设备覆盖范围、内存来源和引擎** 分组。MTE、URMA、CCU_SCHED 和 CCU_MS
