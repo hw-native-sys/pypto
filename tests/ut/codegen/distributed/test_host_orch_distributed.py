@@ -1634,9 +1634,9 @@ def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_worker
     chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
     namespace["host"](
         controller,
+        Mock(tensor=Mock(side_effect=[Mock(shapes=(7, 3))])),
         None,
-        None,
-        tensors={"x": Mock(shapes=(7, 3))},
+        tensors={},
         callables={"init": chip, "builtin.tensor.allreduce__sum__fp32": chip},
         sub_ids={},
         _keep=[],
@@ -3538,7 +3538,7 @@ def _host_spmd_source(program, *, host_read=False):
 def test_host_access_strided_assemble(host_orch_worker, dtype, out_dtype):
     """Use a HOST read to place only the valid rectangle in a strided output."""
     import torch  # noqa: PLC0415
-    from simpler.task_interface import DataType  # noqa: PLC0415
+    from simpler.task_interface import DataType, TaskArgs, TensorArgType  # noqa: PLC0415
 
     program = pl.parse(f"""@pl.program
 class Program:
@@ -3572,21 +3572,23 @@ class Program:
     src[3] = 128 if dtype == "INT32" else -3
     dst = torch.full((2, 4, 10), -1, dtype=out_torch_dtype).share_memory_()
     positions = host_orch_worker.create_buffer(8)
-    tensors = {
-        "src__ssa_v0": host_orch_worker.make_tensor_arg(src, (2, 6), wire_dtype)[:, 1::2],
-        "out__ssa_v0": host_orch_worker.make_tensor_arg(dst, tuple(dst.shape), out_wire_dtype)[:, :, 1::2],
-        "positions__ssa_v0": positions.tensor((2,), DataType.INT32),
-    }
+    inputs = TaskArgs()
+    inputs.add_tensor(host_orch_worker.make_tensor_arg(src, (2, 6), wire_dtype)[:, 1::2])
+    inputs.add_tensor(positions.tensor((2,), DataType.INT32))
+    inputs.add_tensor(
+        host_orch_worker.make_tensor_arg(dst, tuple(dst.shape), out_wire_dtype)[:, :, 1::2],
+        TensorArgType.INOUT,
+    )
 
     def graph(orch, args, cfg):
-        namespace["host"](orch, args, cfg, tensors=tensors, callables={}, sub_ids={}, _keep=[], world_size=1)
+        namespace["host"](orch, args, cfg, tensors={}, callables={}, sub_ids={}, _keep=[], world_size=1)
 
     entry = host_orch_worker.register(graph, kind="orch")
     for start in (0, 3):
         dst.fill_(-1)
         with positions.host_view() as data:
             data.cast("B").cast("i")[1] = start
-        host_orch_worker.run(entry)
+        host_orch_worker.run(entry, args=inputs)
         expected = torch.full_like(dst, -1)
         expected[1, 1:3, 1 + 2 * start : 1 + 2 * (start + 2) : 2] = src.reshape(2, 6)[:, 1:5:2]
         assert torch.equal(dst, expected)
@@ -3639,7 +3641,7 @@ class Program:
             Mock(wraps=orch, submit_next_level_group=Mock()),
             args,
             config,
-            tensors={"values__ssa_v0": wire},
+            tensors={},
             callables={"chip": object()},
             sub_ids={},
             _keep=[],
@@ -3647,7 +3649,9 @@ class Program:
         )
 
     entry = host_orch_worker.register(graph, kind="orch")
-    host_orch_worker.run(entry)
+    inputs = interface.TaskArgs()
+    inputs.add_tensor(wire)
+    host_orch_worker.run(entry, args=inputs)
     host_orch_worker.release_buffer(buffer)
     shared, local = plan.add_scalar.call_args_list
     assert shared.args == (-2.0,)
@@ -3661,7 +3665,7 @@ def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
     import torch  # noqa: PLC0415
     from simpler.callable_identity import CallableHandle  # noqa: PLC0415
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
-    from simpler.task_interface import DataType  # noqa: PLC0415
+    from simpler.task_interface import DataType, TaskArgs  # noqa: PLC0415
 
     @pl.program
     class Program:
@@ -3714,7 +3718,7 @@ def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
             target,
             args,
             config,
-            tensors={"counts__ssa_v0": wire, "base__ssa_v0": base},
+            tensors={},
             callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
             sub_ids={},
             _keep=[],
@@ -3729,7 +3733,10 @@ def test_host_spmd_per_rank_scalars(monkeypatch, host_orch_worker):
     ]:
         view.copy_(torch.tensor(values))
         sink.reset_mock()
-        host_orch_worker.run(entry)
+        inputs = TaskArgs()
+        inputs.add_tensor(wire)
+        inputs.add_scalar(base)
+        host_orch_worker.run(entry, args=inputs)
         sink.submit_next_level_group.assert_called_once()
         _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
         assert targets == [2, 0, 3]
@@ -3771,13 +3778,12 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
         exec(source, namespace)
     namespace["host"](
         MagicMock(),
+        Mock(
+            tensor=Mock(side_effect=[SimpleNamespace(shapes=(8, 8), strides=(16, 1))]),
+            scalar=Mock(side_effect=[6, 2]),
+        ),
         None,
-        None,
-        tensors={
-            "x__ssa_v0": SimpleNamespace(shapes=(8, 8), strides=(16, 1)),
-            "start__ssa_v0": 6,
-            "step__ssa_v0": 2,
-        },
+        tensors={},
         callables={"chip": object()},
         sub_ids={},
         _keep=[],
@@ -3920,9 +3926,9 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     def invoke():
         namespace["host"](
             MagicMock(),
+            Mock(tensor=Mock(side_effect=[dense, *weights])),
             None,
-            None,
-            tensors={"x__ssa_v0": dense, "w__ssa_v0": weights},
+            tensors={},
             callables={"chip": object()},
             sub_ids={},
             _keep=[],
@@ -3936,7 +3942,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     assert row.kwargs["shape"] == (8,)
     assert row.kwargs["strides"] == (1,)
     assert row.kwargs["rank_stride_bytes"] == 32
-    assert array.args[0] is weights
+    assert array.args[0] == tuple(weights)
     assert array.kwargs == {"name": "w__ssa_v0"}
     dense.shapes = (1, 8)
     with pytest.raises(ValueError, match="requires 2 rows"):
@@ -4144,9 +4150,9 @@ class Program:
     chip = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
     namespace["host"](
         Orchestrator(sink),
+        Mock(scalar=Mock(side_effect=[17])),
         None,
-        None,
-        tensors={"n__ssa_v0": 17},
+        tensors={},
         callables={"chip": chip},
         sub_ids={},
         _keep=[],

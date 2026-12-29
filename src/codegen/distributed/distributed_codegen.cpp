@@ -67,12 +67,6 @@ namespace codegen {
 namespace {
 constexpr const char kCommDomainHandlePrefix[] = "__";
 
-// A HOST array binds one local for the entire descriptor tuple.
-// Distributed windows have their own handle/slot path.
-bool IsHostTensorBinding(const ir::TypePtr& type) {
-  return ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type);
-}
-
 std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
   return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
 }
@@ -440,32 +434,61 @@ void DistributedCodegen::EmitExternalDomainResolver() {
   emitter_.EmitLine("");
 }
 
-void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
-  // Simpler must see get_domain once per distinct reference in every Run.
-  const auto cache = LocalImportName("__run_domains");
-  const auto resolve = LocalImportName("_resolve_domain");
-  emitter_.EmitLine(cache + " = {}");
+std::string DistributedCodegen::UnpackScalar(const DataType& dtype, size_t index) {
+  // TaskArgs exposes zero-extended bits. Match _typed_scalar's wire widths,
+  // including promotion of FP16 and BF16 to FP32.
+  const auto bits = "_args.scalar(" + std::to_string(index) + ")";
+  if (dtype == DataType::BOOL) return "(" + bits + " != 0)";
+  if (dtype.IsUnsignedInt()) return bits;
+  if ((dtype.IsSignedInt() && dtype.GetBit() >= 8) || dtype == DataType::INDEX) {
+    RequireImport("ctypes", {});
+    const auto width = dtype == DataType::INDEX ? 64 : dtype.GetBit();
+    return LocalImportName("ctypes") + ".c_int" + std::to_string(width) + "(" + bits + ").value";
+  }
+  CHECK(dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32)
+      << "Unsupported HOST scalar type: " << dtype.ToString();
+  RequireImport("struct", {});
+  return LocalImportName("struct") + ".unpack('<f', " + bits + ".to_bytes(4, 'little'))[0]";
+}
+
+void DistributedCodegen::EmitParameterBindings(const ir::FunctionPtr& func) {
+  // Tensor and scalar slots each follow signature order. Arrays occupy a
+  // contiguous run of tensor slots and bind one tuple for the entire body.
+  size_t tensor_offset = 0;
+  auto tensor = [&]() { return "_args.tensor(" + std::to_string(tensor_offset++) + ")"; };
   size_t scalar_offset = 0;
   std::vector<size_t> windows;
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     const auto type = param->GetType();
-    if (ir::IsA<ir::CommCtxType>(type)) break;
+    if (!windows.empty() && ir::IsA<ir::CommCtxType>(type)) break;
     const auto name = GetVarName(param);
     if (ir::IsA<ir::DistributedTensorType>(type)) {
       windows.push_back(i);
       emitter_.EmitLine("__index_" + std::to_string(i) + " = _args.scalar(" +
                         std::to_string(scalar_offset++) + ")");
-    } else if (ir::IsA<ir::ScalarType>(type)) {
-      // Preserve the typed host value for Python control flow. TaskArgs.scalar() exposes raw uint64 bits.
-      ++scalar_offset;
-      emitter_.EmitLine(name + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
+    } else if (auto scalar = ir::As<ir::ScalarType>(type)) {
+      emitter_.EmitLine(name + " = " + UnpackScalar(scalar->dtype_, scalar_offset++));
+    } else if (auto array = ir::As<ir::TensorArrayType>(type)) {
+      std::string elements;
+      for (int64_t j = 0; j < array->extent_; ++j) {
+        if (j) elements += ", ";
+        elements += tensor();
+      }
+      emitter_.EmitLine(name + " = (" + elements + ",)");
+    } else if (ir::IsA<ir::CommCtxType>(type)) {
+      emitter_.EmitLine(name + " = _args.scalar(" + std::to_string(scalar_offset++) + ")");
     } else {
-      CHECK_SPAN(IsHostTensorBinding(type), param->span_) << "Unsupported HOST entry parameter";
-      emitter_.EmitLine(name + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
+      CHECK_SPAN(ir::IsA<ir::TensorType>(type), param->span_) << "Unsupported HOST entry parameter";
+      emitter_.EmitLine(name + " = " + tensor());
     }
   }
 
+  if (windows.empty()) return;
+  // Simpler must see get_domain once per distinct reference in every Run.
+  const auto cache = LocalImportName("__run_domains");
+  const auto resolve = LocalImportName("_resolve_domain");
+  emitter_.EmitLine(cache + " = {}");
   // The CommCtx suffix has one three-scalar domain reference for each window, in declaration order.
   for (const auto i : windows) {
     const auto id = std::to_string(i);
@@ -581,11 +604,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     persistent_var_ = preserve_option("persistent");
     rdma_config_var_ = preserve_option("_rdma_config");
   }
-  if (external) {
-    EmitExternalWindowArgs(func);
-  } else {
-    EmitParameterBindings(func);
-  }
+  EmitParameterBindings(func);
 
   // For HOST orchestrators, pre-collect AssignStmt defs so the upcoming
   // ``VisitStmt_(CommDomainScopeStmtPtr)`` can unwrap CSE / SSA-hoisted
@@ -1116,12 +1135,6 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
     collector.VisitStmt(func->body_);
     for (const auto* var : collector.var_defs_ordered) reserve(var);
     for (const auto* var : collector.var_uses_ordered) reserve(var);
-  }
-}
-
-void DistributedCodegen::EmitParameterBindings(const ir::FunctionPtr& func) {
-  for (const auto& param : func->params_) {
-    emitter_.EmitLine(GetVarName(param) + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
   }
 }
 

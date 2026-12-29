@@ -228,7 +228,7 @@ class DistributedCodegen : public CodegenBase {
                          const std::string& capacity);
   [[nodiscard]] std::string DomainRanksExpr(const std::string& domain) const;
   void EmitExternalDomainResolver();
-  void EmitExternalWindowArgs(const ir::FunctionPtr& func);
+  [[nodiscard]] std::string UnpackScalar(const DataType& dtype, size_t index);
   void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);
   void EmitEntryFunction();

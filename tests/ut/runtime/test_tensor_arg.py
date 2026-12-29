@@ -315,6 +315,15 @@ def test_host_tensor_delegates_to_simpler():
     assert result is sentinel
 
 
+def _entry_args(*tensors):
+    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+
+    args = TaskArgs()
+    for tensor in tensors:
+        args.add_tensor(tensor)
+    return args
+
+
 def _submit_host_arg(wire, *, control=True):
     from types import SimpleNamespace  # noqa: PLC0415
 
@@ -340,9 +349,9 @@ def _submit_host_arg(wire, *, control=True):
     submit = MagicMock()
     module["host"](
         SimpleNamespace(submit_next_level=submit, scope=nullcontext),
+        _entry_args(wire),
         None,
-        None,
-        tensors={"x": wire},
+        tensors={},
         callables={"chip": 1},
         sub_ids={},
         _keep=[],
@@ -462,9 +471,9 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
             ):
                 module["host"](
                     SimpleNamespace(submit_next_level=submit, scope=nullcontext),
-                    None,
+                    _entry_args(bound["x"], bound["y"]),
                     SimpleNamespace(output_prefix=None),
-                    tensors=bound,
+                    tensors={},
                     callables=chips,
                     sub_ids={},
                     _keep=[],
@@ -640,7 +649,7 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name, host_or
             target,
             args,
             config,
-            tensors={"x": wire},
+            tensors={},
             callables={"chip": 1},
             sub_ids={},
             _keep=[],
@@ -653,7 +662,7 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name, host_or
         for count in (2, 1):
             storage[2, 3] = count
             ranks.clear()
-            host_orch_worker.run(entry)
+            host_orch_worker.run(entry, args=_entry_args(wire))
             assert ranks == [1 - r for r in range(count)]
 
 
@@ -682,9 +691,9 @@ def test_host_assemble_maps_strided_aliases_without_setup(host_orch_worker):
         def run(x, out):
             module["host"](
                 orch,
-                args,
+                _entry_args(x, out),
                 config,
-                tensors={"x": x, "out": out},
+                tensors={},
                 callables={},
                 sub_ids={},
                 _keep=[],
