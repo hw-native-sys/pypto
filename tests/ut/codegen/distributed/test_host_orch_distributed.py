@@ -132,7 +132,7 @@ def test_host_orch_subworker_returns_caller_output(tmp_path):
     compiled = ir.compile(Prog, output_dir=str(tmp_path), dump_passes=False, skip_ptoas=True)
     code = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
     assert code.count(".add_tensor(") == 2
-    assert '.add_tensor(tensors["dst__ssa_v0"], TensorArgType.OUTPUT_EXISTING)' in code
+    assert '.add_tensor(tensors["dst__ssa_v0"], _TENSOR_OUTPUT_EXISTING)' in code
     assert 'tensors["result__ssa_v0"] = tensors["dst__ssa_v0"]' in code
 
 
@@ -291,7 +291,7 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
     # the alloc op's LHS name_hint (``data_buf``).
     assert re.search(
         r'__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers\["data_buf"\]\.tensor\('
-        r"shapes=\(64,\), dtype=DataType\.FLOAT32\)",
+        r"shapes=\(64,\), dtype=_DTYPE_FLOAT32\)",
         code,
     ), code
     # Trailing per-DistributedTensor ctx scalar — same rank index as
@@ -369,7 +369,7 @@ def test_symbolic_window_slot_emits_capacity_guard(dim_name):
         for i, n in enumerate(host.body)
         if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__view_shape"
     )
-    imports = [stmt for stmt in host.body[:start] if isinstance(stmt, ast.Import)]
+    imports = [stmt for stmt in tree.body if isinstance(stmt, ast.Import)]
     rank_map = next(
         n
         for n in host.body
@@ -454,7 +454,7 @@ def test_two_dist_tensor_formals_emit_two_explicit_ctx_scalars():
     # Two Buffer.tensor lines — one per DistributedTensor formal.
     cont_makes = re.findall(
         r'__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers\["([^"]+)"\]\.tensor\('
-        r"shapes=(\([^)]*\)), dtype=DataType\.([A-Z0-9]+)\)",
+        r"shapes=(\([^)]*\)), dtype=_DTYPE_([A-Z0-9]+)\)",
         code,
     )
     assert len(cont_makes) == 2, code
@@ -1007,7 +1007,8 @@ def test_shared_domain_does_not_serialize_independent_windows():
     assert code.count("orch.get_or_allocate_domain(") == 1
     assert code.count("orch.submit_next_level(") == 2
     assert code.count(".add_tensor(") == 2
-    assert "TensorArgType.INOUT" not in code
+    assert code.count("dtype=_DTYPE_FLOAT32))") == 2
+    assert "TensorArgType" not in code
     assert ".add_dep_wait(" not in code
 
 
@@ -2076,10 +2077,11 @@ def test_barrier_preserves_real_signal_dependencies():
 
     code, _ = _lower_host_collectives(Prog)
     assert code.count(".add_tensor(") == 5
-    assert re.findall(r'\.add_tensor\(.*"signal_buf".*TensorArgType\.(\w+)', code) == [
+    # The final read uses Simpler's default INPUT tag.
+    assert re.findall(r'\.add_tensor\(.*"signal_buf".*?_DTYPE_INT32\)(?:, _TENSOR_(\w+))?', code) == [
         "INOUT",
         "INOUT",
-        "INPUT",
+        "",
     ], code
 
 
@@ -3530,6 +3532,9 @@ def _host_spmd_source(program, *, host_read=False):
     ir.assert_structural_equal(program, pl.parse(ir.python_print(program, format=False)))
     source = _lower(program)
     compile(source, "host_spmd.py", "exec")
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            assert node.col_offset == 0
     assert "make_tensor_arg" not in source and "pypto.runtime" not in source
     assert ("torch" in source) == host_read
     return source
@@ -3651,9 +3656,10 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
         isinstance(node, ast.FunctionDef) and node.name != "host" for node in ast.walk(ast.parse(source))
     )
     namespace = {}
-    exec(source, namespace)
     plan = Mock()
-    monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, "GroupTaskArgs", lambda: plan)
+        exec(source, namespace)
     namespace["host"](
         Mock(),
         None,
@@ -3736,8 +3742,9 @@ def test_host_spmd_static_scalar_tuple_does_not_emit_a_rank_loop():
     assert (256, 128, 0) in helper.co_consts
 
 
-def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
-    width = pl.dynamic("GroupTaskArgs")
+@pytest.mark.parametrize("dim_name", ["GroupTaskArgs", "_TENSOR_OUTPUT_EXISTING"])
+def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents(dim_name):
+    width = pl.dynamic(dim_name)
 
     @pl.program
     class Program:
@@ -3757,8 +3764,14 @@ def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():
 
     source = _host_spmd_source(Program)
     assert ".shapes[1]" in source
-    assert "from simpler.task_interface import GroupTaskArgs as GroupTaskArgs_" in source
-    assert " = GroupTaskArgs_()" in source
+    if dim_name == "GroupTaskArgs":
+        assert re.search(
+            r"^from simpler\.task_interface import .*GroupTaskArgs as GroupTaskArgs_\b", source, re.M
+        )
+        assert " = GroupTaskArgs_()" in source
+    else:
+        assert "_TENSOR_OUTPUT_EXISTING_ = TensorArgType.OUTPUT_EXISTING" in source
+        assert ", _TENSOR_OUTPUT_EXISTING_, name=" in source
     assert source.count(".add_tensor(") == 2
     assert source.count(".shapes[1:]") == 2
     assert source.count(".strides[1:]") == 2
@@ -3787,9 +3800,11 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
                 self.chip(x[r], w[r])
 
     namespace = {}
-    exec(_host_spmd_source(Program), namespace)
     plan = Mock()
-    monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
+    source = _host_spmd_source(Program)
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, "GroupTaskArgs", lambda: plan)
+        exec(source, namespace)
     dense = SimpleNamespace(shapes=(2, 8), strides=(16, 1))
     weights = container(SimpleNamespace(shapes=(8,)) for _ in range(2))
 
@@ -3807,6 +3822,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
 
     invoke()
     row, array = plan.add_tensor.call_args_list
+    assert len(row.args) == len(array.args) == 1  # Default INPUT for dense and array arguments.
     assert row.args[0] is dense
     assert row.kwargs["shape"] == (8,)
     assert row.kwargs["strides"] == (1,)
@@ -3880,6 +3896,16 @@ def test_host_spmd_mixed_dispatch_uses_signature_for_binding():
     assert "_spmd_tensor_params" not in source
     assert "orch.submit_next_level(" in source
     assert source.count("orch.submit_next_level_group(") == 2
+    # Both regular and group submissions default to INPUT, even with keyword arguments.
+    assert "TensorArgType" not in source
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_tensor"
+    ]
+    assert [len(call.args) for call in calls] == [1, 1, 1]
 
 
 def test_host_spmd_six_dimensional_source_passes_five_dimensional_view():
@@ -3978,7 +4004,7 @@ def test_host_spmd_builds_one_template_in_logical_rank_order():
     assert source.count(".add_tensor(") == 3
     assert source.count(".add_scalar((0, 1, 2, 3))") == 1
     assert "_workers = [2, 0, 6, 4]" in source
-    assert "TensorArgType.OUTPUT_EXISTING" in source
+    assert ", _TENSOR_OUTPUT_EXISTING," in source
     assert "((1, 8), (3, 0), (-1, 0), (0,))" in source
     assert not any(isinstance(node, (ast.For, ast.comprehension)) for node in ast.walk(ast.parse(source)))
 
@@ -4062,8 +4088,11 @@ def test_host_spmd_submit_dep_and_output_chain():
     assert "_workers = [0, 1]" in source and "_workers = [1, 0]" in source
     assert "first__ssa_v0 = _ta_0_handle" in source
     assert "_ta_1.add_dep_wait(first__ssa_v0)" in source
-    assert "_ta_0_t0, TensorArgType.OUTPUT_EXISTING" in source
-    assert "_ta_1_t0, TensorArgType.INOUT" in source
+    assert "_ta_0_t0, _TENSOR_OUTPUT_EXISTING" in source
+    assert "_ta_1_t0, _TENSOR_INOUT" in source
+    assert source.count("TensorArgType.") == 2
+    assert "_TENSOR_OUTPUT_EXISTING = TensorArgType.OUTPUT_EXISTING" in source
+    assert "_TENSOR_INOUT = TensorArgType.INOUT" in source
 
 
 @pytest.mark.parametrize(

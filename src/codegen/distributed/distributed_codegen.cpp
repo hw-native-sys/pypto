@@ -141,6 +141,9 @@ std::string DistributedCodegen::Generate(
   host_tensor_indices_ = host_tensor_indices;
   world_size_var_ = "world_size";
   emitter_.Clear();
+  module_imports_.clear();
+  module_constants_.clear();
+  local_names_.clear();
   workers_.clear();
   orchestrators_.clear();
   entry_func_ = nullptr;
@@ -176,8 +179,9 @@ std::string DistributedCodegen::Generate(
   CHECK(!workers_.empty() || !orchestrators_.empty())
       << "Program has no distributed functions (no functions with level/role metadata)";
 
-  EmitImports();
-  emitter_.EmitLine("");
+  RequireImport("simpler.task_interface", {"CommBufferSpec", "TaskArgs"});
+  if (!host_tensor_indices_.empty())
+    RequireImport("simpler.task_interface", {"AddressSpace", "TensorTransfer"});
 
   // Emit the highest-level orchestrator as the entry function.
   // In an L3 program, this is the HOST Orchestrator.
@@ -214,7 +218,7 @@ std::string DistributedCodegen::Generate(
     EmitEntryMarker("entry");
   }
 
-  return emitter_.GetCode();
+  return ModulePreamble() + emitter_.GetCode();
 }
 
 ir::CommDomainScopeStmtPtr DistributedCodegen::ScopeForWindowBuffer(const ir::WindowBufferPtr& wb) const {
@@ -324,11 +328,42 @@ std::vector<ir::FunctionPtr> DistributedCodegen::SortFunctionsByRoleAndLevel() c
 // Code structure emission
 // ========================================================================
 
-void DistributedCodegen::EmitImports() {
-  emitter_.EmitLine("from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType");
-  if (!host_tensor_indices_.empty()) {
-    emitter_.EmitLine("from simpler.task_interface import AddressSpace, TensorTransfer");
+void DistributedCodegen::RequireImport(const std::string& module, std::initializer_list<std::string> names) {
+  module_imports_[module].insert(names);
+}
+
+std::string DistributedCodegen::BindEnumMember(const std::string& type, const std::string& member,
+                                               const std::string& prefix) {
+  // Enum attribute lookup repeats for every unrolled tensor in a group.
+  RequireImport("simpler.task_interface", {type});
+  const auto name = LocalImportName(prefix + member);
+  module_constants_.emplace(name, LocalImportName(type) + "." + member);
+  return name;
+}
+
+std::string DistributedCodegen::WindowDType(const DataType& dtype) {
+  return BindEnumMember("DataType", DataTypeToSimplerEnum(dtype), "_DTYPE_");
+}
+
+std::string DistributedCodegen::ModulePreamble() const {
+  std::ostringstream out;
+  for (const auto& [module, names] : module_imports_) {
+    if (names.empty()) {
+      out << "import " << ImportAs(module) << '\n';
+      continue;
+    }
+    out << "from " << module << " import ";
+    const char* separator = "";
+    for (const auto& name : names) {
+      out << separator << ImportAs(name);
+      separator = ", ";
+    }
+    out << '\n';
   }
+  out << '\n';
+  for (const auto& [name, value] : module_constants_) out << name << " = " << value << '\n';
+  if (!module_constants_.empty()) out << '\n';
+  return out.str();
 }
 
 std::string DistributedCodegen::ChipSubmitExpr(const std::string& name, const std::string& args,
@@ -391,10 +426,8 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   emitter_.AppendRaw(spmd_helpers_.GetCode());
   // Dynamic dimensions retain their source names after SSA and can shadow
   // builtins used by window guards (min) and CPU views (sum, zip).
-  // External windows bind their ranks before the body and import builtins there.
-  if (external_windows_.empty() &&
-      (has_internal_domains_ || has_capacity_guard_ || !host_view_var_.empty())) {
-    emitter_.EmitLine("import " + ImportAs("builtins"));
+  if (has_internal_domains_ || has_capacity_guard_ || !host_view_var_.empty()) {
+    RequireImport("builtins");
   }
   if (host_view_var_.empty()) {
     emitter_.AppendRaw(prefix.GetCode());
@@ -405,12 +438,11 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   // offset and strides on every access, including aliases in nested loops.
   const auto registry = host_view_var_ + "_imports";
   const auto builtins = LocalImportName("builtins");
-  emitter_.EmitLine("from contextlib import " + ImportAs("closing"));
-  emitter_.EmitLine("import " + ImportAs("torch"));
-  emitter_.EmitLine("from simpler.buffer import " + ImportAs("AddressSpace") + ", " +
-                    ImportAs("BufferCapability") + ", " + ImportAs("ImportContext") + ", " +
-                    ImportAs("ImportRegistry") + ", " + ImportAs("MappedArg"));
-  emitter_.EmitLine("from simpler.comm_endpoints import " + ImportAs("HOST_CPU"));
+  RequireImport("contextlib", {"closing"});
+  RequireImport("torch");
+  RequireImport("simpler.task_interface", {"AddressSpace"});
+  RequireImport("simpler.buffer", {"BufferCapability", "ImportContext", "ImportRegistry", "MappedArg"});
+  RequireImport("simpler.comm_endpoints", {"HOST_CPU"});
   emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
                     LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
                     "))) as " + registry + ":");
@@ -437,18 +469,37 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   }
 }
 
-void DistributedCodegen::EmitDomainRanks(const std::string& domain) {
+std::string DistributedCodegen::DomainRanksExpr(const std::string& domain) const {
   // Dispatch selects a logical Worker ID. Window storage and device contexts
   // follow domain rank order. A borrowed domain grants only the local contexts.
-  emitter_.EmitLine(LocalImportName(domain + "_ranks") + " = {w: i for i, w in " +
-                    LocalImportName("builtins") + ".enumerate(" + domain + ".workers)} or " +
-                    "{w: c.domain_rank for w, c in " + domain + ".contexts.items()}");
+  return "{w: i for i, w in " + LocalImportName("builtins") + ".enumerate(" + domain + ".workers)} or " +
+         "{w: c.domain_rank for w, c in " + domain + ".contexts.items()}";
+}
+
+void DistributedCodegen::EmitExternalDomainResolver() {
+  RequireImport("builtins");
+  RequireImport("simpler.task_interface", {"CommDomainRef"});
+  // The three raw uint64 fields identify a domain before the owner is decoded.
+  // Distinct windows share the handle and worker mapping, but keep their own buffer slots.
+  emitter_.EmitLine("def " + LocalImportName("_resolve_domain") +
+                    "(orch, cache, owner, domain_id, generation):");
+  emitter_.EmitLine("    key = (owner, domain_id, generation)");
+  emitter_.EmitLine("    entry = cache.get(key)");
+  emitter_.EmitLine("    if entry is None:");
+  emitter_.EmitLine("        ref = " + LocalImportName("CommDomainRef") +
+                    "(owner.to_bytes(8, 'little'), domain_id, generation)");
+  emitter_.EmitLine("        domain = orch.get_domain(ref)");
+  emitter_.EmitLine("        ranks = " + DomainRanksExpr("domain"));
+  emitter_.EmitLine("        entry = cache[key] = (domain, ranks)");
+  emitter_.EmitLine("    return entry");
+  emitter_.EmitLine("");
 }
 
 void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
-  emitter_.EmitLine("import " + ImportAs("builtins"));
-  emitter_.EmitLine("from simpler.task_interface import CommDomainRef");
-  emitter_.EmitLine("__run_domains = {}");
+  // Simpler must see get_domain once per distinct reference in every Run.
+  const auto cache = LocalImportName("__run_domains");
+  const auto resolve = LocalImportName("_resolve_domain");
+  emitter_.EmitLine(cache + " = {}");
   size_t scalar_offset = 0;
   std::vector<size_t> windows;
   for (size_t i = 0; i < func->params_.size(); ++i) {
@@ -476,18 +527,14 @@ void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
   // The CommCtx suffix has one three-scalar domain reference for each window, in declaration order.
   for (const auto i : windows) {
     const auto id = std::to_string(i);
-    const auto ref = "__ref_" + id;
     const auto domain = "__domain_" + id;
     const auto index = "__index_" + id;
     const auto slot = "__slot_" + id;
-    emitter_.EmitLine(ref + " = CommDomainRef(_args.scalar(" + std::to_string(scalar_offset) +
-                      ").to_bytes(8, 'little'), _args.scalar(" + std::to_string(scalar_offset + 1) +
-                      "), _args.scalar(" + std::to_string(scalar_offset + 2) + "))");
+    emitter_.EmitLine(domain + ", " + LocalImportName(domain + "_ranks") + " = " + resolve + "(orch, " +
+                      cache + ", _args.scalar(" + std::to_string(scalar_offset) + "), _args.scalar(" +
+                      std::to_string(scalar_offset + 1) + "), _args.scalar(" +
+                      std::to_string(scalar_offset + 2) + "))");
     scalar_offset += 3;
-    emitter_.EmitLine("if " + ref + " not in __run_domains:");
-    emitter_.EmitLine("    __run_domains[" + ref + "] = orch.get_domain(" + ref + ")");
-    emitter_.EmitLine(domain + " = __run_domains[" + ref + "]");
-    EmitDomainRanks(domain);
     emitter_.EmitLine(slot + " = " + domain + ".buffers[" + index + "].name");
   }
 }
@@ -526,6 +573,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   bool is_sub_worker = func->role_.has_value() && *func->role_ == ir::Role::SubWorker;
   is_worker_context_ = is_sub_worker;
 
+  ReserveLocalNames(func);
   external_windows_.clear();
   const bool external =
       std::any_of(func->params_.begin(), func->params_.end(),
@@ -551,6 +599,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
                                               : "None")
                    << "),";
     }
+    EmitExternalDomainResolver();
     emitter_.EmitLine("_PYPTO_WINDOW_REQUIREMENTS = " + requirements.str() + "}");
   }
 
@@ -582,7 +631,6 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // pl.Scalar[pl.BOOL]) may appear in bare-name contexts such as ``if``
   // conditions.  Emitting ``name = tensors["name"]`` at the top of the
   // function body ensures the bare name resolves correctly.
-  ReserveLocalNames(func);
   if (is_host) {
     // Scalar and shape bindings may shadow runtime arguments. In particular,
     // a dimension named world_size must not change the number of workers.
@@ -614,9 +662,8 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (is_host) {
     has_spmd = CollectHostOrchVarDefs(func);
     if (has_spmd) {
-      emitter_.EmitLine("from simpler.task_interface import " + ImportAs("GroupTaskArgs"));
-      emitter_.EmitLine("from simpler.group import array_element, view_fields, " +
-                        ImportAs("window_members") + ", require_host");
+      RequireImport("simpler.task_interface", {"GroupTaskArgs"});
+      RequireImport("simpler.group", {"array_element", "view_fields", "window_members", "require_host"});
     }
 
     // Recover pl.dynamic() shape dims into local bindings before the body walk
@@ -980,7 +1027,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
 
   if (op->slots_.front()->memory_source_ == "host") {
     requires_host_domain_ = true;
-    emitter_.EmitLine("from simpler.task_interface import AddressSpace");
+    RequireImport("simpler.task_interface", {"AddressSpace"});
   }
   // One Simpler callback initializes all named slots after every rank is mapped.
   // Keep logical extents separate from the aligned physical buffer sizes below.
@@ -996,7 +1043,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   }
   const bool has_ccu = std::find(op->engines_.begin(), op->engines_.end(), "ccu") != op->engines_.end();
   if (has_ccu) {
-    emitter_.EmitLine("from simpler.workspace_config import CcuConfig, normalize_workspace_configs");
+    RequireImport("simpler.workspace_config", {"CcuConfig", "normalize_workspace_configs"});
   }
   has_internal_domains_ = true;
   // Acquire on every Run so Simpler records the completion fence even on reuse.
@@ -1010,7 +1057,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
         << "CommDomain slots must have the same memory_source";
   }
   if (memory_source == "host") {
-    emitter_.EmitLine("memory_source=AddressSpace.HOST,");
+    emitter_.EmitLine("memory_source=" + LocalImportName("AddressSpace") + ".HOST,");
   }
   if (!initializers.str().empty()) {
     emitter_.EmitLine("initializer=_window_sources[" + QuotePythonString(domain_name) + "],");
@@ -1023,7 +1070,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     if (op->engines_.size() == 1 && op->engines_.front() == "rdma") {
       engines << "{'rdma': " << rdma_config_var_ << "} if " << rdma_config_var_ << " is not None else ";
     }
-    if (has_ccu) engines << "dict(normalize_workspace_configs(";
+    if (has_ccu) engines << "dict(" << LocalImportName("normalize_workspace_configs") << "(";
     engines << "(";
     for (const auto& engine : op->engines_) {
       // The worker starts before this entry can allocate its Host domains.
@@ -1032,8 +1079,8 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     }
     engines << ")";
     if (has_ccu) {
-      engines << "), ccu=CcuConfig(mode=" << std::quoted(ir::CcuModeName(ir::GetDomainCcuEngine(*op)))
-              << "))";
+      engines << "), ccu=" << LocalImportName("CcuConfig")
+              << "(mode=" << std::quoted(ir::CcuModeName(ir::GetDomainCcuEngine(*op))) << "))";
     }
     engines << ",";
     emitter_.EmitLine(engines.str());
@@ -1047,7 +1094,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     // dtype="opaque" mirrors the manifest-era placeholder: WindowBuffer is
     // intentionally dtype-agnostic (the field is unused by simpler). count is
     // the exact logical byte length; nbytes is the aligned physical allocation.
-    emitter_.EmitLine(std::string("CommBufferSpec(name=\"") + SanitizeName(slot->name_hint_) +
+    emitter_.EmitLine(LocalImportName("CommBufferSpec") + "(name=\"" + SanitizeName(slot->name_hint_) +
                       R"(", dtype="opaque", count=)" + logical_nbytes + ", nbytes=" + alloc_nbytes + "),");
   }
   emitter_.DecreaseIndent();
@@ -1056,7 +1103,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   emitter_.DecreaseIndent();
   emitter_.EmitLine(")");
 
-  EmitDomainRanks(handle_var);
+  emitter_.EmitLine(LocalImportName(handle_var + "_ranks") + " = " + DomainRanksExpr(handle_var));
 
   // Push this scope so EmitCallToWorker can resolve DistributedTensor args
   // inside the body to the correct handle var. Pop on exit so a sibling
@@ -1104,6 +1151,8 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
 
 void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   local_names_.clear();
+  // The entry itself also binds a module global after imports and tag aliases.
+  local_names_.insert(func->name_);
   if (func->body_) {
     ir::var_collectors::VarDefUseCollector collector;
     collector.VisitStmt(func->body_);
@@ -1451,9 +1500,10 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   if (ir::IsOp(op, "tensor_array.get_element")) {
     auto name = QuotePythonString(GetExprAsCode(op->args_[0]));
     auto index = GetExprAsCode(op->args_[1]);
-    emitter_.EmitLine("from simpler.group import array_element");
-    emitter_.EmitLine("tensors[" + QuotePythonString(current_target_var_) + "] = array_element(tensors[" +
-                      name + "], " + index + ", " + name + ")");
+    RequireImport("simpler.group", {"array_element"});
+    emitter_.EmitLine("tensors[" + QuotePythonString(current_target_var_) +
+                      "] = " + LocalImportName("array_element") + "(tensors[" + name + "], " + index + ", " +
+                      name + ")");
     current_expr_value_.clear();
     return;
   }
@@ -1613,7 +1663,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       << "Dispatch to '" << callee->name_ << "' requires an explicit worker= argument";
 
   // Build TaskArgs from callee's parameter directions
-  emitter_.EmitLine(ta_var + " = TaskArgs()");
+  emitter_.EmitLine(ta_var + " = " + LocalImportName("TaskArgs") + "()");
 
   // TaskArgs requires tensors before scalars. Preserve the callee order within each list.
   std::vector<std::string> scalar_lines;
@@ -1636,10 +1686,8 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     if (auto dist_type = ir::As<ir::DistributedTensorType>(call->args_[i]->GetType())) {
       ++tensor_index;
       CHECK_SPAN(!is_sub, call->span_) << "Distributed tensors require a CHIP dispatch";
-      std::string tag = "TensorArgType.INOUT";
-      if (i < callee->param_directions_.size()) {
-        tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
-      }
+      const auto dir =
+          i < callee->param_directions_.size() ? callee->param_directions_[i] : ir::ParamDirection::InOut;
       const auto arg = ir::AsVarLike(call->args_[i]);
       const auto external = external_windows_.find(arg.get());
       std::string domain, slot;
@@ -1657,17 +1705,15 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       }
       emitter_.EmitLine(ta_var + ".add_tensor(" + domain + ".member(" + LocalImportName(domain + "_ranks") +
                         "[" + rank_expr + "]).buffers[" + slot +
-                        "].tensor(shapes=" + FormatShapeTuple(dist_type->shape_) + ", dtype=DataType." +
-                        DataTypeToSimplerEnum(dist_type->dtype_) + "), " + tag + ")");
+                        "].tensor(shapes=" + FormatShapeTuple(dist_type->shape_) +
+                        ", dtype=" + WindowDType(dist_type->dtype_) + ")" + TensorTagArg(dir) + ")");
       continue;
     }
 
     // Plain TensorType formal — existing path.
     if (std::dynamic_pointer_cast<const ir::TensorType>(call->args_[i]->GetType())) {
-      std::string tag = "TensorArgType.INPUT";
-      if (i < callee->param_directions_.size()) {
-        tag = ParamDirectionToTensorArgType(callee->param_directions_[i]);
-      }
+      const auto dir =
+          i < callee->param_directions_.size() ? callee->param_directions_[i] : ir::ParamDirection::In;
       const auto arg = "tensors[\"" + arg_str + "\"]";
       const auto slots = host_tensor_indices_.find(callee->name_);
       const bool host =
@@ -1675,14 +1721,15 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
           std::find(slots->second.begin(), slots->second.end(), tensor_index) != slots->second.end();
       if (host) {
         // NONE is also valid for device storage. A host-control slot specifically requires HOST.
-        emitter_.EmitLine("if " + arg + ".buffer.address_space != AddressSpace.HOST:");
+        emitter_.EmitLine("if " + arg + ".buffer.address_space != " + LocalImportName("AddressSpace") +
+                          ".HOST:");
         emitter_.EmitLine("    raise ValueError(" +
                           QuotePythonString("Chip '" + callee->name_ + "' host control tensor slot " +
                                             std::to_string(tensor_index) + " requires a HOST Tensor") +
                           ")");
       }
-      const std::string transfer = host ? ", transfer=TensorTransfer.NONE" : "";
-      emitter_.EmitLine(ta_var + ".add_tensor(" + arg + ", " + tag + transfer + ")");
+      const std::string transfer = host ? ", transfer=" + LocalImportName("TensorTransfer") + ".NONE" : "";
+      emitter_.EmitLine(ta_var + ".add_tensor(" + arg + TensorTagArg(dir) + transfer + ")");
       ++tensor_index;
       continue;
     }
@@ -2071,9 +2118,7 @@ std::string DistributedCodegen::DataTypeToPythonDType(const DataType& dtype) {
 
 std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {
   // ``simpler.task_interface.DataType`` exposes the C-style enum names
-  // (FLOAT16 / FLOAT32 / BFLOAT16 / INT* / UINT* / BOOL). Map PyPTO's
-  // dtype tags to those names so emitted ``buffer.tensor(..., dtype=DataType.<X>)``
-  // matches at runtime.
+  // (FLOAT16 / FLOAT32 / BFLOAT16 / INT* / UINT*). Use these for window descriptors.
   if (dtype == DataType::FP16) return "FLOAT16";
   if (dtype == DataType::FP32) return "FLOAT32";
   if (dtype == DataType::BF16) return "BFLOAT16";
@@ -2214,16 +2259,11 @@ bool DistributedCodegen::IsSubWorker(const ir::FunctionPtr& func) const {
   return ir::LevelToLinquLevel(*func->level_) >= 3;
 }
 
-std::string DistributedCodegen::ParamDirectionToTensorArgType(ir::ParamDirection dir) const {
-  switch (dir) {
-    case ir::ParamDirection::In:
-      return "TensorArgType.INPUT";
-    case ir::ParamDirection::Out:
-      return "TensorArgType.OUTPUT_EXISTING";
-    case ir::ParamDirection::InOut:
-      return "TensorArgType.INOUT";
-  }
-  return "TensorArgType.INPUT";
+std::string DistributedCodegen::TensorTagArg(ir::ParamDirection dir, bool no_dep) {
+  // Both TaskArgs and GroupTaskArgs default to INPUT when the positional tag is omitted.
+  if (!no_dep && dir == ir::ParamDirection::In) return "";
+  const auto tag = no_dep ? "NO_DEP" : (dir == ir::ParamDirection::Out ? "OUTPUT_EXISTING" : "INOUT");
+  return ", " + BindEnumMember("TensorArgType", tag, "_TENSOR_");
 }
 
 std::string DistributedCodegen::SanitizeName(const std::string& name) const {

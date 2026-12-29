@@ -810,7 +810,10 @@ def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
     assert state.array_extent == out.array_extent == 2
     source = tmp_path / "orchestration" / "host_orch.py"
     code = source.read_text()
-    assert "from simpler.task_interface import GroupTaskArgs as GroupTaskArgs_" in code
+    assert any(
+        line.startswith("from simpler.task_interface import ") and "GroupTaskArgs as GroupTaskArgs_" in line
+        for line in code.splitlines()
+    )
     assert " = GroupTaskArgs_()" in code
 
     # A worker permutation is part of the compiled HOST artifact's identity.

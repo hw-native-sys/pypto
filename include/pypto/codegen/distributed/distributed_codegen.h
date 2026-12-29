@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -211,13 +212,18 @@ class DistributedCodegen : public CodegenBase {
                 const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& results);
 
   // Code structure emission
-  void EmitImports();
+  void RequireImport(const std::string& module, std::initializer_list<std::string> names = {});
+  [[nodiscard]] std::string BindEnumMember(const std::string& type, const std::string& member,
+                                           const std::string& prefix);
+  [[nodiscard]] std::string WindowDType(const DataType& dtype);
+  [[nodiscard]] std::string ModulePreamble() const;
   std::string MappedHostView(const std::string& descriptor, const DataType& dtype, bool write);
   std::string ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor = "");
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
-  void EmitDomainRanks(const std::string& domain);
+  [[nodiscard]] std::string DomainRanksExpr(const std::string& domain) const;
+  void EmitExternalDomainResolver();
   void EmitExternalWindowArgs(const ir::FunctionPtr& func);
   void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);
@@ -299,7 +305,7 @@ class DistributedCodegen : public CodegenBase {
   void ReserveLocalNames(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
-  [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
+  [[nodiscard]] std::string TensorTagArg(ir::ParamDirection dir, bool no_dep = false);
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
   void ClassifyFunctions();
   std::string FormatArgs(const std::vector<ir::ExprPtr>& args);
@@ -322,6 +328,9 @@ class DistributedCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
+  // Only bind the imports and enum members used by this generated module.
+  std::map<std::string, std::set<std::string>> module_imports_;
+  std::map<std::string, std::string> module_constants_;
   // Nested helpers are defined once per HOST invocation, outside dispatch loops.
   CodeEmitter spmd_helpers_;
 

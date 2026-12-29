@@ -181,13 +181,21 @@ Worker 假定共享存储在其生命周期内保持注册。
 `from_dir` 在派发前检查 `distributed_meta.json`。普通签名使用 schema 12，带外部窗口的签名使用
 schema 13，带张量数组的签名使用 schema 14。
 
-生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs()` 为每个共享临时张量
+生成的 `host_orch.py` 在模块加载时导入 Simpler 辅助函数，只绑定程序实际用到的窗口数据类型和
+非默认张量标记。输入张量沿用 `TaskArgs.add_tensor` 和 `GroupTaskArgs.add_tensor` 的默认值
+`TensorArgType.INPUT`。每次调用 HOST 入口时，都会重新构造任务参数。
+`_intermediate_specs()` 为每个共享临时张量
 列出一组 `(name, shape, dtype_name)`，由调用方在 Worker 启动前分配。
 HOST 中 `pl.create_tensor` 的每一维都必须在编译期确定。如果形状取决于本次调用，
 请将该张量作为 HOST 参数传入。
 
+在一次 HOST 调用中，所属实例、通信域 ID 和代次（generation）均相同的外部窗口共用通信域句柄和
+worker 到 rank 的映射。每个窗口保留自己的缓冲区索引和上下文参数。下次调用时，入口会重新解析通信域，
+以便 Simpler 记录该次运行使用的通信域。
+
 向显式指定的单个逻辑 worker 派发 CHIP 任务时，入口直接调用 `TaskArgs.add_tensor`
 和 `orch.submit_next_level`。
+对于窗口参数，入口先将 worker ID 映射到该成员在通信域内的 rank，再调用 `domain.member(rank)`。
 编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
 `transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
 入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
