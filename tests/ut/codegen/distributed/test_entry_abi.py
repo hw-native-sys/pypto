@@ -168,14 +168,8 @@ def test_public_parameter_metadata_follows_source_order():
     host = codegen.DistributedCodegen().generate(program)
     assert "__index_0 = _args.scalar(0)" in host
     assert "__index_2 = _args.scalar(2)" in host
-    assert (
-        "__ref_0 = CommDomainRef(_args.scalar(3).to_bytes(8, 'little'), _args.scalar(4), _args.scalar(5))"
-        in host
-    )
-    assert (
-        "__ref_2 = CommDomainRef(_args.scalar(6).to_bytes(8, 'little'), _args.scalar(7), _args.scalar(8))"
-        in host
-    )
+    assert "_resolve_domain(orch, __run_domains, _args.scalar(3), _args.scalar(4), _args.scalar(5))" in host
+    assert "_resolve_domain(orch, __run_domains, _args.scalar(6), _args.scalar(7), _args.scalar(8))" in host
     assert "__slot_2 = __domain_2.buffers[__index_2].name" in host
     assert "_entry_bindings" not in host
     assert [(p.name, p.is_distributed) for p in params] == [
@@ -192,6 +186,26 @@ def test_codegen_requires_materialized_context_suffix():
         codegen.DistributedCodegen().generate(Program)
 
 
+def test_window_imports_are_local_to_the_generated_module():
+    @pl.program
+    class Plain:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            return
+
+    generator = codegen.DistributedCodegen()
+    program, _ = plan()
+    source = generator.generate(program)
+    preamble, _, body = source.partition("def host(")
+    assert "import builtins" in preamble and "CommDomainRef" in preamble
+    assert preamble.count("_DTYPE_UINT8 = DataType.UINT8") == 1
+    assert body.count("dtype=_DTYPE_UINT8") == 2
+    assert body and "import " not in body
+    plain = generator.generate(Plain)
+    assert "CommDomainRef" not in plain and "import builtins" not in plain
+    assert "_resolve_domain" not in plain and "DataType" not in plain
+
+
 def test_codegen_rejects_context_before_materialized_suffix():
     @pl.program
     class ExtraContext:
@@ -204,23 +218,26 @@ def test_codegen_rejects_context_before_materialized_suffix():
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
-def test_actual_dispatch_values_follow_runtime_slots(borrowed):
+@pytest.mark.parametrize("second_ref", [(b"instance", 2, 1), (b"instance", 1, 2), (b"another!", 1, 1)])
+def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
     CommDomainRef = pytest.importorskip("simpler.comm_domain").CommDomainRef
 
     program, params = plan()
     module = {}
     exec(codegen.DistributedCodegen().generate(program), module)
+    module["CommDomainRef"] = MagicMock(wraps=CommDomainRef)
     worker = MagicMock(_external_domains={}, dc=SimpleNamespace(device_ids=[4, 2, 5]))
     orch = MagicMock()
     domains = []
-    for id_ in (1, 2):
+    # Each field, including generation, must distinguish two domains in the same invocation.
+    for id_, ref_fields in enumerate(((b"instance", 1, 1), second_ref), 1):
         specs = [DomainBufferSpec(k, (65,), DataType.UINT8) for k in ("p", "q")]
         owner = CommDomain(worker, (2, 0), build_domain_layout(specs)[0], "device", ())
-        owner._ref = CommDomainRef(b"instance", id_, 1)
+        owner._ref = CommDomainRef(*ref_fields)
         owner._state = DomainState.LIVE
         worker._external_domains[owner.ref] = owner
         native = MagicMock()
-        native.workers = () if borrowed else (2, 0)
+        native.workers.__iter__.return_value = () if borrowed else (2, 0)
         native.contexts = {2: SimpleNamespace(domain_rank=3)} if borrowed else {}
         native.buffers = [SimpleNamespace(name=k, count=65, nbytes=128) for k in ("p", "q")]
         native.member.return_value.buffers = {k: MagicMock() for k in ("p", "q")}
@@ -252,6 +269,9 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed):
         assert entry_args.tensor_count() == 0
         tensors = {"n": -7, "x": SimpleNamespace(shapes=(4,))}
         orch.get_domain.reset_mock()
+        module["CommDomainRef"].reset_mock()
+        for _, native in domains:
+            native.workers.reset_mock()
         module["host"](
             orch,
             entry_args,
@@ -262,7 +282,11 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed):
             _keep=[],
             world_size=3,
         )
-        assert orch.get_domain.call_count == len({a.domain_ref, b.domain_ref})
+        # Even on a repeated call the new Run must register each distinct domain once.
+        refs = {a.domain_ref, b.domain_ref}
+        assert module["CommDomainRef"].call_count == orch.get_domain.call_count == len(refs)
+        for owner, native in domains:
+            assert native.workers.__iter__.call_count == int(owner.ref in refs)
         calls = submit.call_args.args[1].mock_calls
         # Logical worker 2 is local rank 0 for the owner, global rank 3 on a grant.
         rank = 3 if borrowed else 0

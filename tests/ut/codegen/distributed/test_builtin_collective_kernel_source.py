@@ -1394,11 +1394,12 @@ def test_all_to_all_v_spmd_forwards_runtime_limit_after_contexts(ascend_backend)
     helper = _collective_spmd_args(source, "all_to_all_v")
     # send_counts moves before the writable parameters in the wrapper
     # signature. Both the tensors and contexts must retain kernel ABI order.
-    assert re.findall(r'TensorArgType\.(\w+), name="(\w+)"', helper) == [
-        ("INPUT", "inp"),
+    # A missing tag is INPUT in GroupTaskArgs.add_tensor.
+    assert re.findall(r'_DTYPE_\w+\)(?:, _TENSOR_(\w+))?, name="(\w+)"', helper) == [
+        ("", "inp"),
         ("INOUT", "data"),
         ("INOUT", "sig"),
-        ("INPUT", "counts"),
+        ("", "counts"),
         ("INOUT", "recv"),
     ]
     _, width = helper.partition("):")[0].split(", ")

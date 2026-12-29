@@ -209,14 +209,25 @@ takes per-domain ordering tensors, and its scratch allocator takes no rank
 count. `from_dir` checks `distributed_meta.json` before dispatch. It accepts
 schema 12 for plain signatures, 13 for external windows and 14 for tensor arrays.
 
-The generated `host_orch.py` uses Simpler directly. Its `_intermediate_specs()`
+The generated `host_orch.py` imports Simpler helpers at module load and binds
+only the window data types and non-default tensor tags used by the program.
+For input tensors, both `TaskArgs.add_tensor` and `GroupTaskArgs.add_tensor`
+default to `TensorArgType.INPUT`. Each HOST invocation builds fresh task
+arguments. The module's `_intermediate_specs()`
 lists one `(name, shape, dtype_name)` triple per shared scratch tensor so the
 caller can allocate it before Worker startup. Every dimension of a HOST
 `pl.create_tensor` must be a compile-time constant. For a shape that depends
 on the current call, pass the tensor as a HOST argument instead.
 
+Within one HOST invocation, external windows with the same owner instance,
+domain ID and generation share a domain handle and a worker-to-rank map.
+Each window keeps its own buffer index and context argument. The next
+invocation resolves the domains again so Simpler records their use in that run.
+
 For a CHIP task targeting one explicit logical worker, the entry passes
 descriptors to `TaskArgs.add_tensor` and calls `orch.submit_next_level`.
+For a window argument, it maps the worker ID to the member's rank within
+the communication domain before calling `domain.member(rank)`.
 The compiler emits `transfer=TensorTransfer.NONE`
 for HOST control slots using the same tensor indices as the CHIP manifest.
 The compiler infers which slots need HOST access from the CHIP orchestration.

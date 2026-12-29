@@ -346,8 +346,8 @@ class SpmdTensors {
       } else {
         CHECK_SPAN(index.Shared(), call->span_)
             << "pld.spmd tensor arrays require the logical rank directly or a shared index";
-        binding.expression =
-            "array_element(" + binding.expression + ", " + cg_.GetExprAsCode(index.base) + ", " + name + ")";
+        binding.expression = cg_.LocalImportName("array_element") + "(" + binding.expression + ", " +
+                             cg_.GetExprAsCode(index.base) + ", " + name + ")";
       }
     }
     bindings_.emplace(stmt->var_.get(), std::move(binding));
@@ -454,13 +454,12 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto actual = call->args_[source];
     const auto name = QuotePythonString(GetExprAsCode(actual));
     auto dir = plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
-    std::string tag = ParamDirectionToTensorArgType(dir);
     if (dir == ir::ParamDirection::Out &&
         ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
          (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut))) {
-      tag = "TensorArgType.INOUT";
+      dir = ir::ParamDirection::InOut;
     }
-    if (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep) tag = "TensorArgType.NO_DEP";
+    const auto tag = TensorTagArg(dir, i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep);
     const auto index = tensor_index++;
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
       std::string domain, slot;
@@ -477,8 +476,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       }
       contexts.push_back(domain);
       body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
-                    workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", DataType." +
-                    DataTypeToSimplerEnum(dist->dtype_) + "), " + tag + ", name=" + name + ")");
+                    workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", " +
+                    WindowDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";
@@ -487,10 +486,11 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto slots = host_tensor_indices_.find(plan.chip->name_);
     const bool host = slots != host_tensor_indices_.end() &&
                       std::find(slots->second.begin(), slots->second.end(), index) != slots->second.end();
-    const std::string transfer = host ? ", transfer=TensorTransfer.NONE" : "";
+    const std::string transfer = host ? ", transfer=" + LocalImportName("TensorTransfer") + ".NONE" : "";
     body.EmitLine(tensor + " = " + binding.expression);
     if (host) {
-      body.EmitLine("require_host(" + tensor + ", " + chip_name + ", " + std::to_string(index) + ")");
+      body.EmitLine(LocalImportName("require_host") + "(" + tensor + ", " + chip_name + ", " +
+                    std::to_string(index) + ")");
     }
     std::string fields;
     if (!binding.views.empty()) {
@@ -510,11 +510,12 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
         // BOOL occupies one byte on the wire. Keep genuine sub-byte types subject
         // to view_fields' whole-byte storage check.
         const auto bits = type->dtype_ == DataType::BOOL ? 8 : type->dtype_.GetBit();
-        fields = ", **view_fields(" + tensor + ", " + workers + ", " + name + ", " + std::to_string(bits) +
-                 ", (" + views + "), " + (binding.sequence ? "True" : "False") + ")";
+        fields = ", **" + LocalImportName("view_fields") + "(" + tensor + ", " + workers + ", " + name +
+                 ", " + std::to_string(bits) + ", (" + views + "), " + (binding.sequence ? "True" : "False") +
+                 ")";
       }
     }
-    body.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields + ")");
+    body.EmitLine(args + ".add_tensor(" + tensor + tag + ", name=" + name + transfer + fields + ")");
   }
   scalars.EmitRankValues();
   if (plan.collective) {
