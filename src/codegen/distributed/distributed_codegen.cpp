@@ -1820,7 +1820,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     // A POD can dispatch a Python HOST orchestrator through this path.
     // Only ChipCallable registrations have signature variants.
     const bool is_chip = ir::LevelToLinquLevel(callee->level_.value_or(ir::Level::CHIP)) < 3;
-    const auto callable = is_chip ? ChipDispatchName(callee->name_, std::move(promoted)) : callee->name_;
+    const auto callable = is_chip ? ChipDispatchName(callee->name_, promoted) : callee->name_;
     const auto submit_expr = ChipSubmitExpr(callable, ta_var, rank_expr, options);
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
@@ -2248,13 +2248,14 @@ std::string DistributedCodegen::DispatchTensorTag(ir::ParamDirection dir, bool n
   return ParamDirectionToTensorArgType(dir);
 }
 
-std::string DistributedCodegen::ChipDispatchName(const std::string& name, std::vector<size_t> promoted) {
+std::string DistributedCodegen::ChipDispatchName(const std::string& name,
+                                                 const std::vector<size_t>& promoted) {
   // Simpler checks the signature at submission. Only CHIP dispatches need
   // a separate callable for each set of slots promoted to INOUT.
   if (promoted.empty()) return name;
   auto variant = name + "$inout";
   for (auto index : promoted) variant += "$" + std::to_string(index);
-  chip_inout_variants_.try_emplace(variant, std::move(promoted));
+  chip_inout_variants_.try_emplace(variant, promoted);
   return variant;
 }
 

@@ -306,7 +306,7 @@ class DistributedCodegen : public CodegenBase {
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string DispatchTensorTag(ir::ParamDirection dir, bool no_dep, bool needs_inout,
                                               size_t tensor_index, std::vector<size_t>& promoted) const;
-  [[nodiscard]] std::string ChipDispatchName(const std::string& name, std::vector<size_t> promoted);
+  [[nodiscard]] std::string ChipDispatchName(const std::string& name, const std::vector<size_t>& promoted);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
   void ClassifyFunctions();

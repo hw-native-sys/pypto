@@ -556,8 +556,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     options = ", ccu_bindings=" + FormatCcuBindings(regs);
   }
   emitter_.EmitLine("_keep.append(" + args + ")");
-  const auto target =
-      plan.chip ? QuotePythonString(ChipDispatchName(plan.chip->name_, std::move(promoted))) : chip_name;
+  const auto target = plan.chip ? QuotePythonString(ChipDispatchName(plan.chip->name_, promoted)) : chip_name;
   // Bound the lifetime of snapshots for each group, as for a single CHIP.
   if (may_snapshot) {
     emitter_.EmitLine("with orch.scope():");
