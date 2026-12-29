@@ -207,7 +207,7 @@ std::string DistributedCodegen::ResolveBuiltinCollective(const CallPtr& op) {
 }
 
 // ============================================================================
-// tensor.slice — emit Python tensor indexing into ``tensors[...]``.
+// tensor.slice — emit Python tensor indexing.
 //
 // IR form:
 //   t = tensor.slice(input, shape, offset, valid_shape, drop_dims)
@@ -230,8 +230,7 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
          "got "
       << op->args_.size();
 
-  // This handler indexes the host tensors dict. Distributed windows are
-  // resolved through per-rank buffers and have no entry in that dict.
+  // Distributed windows are resolved through per-rank buffers.
   CHECK_SPAN(ir::As<ir::TensorType>(op->args_[0]->GetType()), op->span_)
       << "tensor.slice in a HOST orchestrator currently supports plain Tensor operands only";
 
@@ -288,10 +287,7 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
     }
   }
 
-  std::ostringstream line;
-  line << "tensors[\"" << lhs << "\"] = tensors[\"" << input_name << "\"][" << indices.str() << "]";
-  codegen.Emit(line.str());
-  return "";
+  return input_name + "[" + indices.str() + "]";
 }
 
 // ============================================================================
@@ -367,10 +363,7 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
   std::string source = dist_codegen.HostTensorView(source_name, source_type->dtype_);
   if (source_rank > 0) source += "[" + source_indices.str() + "]";
   codegen.Emit(target + "[" + target_indices.str() + "] = " + source);
-  if (lhs != target_name) {
-    codegen.Emit("tensors[\"" + lhs + "\"] = tensors[\"" + target_name + "\"]");
-  }
-  return "";
+  return lhs == target_name ? "" : target_name;
 }
 
 }  // namespace codegen

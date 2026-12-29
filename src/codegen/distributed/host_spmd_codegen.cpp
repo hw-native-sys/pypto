@@ -393,17 +393,16 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     parameters += ", " + formal;
     actuals += ", " + actual;
   };
-  // HOST descriptors live in the caller's tensor dictionary. The wrapper
-  // receives the actual objects, including loop carries and branch results.
+  // Capture the current descriptor, including loop carries and branch results.
   for (size_t i = 0; i < wrapper->params_.size(); ++i) {
     const auto& formal = wrapper->params_[i];
     const auto& actual = call->args_[i];
     const auto type = formal->GetType();
     if (ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type)) {
       const auto local = args + "_p" + std::to_string(i);
-      const auto name = QuotePythonString(GetExprAsCode(actual));
-      parameter(local, "tensors[" + name + "]");
-      tensors.Capture(formal, local, name);
+      const auto name = GetExprAsCode(actual);
+      parameter(local, name);
+      tensors.Capture(formal, local, QuotePythonString(name));
     } else if (ir::IsA<ir::ScalarType>(type)) {
       parameter(GetVarName(formal), GetExprAsCode(actual));
     }
