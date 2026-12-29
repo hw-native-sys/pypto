@@ -2507,8 +2507,15 @@ class TestWorkerConstruction:
     def test_disable_pgo_only_applies_to_chips(self):
         worker = MagicMock()
         callback, chip = object(), object()
-        _register_callables(worker, {"f": callback}, {"f": chip}, disable_pgo_for=frozenset({"f"}))
-        assert worker.register.call_args_list == [call(callback, kind="sub"), call(chip, disable_pgo=True)]
+        variant = object()
+        _register_callables(
+            worker, {"f": callback}, {"f": chip, "f$inout$1": variant}, disable_pgo_for=frozenset({"f"})
+        )
+        assert worker.register.call_args_list == [
+            call(callback, kind="sub"),
+            call(chip, disable_pgo=True),
+            call(variant, disable_pgo=True),
+        ]
 
     @pytest.mark.parametrize(
         ("names", "error"), [("chip", TypeError), ([42], TypeError), (["unknown"], ValueError)]
@@ -5788,7 +5795,10 @@ def test_interrupted_shared_window_recovers_submission(patched_setup, external_w
     native_worker = patched_setup["worker"]
     patched_setup["submit_dispatch"].return_value = _ImmediateNativeHandle()
     worker.submit(compiled, table)
-    run = MagicMock(finalized=False, _run_id=12, _in_hierarchical_fifo=stage == "published")
+    task = SimpleNamespace(id=12)
+    run = MagicMock(
+        finalized=False, _run_id=task.id, _completion=task, _in_hierarchical_fifo=stage == "published"
+    )
     native_worker._orch._run_accepted.return_value = stage == "accepted"
     if stage == "building":
         native_worker._building_run_resources = run._resources
@@ -5803,7 +5813,7 @@ def test_interrupted_shared_window_recovers_submission(patched_setup, external_w
     with pytest.raises(KeyboardInterrupt, match="accepted successor"):
         worker.submit(compiled, table)
     if stage == "building":
-        native_worker._cancel_graph_submission.assert_called_once_with(12, "interrupted graph submission")
+        native_worker._cancel_graph_submission.assert_called_once_with(task, "interrupted graph submission")
         assert native_worker._building_run_resources is None
     else:
         native_worker._cancel_graph_submission.assert_not_called()
@@ -5817,7 +5827,8 @@ def test_interrupted_shared_window_recovers_submission(patched_setup, external_w
 def test_interrupted_open_run_cancels_before_drain(patched_setup, external_window_worker, unsettled):
     worker, compiled, domain = external_window_worker
     native_worker = patched_setup["worker"]
-    run = MagicMock(finalized=False, _run_id=21, _in_hierarchical_fifo=False)
+    task = SimpleNamespace(id=21)
+    run = MagicMock(finalized=False, _run_id=task.id, _completion=task, _in_hierarchical_fifo=False)
     native_worker._orch._run_accepted.return_value = False
     error = RuntimeError("cancel failed") if unsettled else None
     native_worker._cancel_graph_submission.return_value = error
@@ -5829,7 +5840,8 @@ def test_interrupted_open_run_cancels_before_drain(patched_setup, external_windo
     patched_setup["submit_dispatch"].side_effect = interrupt
     with pytest.raises(KeyboardInterrupt, match="before graph construction"):
         worker.submit(compiled, domain.tensor("table"))
-    native_worker._cancel_graph_submission.assert_called_once_with(21, "interrupted graph submission")
+    native_worker._orch._run_accepted.assert_called_once_with(task.id)
+    native_worker._cancel_graph_submission.assert_called_once_with(task, "interrupted graph submission")
     if unsettled:
         native_worker._abandon_unsettled_run.assert_called_once()
         assert native_worker._abandon_unsettled_run.call_args.args[2] is error
@@ -6196,13 +6208,14 @@ def test_mpi_stacked_initialization_overlaps_and_close_drains(patched_setup, mon
     assert not rt._mpi_tensors
 
 
-def test_completed_capture_uses_simpler_callable_digest(tmp_path):
+@pytest.mark.parametrize("chip_name", ["chip", "chip$inout$2"])
+def test_completed_capture_uses_simpler_callable_digest(tmp_path, chip_name):
     from pypto.runtime.distributed_runner import _label_dispatches  # noqa: PLC0415
 
     directory = tmp_path / "rank1" / "d4"
     directory.mkdir(parents=True)
     (directory / "dispatch_identity.json").write_text('{"callable_digest": "abcd"}')
-    _label_dispatches(tmp_path, {"chip": SimpleNamespace(hashid="sha256:abcd")})
+    _label_dispatches(tmp_path, {chip_name: SimpleNamespace(hashid="sha256:abcd")})
     assert (directory / "dispatch_program.json").read_text() == '{"program": "chip"}'
 
 

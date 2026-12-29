@@ -177,9 +177,15 @@ Worker 假定共享存储在其生命周期内保持注册。
 更换存储或改变视图元数据会触发重新绑定。任务完成后，用 `copy_()` 原地更新数据仍可保留原绑定。
 注销程序时，Worker 会清除该程序缓存的 HOST 描述符。
 
-请重新编译旧的分布式程序再重放。HOST 入口不再接收通信域顺序张量，分配临时张量时也不再需要 rank 数。
-`from_dir` 在派发前检查 `distributed_meta.json`。普通签名使用 schema 12，带外部窗口的签名使用
-schema 13，带张量数组的签名使用 schema 14。
+重放前请重新编译旧的分布式程序，并配套重建 Simpler 和原生绑定。
+生成的 HOST 代码会把读写方向传给 `MappedArg`，并按 CHIP 签名设置每个张量的方向。
+`no_dep=True` 只跳过自动依赖推断，读写方向和传输方式保持不变。
+`from_dir` 在派发前检查 `distributed_meta.json`。普通签名使用 schema 15，带外部窗口的签名使用
+schema 16，带张量数组的签名使用 schema 17。
+
+CHIP 提交时可以对已就绪的 HOST 输入建立快照。对可能产生快照的每次提交，生成的 HOST
+代码使用独立的 Simpler 嵌套作用域。退出作用域时释放引用，无需等待任务完成。这样在 HOST
+继续构图期间，已完成的任务就能释放快照所占空间。
 
 生成的 `host_orch.py` 在模块加载时导入 Simpler 辅助函数，只绑定程序实际用到的窗口数据类型和
 非默认张量标记。输入张量沿用 `TaskArgs.add_tensor` 和 `GroupTaskArgs.add_tensor` 的默认值
@@ -281,7 +287,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 
 ### 重载后重新绑定数组
 
-含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 14。`array_extent`
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 17。`array_extent`
 记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 

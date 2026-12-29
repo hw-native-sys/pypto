@@ -838,7 +838,9 @@ class TestCompiledProgramExtraction:
         assert orch_args == "fake_orch_args"
         assert coerced == [a, b, c]
         assert return_style is False
-        oa_helper.assert_called_once_with([a, b, c], worker, ())
+        oa_helper.assert_called_once_with(
+            [a, b, c], worker, (), chip_callable=None, tensor_directions=("IN", "IN", "OUT")
+        )
 
     def test_build_orch_args_return_style_allocates_output(self, tmp_path):
         """Return-style: only inputs passed; output auto-allocated at output_indices."""
@@ -859,6 +861,15 @@ class TestCompiledProgramExtraction:
         out = coerced[cp.output_indices[0]]
         assert isinstance(out, torch.Tensor)
         assert out.shape == (128, 128)
+
+    def test_unloaded_extraction_skips_scalar_slots(self, tmp_path):
+        cp = CompiledProgram(_make_program_with_scalar(), str(tmp_path))
+        worker = MagicMock(name="worker")
+        with patch("pypto.runtime.runner._coerced_to_orch_args") as pack:
+            _, coerced, return_style = cp._build_orch_args(torch.zeros(128, 128), 7, worker=worker)
+
+        assert return_style is True
+        pack.assert_called_once_with(coerced, worker, (), chip_callable=None, tensor_directions=("IN", "OUT"))
 
     def test_build_orch_args_wrong_arg_count_raises(self, tmp_path):
         prog = _make_program_with_orchestration()
@@ -1028,7 +1039,9 @@ class TestSubChipCallableExtraction:
         assert orch_args == "fake_orch_args"
         assert coerced == [a, b, c]
         assert return_style is False
-        oa_helper.assert_called_once_with([a, b, c], worker, ())
+        oa_helper.assert_called_once_with(
+            [a, b, c], worker, (), chip_callable=None, tensor_directions=("IN", "IN", "OUT")
+        )
 
     def test_load_after_first_access_is_noop(self, tmp_path):
         sub = self._make_subchip(tmp_path)
@@ -1207,7 +1220,7 @@ class TestCompiledMetaAndFromDir:
             with patch("pypto.runtime.runner._coerced_to_orch_args") as oa_helper:
                 oa_helper.return_value = "fake_orch_args"
                 orch_args, coerced, return_style = reloaded._build_orch_args(*args, worker=worker)
-                oa_helper.assert_called_once_with(args, worker, ())
+                oa_helper.assert_called_once_with(args, worker, (), chip_callable=cc, tensor_directions=())
             with _fake_call_config(call_config):
                 assert reloaded._build_call_config(RunConfig()) is call_config
 

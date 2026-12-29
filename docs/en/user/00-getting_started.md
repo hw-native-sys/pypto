@@ -282,8 +282,8 @@ or your edit may not be compiled.
 
 `benchmark` reads timing from `[STRACE]` markers. It sets the runtime log level
 to `timing`, enables device spans and captures the `stderr` file descriptor in a
-temporary file for the worker lifetime. `device_wall_us` measures elapsed device
-time for L2 runs. See the L3 note below for distributed programs. Check
+temporary file for the worker lifetime. `device_wall_us` measures the L2 device RunWall,
+including entry, execution and exit when the runtime supplies these phases. See the L3 note below for distributed programs. Check
 `stats.all_zero_device` for missing device samples. If the runtime emits no
 markers at all, such as a build without `SIMPLER_HOST_STRACE`, `benchmark` raises
 `RuntimeError`.
@@ -309,8 +309,8 @@ chip.run                   71784.1us  ±6797.5  [66482.4..89832.6]
 `- validate                40697.7us  ±3063.5  [38606.3..48200.6]
 ```
 
-Nesting is reconstructed from the dotted span names, so device-domain spans
-(`...device_wall.*`, tagged `[dev]`) nest under their host parent. Each node is a
+Device phases tagged `[dev]` nest under their declared parents. Other spans
+follow the dotted span names. Each node is a
 wall-clock window, *not* a partition: children may overlap (e.g. `orch`/`sched`
 run concurrently) or sit in a different clock domain (`runner_run` host wall vs
 `device_wall` on-NPU), so child durations need not sum to the parent. Drill into
@@ -379,8 +379,21 @@ single dispatch. `format_tree()`'s launch headers carry `round=` / `slot=` for t
 same reason. `mean_invocation()` returns a single tree, so it raises unless
 `pid=` / `slot=` select one dispatch.
 
-`effective` is the orch∪sched on-device window (per-card L2 Effective); `union`
-is the cross-rank host-timeline window (captures start skew — host-domain, so it
+`effective` spans the first start through the last finish of TMR's `orch` and
+`sched` phases per card. For traces with phase declarations both windows must
+validate in the same launch, otherwise the result is zero.
+`mean_invocation().effective_us` averages the nonzero per-launch values for
+the selected dispatch and returns zero when none qualify. The mean tree
+still averages each phase independently.
+
+HBG runs orchestration on the host and scheduling on the device. These clocks
+cannot form an `effective` window. Use `device_wall_us` for the full device run.
+The timing tree sums the graph and image work in `chip.run.bind.orch` across
+matching prepare attempts. A retry does not count as a round. An incomplete
+stage contributes no sample to the mean. The raw intervals remain available
+in `TraceInvocation.spans`.
+
+`union` is the cross-rank host-timeline window (captures start skew — host-domain, so it
 includes dispatch overhead). The navigable `round -> rank -> [dispatch]` grid is
 `stats.rounds_dispatches`, where each `TraceInvocation` exposes `.task` (callable
 id), `.device_wall_us`, `.host_wall_us`, `.effective_us`. A pure-device

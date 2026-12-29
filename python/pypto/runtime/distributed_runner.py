@@ -568,7 +568,7 @@ def _assemble_chip_callables(
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
             chip_callable, chip_runtime, chip_runtime_config = _compile_and_assemble(
-                chip_dir, compiled.platform
+                chip_dir, compiled.platform, spmd_variants=chip_callables
             )
             chip_callables[chip_dir.name] = chip_callable
             enable_sdma = enable_sdma or bool(chip_runtime_config.get("enable_sdma", False))
@@ -808,6 +808,15 @@ def _pgo_chip_names(names: object) -> frozenset[str]:
     return frozenset(result)
 
 
+def _chip_program_name(name: str) -> str:
+    """Signature variants reuse the canonical CHIP program and its profiling policy."""
+    return name.partition("$inout$")[0]
+
+
+def _disable_chip_pgo(name: str, disabled: frozenset[str]) -> bool:
+    return name in disabled or _chip_program_name(name) in disabled
+
+
 def _register_callables(
     w: Any,
     sub_worker_fns: dict[str, Any],
@@ -826,7 +835,7 @@ def _register_callables(
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn, kind="sub") for name, fn in sub_worker_fns.items()}
     chip_cids = {
-        name: w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
+        name: w.register(cc, disable_pgo=True) if _disable_chip_pgo(name, disable_pgo_for) else w.register(cc)
         for name, cc in chip_callables.items()
     }
     return sub_ids, chip_cids
@@ -1084,7 +1093,7 @@ def _label_dispatches(base: Path, chip_cids: Mapping[str, Any]) -> None:
         if isinstance(hashid, str):
             digest = hashid.removeprefix("sha256:")
             # Two aliases for the same executable cannot be distinguished by digest.
-            programs[digest] = name if digest not in programs else None
+            programs[digest] = _chip_program_name(name) if digest not in programs else None
     if not programs:
         return
     for directory in base.glob(f"{_RANK_DIR_GLOB}/{_DISPATCH_DIR_GLOB}"):
@@ -2458,7 +2467,8 @@ class DistributedWorker(Worker):
                 return
             if worker._building_run_resources is native._resources:
                 worker._building_run_resources = None
-            error = worker._cancel_graph_submission(run_id, "interrupted graph submission")
+            # Cancellation needs the task to check its fence if native cancellation raises.
+            error = worker._cancel_graph_submission(native._completion, "interrupted graph submission")
             if error is not None:
                 raise error
         except BaseException as exc:  # Keep unfenced storage alive through native teardown.
@@ -3891,7 +3901,7 @@ class DistributedWorker(Worker):
                 registered_handles.append(handle)
             chip_cids: dict[str, Any] = {}
             for name, cc in chip_callables.items():
-                if name in self._disable_pgo_for:
+                if _disable_chip_pgo(name, self._disable_pgo_for):
                     handle = self._w.register(cc, disable_pgo=True)
                 else:
                     handle = self._w.register(cc)

@@ -432,6 +432,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       tensors.Define(stmt);
     }
   }
+  bool may_snapshot = false;
+  std::vector<size_t> promoted;
   const auto outer_dirs = call->GetArgDirections();
   const auto inner_dirs = plan.dispatch->GetArgDirections();
   std::vector<std::string> scalar_lines, contexts;
@@ -453,14 +455,15 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     const auto source = plan.Source(arg);
     const auto actual = call->args_[source];
     const auto name = QuotePythonString(GetExprAsCode(actual));
-    auto dir = plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
-    if (dir == ir::ParamDirection::Out &&
-        ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
-         (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut))) {
-      dir = ir::ParamDirection::InOut;
-    }
-    const auto tag = TensorTagArg(dir, i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep);
+    const auto dir =
+        plan.collective ? wrapper->param_directions_.at(source) : plan.chip->param_directions_.at(i);
+    const bool no_dep = (source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::NoDep) ||
+                        (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::NoDep);
+    const bool needs_inout =
+        plan.chip && ((source < outer_dirs.size() && outer_dirs[source] == ir::ArgDirection::InOut) ||
+                      (i < inner_dirs.size() && inner_dirs[i] == ir::ArgDirection::InOut));
     const auto index = tensor_index++;
+    const auto tag = DispatchTensorTag(dir, no_dep, needs_inout, index, promoted);
     if (auto dist = ir::As<ir::DistributedTensorType>(actual->GetType())) {
       std::string domain, slot;
       const auto external = external_windows_.find(ir::AsVarLike(actual).get());
@@ -481,6 +484,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";
+    may_snapshot |= dir == ir::ParamDirection::In;
     const auto& binding = tensors.Get(arg);
     const auto tensor = args + "_t" + std::to_string(index);
     const auto slots = host_tensor_indices_.find(plan.chip->name_);
@@ -555,9 +559,16 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     options = ", ccu_bindings=" + FormatCcuBindings(regs);
   }
   emitter_.EmitLine("_keep.append(" + args + ")");
+  const auto target = plan.chip ? QuotePythonString(ChipDispatchName(plan.chip->name_, promoted)) : chip_name;
+  // Bound the lifetime of snapshots for each group, as for a single CHIP.
+  if (may_snapshot) {
+    emitter_.EmitLine("with orch.scope():");
+    emitter_.IncreaseIndent();
+  }
   const auto handle = args + "_handle";
-  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + chip_name + "], " + args +
+  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + target + "], " + args +
                     ", config, workers=" + workers + options + ")");
+  if (may_snapshot) emitter_.DecreaseIndent();
   if (submit) tuple_element_task_handles_[{current_target_var_, 0}] = handle;
 }
 

@@ -80,12 +80,23 @@ def observation(eager_env, monkeypatch):
         raw = env.rts_stream
         return lambda: raw
 
-    def claim(token, owner, identity, resolve):
+    def claim(token):
         assert not token.consumed
-        assert identity == (env.state.generation, env.device, owner.stream_id, token.caller_stream)
-        if resolve() != token.caller_stream:
-            raise RuntimeError("original stream changed")
-        assert roots.setdefault(identity, (owner, resolve))[0] is owner
+        token._framework_claimed = True
+        raw = token.caller_stream
+        if raw in roots:
+            return
+        stream = token.keepalive[1].stream
+        synchronize = stream.synchronize
+
+        def observe():
+            assert env.state._worker.on_owner_thread()
+            synchronize()
+            assert roots.pop(raw) is stream
+            env.events.append("observe")
+
+        roots[raw] = stream
+        stream.synchronize = observe
 
     def retire(token):
         if token.error:
@@ -96,20 +107,27 @@ def observation(eager_env, monkeypatch):
         token.keepalive = ()
         return True
 
-    def observe(worker):
-        assert env.state._worker.on_owner_thread()
-        for identity, (_, resolve) in roots.items():
-            assert resolve() == identity[-1]
-        roots.clear()
-        env.events.append("observe")
-
     api = env.api.PreparedSubmission
     monkeypatch.setattr(env.native, "retain_stream", retain, raising=False)
-    monkeypatch.setattr(api, "_claim_framework_observation", claim, raising=False)
+    monkeypatch.setattr(api, "_claim_framework", claim, raising=False)
     monkeypatch.setattr(api, "_retire_framework", retire, raising=False)
     monkeypatch.setattr(api, "_wait_framework", api.wait, raising=False)
-    monkeypatch.setattr(env.api.Worker, "_observe_framework_submissions", observe, raising=False)
     return roots
+
+
+def test_unclaimed_stream_uses_checked_ticket(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+
+    def refuse(token):
+        token._framework_claimed = False
+        raise env.api.RunPreparationRefused("caller stream does not use ACL_STOP_ON_FAILURE")
+
+    monkeypatch.setattr(env.api.PreparedSubmission, "_claim_framework", refuse)
+    _invoke(env, prepared)
+    assert not env.state._submissions[0].framework_owned and not observation
+    env.state.close()
+    assert len(env.runs) == 1 and env.runs[0].retired
+    assert all(buffer.closed for buffer in env.buffers)
 
 
 def test_retire_completed_without_waiting_for_successor(eager_env, observation, prepared):
@@ -128,7 +146,7 @@ def test_retire_completed_without_waiting_for_successor(eager_env, observation, 
     assert len(observation) == 2
     env.state.drain()
     assert not observation and not env.state._submissions
-    assert env.events.count("observe") == 1
+    assert env.events.count("observe") == 2  # One observation per original stream.
     env.state.close()
 
 
@@ -147,6 +165,30 @@ def test_failed_poll_retries_checked_wait(eager_env, observation, prepared, monk
         env.state.close()
     assert ticket.retired and not observation
     assert env.events.index("wait") < env.events.index("observe") < env.events.index("close")
+
+
+def test_close_observes_stream_after_transfer_error(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    ticket = env.state._submissions[0]
+    token = ticket.submission
+    token.run.complete = True
+    error = RuntimeError("cleanup failed after transfer")
+    retire = token._retire_framework
+
+    def retire_with_error():
+        assert retire()
+        token._native_submission._framework_transferred = True
+        raise error
+
+    monkeypatch.setattr(token, "_retire_framework", retire_with_error)
+    with pytest.raises(RuntimeError) as caught:
+        env.state.close()
+    assert caught.value is error
+    assert ticket.retired and not observation
+    assert env.events.count("observe") == 1
+    assert env.events.index("observe") < env.events.index("close")
 
 
 def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observation, prepared):
@@ -217,7 +259,7 @@ def test_empty_drain_reports_deferred_stream_error(eager_env, observation, prepa
         raise RuntimeError("late stream error")
 
     with monkeypatch.context() as patch:
-        patch.setattr(env.workers[0], "_observe_framework_submissions", fail)
+        patch.setattr(observation[12345], "synchronize", fail)
         owner = env.state._worker._owner
         with pytest.raises(RuntimeError, match="late stream error"):
             env.state.drain()
@@ -226,7 +268,9 @@ def test_empty_drain_reports_deferred_stream_error(eager_env, observation, prepa
         assert "close" not in env.events
         assert owner.thread.is_alive()
     assert observation and env.state.state is KernelState.FAILED
-    env.state.close()
+    # A successful retry proves cleanup and still reports the first stream error.
+    with pytest.raises(RuntimeError, match="late stream error"):
+        env.state.close()
     assert not observation and not owner.thread.is_alive()
 
 
@@ -235,15 +279,6 @@ def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation
     _invoke(env, prepared)
     worker = env.workers[0]
     error = RuntimeError("previous observation failed")
-    worker._framework_observation_roots = observation
-    worker._framework_observation_error = error
-
-    def observe():
-        # Simpler can replay an earlier error even after proving every binding safe.
-        observation.clear()
-        raise error
-
-    monkeypatch.setattr(worker, "_observe_framework_submissions", observe)
     monkeypatch.setattr(worker, "_close_framework", lambda: error)
     owner = env.state._worker._owner
     with pytest.raises(RuntimeError, match="previous observation failed"):

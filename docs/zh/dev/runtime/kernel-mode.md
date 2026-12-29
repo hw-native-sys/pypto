@@ -155,6 +155,12 @@ pending ticket 在准备和入队前持有 registration 和每次调用的资源
 所有者供重试；显式 drain/shutdown 可同步保留的框架 stream 并等待退休。
 安全退休的失败释放资源，同时保留并上报原始异常。
 
+关闭诊断时，A2/A3 可将已完成的 eager 调用交给 Torch 观察异步错误。
+PyPTO 在导出队列 capsule 之前申请接管已准备的 ticket。Simpler 会检查调用流的
+`ACL_STOP_ON_FAILURE` 策略。若策略不支持接管，原 ticket 沿用常规检查和等待流程，
+流策略保持不变。即使最后一个 ticket 已退休，drain 和 shutdown 仍会逐一同步已接管
+工作的原始流。观察失败时保留流以供重试，并保留首个错误。图捕获仍由模型管理生命周期。
+
 可选 `_torch_npu` 扩展提供生命周期/context、NZ storage 查询、allocator 保护及 Torch 队列桥接。用匹配的
 Torch、torch_npu、CANN 头文件及库，通过 `-DPYPTO_BUILD_TORCH_NPU=ON` 构建；
 它不链接 Simpler C++ 实现或独立 kernel ABI。默认 core 构建不要求这些可选依赖。

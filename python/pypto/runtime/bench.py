@@ -50,7 +50,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -88,8 +88,7 @@ class TraceSpan:
     callers never depend on simpler types.
 
     Attributes:
-        depth: Nesting level; a span at depth ``d`` is a child of the nearest
-            enclosing span at depth ``d-1``.
+        depth: Physical nesting depth. Device phases declare their own parents.
         name: Dotted span path (e.g. ``chip.run.runner_run.device_wall``).
         ts: Start timestamp in nanoseconds (host clock, or device clock when
             :attr:`is_device`).
@@ -113,7 +112,7 @@ class TraceSpan:
         """``True`` when the span's timestamp uses the device clock."""
         # Match simpler's Span contract: legacy boundary records carry device
         # clock attributes, but their own timestamp is host CLOCK_MONOTONIC.
-        return "clk=dev" in self.attrs and not self.name.endswith(".runner_run.device_boundaries")
+        return "clk=dev" in self.attrs.split() and not self.name.endswith(".runner_run.device_boundaries")
 
     @property
     def dur_us(self) -> float:
@@ -121,24 +120,57 @@ class TraceSpan:
         return self.dur / 1000.0
 
 
+def _declares_phase(span: TraceSpan) -> bool:
+    return span.is_device and any(a.startswith(("di=", "dp=", "dt=", "dl=")) for a in span.attrs.split())
+
+
+def _phase_parents(spans: list[TraceSpan]) -> dict[str, str | None] | None:
+    """Map valid phases to parents, including RunWall as a root. Legacy captures return None."""
+    if not any(_declares_phase(s) for s in spans):
+        return None
+    try:
+        from simpler_setup.tools.strace_timing import device_phases, unique_spans  # noqa: PLC0415
+    except ImportError:
+        return {}
+    phases = device_phases(unique_spans(spans))
+    return {
+        name: phase.parent.span.name if phase.parent is not None else None for name, phase in phases.items()
+    }
+
+
 @dataclass
 class TraceInvocation:
     """Every ``[STRACE]`` span emitted by one measured launch.
 
-    One ``(pid, inv)`` group, in emission (scope-exit) order. Use
-    :meth:`format_tree` to render the nested call tree.
+    A final dispatch plus any matching prepare work from earlier attempts.
+    :attr:`spans` retains individual records. :meth:`format_tree` reports
+    the total work for each completed host stage.
     """
 
     pid: int
     inv: int
     hid: str
     spans: list[TraceSpan] = field(default_factory=list[TraceSpan])
+    # A phase and its parent can have different sample counts. Their mean
+    # timestamps need not nest, so retain the validated per-launch links.
+    _mean_parents: dict[str, str | None] | None = field(default=None, init=False, repr=False, compare=False)
+    _mean_effective_us: float | None = field(default=None, init=False, repr=False, compare=False)
+
+    # A host stage may span multiple prepare attempts. Keep its duration
+    # separate from the raw intervals and omit incomplete stages from trees.
+    # None denotes legacy captures. An empty map is a modern launch without bind work.
+    _host_work_ns: dict[str, int | None] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _validated_parents(self) -> dict[str, str | None] | None:
+        return self._mean_parents if self._mean_parents is not None else _phase_parents(self.spans)
 
     def root(self) -> "TraceSpan | None":
-        """The depth-0 span (``chip.run``), or ``None`` if absent."""
-        for s in self.spans:
-            if s.depth == 0:
-                return s
+        """The logical dispatch span, independent of its physical scope depth."""
+        by_name = self.by_name()
+        # Public invocations may come from a different SDK than the one installed.
+        for name in (_span_names()["host"], "chip.run", "simpler_run", "run_prepared"):
+            if name in by_name:
+                return by_name[name]
         return None
 
     def by_name(self) -> dict[str, "TraceSpan"]:
@@ -180,7 +212,7 @@ class TraceInvocation:
     @property
     def host_wall_us(self) -> float:
         """Host ``<root>`` (whole-run) duration (µs), 0 if absent."""
-        span = self.by_name().get(_span_names()["host"])
+        span = self.root()
         return span.dur_us if span is not None else 0.0
 
     @property
@@ -188,18 +220,41 @@ class TraceInvocation:
         """L2 **Effective** window (µs): the orch/sched merged on-device window.
 
         ``max(orch_end, sched_end) - min(orch_start, sched_start)`` over this
-        dispatch's device-domain ``orch`` / ``sched`` spans — the runtime's
-        "Effective" metric (the old device-log "Total") for this single L2 run.
+        dispatch's device-domain ``orch`` / ``sched`` spans. HBG host
+        orchestration uses a different clock and cannot supply device ``orch``.
         Both spans share this invocation's device-clock origin, so the union is
-        valid within the dispatch. Returns ``0.0`` when neither span is present
-        (``*sim`` / non-profiling build).
+        valid within the dispatch. Declared phases require both validated
+        windows in the same launch. Mean invocations average the nonzero
+        launch values. Older logs retain their available-window behavior.
         """
-        by = self.by_name()
+        if self._mean_effective_us is not None:
+            return self._mean_effective_us
+        return self._effective_window_us(self._validated_parents())
+
+    def _effective_window_us(self, parents: dict[str, str | None] | None) -> float:
         names = _span_names()
+        if parents is not None and (names["orch"] not in parents or names["sched"] not in parents):
+            return 0.0
+        by = self.by_name()
         spans = [s for s in (by.get(names["orch"]), by.get(names["sched"])) if s is not None]
         if not spans:
             return 0.0
         return (max(s.ts + s.dur for s in spans) - min(s.ts for s in spans)) / 1000.0
+
+    def _tree_spans(self) -> tuple[list[TraceSpan], dict[str, str | None] | None]:
+        """Validate declarations within this launch before rendering or pooling samples."""
+        parents = self._validated_parents()
+        spans = self.spans
+        if self._host_work_ns is not None:
+            # Count one sample per stage per launch, even for split Host Orch.
+            spans = [
+                replace(s, dur=duration) if duration != s.dur else s
+                for s in self.by_name().values()
+                if (duration := self._host_work_ns.get(s.name, s.dur)) is not None
+            ]
+        if parents is None:
+            return spans, None
+        return [s for s in spans if s.name in parents or not _declares_phase(s)], parents
 
     def format_tree(
         self, *, us: bool = True, value_fn: "Callable[[TraceSpan], list[str]] | None" = None
@@ -208,12 +263,10 @@ class TraceInvocation:
 
         Hierarchy is drawn with ASCII connectors (``|- `` for a non-last child,
         `` `- `` for the last, ``|  `` / ``   `` for continuation) rather than by
-        indentation alone. Nesting is reconstructed from the dotted span names (a
-        span's parent is the span whose name is its longest proper dotted
-        prefix), which is robust to the host/device clock-domain split —
-        device-domain spans (``chip.run.runner_run.device_wall.*``) correctly
-        nest under their host parent even though they are emitted as a separate
-        batch. Siblings are ordered by start timestamp; device-domain spans are
+        indentation alone. Declared phases use their validated device parent.
+        Rejected declarations remain in ``spans`` but are omitted from the tree.
+        RunWall and legacy spans nest under the longest matching dotted name prefix.
+        Siblings are ordered by start timestamp. Device-domain spans are
         tagged ``[dev]``.
 
         Output is column-aligned: the name column (connectors + leaf + tag) is
@@ -223,11 +276,15 @@ class TraceInvocation:
         when ``us`` else nanoseconds); :meth:`BenchmarkStats.format_mean_tree`
         uses it to add aligned ``±stdev`` / ``[min..max]`` columns.
         """
+        spans, parents = self._tree_spans()
+        phase_parents = parents or {}
         by_name: dict[str, TraceSpan] = {}
-        for s in self.spans:
+        for s in spans:
             by_name.setdefault(s.name, s)
 
         def _parent(name: str) -> "str | None":
+            if (declared_parent := phase_parents.get(name)) is not None:
+                return declared_parent
             parts = name.split(".")
             for cut in range(len(parts) - 1, 0, -1):
                 cand = ".".join(parts[:cut])
@@ -255,7 +312,10 @@ class TraceInvocation:
 
         def _walk(name: str, prefix: str, child_prefix: str) -> None:
             parent = _parent(name)
-            leaf = name[len(parent) + 1 :] if parent is not None else name
+            if phase_parents.get(name) is not None:
+                leaf = name.rsplit(".", 1)[-1]
+            else:
+                leaf = name[len(parent) + 1 :] if parent is not None else name
             tag = " [dev]" if by_name[name].is_device else ""
             rows.append((f"{prefix}{leaf}{tag}", _columns(name)))
             kids = _by_ts(children[name])
@@ -287,15 +347,8 @@ class TraceInvocation:
         return "\n".join(lines)
 
 
-# Per-launch ``[STRACE]`` span names. ``host`` is the whole run wall; ``device``
-# is the on-NPU orchestrator wall; ``orch`` / ``sched`` subdivide it (their union
-# is the "Effective" on-device execution window). The span root has been renamed
-# twice — ``run_prepared`` -> ``simpler_run`` (simpler #1210), then
-# ``simpler_run`` -> ``chip.run`` when #1877/#1893 made every span lead with the
-# word for the level that emitted it — so the names are sourced at call time from
-# the installed runtime's ``strace_timing._ROUNDS_TABLE_NAMES`` via
-# :func:`_span_names` rather than hardcoded. These legacy names are the pre-#1210
-# fallback, used only when that table is absent entirely.
+# Runtime versions before Simpler #1210 have neither the rounds table
+# nor the device phase declarations introduced by #4061.
 _LEGACY_SPAN_NAMES = {
     "host": "run_prepared",
     "device": "run_prepared.runner_run.device_wall",
@@ -318,43 +371,69 @@ _RUNTIME_SPAN_KEYS = {
 }
 
 
-# Span families the invocation-keyed views must not consume. They share the
-# ``[STRACE]`` grammar but carry no invocation id, so admitting one groups all of
-# its spans into a single forged invocation. ``l3.`` is the pre-#1877 spelling of
+# Mailbox work is keyed by the parent Run, not by the native chip.run
+# invocation. Both counters can share the same (pid, inv).
+_CHIP_WORKER_SPANS = frozenset(
+    {
+        "chip.read_request",
+        "chip.group_read",
+        "chip.check_arguments",
+        "chip.resolve_addresses",
+        "chip.prepare_arguments",
+        "chip.activate",
+        "chip.deliver_result",
+        "chip.observe_result",
+        "chip.submit_request",
+        "chip.wait_and_activate",
+        "chip.publish_execution_end",
+        "chip.publish_result",
+        "chip.direct_submit",
+        "chip.release_execution_credit",
+        "chip.clock_sample",
+    }
+)
+
+
+# Span families the invocation-keyed views must not consume. Their markers
+# can lack an invocation id or reuse it for worker scheduling.
+# ``l3.`` is the pre-#1877 spelling of
 # the per-task scheduler family; #1893 re-spelled it after the level's topology
 # position (``node``, plus ``network1..3`` for each hop above it), and #1886
 # reserved ``ext.`` for producers outside simpler. Applied on top of simpler's own
 # filter, which keeps spellings it does not recognize — see
 # :func:`_parse_stats_from_strace`.
-_NON_INVOCATION_PREFIXES = ("l3.", "node.", "network1.", "network2.", "network3.", "ext.")
+_NON_INVOCATION_PREFIXES = ("l3.", "node.", "network1.", "network2.", "network3.", "ext.", "worker.")
 
 
 @functools.lru_cache(maxsize=1)
 def _span_names() -> dict[str, str]:
     """Resolve the four ``[STRACE]`` span names from the installed runtime.
 
-    Reads ``strace_timing._ROUNDS_TABLE_NAMES`` (added in simpler #1210), trying
-    each spelling in :data:`_RUNTIME_SPAN_KEYS` so one lookup covers both the
-    ``host``-keyed and the ``run``-keyed generation of the table.
-
-    Resolution is all-or-nothing: a table that answers only some of the four
-    keys is a generation this function does not know, and mixing its names with
-    the legacy ones would silently yield spans that match nothing. Falling back
-    wholesale keeps the failure to "every sample is zero" in one place rather
-    than spreading it across metrics.
+    Simpler #4061 replaced the rounds table with per-invocation device
+    phases. Older SDKs use either the run or host spelling for the root.
     """
     try:
-        from simpler_setup.tools.strace_timing import (  # noqa: PLC0415
-            _ROUNDS_TABLE_NAMES,
-        )
-    except (ImportError, AttributeError):
+        from simpler_setup.tools import strace_timing  # noqa: PLC0415
+    except ImportError:
+        return dict(_LEGACY_SPAN_NAMES)
+
+    table = getattr(strace_timing, "_ROUNDS_TABLE_NAMES", None)
+    if table is None:
+        wall = getattr(strace_timing, "_DEVICE_WALL_SPAN", None)
+        if isinstance(wall, str) and wall.endswith(".runner_run.device_wall"):
+            return {
+                "host": wall.removesuffix(".runner_run.device_wall"),
+                "device": wall,
+                "orch": f"{wall}.orch",
+                "sched": f"{wall}.sched",
+            }
         return dict(_LEGACY_SPAN_NAMES)
 
     resolved: dict[str, str] = {}
     for key, candidates in _RUNTIME_SPAN_KEYS.items():
         for candidate in candidates:
             try:
-                resolved[key] = _ROUNDS_TABLE_NAMES[candidate]
+                resolved[key] = table[candidate]
             except (TypeError, KeyError):
                 continue
             break
@@ -416,8 +495,10 @@ def _metric_attr(metric: str, *, caller: str) -> str:
     return attr
 
 
-def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | None":
-    """A synthetic :class:`TraceInvocation` averaging *invocations* span-by-span.
+def _mean_with_durations(
+    invocations: Sequence[TraceInvocation],
+) -> tuple[TraceInvocation | None, dict[str, list[int]]]:
+    """Return the synthetic mean invocation and the duration samples used for each span.
 
     Spans are matched by name; ``depth`` / ``attrs`` (hence
     :attr:`TraceSpan.is_device`) come from the first invocation carrying the span.
@@ -428,15 +509,33 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
     into one meaningless tree.
     """
     if not invocations:
-        return None
+        return None, {}
     durs: dict[str, list[int]] = defaultdict(list)
     tss: dict[str, list[int]] = defaultdict(list)
     template: dict[str, TraceSpan] = {}
+    mean_parents: dict[str, str | None] | None = None
+    effective_samples: list[float] = []
     for inv in invocations:
-        for s in inv.spans:
+        samples, parents = inv._tree_spans()
+        # Average complete device windows. Separately averaged phases can
+        # come from different launches or change order.
+        if parents is not None:
+            # An empty map means that every declaration was rejected. Only
+            # None allows the legacy fallback to an unpaired device interval.
+            if mean_parents is None:
+                mean_parents = {}
+            for name, parent in parents.items():
+                mean_parents.setdefault(name, parent)
+        # Mixed traces can also contain valid legacy launches.
+        effective = inv._effective_window_us(parents)
+        if effective > 0:
+            effective_samples.append(effective)
+        for s in samples:
             durs[s.name].append(s.dur)
             tss[s.name].append(s.ts)
             template.setdefault(s.name, s)
+    # Parentage is validated on each launch. Average durations directly
+    # so rounding the timestamps cannot change a constant duration.
     spans = [
         TraceSpan(
             pid=t.pid,
@@ -452,7 +551,11 @@ def _mean_of(invocations: Sequence["TraceInvocation"]) -> "TraceInvocation | Non
         for name, t in template.items()
     ]
     first = invocations[0]
-    return TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
+    mean = TraceInvocation(pid=first.pid, inv=-1, hid=first.hid, spans=spans)
+    if mean_parents is not None:
+        mean._mean_parents = mean_parents
+    mean._mean_effective_us = statistics.fmean(effective_samples) if effective_samples else 0.0
+    return mean, durs
 
 
 @dataclass
@@ -660,7 +763,7 @@ class BenchmarkStats:
             ends: list[int] = []
             for dispatches in ranks.values():
                 for d in dispatches:
-                    span = d.by_name().get(_span_names()["host"])
+                    span = d.root()
                     if span is not None:
                         starts.append(span.ts)
                         ends.append(span.ts + span.dur)
@@ -744,7 +847,7 @@ class BenchmarkStats:
     def mean_invocation(self, *, pid: int | None = None, slot: int | None = None) -> "TraceInvocation | None":
         """A synthetic :class:`TraceInvocation` whose every span's ``dur`` (and
         ``ts``) is the mean across the measured launches of **one** dispatch
-        (warmup excluded).
+        (warmup excluded). Only valid declarations contribute device phase samples.
 
         Spans are matched by name; ``depth`` / ``attrs`` (hence
         :attr:`TraceSpan.is_device`) come from the first launch that carried the
@@ -772,7 +875,8 @@ class BenchmarkStats:
                 f"({sorted(self.dispatch_groups())}); averaging them by span name would fuse "
                 "distinct dispatches. Pass pid=/slot= to select one, or use format_mean_tree()."
             )
-        return _mean_of(groups[0][1])
+        mean, _ = _mean_with_durations(groups[0][1])
+        return mean
 
     def format_mean_tree(
         self,
@@ -815,13 +919,9 @@ class BenchmarkStats:
 
         out: list[str] = []
         for label, invs in groups:
-            mean_inv = _mean_of(invs)
+            mean_inv, durs = _mean_with_durations(invs)
             if mean_inv is None:
                 continue
-            durs: dict[str, list[int]] = defaultdict(list)
-            for inv in invs:
-                for s in inv.spans:
-                    durs[s.name].append(s.dur)
 
             def _value(span: TraceSpan, durs: dict[str, list[int]] = durs) -> list[str]:
                 ds = durs[span.name]
@@ -1008,7 +1108,7 @@ def _mirror_invocation(inv: Any) -> TraceInvocation:
     Copies the full span tree into pypto-owned :class:`TraceInvocation` /
     :class:`TraceSpan` so ``benchmark`` callers never depend on simpler types.
     """
-    return TraceInvocation(
+    result = TraceInvocation(
         pid=inv.pid,
         inv=inv.inv,
         hid=inv.hid,
@@ -1027,6 +1127,33 @@ def _mirror_invocation(inv: Any) -> TraceInvocation:
             for s in inv.spans
         ],
     )
+    if hasattr(inv, "duration_ns"):
+        result._host_work_ns = _prepare_durations(inv)
+    return result
+
+
+def _prepare_durations(inv: Any) -> dict[str, int | None]:
+    """Count completed prepare work once per dispatch, including detailed HBG stages."""
+    from simpler_setup.tools.strace_timing import unique_spans  # noqa: PLC0415
+
+    bind = "chip.run.bind"
+    stages: dict[str, list[Any]] = defaultdict(list)
+    for span in unique_spans(inv.spans):
+        if not span.is_device and (span.name == bind or span.name.startswith(f"{bind}.")):
+            stages[span.name].append(span)
+
+    durations: dict[str, int | None] = {}
+    for name, parts in stages.items():
+        if name == bind and not any(s.inv == inv.inv for s in parts):
+            # A retry's bind cannot stand in for a lost final bind record.
+            durations[name] = None
+        elif name == f"{bind}.orch":
+            # Simpler requires both graph work and a final image.
+            durations[name] = inv.duration_ns(parts[0])
+        else:
+            # Detailed spans such as calendar.graph_seed repeat per cold template.
+            durations[name] = sum(s.dur for s in parts)
+    return durations
 
 
 def _inv_span_us(inv: Any, name: str) -> float:
@@ -1036,8 +1163,8 @@ def _inv_span_us(inv: Any, name: str) -> float:
 
 
 def _is_dispatch_invocation(inv: Any, host_name: str) -> bool:
-    """Whether *inv* contains the canonical dispatch host span at depth 0."""
-    return any(span.depth == 0 and span.name == host_name for span in inv.spans)
+    """Whether *inv* contains the canonical dispatch host span."""
+    return any(span.name == host_name for span in inv.spans)
 
 
 def _has_unstable_slots(rounds_dispatches: list[dict[int, list[TraceInvocation]]]) -> bool:
@@ -1083,7 +1210,7 @@ def _parse_l3_stats(invocations: Any, stats: BenchmarkStats, *, rounds: int, war
 
     # The capture must begin before ``prepare()`` so forked chip workers inherit
     # its fd, but prepare-time setup can emit unrelated invocation groups such as
-    # ``chip.prewarm.build``. Only a depth-0 canonical run root identifies an
+    # ``chip.prewarm.build``. Only the canonical run root identifies an
     # actual dispatch. Do not filter on ``device_wall`` per invocation: retaining
     # a real run with a missing device marker preserves its round alignment and
     # exposes a zero metric.
@@ -1242,13 +1369,22 @@ def _parse_stats_from_strace(
     # through. Then apply simpler's filter too, since it is the authority on the
     # families its own generation emits — #1877 renamed it ``legacy_spans`` ->
     # ``invocation_spans``, so try both names before giving up on it.
-    spans = [span for span in spans if not span.name.startswith(_NON_INVOCATION_PREFIXES)]
+    spans = [
+        span
+        for span in spans
+        if span.name not in _CHIP_WORKER_SPANS and not span.name.startswith(_NON_INVOCATION_PREFIXES)
+    ]
     span_filter = getattr(_strace_timing, "invocation_spans", None) or getattr(
         _strace_timing, "legacy_spans", None
     )
     if span_filter is not None:
         spans = span_filter(spans)
     invocations = _strace_timing.group_invocations(spans)
+    # Simpler #4082 can retry preparation under another invocation ID.
+    # Match attempts by lease before either L2 warmup or L3 rank grouping.
+    run_invocations = getattr(_strace_timing, "_run_invocations", None)
+    if names["host"] == "chip.run" and run_invocations is not None:
+        invocations = list(run_invocations(invocations))
     if not invocations:
         return stats
 

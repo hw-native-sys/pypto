@@ -159,16 +159,18 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
                 ticket.capture.retain()
             arguments.validate_storage(frame)
             if not capturing and session.defer_observation:
-                # Simpler must own deferred observation before native_handle escapes.
-                ticket.framework_owned = session.claim_observation(
+                # Claim before exporting the single-use queue capsule.
+                ticket.framework_stream = session.claim_observation(
                     ticket.submission, frame.stream, caller_stream
                 )
+            # Keep the capsule alive until an enqueue refusal reaches ticket cancellation.
+            capsule = ticket.submission.native_handle
             native.enqueue(
                 tensors,
                 frame.stream.stream_id,
                 frame.device_index,
                 session._context,
-                ticket.submission.native_handle,
+                capsule,
             )
 
         return PendingTicket(
