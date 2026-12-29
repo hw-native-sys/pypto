@@ -19,7 +19,6 @@ from unittest.mock import Mock
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-import torch
 from pypto import codegen, ir, passes
 
 
@@ -543,8 +542,8 @@ class TestDistributedCodegen:
         assert sample_fn.requires_runtime_binding is True
         ir.assert_structural_equal(Input, restored)
 
-    def test_create_tensor_emits_scratch_spec(self):
-        """HOST tensor.create emits a scratch spec for the caller."""
+    def test_create_tensor_emits_runtime_allocation(self):
+        """HOST tensor.create allocates a typed view at the assignment."""
 
         @pl.program
         class Input:
@@ -579,32 +578,24 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert any(line.endswith('", (64,), "float32"') for line in code.splitlines())
+        assert "__alloc_shape = (64,)" in code
+        assert "orch.alloc(__alloc_shape, _DTYPE_FLOAT32).tensor(__alloc_shape, _DTYPE_FLOAT32)" in code
         assert "torch" not in code
 
     @pytest.mark.parametrize(
-        ("dtype", "torch_name"),
+        ("dtype", "wire_name"),
         [
-            (pl.FP8E4M3FN, "float8_e4m3fn"),
-            (pl.FP8E5M2, "float8_e5m2"),
-            (pl.FP8E8M0, "float8_e8m0fnu"),
-            (pl.FP4E2M1X2, "float4_e2m1fn_x2"),
-            # Torch has no hifloat8 / packed-E1M2 dtype, so both cross as the
-            # byte carrier holding the same bytes.
-            (pl.FP4E1M2X2, "uint8"),
-            (pl.HF8, "uint8"),
+            (pl.FP8E4M3FN, "FP8E4M3FN"),
+            (pl.FP8E5M2, "FP8E5M2"),
+            (pl.FP8E8M0, "FP8E8M0"),
+            (pl.FP4E2M1X2, "FP4E2M1"),
+            (pl.FP4E1M2X2, "UINT8"),
+            (pl.HF8, "UINT8"),
         ],
     )
-    # 32768 is ``at::internal::GRAIN_SIZE``. ``Tensor::zero_`` serves a buffer
-    # BELOW the grain with a serial memset and dispatches at or above it to the
-    # parallel ``fill_`` kernel, which torch does not implement on CPU for every
-    # low-precision dtype. Both sides of that boundary must be allocatable, so
-    # both are exercised -- 64 alone passed while FP4 at 32768 raised
-    # NotImplementedError: "fill_cpu" not implemented for 'Float4_e2m1fn_x2'.
     @pytest.mark.parametrize("size", [64, 32768])
-    def test_create_tensor_low_precision_dtype_allocates_on_the_host(self, dtype, torch_name, size):
-        """Materialize emitted specs to exercise dtype translation and CPU fill support."""
-        from pypto.runtime.distributed_runner import _allocate_host_scratch  # noqa: PLC0415
+    def test_create_tensor_low_precision_dtype_allocates_on_the_host(self, dtype, wire_name, size):
+        """The allocator and descriptor use the same physical shape and wire dtype."""
 
         @pl.program
         class Input:
@@ -634,26 +625,13 @@ class TestDistributedCodegen:
                 return pl.assemble(destination, result, [0])
 
         code = codegen.DistributedCodegen().generate(passes.convert_to_ssa()(Input))
-        namespace = {}
-        exec(code[code.index("def _intermediate_specs") : code.index("def host_orch(")], namespace)
-        specs = namespace["_intermediate_specs"]
-        [(name, shape, dtype_name)] = list(specs())
-        assert (shape, dtype_name) == ((size,), torch_name)
+        assert f"__alloc_shape = ({size},)" in code
+        assert f"_DTYPE_{wire_name} = DataType.{wire_name}" in code
+        args = f"(__alloc_shape, _DTYPE_{wire_name})"
+        assert f"orch.alloc{args}.tensor{args}" in code
 
-        expected_dtype = getattr(torch, torch_name, None)
-        if expected_dtype is None:
-            pytest.skip(f"torch {torch.__version__} does not provide torch.{torch_name}")
-
-        tensors = {}
-        _allocate_host_scratch(specs, tensors)
-        allocated = tensors[name]
-        assert allocated.dtype is expected_dtype
-        assert tuple(allocated.shape) == (size,)
-        assert allocated.is_shared(), "host allocations must live in shared memory for the forked runtime"
-        assert not allocated.view(torch.uint8).any(), "host allocation must be zeroed"
-
-    def test_create_tensor_shared_zeros_for_multiple_tensors(self):
-        """Multiple tensor.create calls each emit torch.zeros(...).share_memory_()."""
+    def test_create_tensor_allocates_distinct_temporaries(self):
+        """Each create allocates a separate buffer at its definition."""
 
         @pl.program
         class Input:
@@ -721,22 +699,11 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert code.count("yield ") == 2
+        assert code.count("orch.alloc(") == 2
         assert ".add_tensor(a" in code
         assert ".add_tensor(b" in code
 
-    def test_host_orch_create_tensor_hoisted_to_intermediate_specs(self):
-        """HOST-orch tensor.create lifts to _intermediate_specs().
-
-        The simpler L3 runtime forks subworker / chip-worker child processes
-        inside w.init(); POSIX shared memory created after fork is invisible
-        to inherited children. Intermediate tensors created via
-        pl.create_tensor in the HOST orchestrator body must therefore be
-        allocated *before* w.init() — codegen splits them into a separate
-        _intermediate_specs() function that the runtime invokes
-        pre-init.
-        """
-
+    def test_host_orch_create_tensor_feeds_dispatch(self):
         @pl.program
         class Input:
             @pl.function(level=pl.Level.CHIP, role=pl.Role.SubWorker)
@@ -770,33 +737,11 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        alloc_idx = code.find("def _intermediate_specs():")
-        host_idx = code.find("def host_orch(")
-        assert alloc_idx >= 0, f"Missing _intermediate_specs in:\n{code}"
-        assert host_idx >= 0, f"Missing host_orch in:\n{code}"
-        assert alloc_idx < host_idx, "_intermediate_specs must precede host_orch"
+        assert "_intermediate_specs" not in code
+        assert code.index("def host_orch(") < code.index("buf__ssa_v0 = orch.alloc(")
+        assert ".add_tensor(buf__ssa_v0, _TENSOR_OUTPUT_EXISTING)" in code
 
-        alloc_block = code[alloc_idx:host_idx]
-        host_block = code[host_idx:]
-
-        # Allocation lives in _intermediate_specs only. SSA renames the local
-        # so match by structure rather than the literal source name.
-        match = re.search(r'yield "([^"]+)", \(64,\), "float32"$', alloc_block, re.MULTILINE)
-        assert match is not None, alloc_block
-        hoisted_name = match.group(1)
-
-        # host_orch must NOT re-allocate the hoisted tensor — but it must
-        # still pass it as a local to the chip orchestrator.
-        assert "torch.zeros(" not in host_block
-        assert f".add_tensor({hoisted_name}" in host_block
-
-    def test_intermediate_specs_emitted_when_no_creates(self):
-        """HOST orchestrator without tensor.create still gets an empty alloc fn.
-
-        Keeping the symbol present simplifies the runtime contract: it can
-        unconditionally call _intermediate_specs() before w.init().
-        """
-
+    def test_no_create_needs_no_allocator(self):
         @pl.program
         class Input:
             @pl.function(level=pl.Level.CHIP, role=pl.Role.SubWorker)
@@ -824,12 +769,8 @@ class TestDistributedCodegen:
         cg = codegen.DistributedCodegen()
         code = cg.generate(program)
 
-        assert "def _intermediate_specs():" in code
-        # Body returns an empty iterable since there are no allocations to hoist.
-        alloc_idx = code.find("def _intermediate_specs():")
-        host_idx = code.find("def host_orch(")
-        alloc_block = code[alloc_idx:host_idx]
-        assert "    return ()" in alloc_block
+        assert "_intermediate_specs" not in code
+        assert "orch.alloc(" not in code
 
     def test_tuple_return_pl_tuple(self):
         """Tuple-return worker (pl.Tuple) populates per-element local aliases."""

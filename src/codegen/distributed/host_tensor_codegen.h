@@ -26,10 +26,7 @@ class DistributedCodegen;
 
 namespace host_tensor {
 
-// Scratch allocation and HOST data conversion must agree on the Torch dtype.
-[[nodiscard]] std::string TorchDType(const DataType& dtype);
-
-// The regular op receives a dictionary lookup, while SPMD passes a wrapper parameter.
+// The regular op reads a local descriptor, and SPMD passes a wrapper parameter.
 [[nodiscard]] std::string ReadElement(DistributedCodegen& cg, const std::string& tensor,
                                       const DataType& dtype, const std::vector<ir::ExprPtr>& indices);
 void EmitReadPrefix(DistributedCodegen& cg, CodeEmitter& body, const std::string& tensor,

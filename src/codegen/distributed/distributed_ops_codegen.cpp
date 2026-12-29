@@ -211,6 +211,21 @@ std::string DistributedCodegen::ResolveBuiltinCollective(const CallPtr& op) {
 }
 
 // ============================================================================
+// tensor.create — allocate at the IR statement, inside the active Run and
+// any enclosing control flow. The buffer and its descriptor share one shape.
+// ============================================================================
+REGISTER_DISTRIBUTED_OP(tensor_create, "tensor.create") {
+  auto& dist = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto type = ir::As<ir::TensorType>(op->GetType());
+  INTERNAL_CHECK_SPAN(type, op->span_) << "tensor.create must return a Tensor";
+  const auto shape = dist.LocalImportName("__alloc_shape");
+  const auto dtype = dist.BindDType(type->dtype_);
+  codegen.Emit(shape + " = " + dist.FormatShapeTuple(type->shape_));
+  const auto args = "(" + shape + ", " + dtype + ")";
+  return "orch.alloc" + args + ".tensor" + args;
+}
+
+// ============================================================================
 // tensor.slice — emit Python tensor indexing.
 //
 // IR form:
@@ -294,7 +309,9 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
   return input_name + "[" + indices.str() + "]";
 }
 
-std::string host_tensor::TorchDType(const DataType& dtype) {
+namespace {
+
+std::string TorchDType(const DataType& dtype) {
   static const std::unordered_map<std::string, std::string> kRenames = {
       {"fp16", "float16"},
       {"fp32", "float32"},
@@ -315,8 +332,6 @@ std::string host_tensor::TorchDType(const DataType& dtype) {
   CHECK(name != "unknown") << "Unsupported HOST tensor dtype: " << name;
   return it != kRenames.end() ? it->second : name;
 }
-
-namespace {
 
 // Simpler exposes integer and FP32 host elements. Use the same carrier for
 // the Simpler descriptor and Torch conversion, including the sign bit on
@@ -344,8 +359,8 @@ std::string HostStorage(DistributedCodegen& cg, const std::string& tensor, const
 std::string DecodeHostValues(const std::string& torch, const std::string& values, const DataType& dtype) {
   const auto storage = HostStorageType(dtype);
   auto result =
-      torch + ".tensor(" + values + ", dtype=" + torch + "." + host_tensor::TorchDType(storage) + ")";
-  if (storage != dtype) result += ".view(" + torch + "." + host_tensor::TorchDType(dtype) + ")";
+      torch + ".tensor(" + values + ", dtype=" + torch + "." + TorchDType(storage) + ")";
+  if (storage != dtype) result += ".view(" + torch + "." + TorchDType(dtype) + ")";
   return result;
 }
 
@@ -354,9 +369,9 @@ std::string ConvertAssemblyValues(const std::string& torch, const std::string& v
   // Convert as a tensor before the first write. Constructing individual target
   // scalars can reject narrowing values that a tensor assignment would wrap.
   auto result =
-      DecodeHostValues(torch, values, source) + ".to(" + torch + "." + host_tensor::TorchDType(target) + ")";
+      DecodeHostValues(torch, values, source) + ".to(" + torch + "." + TorchDType(target) + ")";
   const auto storage = HostStorageType(target);
-  if (storage != target) result += ".view(" + torch + "." + host_tensor::TorchDType(storage) + ")";
+  if (storage != target) result += ".view(" + torch + "." + TorchDType(storage) + ")";
   return result + ".tolist()";
 }
 

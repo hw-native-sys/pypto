@@ -36,7 +36,6 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
-#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -52,7 +51,6 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
-#include "src/codegen/distributed/host_tensor_codegen.h"
 #include "task_interface/data_type.h"
 
 namespace pypto {
@@ -145,7 +143,7 @@ std::string DistributedCodegen::Generate(
   entry_func_ = nullptr;
   all_funcs_.clear();
   used_levels_.clear();
-  hoisted_allocs_.clear();
+  allocation_scopes_.clear();
   host_orch_var_defs_.clear();
   unwrap_hoisted_var_refs_ = false;
   tuple_element_tensors_.clear();
@@ -196,20 +194,7 @@ std::string DistributedCodegen::Generate(
         }
       }
     }
-    // HOST-or-above orchestrator (Linqu level >= 3): split tensor.create
-    // allocations into a pre-init `_intermediate_specs()` function so
-    // the simpler runtime can establish POSIX shared memory before fork.
-    const bool is_host_orch =
-        best_orch->level_.has_value() &&
-        ir::LevelToLinquLevel(*best_orch->level_) >= 3;  // NOLINT(bugprone-unchecked-optional-access)
-    if (is_host_orch) {
-      CollectHostOrchHoistableAllocs(best_orch);
-      EmitIntermediateSpecs(best_orch);
-      EmitFunction(best_orch);
-      hoisted_allocs_.clear();
-    } else {
-      EmitFunction(best_orch);
-    }
+    EmitFunction(best_orch);
     EmitEntryMarker(best_orch->name_);
   } else if (entry_func_) {
     EmitEntryFunction();
@@ -678,7 +663,11 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
+  void VisitStmt_(const ir::ForStmtPtr& op) override { VisitLoop(op); }
+  void VisitStmt_(const ir::WhileStmtPtr& op) override { VisitLoop(op); }
+
   void VisitExpr_(const ir::CallPtr& op) override {
+    if (scope_ && ir::IsOp(op, "tensor.create")) allocation_scopes.insert(scope_);
     CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
@@ -693,9 +682,24 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   };
   std::unordered_map<const ir::Var*, Registration> registrations;
   bool has_spmd = false;
+  std::unordered_set<const ir::ControlFlowBody*> allocation_scopes;
   std::vector<std::vector<ir::VarPtr>> binding_tables;
 
  private:
+  // A descriptor yielded by a loop may refer to a slice or an alias of the
+  // allocation. Keep it in the enclosing scope through subsequent iterations.
+  const ir::ControlFlowBody* scope_ = nullptr;
+  template <typename T>
+  void VisitLoop(const T& op) {
+    const auto* outer = scope_;
+    if (std::all_of(op->iter_args_.begin(), op->iter_args_.end(),
+                    [](const auto& arg) { return ir::IsA<ir::ScalarType>(arg->GetType()); })) {
+      scope_ = op->body_.get();
+    }
+    IRVisitor::VisitStmt_(op);
+    scope_ = outer;
+  }
+
   template <typename T>
   void CollectDispatch(const T& op) {
     if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
@@ -714,6 +718,7 @@ bool DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   if (!func->body_) return false;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
+  allocation_scopes_ = std::move(collector.allocation_scopes);
 
   // Place each table immediately after its last registration. All handles are then live
   // in the owning domains, and repeated dispatches can share it across rank loops.
@@ -1189,11 +1194,6 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
 
   std::string var_name = GetVarName(op->var_);
 
-  if (hoisted_allocs_.count(op.get())) {
-    emitter_.EmitLine(var_name + " = tensors[" + QuotePythonString(SanitizeName(op->var_->name_hint_)) + "]");
-    return;
-  }
-
   // Handle TupleGetItemExpr: `out_rms = tuple_tmp[i]` produced by multi-return
   // function call unpacking.  Resolve each element to its actual Out/InOut
   // parameter tensor recorded in tuple_element_tensors_ during EmitCallToWorker.
@@ -1335,7 +1335,13 @@ void DistributedCodegen::EmitLoop(const std::string& header, const std::vector<i
   EmitBindings(carries, seeds);
   emitter_.EmitLine(header);
   emitter_.IncreaseIndent();
+  const bool scoped = allocation_scopes_.count(body.get());
+  if (scoped) {
+    emitter_.EmitLine("with orch.scope():");
+    emitter_.IncreaseIndent();
+  }
   EmitRegion(body, carries);
+  if (scoped) emitter_.DecreaseIndent();
   emitter_.DecreaseIndent();
   EmitBindings(results, std::vector<ir::ExprPtr>(args.begin(), args.end()));
 }
@@ -1450,8 +1456,6 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
     return;
   }
 
-  CHECK_SPAN(!ir::IsOp(op, "tensor.create"), op->span_)
-      << "pl.create_tensor in HOST orchestrator must be a top-level assignment";
   CHECK_SPAN(!ir::GetCollectiveOperandRoles(op->op_), op->span_)
       << "HOST collective dispatch requires a lowered HOST SPMD wrapper";
 
@@ -1908,129 +1912,6 @@ void DistributedCodegen::EmitTreeReduce(const ir::CallPtr& call) {
   }
 }
 
-void DistributedCodegen::EmitTensorCreateSpec(const ir::AssignStmtPtr& assign) {
-  const auto result_type = ir::As<ir::TensorType>(assign->value_->GetType());
-  INTERNAL_CHECK(result_type) << "tensor.create must return TensorType";
-  const auto target = SanitizeName(assign->var_->name_hint_);
-
-  std::string shape = "(";
-  for (size_t i = 0; i < result_type->shape_.size(); ++i) {
-    if (i > 0) shape += ", ";
-    // The pre-fork allocator has no access to the entry's tensor or scalar bindings.
-    const auto extent = ir::arith::TryEvaluateIntConstant(result_type->shape_[i]);
-    CHECK_SPAN(extent.has_value(), assign->span_)
-        << "HOST scratch '" << assign->var_->name_hint_ << "' dimension " << i
-        << " must be known before Worker startup. Use a static pl.create_tensor shape or pass "
-           "the tensor as a HOST argument.";
-    shape += std::to_string(*extent);
-  }
-  if (result_type->shape_.size() == 1) shape += ",";  // trailing comma for 1-tuple
-  shape += ")";
-
-  emitter_.EmitLine("yield " + QuotePythonString(target) + ", " + shape + ", " +
-                    QuotePythonString(host_tensor::TorchDType(result_type->dtype_)));
-}
-
-// ========================================================================
-// HOST orchestrator alloc hoisting
-// ========================================================================
-
-namespace {
-
-// Returns true iff @p stmt is an AssignStmt whose value is a Call to op
-// `tensor.create`. Used to detect hoistable allocations.
-bool IsTensorCreateAssign(const ir::StmtPtr& stmt) {
-  auto assign = std::dynamic_pointer_cast<const ir::AssignStmt>(stmt);
-  if (!assign) return false;
-  auto call = std::dynamic_pointer_cast<const ir::Call>(assign->value_);
-  if (!call || !call->op_) return false;
-  return ir::IsOp(call, "tensor.create");
-}
-
-// Recursively reject any `tensor.create` reachable through @p stmt — pre-init
-// hoisting requires unconditional, top-level allocations, so a tensor.create
-// nested inside control flow (if/for/scope) is unsupported. @p container
-// labels the enclosing construct for the error message.
-void RejectNestedTensorCreate(const ir::StmtPtr& stmt, const std::string& container) {
-  if (!stmt) return;
-  CHECK(!IsTensorCreateAssign(stmt)) << "pl.create_tensor in HOST orchestrator must be a top-level "
-                                        "statement (not nested inside "
-                                     << container
-                                     << "). Pre-init hoisting requires static, unconditional allocation.";
-  if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    RejectNestedTensorCreate(if_stmt->then_body_->stmts_, "if-then");
-    if (if_stmt->HasElse()) {
-      RejectNestedTensorCreate(if_stmt->else_body_->stmts_, "if-else");
-    }
-  } else if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    RejectNestedTensorCreate(for_stmt->body_->stmts_, "for-loop");
-  } else if (auto while_stmt = ir::As<ir::WhileStmt>(stmt)) {
-    RejectNestedTensorCreate(while_stmt->body_->stmts_, "while-loop");
-  } else if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(stmt)) {
-    for (const auto& s : seq->stmts_) RejectNestedTensorCreate(s, container);
-  }
-}
-
-// Returns the immediate top-level statements of a function body. The HOST
-// orchestrator body is a SeqStmts in practice; the single-stmt case is
-// handled for safety.
-std::vector<ir::StmtPtr> TopLevelStmts(const ir::StmtPtr& body) {
-  if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(body)) {
-    return {seq->stmts_.begin(), seq->stmts_.end()};
-  }
-  return {body};
-}
-
-// MaterializeCommDomainScopes wraps the host_orch body in a chain of
-// ``CommDomainScopeStmt`` (one per inferred comm domain, outer = first
-// declared). Alloc-hoisting needs to scan the original top-level
-// statements, not the scope chain itself — so peel any leading
-// CommDomainScopeStmts before delegating to TopLevelStmts. The chain is
-// always linear (no SeqStmts between scopes by construction), so a simple
-// while loop suffices.
-ir::StmtPtr UnwrapLeadingCommDomainScopes(const ir::StmtPtr& body) {
-  ir::StmtPtr cur = body;
-  while (auto scope = std::dynamic_pointer_cast<const ir::CommDomainScopeStmt>(cur)) {
-    cur = scope->body_;
-  }
-  return cur;
-}
-
-}  // namespace
-
-void DistributedCodegen::CollectHostOrchHoistableAllocs(const ir::FunctionPtr& host_orch) {
-  hoisted_allocs_.clear();
-  if (!host_orch->body_) return;
-
-  for (const auto& stmt : TopLevelStmts(UnwrapLeadingCommDomainScopes(host_orch->body_))) {
-    if (IsTensorCreateAssign(stmt)) {
-      auto assign = std::dynamic_pointer_cast<const ir::AssignStmt>(stmt);
-      hoisted_allocs_.insert(assign.get());
-    } else {
-      // Any tensor.create reached from a non-top-level statement is an error.
-      RejectNestedTensorCreate(stmt, "control flow");
-    }
-  }
-}
-
-void DistributedCodegen::EmitIntermediateSpecs(const ir::FunctionPtr& host_orch) {
-  emitter_.EmitLine("def _intermediate_specs():");
-  emitter_.IncreaseIndent();
-  if (hoisted_allocs_.empty()) {
-    emitter_.EmitLine("return ()");
-  } else {
-    // Only the pre-fork specs function may yield scratch allocations.
-    for (const auto& stmt : TopLevelStmts(UnwrapLeadingCommDomainScopes(host_orch->body_))) {
-      auto assign = std::dynamic_pointer_cast<const ir::AssignStmt>(stmt);
-      if (assign && hoisted_allocs_.count(assign.get())) {
-        EmitTensorCreateSpec(assign);
-      }
-    }
-  }
-  emitter_.DecreaseIndent();
-  emitter_.EmitLine("");
-}
-
 std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {
   // ``simpler.task_interface.DataType`` exposes the C-style enum names
   // (FLOAT16 / FLOAT32 / BFLOAT16 / INT* / UINT*). Use these for window descriptors.
@@ -2045,8 +1926,14 @@ std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {
   if (dtype == DataType::UINT16) return "UINT16";
   if (dtype == DataType::UINT32) return "UINT32";
   if (dtype == DataType::UINT64) return "UINT64";
-  if (dtype == DataType::BOOL) return "BOOL";
-  CHECK(false) << "Unsupported DistributedTensor dtype for simpler.DataType mapping: " << dtype.ToString();
+  if (dtype == DataType::INDEX) return "INT64";
+  if (dtype == DataType::FP8E4M3FN) return "FP8E4M3FN";
+  if (dtype == DataType::FP8E5M2) return "FP8E5M2";
+  if (dtype == DataType::FP8E8M0) return "FP8E8M0";
+  if (dtype == DataType::FP4E2M1X2) return "FP4E2M1";
+  // Simpler uses byte carriers for types without a dedicated wire enum.
+  if (dtype == DataType::BOOL || dtype == DataType::HF8 || dtype == DataType::FP4E1M2X2) return "UINT8";
+  CHECK(false) << "Unsupported tensor dtype for simpler.DataType mapping: " << dtype.ToString();
   return "FLOAT32";
 }
 
