@@ -199,6 +199,11 @@ Python 根目录和原生扩展位置来自实际导入结果，支持 `pip inst
 `PYTHONUSERBASE`、`PYTHONNOUSERSITE`、`PYTHONSAFEPATH` 以及 `CCACHE_*` wrapper
 覆盖项）变化会重新发现工具，相对路径对应的编译器元数据也会重新解析。它们的原始
 取值不进入 build identity：若最终识别出的工具和依赖相同，磁盘缓存身份保持不变。
+非 wheel 的 PTOAS wrapper 脚本属于例外：由于不经过 `_PTOAS_PROBE` 探测，其
+build identity 会保留原始 Python 选择环境变量取值（`PTOAS_PYTHON`、`PYTHONPATH`、
+`PYTHONHOME`、`PYTHONUSERBASE`、`PYTHONNOUSERSITE`、`PYTHONSAFEPATH`，以及路径条目
+为相对路径或空条目时的 `cwd`），因此对于 wrapper 启动器，指向同一目录但写法不同的路径
+（例如 `/opt/mods` 与 `/opt/mods/`）可能产生不同的缓存身份。
 实际选中的路径/构建仍参与身份，因此切换或移动工具可能导致未命中。策略与执行期
 覆盖项（`PYPTO_CACHE_IDENTITY`、`PYPTO_CACHE_EPOCH`、平台、runtime 名称、
 sanitizer、incore 选项、`PYTHONOPTIMIZE` 以及规范化后的 `LD_LIBRARY_PATH`）仍保留在

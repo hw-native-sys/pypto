@@ -255,7 +255,13 @@ The process memo and persisted identity have separate roles. A change to `cwd`,
 `PYTHONSAFEPATH`, and `CCACHE_*` wrapper overrides) reruns discovery (including
 compiler metadata for relative paths). Their raw spelling is not hashed into the
 build identity: if discovery identifies the same effective tools and
-dependencies, the disk cache identity stays unchanged. Actual selected
+dependencies, the disk cache identity stays unchanged. Non-wheel PTOAS wrapper
+scripts are an exception: because they are not probed via `_PTOAS_PROBE`, their
+build identity retains raw Python-selection values (`PTOAS_PYTHON`, `PYTHONPATH`,
+`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE`, `PYTHONSAFEPATH`, plus `cwd`
+when a path entry is relative or empty), so equivalent paths with different
+spellings (such as `/opt/mods` and `/opt/mods/`) can produce different
+identities for wrapper launchers. Actual selected
 paths/builds still participate, so selecting or moving a tool can cause a miss.
 Policy and execution overrides (`PYPTO_CACHE_IDENTITY`, `PYPTO_CACHE_EPOCH`,
 platform, runtime name, sanitizers, incore options, `PYTHONOPTIMIZE`, and

@@ -1671,8 +1671,23 @@ class JITFunction:
         bound.__qualname__ = source.__qualname__
         bound.__doc__ = source.__doc__
         merged_annotations = dict(source.__annotations__)
+        resolved_overrides: dict[str, Any] = {}
         if annotations is not None:
-            merged_annotations.update(annotations)
+            ann_ns = (
+                func_name_lookup(source)
+                if any(isinstance(value, str) for value in annotations.values())
+                else None
+            )
+            for key, value in annotations.items():
+                if isinstance(value, str) and ann_ns is not None:
+                    try:
+                        # Trusted input: caller-supplied annotation expression evaluated in the
+                        # function's own globals+closure namespace (same as _bind_signature_args).
+                        value = eval(value, dict(ann_ns))  # noqa: S307
+                    except Exception:  # noqa: BLE001 - leave unresolvable string for signature validation
+                        pass
+                resolved_overrides[key] = value
+            merged_annotations.update(resolved_overrides)
         bound.__annotations__ = merged_annotations
 
         driver = JITFunction(
@@ -1696,8 +1711,11 @@ class JITFunction:
             )
             if any(ctx.external_binding is not None for ctx in contexts):
                 raise ValueError("Provider bindings require compile() with an explicit target platform")
-            if annotations:
-                contexts = [*contexts[:-1], replace(contexts[-1], annotation_overrides=dict(annotations))]
+            if resolved_overrides:
+                contexts = [
+                    *contexts[:-1],
+                    replace(contexts[-1], annotation_overrides=dict(resolved_overrides)),
+                ]
             specializer = Specializer(f"_jit_{driver.__name__}", contexts)
             code = specializer.specialize()
             rename_map = specializer.rename_map

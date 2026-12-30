@@ -1394,5 +1394,76 @@ def test_specialize_program_annotation_overrides_apply_to_classification():
     assert id_entry.params[0].type.dtype == DataType.FP32
 
 
+def test_specialize_program_resolves_string_annotation_overrides(monkeypatch):
+    @pl.jit
+    def string_copy(
+        x: pl.Tensor[[8], pl.FP32],
+        out: pl.Tensor[[8], pl.FP32],
+        inout: pl.Tensor[[8], pl.FP32],
+        n: pl.Scalar[pl.INT32],
+    ):
+        return out
+
+    monkeypatch.setitem(string_copy._func.__globals__, "_str_override_extent", 16)
+    orig_annotations = dict(string_copy._func.__annotations__)
+    program = string_copy.specialize_program(
+        {
+            "x": "pl.Tensor[[_str_override_extent], pl.FP32]",
+            "out": "pl.Out[pl.Tensor[[_str_override_extent], pl.FP32]]",
+            "inout": "pl.InOut[pl.Tensor[[_str_override_extent], pl.FP32]]",
+            "n": "pl.Scalar[pl.INT64]",
+        }
+    )
+    entry = next(fn for fn in program.functions.values() if fn.name == "string_copy")
+    assert [tuple(d.value for d in entry.params[i].type.shape) for i in range(3)] == [
+        (16,),
+        (16,),
+        (16,),
+    ]
+    assert entry.param_directions == [
+        ir.ParamDirection.In,
+        ir.ParamDirection.Out,
+        ir.ParamDirection.InOut,
+        ir.ParamDirection.In,
+    ]
+    assert entry.params[3].type.dtype == DataType.INT64
+    assert dict(string_copy._func.__annotations__) == orig_annotations
+
+    @pl.jit.inline
+    def identity_unannotated(x):
+        return x
+
+    id_prog = identity_unannotated.specialize_program({"x": "pl.Tensor[[8], pl.FP32]"})
+    id_entry = next(fn for fn in id_prog.functions.values() if fn.name == "identity_unannotated")
+    assert tuple(d.value for d in id_entry.params[0].type.shape) == (8,)
+    assert id_entry.params[0].type.dtype == DataType.FP32
+
+    @pl.jit
+    def chip_copy(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out[:, :] = state[:, :]
+
+    @pl.jit.host
+    def host_array_copy(state, out):
+        for r in pl.range(2):
+            x = pl.array.get_element(state, r)
+            chip_copy(x, out[r], worker=r)
+
+    arr_prog = host_array_copy.specialize_program(
+        {
+            "state": "pl.Array[2, pl.Tensor[[8, 8], pl.FP32]]",
+            "out": "pl.Out[pl.Array[2, pl.Tensor[[8, 8], pl.FP32]]]",
+        }
+    )
+    arr_entry = arr_prog.get_function("host_array_copy")
+    assert arr_entry is not None
+    assert arr_entry.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out]
+    for param in arr_entry.params:
+        assert isinstance(param.type, ir.TensorArrayType)
+        assert param.type.extent == 2
+        assert [d.value for d in param.type.element_type.shape if isinstance(d, ir.ConstInt)] == [8, 8]
+        assert param.type.element_type.dtype == DataType.FP32
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

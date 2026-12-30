@@ -4263,9 +4263,7 @@ class DistributedWorker(Worker):
 
         Drains pending dispatches (rejecting concurrent ``close()`` and abandoned
         native frames), releases retained persistent internal ``CommDomain`` handles
-        scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``
-        (falling back to ``self._w._live_domains`` when ``live_domains`` is absent;
-        workers or mocks exposing neither skip prefix lookup here and rely on ``close()``),
+        scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``,
         unregisters all chip/sub-worker handles from ``self._w``, and synchronously
         evicts the program's cached ``_bound_host_views`` and ``_validated_shards`` entries.
 

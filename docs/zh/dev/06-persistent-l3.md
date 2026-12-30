@@ -98,10 +98,9 @@ HOST 参数元数据绑定描述符，无需占用派发帧。调用方传入张
 - **单调 `domain_prefix` 隔离与回收**：每个使用内部通信域的动态注册程序都会获
   得严格递增的 `p{k}:` 前缀，确保其保留的 `CommDomain` 不会与历史程序或外部域
   冲突。`unregister_program(compiled)` 会先排空在途派发（并发 `close()` 或存在
-  `abandoned` frame 时立即拒绝），在底层运行时暴露 `self._w.live_domains` 时按
-  非空 `domain_prefix` 精准释放该程序保留的内部通信域（不影响外部 `CommDomain`；
-  未提供 `live_domains` 时回退到 `self._w._live_domains`，两者均未提供时跳过此步
-  并由 `close()` 统一回收），注销全部 callable 句柄，并同步清除该程序参数在
+  `abandoned` frame 时立即拒绝），从 `self._w.live_domains` 中按非空
+  `domain_prefix` 精准释放该程序保留的内部通信域（不影响外部 `CommDomain`），
+  注销全部 callable 句柄，并同步清除该程序参数在
   `_bound_host_views` 与 `_validated_shards` 中的缓存项（同时从
   `_ready_domain_prefixes` 移除其 `domain_prefix`）。若清理过程发生部分失败，未完成释放的域与句柄
   会保留在状态中以便重试。
