@@ -682,6 +682,33 @@ def test_tensor_dim_folds_for_every_call_spelling():
     _assert_roundtrips(Prog)
 
 
+def test_inline_allocation_return_extent_accounts_for_scalar_writeback():
+    rows = pl.dynamic("ROWS")
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Inline)
+        def set_size(self, size: pl.Out[pl.Scalar[pl.INDEX]]):
+            size = 7
+            return size
+
+        @pl.function(type=pl.FunctionType.Inline)
+        def allocate(self, x: pl.Tensor[[rows], pl.FP32]):
+            size = pl.tensor.dim(x, 0)
+            self.set_size(size)
+            return pl.create_tensor([size], dtype=pl.FP32)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, x: pl.Tensor[[32], pl.FP32]):
+            return self.allocate(x)
+
+    (result,) = _user_call_types(Prog, "allocate")
+    # set_size can overwrite the scalar. The input extent 32 cannot size the result.
+    assert isinstance(result, ir.TensorType)
+    extent = result.shape[0]
+    assert isinstance(extent, ir.Var) or (isinstance(extent, ir.ConstInt) and extent.value == 7)
+
+
 def test_tensor_dim_is_not_folded_in_an_inline_callee():
     """An Inline callee's ``tensor.dim`` must stay a runtime read.
 
