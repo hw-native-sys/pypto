@@ -1329,6 +1329,26 @@ class BodyTransformer(ast.NodeTransformer):
         return [*capture_prefix, node] if capture_prefix else node
 
 
+def is_peer_import(node: ast.Call, py_globals: Mapping[str, Any]) -> bool:
+    """Recognize a symbolic buffer import during planning and final rewriting."""
+    # Only DSL imports carry Group peer references; unrelated user
+    # functions may also have a peer_func keyword.
+    if not any(kw.arg == "peer_func" for kw in node.keywords):
+        return False
+    attrs: list[str] = []
+    root: ast.expr = node.func
+    while isinstance(root, ast.Attribute):
+        attrs.append(root.attr)
+        root = root.value
+    target = py_globals.get(root.id) if isinstance(root, ast.Name) else None
+    for attr in reversed(attrs):
+        target = getattr(target, attr, None)
+    return (
+        getattr(target, "__module__", None) in {"pypto.ir.op.system_ops", "pypto.language.op.system_ops"}
+        and getattr(target, "__name__", None) == "import_peer_buffer"
+    )
+
+
 class _PeerReferenceTransformer(ast.NodeTransformer):
     """Rewrite symbolic peer names after ordinary body specialization."""
 
@@ -1341,37 +1361,21 @@ class _PeerReferenceTransformer(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.Call:
         node = cast(ast.Call, self.generic_visit(node))
-        # Only DSL imports carry Group peer references; unrelated user
-        # functions may also have a peer_func keyword.
-        if not any(kw.arg == "peer_func" for kw in node.keywords):
-            return node
-        attrs: list[str] = []
-        root: ast.expr = node.func
-        while isinstance(root, ast.Attribute):
-            attrs.append(root.attr)
-            root = root.value
-        target = self._py_globals.get(root.id) if isinstance(root, ast.Name) else None
-        for attr in reversed(attrs):
-            target = getattr(target, attr, None)
-        if (
-            getattr(target, "__module__", None)
-            not in {"pypto.ir.op.system_ops", "pypto.language.op.system_ops"}
-            or getattr(target, "__name__", None) != "import_peer_buffer"
-        ):
+        if not is_peer_import(node, self._py_globals):
             return node
         for kw in node.keywords:
             if kw.arg != "peer_func" or not isinstance(kw.value, ast.Constant):
                 continue
             name = kw.value.value
-            if not isinstance(name, str):
+            if not isinstance(name, str) or not name:
                 continue
             if self._ambiguous_scope:
-                raise ValueError(f"peer_func={name!r} is ambiguous across groups; use separate peer helpers")
+                raise ValueError(f"peer_func={name!r} is ambiguous across groups")
             if name not in self._peer_func_names:
-                continue
+                raise ValueError(f"peer_func={name!r} does not name a member of this group")
             generated = self._peer_func_names[name]
             if generated is None:
-                raise ValueError(f"peer_func={name!r} is ambiguous across groups; use separate peer helpers")
+                raise ValueError(f"peer_func={name!r} is ambiguous within this group")
             kw.value = ast.copy_location(ast.Constant(value=generated), kw.value)
         return node
 
