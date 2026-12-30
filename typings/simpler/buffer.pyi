@@ -9,6 +9,7 @@
 """Consumed surface of ``simpler.buffer``."""
 
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 
 from _task_interface import (
     AccessMode as AccessMode,
@@ -34,6 +35,11 @@ from _task_interface import (
 from _task_interface import (
     TensorTransfer as TensorTransfer,
 )
+
+class HostTensorView(AbstractContextManager["HostTensorView"]):
+    def __getitem__(self, key: object) -> int | float | memoryview | HostTensorView: ...
+    def tolist(self) -> list: ...
+    def release(self) -> None: ...
 
 class FixedMemoryAddress:
     @property
@@ -113,6 +119,7 @@ __all__ = [
     "Buffer",
     "BufferLocation",
     "FixedMemoryAddress",
+    "HostTensorView",
     "Tensor",
     "TensorTransfer",
     "create_host_shared_buffer",

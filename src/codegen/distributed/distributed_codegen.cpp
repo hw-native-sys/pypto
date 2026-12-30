@@ -52,6 +52,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/distributed/host_tensor_codegen.h"
 #include "task_interface/data_type.h"
 
 namespace pypto {
@@ -344,7 +345,7 @@ std::string DistributedCodegen::BindEnumMember(const std::string& type, const st
   return name;
 }
 
-std::string DistributedCodegen::WindowDType(const DataType& dtype) {
+std::string DistributedCodegen::BindDType(const DataType& dtype) {
   return BindEnumMember("DataType", DataTypeToSimplerEnum(dtype), "_DTYPE_");
 }
 
@@ -385,25 +386,7 @@ std::string DistributedCodegen::ImportAs(const std::string& name) const {
   return name == local ? name : name + " as " + local;
 }
 
-std::string DistributedCodegen::HostTensorView(const std::string& name, const DataType& dtype, bool write) {
-  return MappedHostView("tensors[" + QuotePythonString(name) + "]", dtype, write);
-}
-
-std::string DistributedCodegen::MappedHostView(const std::string& descriptor, const DataType& dtype,
-                                               bool write) {
-  if (host_view_var_.empty()) {
-    host_view_var_ = "__host_view";
-    while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports")) {
-      host_view_var_ += "_";
-    }
-    local_names_.insert(host_view_var_);
-    local_names_.insert(host_view_var_ + "_imports");
-  }
-  return host_view_var_ + "(" + descriptor + ", " + LocalImportName("torch") + "." +
-         DataTypeToPythonDType(dtype) + (write ? ", write=True)" : ")");
-}
-
-std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor) {
+void DistributedCodegen::CheckHostRead(const ir::ExprPtr& tensor) const {
   const auto& params = current_func_->params_;
   const auto it = std::find(params.begin(), params.end(), tensor);
   const auto type = ir::As<ir::TensorType>(tensor->GetType());
@@ -411,12 +394,9 @@ std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, cons
                  current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
              tensor->span_)
       << "HOST tensor.read requires a read-only entry tensor";
-  if (descriptor.empty()) return HostTensorView((*it)->name_hint_, type->dtype_);
-  return MappedHostView(descriptor, type->dtype_, false);
 }
 
 void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
-  host_view_var_.clear();
   if (!func->body_) return;
   has_capacity_guard_ = false;
   spmd_helpers_.Clear();
@@ -430,51 +410,8 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
     emitter_.EmitLine("from simpler.task_interface import " + ImportAs("TensorArgType"));
   }
   emitter_.AppendRaw(spmd_helpers_.GetCode());
-  // Dynamic dimensions retain their source names after SSA and can shadow
-  // builtins used by window guards (min) and CPU views (sum, zip).
-  if (has_internal_domains_ || has_capacity_guard_ || !host_view_var_.empty()) {
-    RequireImport("builtins");
-  }
-  if (host_view_var_.empty()) {
-    emitter_.AppendRaw(prefix.GetCode());
-    return;
-  }
-
-  // The registry caches the backing by identity. Apply the current descriptor's
-  // offset and strides on every access, including aliases in nested loops.
-  const auto registry = host_view_var_ + "_imports";
-  const auto builtins = LocalImportName("builtins");
-  RequireImport("contextlib", {"closing"});
-  RequireImport("torch");
-  RequireImport("simpler.task_interface", {"AddressSpace", "TensorArgType"});
-  RequireImport("simpler.buffer", {"BufferCapability", "ImportContext", "ImportRegistry", "MappedArg"});
-  RequireImport("simpler.comm_endpoints", {"HOST_CPU"});
-  emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
-                    LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
-                    "))) as " + registry + ":");
-  emitter_.EmitLine("    def " + host_view_var_ + "(t, dtype, *, write=False):");
-  emitter_.EmitLine("        if t.buffer.address_space != " + LocalImportName("AddressSpace") + ".HOST:");
-  emitter_.EmitLine("            raise " + builtins +
-                    ".ValueError('CPU data access requires a HOST tensor')");
-  emitter_.EmitLine("        backing = " + registry + ".materialize(t.buffer)");
-  const auto capability = LocalImportName("BufferCapability");
-  emitter_.EmitLine("        access = " + capability + ".DIRECT_STORE if write else " + capability +
-                    ".DIRECT_LOAD");
-  emitter_.EmitLine("        " + registry + ".require(backing.identity, access)");
-  const auto tag = LocalImportName("TensorArgType");
-  emitter_.EmitLine("        tag = " + tag + ".OUTPUT_EXISTING if write else " + tag + ".INPUT");
-  emitter_.EmitLine("        mapped = " + LocalImportName("MappedArg") +
-                    "(backing, t.byte_offset, t.shapes, t.strides, t.dtype, tag)");
-  emitter_.EmitLine("        span = 1 + " + builtins + ".sum((n - 1) * s for n, s in " + builtins +
-                    ".zip(mapped.shapes, mapped.strides))");
-  emitter_.EmitLine("        return " + LocalImportName("torch") +
-                    ".frombuffer(mapped.buffer, dtype=dtype, count=span).as_strided(");
-  emitter_.EmitLine("            mapped.shapes, mapped.strides)");
-  emitter_.EmitLine("");
-  std::istringstream body(prefix.GetCode());
-  for (std::string line; std::getline(body, line);) {
-    emitter_.AppendRaw(line.empty() ? "\n" : "    " + line + "\n");
-  }
+  if (has_internal_domains_ || has_capacity_guard_) RequireImport("builtins");
+  emitter_.AppendRaw(prefix.GetCode());
 }
 
 std::string DistributedCodegen::DomainRanksExpr(const std::string& domain) const {
@@ -1522,16 +1459,6 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
     return;
   }
 
-  // HOST control flow may inspect caller-owned CPU input metadata before dispatch.
-  // Reading a worker result here would require an explicit completion fence.
-  if (ir::IsOp(op, "tensor.read")) {
-    const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
-    INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
-    current_expr_value_ =
-        ReadOnlyHostView(op->args_.at(0)) + "[" + FormatShapeTuple(indices->elements_) + "].item()";
-    return;
-  }
-
   CHECK_SPAN(!ir::IsOp(op, "tensor.create"), op->span_)
       << "pl.create_tensor in HOST orchestrator must be a top-level assignment";
   CHECK_SPAN(!ir::GetCollectiveOperandRoles(op->op_), op->span_)
@@ -1720,7 +1647,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       emitter_.EmitLine(ta_var + ".add_tensor(" + domain + ".member(" + LocalImportName(domain + "_ranks") +
                         "[" + rank_expr + "]).buffers[" + slot +
                         "].tensor(shapes=" + FormatShapeTuple(dist_type->shape_) +
-                        ", dtype=" + WindowDType(dist_type->dtype_) + ")" + tag + ")");
+                        ", dtype=" + BindDType(dist_type->dtype_) + ")" + tag + ")");
       continue;
     }
 
@@ -2018,7 +1945,7 @@ void DistributedCodegen::EmitTensorCreateSpec(const ir::AssignStmtPtr& assign) {
   shape += ")";
 
   emitter_.EmitLine("yield " + QuotePythonString(target) + ", " + shape + ", " +
-                    QuotePythonString(DataTypeToPythonDType(result_type->dtype_)));
+                    QuotePythonString(host_tensor::TorchDType(result_type->dtype_)));
 }
 
 // ========================================================================
@@ -2119,29 +2046,6 @@ void DistributedCodegen::EmitIntermediateSpecs(const ir::FunctionPtr& host_orch)
   }
   emitter_.DecreaseIndent();
   emitter_.EmitLine("");
-}
-
-std::string DistributedCodegen::DataTypeToPythonDType(const DataType& dtype) {
-  // The caller materializes scratch from these dtype names before Worker initialization.
-  static const std::unordered_map<std::string, std::string> kRenames = {
-      {"fp16", "float16"},
-      {"fp32", "float32"},
-      {"fp64", "float64"},
-      {"fp8e4m3fn", "float8_e4m3fn"},
-      {"fp8e5m2", "float8_e5m2"},
-      {"fp8e8m0", "float8_e8m0fnu"},
-      {"fp4e2m1x2", "float4_e2m1fn_x2"},
-      // Torch has no hifloat8 and no packed E1M2 dtype. Both are byte-sized
-      // carriers whose IR shape is already the physical byte extent, so a uint8
-      // host buffer holds exactly the same bytes -- the same substitution
-      // CodegenBase::GetRuntimeDataTypeString makes for the runtime enum.
-      {"fp4e1m2x2", "uint8"},
-      {"hf8", "uint8"},
-  };
-  std::string name = dtype.ToString();
-  auto it = kRenames.find(name);
-  CHECK(name != "unknown") << "Unsupported dtype for distributed tensor create: " << name;
-  return it != kRenames.end() ? it->second : name;
 }
 
 std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {

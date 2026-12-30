@@ -29,12 +29,12 @@ with decode.prepare(persistent=True) as worker:
 
 ## HOST 缓冲区复用
 
-生成的 HOST 入口在 CPU 上访问张量数据时，每次调用使用一个 Simpler
-`ImportRegistry`。同一次调用中，入口和 SPMD 辅助函数复用同一缓冲区的映射。
-每次访问都会校验权限，并使用当前视图的偏移、形状和步长。
+生成的 HOST 入口通过 Simpler 当前的编排回调访问 CPU 数据。Worker 直接使用自己创建的缓冲区，
+对已导入的存储，只要注册仍然有效，就可以跨 Run 复用。每次访问都会检查当前权限，
+并按张量的字节偏移、形状和步长读写。入口本身不维护映射表，也不会跨 Run 缓存标量值。
 
-入口在正常返回或异常退出时关闭注册表。即使缓冲区通过 fork 继承，或 Worker
-以 `persistent=True` 创建，下一次调用仍会使用新的注册表。
+可以通过 `prepare()` 等方式复用同一个 Worker。`persistent` 选项控制通信域的生命周期，
+与 HOST 张量的访问无关。
 
 ## Window 内容
 
@@ -185,8 +185,9 @@ Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。同一数
 `GroupTaskArgs.add_scalar`，传入由逻辑 Rank 组成的常量元组。
 对于 Worker 列表 `[3, 1]`，元组 `(0, 1)` 将 0 传给 Worker 3，将 1 传给
 Worker 1。共享标量在每个成员的参数列表中占一个槽位。对于逐 Rank 标量，包装函数向
-同一接口传入有序列表或元组。`pl.read` 按当前描述符映射只读 HOST 输入。
-用逻辑 Rank 直接索引一维输入时，一次读取前 N 个元素，N 为组大小。
+同一接口传入有序列表或元组。包装函数通过 `orch.get_tensor_data` 从只读 HOST 输入中
+读取单个元素。用逻辑 Rank 直接索引一维输入时，通过只读的 `orch.host_view` 一次读取
+前 N 个元素（N 为组大小），并在提交前释放视图。
 动态标量计算共用一个遍历逻辑 Rank 的循环，Tensor 绑定和整组提交均在循环外执行。
 
 对于稠密的 `pl.Tensor`，`x[r]` 向 `GroupTaskArgs.add_tensor` 传入原始描述符、本地形状、步长和包含填充的

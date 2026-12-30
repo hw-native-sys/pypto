@@ -166,9 +166,14 @@ L3 构建按 L2 重放；旧 L3 的 sidecar 会让 `DistributedCompiledProgram.f
 Worker 在调用 HOST 入口前将输入、输出和临时张量绑定为 Simpler 描述符。
 动态维度从 `x.shapes` 恢复。沿首维选取完整分片时生成 `x[r]`，循环中包含通信窗口操作时也适用。
 通用切片沿用源 Buffer 标识，根据起始字节偏移和元素步长计算视图。
-只有读写 CPU 数据的入口才导入 PyTorch 并创建 `ImportRegistry`。每次回调在首次访问操作数时建立映射，
-按操作检查读写权限，后续访问复用映射，退出回调时释放。生成代码通过 `MappedArg` 应用字节偏移，
-再根据操作数类型和元素步长建立零拷贝 PyTorch 视图。每次提交持有底层存储直到任务完成。
+生成的 HOST 代码通过 Simpler 的 `orch.get_tensor_data` 读取标量，通过 `orch.host_view`
+读取逐 Rank 参数需要的前缀。HOST 中的 `pl.assemble` 通过 `orch.set_tensor_data` 逐元素写入有效区域。
+源和目标的数据类型不同时，先按 Torch 张量赋值的规则转换整个有效区域，再开始写入。
+相同类型的拷贝无需分配这个临时张量。
+Worker 负责跨调用管理存储访问。每次提交持有底层存储直到任务完成。
+
+旧版 HOST 入口若直接构造 `MappedArg`，请先重新生成入口再用此版本的 Simpler 重放。
+该构造函数现在要求传入参数方向。
 
 对于普通 CPU `torch.Tensor` 参数，请在 `prepare()` 派生子进程前分配共享存储。
 `DistributedWorker` 按派发槽位和形参缓存 HOST 描述符，每种组合最多保留一个。

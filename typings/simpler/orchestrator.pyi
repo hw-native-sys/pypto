@@ -14,9 +14,13 @@ from typing import Any
 
 from _task_interface import TaskHandle
 
+from .buffer import HostTensorView, Tensor
 from .task_interface import CallConfig, GroupTaskArgs, TaskArgs
 
 class Orchestrator:
+    def host_view(self, tensor: Tensor) -> memoryview | HostTensorView: ...
+    def get_tensor_data(self, tensor: Tensor, indices: tuple[int, ...]) -> int | float: ...
+    def set_tensor_data(self, tensor: Tensor, indices: tuple[int, ...], value: int | float) -> None: ...
     def submit_next_level_group(
         self,
         callable_handle: Any,

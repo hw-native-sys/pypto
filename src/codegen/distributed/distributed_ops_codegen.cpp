@@ -15,17 +15,20 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/codegen/code_emitter.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/distributed/distributed_codegen.h"
 #include "pypto/codegen/distributed/distributed_op_registry.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/core/python_string.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -33,6 +36,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/codegen/distributed/host_tensor_codegen.h"
 #include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
@@ -294,6 +298,104 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
   return "";
 }
 
+std::string host_tensor::TorchDType(const DataType& dtype) {
+  static const std::unordered_map<std::string, std::string> kRenames = {
+      {"fp16", "float16"},
+      {"fp32", "float32"},
+      {"fp64", "float64"},
+      {"fp8e4m3fn", "float8_e4m3fn"},
+      {"fp8e5m2", "float8_e5m2"},
+      {"fp8e8m0", "float8_e8m0fnu"},
+      {"fp4e2m1x2", "float4_e2m1fn_x2"},
+      // Torch has no hifloat8 and no packed E1M2 dtype. Both are byte-sized
+      // carriers whose IR shape is already the physical byte extent, so a uint8
+      // host buffer holds exactly the same bytes -- the same substitution
+      // CodegenBase::GetRuntimeDataTypeString makes for the runtime enum.
+      {"fp4e1m2x2", "uint8"},
+      {"hf8", "uint8"},
+  };
+  std::string name = dtype.ToString();
+  auto it = kRenames.find(name);
+  CHECK(name != "unknown") << "Unsupported HOST tensor dtype: " << name;
+  return it != kRenames.end() ? it->second : name;
+}
+
+namespace {
+
+// Simpler exposes integer and FP32 host elements. Use the same carrier for
+// the Simpler descriptor and Torch conversion, including the sign bit on
+// Torch versions that do not have uint16.
+DataType HostStorageType(const DataType& dtype) {
+  if (dtype == DataType::FP16 || dtype == DataType::BF16) return DataType::INT16;
+  if (dtype.GetByte() == 1 && !dtype.IsInt()) return DataType::UINT8;
+  return dtype;
+}
+
+std::string RequireTorch(DistributedCodegen& cg) {
+  cg.RequireImport("torch");
+  return cg.LocalImportName("torch");
+}
+
+std::string HostStorage(DistributedCodegen& cg, const std::string& tensor, const DataType& dtype) {
+  const auto storage = HostStorageType(dtype);
+  if (storage == dtype) return tensor;
+  // Changing the element interpretation must preserve the original byte grant.
+  return tensor + ".buffer.tensor(" + tensor + ".shapes, " + cg.BindDType(storage) + ", strides=" + tensor +
+         ".strides, byte_offset=" + tensor + ".byte_offset)";
+}
+
+// Materialize just the selected values. Torch never aliases the Worker mapping.
+std::string DecodeHostValues(const std::string& torch, const std::string& values, const DataType& dtype) {
+  const auto storage = HostStorageType(dtype);
+  auto result =
+      torch + ".tensor(" + values + ", dtype=" + torch + "." + host_tensor::TorchDType(storage) + ")";
+  if (storage != dtype) result += ".view(" + torch + "." + host_tensor::TorchDType(dtype) + ")";
+  return result;
+}
+
+std::string ConvertAssemblyValues(const std::string& torch, const std::string& values, const DataType& source,
+                                  const DataType& target) {
+  // Convert as a tensor before the first write. Constructing individual target
+  // scalars can reject narrowing values that a tensor assignment would wrap.
+  auto result =
+      DecodeHostValues(torch, values, source) + ".to(" + torch + "." + host_tensor::TorchDType(target) + ")";
+  const auto storage = HostStorageType(target);
+  if (storage != target) result += ".view(" + torch + "." + host_tensor::TorchDType(storage) + ")";
+  return result + ".tolist()";
+}
+
+}  // namespace
+
+std::string host_tensor::ReadElement(DistributedCodegen& cg, const std::string& tensor, const DataType& dtype,
+                                     const std::vector<ir::ExprPtr>& indices) {
+  auto value =
+      "orch.get_tensor_data(" + HostStorage(cg, tensor, dtype) + ", " + cg.FormatShapeTuple(indices) + ")";
+  if (HostStorageType(dtype) == dtype) return value;
+  return DecodeHostValues(RequireTorch(cg), value, dtype) + ".item()";
+}
+
+void host_tensor::EmitReadPrefix(DistributedCodegen& cg, CodeEmitter& body, const std::string& tensor,
+                                 const DataType& dtype, size_t count, const std::string& result) {
+  const auto view = result + "_view";
+  body.EmitLine("with orch.host_view(" + HostStorage(cg, tensor, dtype) + ") as " + view + ":");
+  auto values = view + "[:" + std::to_string(count) + "].tolist()";
+  if (HostStorageType(dtype) != dtype) {
+    values = DecodeHostValues(RequireTorch(cg), values, dtype) + ".tolist()";
+  }
+  body.EmitLine("    " + result + " = " + values);
+}
+
+REGISTER_DISTRIBUTED_OP(tensor_read, "tensor.read") {
+  auto& cg = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto indices = As<MakeTuple>(op->args_.at(1));
+  INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
+  const auto& tensor = op->args_.at(0);
+  cg.CheckHostRead(tensor);
+  const auto dtype = As<ir::TensorType>(tensor->GetType())->dtype_;
+  const auto descriptor = "tensors[" + QuotePythonString(cg.GetExprAsCode(tensor)) + "]";
+  return host_tensor::ReadElement(cg, descriptor, dtype, indices->elements_);
+}
+
 // ============================================================================
 // tensor.assemble — write a source tensor into a target tensor slice.
 //
@@ -338,35 +440,53 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
   CHECK_SPAN(source_rank <= target_rank, op->span_)
       << "tensor.assemble in a HOST orchestrator requires source rank not to exceed target rank";
 
-  const std::vector<ExprPtr> source_valid_shape = ir::GetValidShape(source_type);
-  const size_t leading_target_rank = target_rank - source_rank;
-  std::ostringstream target_indices;
-  std::ostringstream source_indices;
+  // Simpler owns the mapping and validates each write against the callback's
+  // grants. Copy only the valid source region, right-aligned with the target.
+  const auto index = dist_codegen.LocalImportName("__copy_index");
+  const auto product = dist_codegen.LocalImportName("__product");
+  const auto range = dist_codegen.LocalImportName("__range");
+  const auto target = dist_codegen.LocalImportName("__copy_target");
+  const auto source = dist_codegen.LocalImportName("__copy_source");
+  const auto prefix = target_rank - source_rank;
+  std::ostringstream coordinates;
+  coordinates << "(";
   for (size_t i = 0; i < target_rank; ++i) {
-    if (i > 0) {
-      target_indices << ", ";
-    }
-    const std::string offset_i = codegen.GetExprAsCode(offset_tuple->elements_[i]);
-    const std::string extent_i =
-        i < leading_target_rank ? "1" : codegen.GetExprAsCode(source_valid_shape[i - leading_target_rank]);
-    auto offset_const = As<ConstInt>(offset_tuple->elements_[i]);
-    if (offset_const && offset_const->value_ == 0) {
-      target_indices << "0:" << extent_i;
-    } else {
-      target_indices << offset_i << ":" << offset_i << " + " << extent_i;
-    }
+    if (i) coordinates << ", ";
+    coordinates << codegen.GetExprAsCode(offset_tuple->elements_[i]);
+    if (i >= prefix) coordinates << " + " << index << "[" << (i - prefix) << "]";
   }
-  for (size_t i = 0; i < source_rank; ++i) {
-    if (i > 0) {
-      source_indices << ", ";
-    }
-    source_indices << "0:" << codegen.GetExprAsCode(source_valid_shape[i]);
+  coordinates << (target_rank == 1 ? ",)" : ")");
+  const auto shape = ir::GetValidShape(source_type);
+  std::ostringstream ranges;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i) ranges << ", ";
+    ranges << range << "(" << codegen.GetExprAsCode(shape[i]) << ")";
   }
-
-  const auto target = dist_codegen.HostTensorView(target_name, target_type->dtype_, /*write=*/true);
-  std::string source = dist_codegen.HostTensorView(source_name, source_type->dtype_);
-  if (source_rank > 0) source += "[" + source_indices.str() + "]";
-  codegen.Emit(target + "[" + target_indices.str() + "] = " + source);
+  codegen.Emit("from itertools import product as " + product);
+  codegen.Emit("from builtins import range as " + range);
+  const auto storage =
+      HostStorage(dist_codegen, "tensors[" + QuotePythonString(source_name) + "]", source_type->dtype_);
+  codegen.Emit(
+      target + " = " +
+      HostStorage(dist_codegen, "tensors[" + QuotePythonString(target_name) + "]", target_type->dtype_));
+  codegen.Emit("with orch.host_view(" + storage + ") as " + source + ":");
+  const auto indices = product + "(" + ranges.str() + ")";
+  auto value = source + "[" + index + "]";
+  if (source_type->dtype_ == target_type->dtype_) {
+    // A same-type copy transfers raw elements directly, including NaN payloads.
+    codegen.Emit("    for " + index + " in " + indices + ":");
+  } else {
+    const auto zip = dist_codegen.LocalImportName("__zip");
+    const auto values = dist_codegen.LocalImportName("__copy_values");
+    const auto elements = "[" + value + " for " + index + " in " + indices + "]";
+    codegen.Emit("    from builtins import zip as " + zip);
+    codegen.Emit("    " + values + " = " +
+                 ConvertAssemblyValues(RequireTorch(dist_codegen), elements, source_type->dtype_,
+                                       target_type->dtype_));
+    value = dist_codegen.LocalImportName("__copy_value");
+    codegen.Emit("    for " + index + ", " + value + " in " + zip + "(" + indices + ", " + values + "):");
+  }
+  codegen.Emit("        orch.set_tensor_data(" + target + ", " + coordinates.str() + ", " + value + ")");
   if (lhs != target_name) {
     codegen.Emit("tensors[\"" + lhs + "\"] = tensors[\"" + target_name + "\"]");
   }

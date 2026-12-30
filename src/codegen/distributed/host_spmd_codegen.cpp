@@ -32,6 +32,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/distributed/host_tensor_codegen.h"
 
 namespace pypto::codegen {
 namespace {
@@ -92,7 +93,7 @@ class SpmdScalars {
     return info;
   }
 
-  void Define(const ir::AssignStmtPtr& stmt, const std::string& read_view) {
+  void Define(const ir::AssignStmtPtr& stmt, const std::string& read_tensor) {
     const auto& value = stmt->value_;
     auto info = Analyze(value);
     const auto name = cg_.GetVarName(stmt->var_);
@@ -103,10 +104,11 @@ class SpmdScalars {
     } else if (ir::IsOp(call, "tensor.read")) {
       const auto& indices = ir::As<ir::MakeTuple>(call->args_[1])->elements_;
       auto type = ir::As<ir::TensorType>(call->args_[0]->GetType());
-      if (type && type->shape_.size() == 1 && indices.size() == 1 && Analyze(indices.front()).IsRank()) {
+      INTERNAL_CHECK_SPAN(type, call->span_) << "Expected a HOST tensor";
+      if (type->shape_.size() == 1 && indices.size() == 1 && Analyze(indices.front()).IsRank()) {
         // Take one snapshot for this read, including when several scalar slots use it.
         const auto seq = prefix_ + "_read" + std::to_string(sequences_.size());
-        body_.EmitLine(seq + " = " + read_view + "[:" + std::to_string(count_) + "].tolist()");
+        host_tensor::EmitReadPrefix(cg_, body_, read_tensor, type->dtype_, count_, seq);
         sequences_.emplace(stmt->var_.get(), seq);
         rhs = seq + "[" + Rank() + "]";
       } else {
@@ -116,7 +118,7 @@ class SpmdScalars {
             index = offset.base;
           }
         }
-        rhs = read_view + "[" + cg_.FormatShapeTuple(coordinates) + "].item()";
+        rhs = host_tensor::ReadElement(cg_, read_tensor, type->dtype_, coordinates);
       }
     } else {
       rhs = cg_.GetExprAsCode(info.Shared() ? info.base : value);
@@ -408,26 +410,24 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       parameter(GetVarName(formal), GetExprAsCode(actual));
     }
   }
-  std::unordered_map<size_t, std::string> read_views;
   body.EmitLine("def " + helper + "(" + parameters + "):");
   body.IncreaseIndent();
   body.EmitLine(args + " = " + LocalImportName("GroupTaskArgs") + "()");
   for (const auto& stmt : plan.preparation) {
     auto type = stmt->var_->GetType();
     if (ir::IsA<ir::ScalarType>(type)) {
-      std::string view;
+      std::string read_tensor;
       if (auto read = ir::As<ir::Call>(stmt->value_); ir::IsOp(read, "tensor.read")) {
-        // A local alias retains its source. A slice would need its own mapping
-        // and must never silently read the full entry descriptor.
+        // A local alias retains its source. A slice must never silently read
+        // from the full entry descriptor.
         const auto source = plan.Source(read->args_[0]);
         const auto& binding = tensors.Get(read->args_[0]);
         CHECK_SPAN(binding.views.empty() && !binding.sequence, read->span_)
             << "pld.spmd tensor.read requires a read-only entry tensor";
-        auto [it, inserted] = read_views.try_emplace(source, args + "_view" + std::to_string(source));
-        view = it->second;
-        if (inserted) body.EmitLine(view + " = " + ReadOnlyHostView(call->args_[source], binding.expression));
+        CheckHostRead(call->args_[source]);
+        read_tensor = binding.expression;
       }
-      scalars.Define(stmt, view);
+      scalars.Define(stmt, read_tensor);
     } else if (ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type)) {
       tensors.Define(stmt);
     }
@@ -480,7 +480,7 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       contexts.push_back(domain);
       body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
                     workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", " +
-                    WindowDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
+                    BindDType(dist->dtype_) + ")" + tag + ", name=" + name + ")");
       continue;
     }
     CHECK_SPAN(plan.chip, arg->span_) << "HOST collective arguments must be whole communication windows";

@@ -186,13 +186,18 @@ The worker binds inputs, outputs and scratch tensors to Simpler
 descriptors before calling the entry. Dynamic extents come from `x.shapes`.
 A whole leading-axis selection uses `x[r]`, including when the loop also
 acquires communication windows. General slices preserve the source Buffer
-identity, byte offset and element strides. Only entries that read or write
-CPU data import PyTorch and create an `ImportRegistry`. Each callback maps
-an operand on first access, checks permissions and reuses its mapping until
-the callback exits.
-The generated code applies the descriptor offset with `MappedArg` and builds
-a zero-copy PyTorch view with the operand dtype and element strides. The
-dispatch frame keeps the backing storage alive through completion.
+identity, byte offset and element strides. Generated HOST code uses Simpler's
+`orch.get_tensor_data` for scalar reads and `orch.host_view` for rank
+prefixes. HOST `pl.assemble` writes the valid region element by element
+using `orch.set_tensor_data`. When the dtypes differ, it converts the
+entire valid region before the first write, using the same conversion
+rules as a Torch tensor assignment. Same-dtype copies skip this temporary
+allocation. The Worker manages storage access across calls. The dispatch
+frame keeps the backing storage alive through completion.
+
+Regenerate older HOST entries that construct `MappedArg` directly before
+replaying them with this Simpler revision. Its constructor now requires
+an argument direction.
 
 For plain CPU `torch.Tensor` arguments, allocate shared storage before
 `prepare()` forks the workers. Each prepared `DistributedWorker` caches at

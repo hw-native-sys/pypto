@@ -601,12 +601,11 @@ def test_host_binding_rejects_lazy_negative_views(size):
         "HOST_CPU",
     ],
 )
-def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
+def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name, host_orch_worker):
     from types import SimpleNamespace  # noqa: PLC0415
 
     import pypto.language as pl  # noqa: PLC0415
     from pypto import codegen  # noqa: PLC0415
-    from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited  # noqa: PLC0415
     from simpler.task_interface import DataType  # noqa: PLC0415
 
     rows = pl.dynamic(dim_name)
@@ -628,39 +627,41 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
     source = codegen.DistributedCodegen().generate(Program)
     assert "simpler_setup" not in source
     storage = torch.zeros((3, 4), dtype=torch.int32).share_memory_()
-    backing = wrap_fork_inherited(storage.data_ptr(), storage.nbytes, mint_owner_instance_id(), 1)
-    wire = backing.tensor((3, 4), DataType.INT32)[1:, 1::2]
+    wire = host_orch_worker.make_tensor_arg(storage, (3, 4), DataType.INT32)[1:, 1::2]
+    ranks = []
+
+    def graph(orch, args, config):
+        target = SimpleNamespace(
+            get_tensor_data=orch.get_tensor_data,
+            scope=orch.scope,
+            submit_next_level=lambda *_, worker: ranks.append(worker),
+        )
+        module["host"](
+            target,
+            args,
+            config,
+            tensors={"x": wire},
+            callables={"chip": 1},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+
+    entry = host_orch_worker.register(graph, kind="orch")
     with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
         exec(source, module)
         for count in (2, 1):
             storage[2, 3] = count
-            ranks = []
-            orch = SimpleNamespace(
-                submit_next_level=lambda *_, worker: ranks.append(worker), scope=nullcontext
-            )
-            module["host"](
-                orch,
-                None,
-                None,
-                tensors={"x": wire},
-                callables={"chip": 1},
-                sub_ids={},
-                _keep=[],
-                world_size=2,
-            )
+            ranks.clear()
+            host_orch_worker.run(entry)
             assert ranks == [1 - r for r in range(count)]
 
 
-def test_host_assemble_maps_strided_aliases_without_setup():
+def test_host_assemble_maps_strided_aliases_without_setup(host_orch_worker):
     import pypto.language as pl  # noqa: PLC0415
     from pypto import codegen  # noqa: PLC0415
-    from simpler.buffer import (  # noqa: PLC0415
-        create_host_shared_buffer,
-        mint_owner_instance_id,
-        wrap_device_malloc,
-        wrap_fork_inherited,
-    )
-    from simpler.task_interface import DataType  # noqa: PLC0415
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.task_interface import DataType, TaskArgs, TensorArgType  # noqa: PLC0415
 
     @pl.program
     class Program:
@@ -671,38 +672,50 @@ def test_host_assemble_maps_strided_aliases_without_setup():
     module = {}
     source = codegen.DistributedCodegen().generate(Program)
     assert "simpler_setup" not in source and "pypto.runtime" not in source
-    assert source.count("ImportRegistry(ImportContext(") == 1
+    assert "ImportRegistry" not in source
 
-    def run(x, out):
-        module["host"](
-            None, None, None, tensors={"x": x, "out": out}, callables={}, sub_ids={}, _keep=[], world_size=1
-        )
+    storage = host_orch_worker.create_buffer(8 * 8 * 4 + 1)
+    wire = storage.tensor((8, 8), DataType.FLOAT32)
+    src, dst = wire[:2, 1::2], wire[3:7]
 
-    storage = create_host_shared_buffer(8 * 8 * 4 + 1, mint_owner_instance_id(), 1)
-    try:
-        wire = storage.tensor((8, 8), DataType.FLOAT32)
-        with storage.host_view() as raw:
-            torch.frombuffer(raw, dtype=torch.float32, count=64).copy_(torch.arange(64))
-        with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
-            exec(source, module)
-            run(wire[:2, 1::2], wire[3:7])
-            device = wrap_device_malloc(1, 32, mint_owner_instance_id(), 2)
-            with pytest.raises(ValueError, match="requires a HOST tensor"):
-                run(device.tensor((2, 4), DataType.FLOAT32), wire[3:7])
-            readonly = torch.zeros((4, 8), dtype=torch.float32)
-            backing = wrap_fork_inherited(readonly.data_ptr(), readonly.nbytes, mint_owner_instance_id(), 3)
-            with pytest.raises(ValueError, match="DIRECT_STORE"):
-                run(wire[:2, 1::2], backing.tensor((4, 8), DataType.FLOAT32))
-            assert not readonly.any()
-
-        expected = torch.arange(64, dtype=torch.float32).reshape(8, 8)
-        expected[4:6, 2:6] = expected[:2, 1::2]
-        with storage.host_view() as raw:
-            torch.testing.assert_close(
-                torch.frombuffer(raw, dtype=torch.float32, count=64).view(8, 8), expected
+    def graph(orch, args, config):
+        def run(x, out):
+            module["host"](
+                orch,
+                args,
+                config,
+                tensors={"x": x, "out": out},
+                callables={},
+                sub_ids={},
+                _keep=[],
+                world_size=1,
             )
-    finally:
-        storage.close()
+
+        if args is not None:
+            with pytest.raises(ValueError, match="INPUT"):
+                run(src, dst)
+        else:
+            run(src, dst)
+            device = wrap_device_malloc(1, 32, mint_owner_instance_id(), 2)
+            with pytest.raises(ValueError, match="readable Host tensor"):
+                run(device.tensor((2, 4), DataType.FLOAT32), dst)
+
+    entry = host_orch_worker.register(graph, kind="orch")
+    with storage.host_view() as raw:
+        torch.frombuffer(raw, dtype=torch.float32, count=64).copy_(torch.arange(64))
+    with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
+        exec(source, module)
+        inputs = TaskArgs()
+        inputs.add_tensor(src, TensorArgType.INPUT)
+        inputs.add_tensor(dst, TensorArgType.INPUT)
+        host_orch_worker.run(entry, args=inputs)
+        host_orch_worker.run(entry)
+
+    expected = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    expected[4:6, 2:6] = expected[:2, 1::2]
+    with storage.host_view() as raw:
+        torch.testing.assert_close(torch.frombuffer(raw, dtype=torch.float32, count=64).view(8, 8), expected)
+    host_orch_worker.release_buffer(storage)
 
 
 def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
