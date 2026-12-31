@@ -95,7 +95,7 @@ std::string RegisterElement(DataType dtype) {
   return "f32";
 }
 
-// PTOAS 0.85 has only unpredicated layouts for these conversion paths.
+// These VMI conversion layouts still require an unpredicated input.
 // They all map a zero input to zero. Preserve the active bits and apply the
 // source predicate once, before any change in lane width or FP4 packing.
 bool MaskBeforeConversion(DataType src, DataType dst, bool saturate) {
@@ -103,8 +103,7 @@ bool MaskBeforeConversion(DataType src, DataType dst, bool saturate) {
   if (src == DataType::INT8) return dst == DataType::FP16;
   if (src == DataType::BF16) return dst.IsPackedFp4() || dst == DataType::FP16;
   if (src == DataType::FP16) return dst == DataType::BF16 || dst == DataType::HF8;
-  return src == DataType::FP32 && (dst == DataType::BF16 || dst == DataType::HF8 ||
-                                   dst == DataType::FP8E4M3FN || dst == DataType::FP8E5M2);
+  return src == DataType::FP32 && dst == DataType::HF8;
 }
 
 // Pre-scan one RegScope before emitting it: pointer extraction must dominate
@@ -1015,24 +1014,6 @@ void RegScopeEmitter::EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& resul
   if (ir::IsOp(call, "reg.create_group_mask")) {
     const auto groups = ir::GetRequiredKwarg<int>(call->kwargs_, "num_groups", "reg.create_group_mask");
     const auto size = ir::GetRequiredKwarg<int>(call->kwargs_, "group_size", "reg.create_group_mask");
-    // The native grouped mask stops at eight groups. For more groups VCI
-    // provides i % group_size directly. At most 256 lanes means the in-range
-    // count and every group position fit in one byte.
-    if (groups > 8) {
-      auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT8);
-      auto positions = cg_.NewNamedTemp("group_positions");
-      auto count = cg_.NewNamedTemp("group_count");
-      auto [all, mask_type] = emit_full_mask(result, "group_all");
-      auto vector_type = "!pto.vmi.vreg<" + std::to_string(result_reg->GetShape()) + "xi8>";
-      cg_.Emit(positions + " = pto.vmi.vci " + zero + " {group = " + std::to_string(groups) +
-               " : i64} : i8 -> " + vector_type);
-      cg_.Emit(count + " = arith.index_cast " + operands + " : index to i8");
-      auto name = cg_.NewNamedTemp(result->name_hint_);
-      cg_.Emit(name + " = pto.vmi.vcmps " + positions + ", " + count + ", " + all +
-               " {cmp = \"lt\"} : " + vector_type + ", i8, " + mask_type + " -> " + mask_type);
-      cg_.BindVarToMlir(result, name);
-      return;
-    }
     attrs = " {num_groups = " + std::to_string(groups) + ", group_size = " + std::to_string(size) + "}";
   }
   if (ir::IsOp(call, "reg.index_gen")) {

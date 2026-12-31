@@ -1878,22 +1878,7 @@ class TestMatmulOperations:
     @pytest.mark.parametrize(
         "planner,platform",
         [
-            pytest.param(
-                planner,
-                platform,
-                id=f"{_planner_tag(planner)}-{platform}",
-                # A false skipif also disables this harness's batch discovery.
-                # Attach a skip only to the diagnosed planner/target pair.
-                marks=pytest.mark.skip(
-                    reason=(
-                        "Pre-existing PTOAS A5 Left packing: the 64-KiB producer followed by two "
-                        "32-KiB consumer buffers requests 96 KiB against 64 KiB; native Tile/Buffer "
-                        "regressions track this exact overflow as a strict expected failure"
-                    ),
-                )
-                if planner == MemoryPlanner.PTOAS and platform in ("a5", "a5sim")
-                else (),
-            )
+            pytest.param(planner, platform, id=f"{_planner_tag(planner)}-{platform}")
             for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP, MemoryPlanner.PTOAS)
             for platform in ALL_PLATFORM_IDS
         ],

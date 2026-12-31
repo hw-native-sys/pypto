@@ -250,7 +250,7 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.85
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.86
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 

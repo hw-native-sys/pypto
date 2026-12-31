@@ -147,31 +147,13 @@ class SingleCGrid:
     _compile_native(tmp_path, lowered, BackendType.Ascend910, addressed=False)
 
 
-@pytest.mark.parametrize(
-    "ascend_backend",
-    [
-        BackendType.Ascend910,
-        pytest.param(
-            BackendType.Ascend950,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=RuntimeError,
-                reason="Pre-existing PTOAS A5 packing: a 64-KiB Left buffer followed by two 32-KiB buffers",
-            ),
-        ),
-    ],
-    indirect=True,
-)
+@pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("enable_buffer_ir", [False, True])
 def test_ptoas_chained_matmul_retains_native_compilation(
     tmp_path: Path, ascend_backend: BackendType, enable_buffer_ir: bool
 ) -> None:
-    # This is the original system-test geometry, not an allocator workaround.
-    # Forcing PTOAS to single-C made its native greedy allocator request 96 KiB
-    # of Left storage against 64 KiB on A2/A3. Preserve its pre-policy chooser
-    # behavior and compile the complete, unchanged chain through both IR routes.
-    # A5 already fails on the pre-policy base: its native whole-buffer reuse
-    # cannot subdivide the dead producer buffer for the two consumer buffers.
+    # Keep the original BF16 chain. On A5 the two co-live 32 KiB Left tiles
+    # must fit in the 64 KiB released by the producer in both IR routes.
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -191,18 +173,9 @@ def test_ptoas_chained_matmul_retains_native_compilation(
             out = pl.store(d, [0, 0], out)
             return out
 
-    try:
-        with passes.PassContext(
-            [], memory_planner=passes.MemoryPlanner.PTOAS, enable_buffer_ir=enable_buffer_ir
-        ):
-            lowered = PassManager(OptimizationStrategy.Default).run_passes(Before)
-        _compile_native(tmp_path, lowered, ascend_backend, addressed=False)
-    except RuntimeError as error:
-        if ascend_backend == BackendType.Ascend950:
-            # Only this diagnosed native overflow is an expected failure; a
-            # different backend error must fail, and native success must XPASS.
-            assert "left overflow, requires 786432 bits while 524288 bits available" in str(error)
-        raise
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PTOAS, enable_buffer_ir=enable_buffer_ir):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(Before)
+    _compile_native(tmp_path, lowered, ascend_backend, addressed=False)
 
 
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)

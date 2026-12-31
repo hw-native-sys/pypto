@@ -385,19 +385,13 @@ def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers
     convert = next(line for line in helper.source.splitlines() if "pto.vmi.vcvt" in line)
-    if dtype == DataType.BF16:
-        assert '%keep {pmode = "zero"}' in helper.source
-        assert "pto.vmi.vcvt %convert_masked_input " in convert
-        assert "!pto.vmi.mask" not in convert
-    else:
-        assert "pto.vmi.vcvt %value, %keep" in convert
-        assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
+    assert "pto.vmi.vcvt %value, %keep" in convert
+    assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
     vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
     # 128 FP32 lanes occupy two physical registers, each with a source predicate.
     predicates = re.findall(r"(%[^ ,]+), %[^ ]+ = pto\.plt_b32 ", vpto)
     assert vpto.count("pto.vcvt ") == 2
-    predicate_op = r"vor %[^ ,]+," if dtype == DataType.BF16 else "vcvt"
-    conversion_masks = re.findall(rf"pto\.{predicate_op} %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
+    conversion_masks = re.findall(r"pto\.vcvt %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
     assert len(predicates) == 2
     assert sorted(conversion_masks) == sorted(predicates)
     compile_vf_bundle(bundle, tmp_path)
