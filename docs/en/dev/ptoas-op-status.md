@@ -313,8 +313,8 @@ output elements outside the valid rectangle.
 | **Frontend Pipe (15)** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` or A5 SSBUF via `ctrl=pl.CtrlPipe(...)` |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` or A5 SSBUF via `ctrl=pl.CtrlPipe(...)` |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aiv` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aic` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). `pl.system.tpush_gm_entry_to_aiv` publishes a filled GM slot. |

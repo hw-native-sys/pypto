@@ -23,6 +23,9 @@ from pypto.ir.op.system_ops import (
     _SYNC_EVENT_MIX_HINT,
     _SYNCALL_KERNELS,
     AUTO,
+    CtrlAivs,
+    CtrlMerge,
+    CtrlPipe,
     KernelType,
     SyncAllMode,
     _check_enum,
@@ -72,6 +75,15 @@ __all__ = [
     "tfree_gm_entry_to_aiv",
     "tpop_from_aic",
     "tpop_from_aiv",
+    "CtrlPipe",
+    "CtrlAivs",
+    "CtrlMerge",
+    "tpush_ctrl_to_aic",
+    "tpop_ctrl_from_aic",
+    "tfree_ctrl_to_aic",
+    "tpush_ctrl_to_aiv",
+    "tpop_ctrl_from_aiv",
+    "tfree_ctrl_to_aiv",
     "aic_initialize_pipe",
     "aiv_initialize_pipe",
     "reserve_buffer",
@@ -872,6 +884,36 @@ def available_aiv_count(*, span: Span | None = None) -> Scalar:
     """
     call = _ir_ops.available_aiv_count(span=span)
     return Scalar(DataType.INT32, call)
+
+
+def tpush_ctrl_to_aic(value: Scalar | Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Send a UINT32 control word to AIC."""
+    return _ir_ops.tpush_ctrl_to_aic(value.unwrap() if isinstance(value, Scalar) else value, id=id, span=span)
+
+
+def tpop_ctrl_from_aic(*, id: int = 0, span: Span | None = None) -> Scalar:
+    """Receive a UINT32 control word from AIC."""
+    return Scalar(DataType.UINT32, _ir_ops.tpop_ctrl_from_aic(id=id, span=span))
+
+
+def tfree_ctrl_to_aic(*, id: int = 0, span: Span | None = None) -> Call:
+    """Return the oldest outstanding credit to AIC."""
+    return _ir_ops.tfree_ctrl_to_aic(id=id, span=span)
+
+
+def tpush_ctrl_to_aiv(value: Scalar | Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Send a UINT32 control word to AIV."""
+    return _ir_ops.tpush_ctrl_to_aiv(value.unwrap() if isinstance(value, Scalar) else value, id=id, span=span)
+
+
+def tpop_ctrl_from_aiv(*, id: int = 0, span: Span | None = None) -> Scalar:
+    """Receive a UINT32 control word from AIV."""
+    return Scalar(DataType.UINT32, _ir_ops.tpop_ctrl_from_aiv(id=id, span=span))
+
+
+def tfree_ctrl_to_aiv(*, id: int = 0, span: Span | None = None) -> Call:
+    """Return the oldest outstanding credit to AIV."""
+    return _ir_ops.tfree_ctrl_to_aiv(id=id, span=span)
 
 
 # The op-call error boundary: classify user-facing (TypeError, ValueError)

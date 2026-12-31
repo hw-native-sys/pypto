@@ -380,6 +380,13 @@ def test_required_ptoas_prevents_silent_compilation_skip(tmp_path, compiler, req
     [
         (-11, "", "", "(signal 11) no diagnostic output"),
         (1, "", "bad tile", "(exit code 1) bad tile"),
+        (
+            1,
+            "",
+            "custom op 'pto.aic_initialize_pipe' unexpected keyword 'channel'",
+            "(exit code 1) custom op 'pto.aic_initialize_pipe' unexpected keyword 'channel'\n"
+            "A5 control FIFO requires PTOAS with commit 9c9fc3407d87. Set PTOAS_ROOT accordingly.",
+        ),
         (2, "assembler error", "", "(exit code 2) assembler error"),
     ],
 )
@@ -394,6 +401,22 @@ def test_run_ptoas_reports_process_failure(monkeypatch, returncode, stdout, stde
     with pytest.raises(RuntimeError) as exc:
         pto_backend._run_ptoas("kernel.pto", "kernel.cpp")
     assert str(exc.value) == f"ptoas compilation failed: {expected}\nAssembler: ptoas 0.79"
+
+
+def test_control_fifo_diagnostic_in_buffer_id_preflight(tmp_path, monkeypatch):
+    path = tmp_path / "kernel.pto"
+    path.write_text("pto.get_buf")
+    monkeypatch.setattr(pto_backend, "_find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: "ptoas 0.86")
+
+    def reject(command, **kwargs):
+        assert "--emit-pto-ir" in command
+        return SimpleNamespace(returncode=1, stderr="unknown attribute 'ctrl_pipe'", stdout="")
+
+    monkeypatch.setattr(pto_backend.subprocess, "run", reject)
+    with pytest.raises(RuntimeError, match="Buffer-ID ownership.*unknown attribute") as exc:
+        pto_backend._run_ptoas(str(path), "kernel.cpp", ["--enable-bufid_sync"])
+    assert "9c9fc3407d87" in str(exc.value) and "PTOAS_ROOT" in str(exc.value)
 
 
 def test_version_probe_omits_runtime_injection_but_assembly_keeps_it(tmp_path, monkeypatch):

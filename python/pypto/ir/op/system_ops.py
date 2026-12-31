@@ -20,6 +20,7 @@ System operations handle hardware synchronization and cross-core communication:
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, Protocol, TypeVar, overload, runtime_checkable
 
@@ -840,13 +841,128 @@ def _build_pipe_init_kwargs(
     return kwargs
 
 
+class CtrlAivs(Enum):
+    """AIV participants in an A5 control channel."""
+
+    AIV0 = "aiv0"
+    AIV1 = "aiv1"
+    BOTH = "both"
+
+
+class CtrlMerge(Enum):
+    """Logical reduction of nonzero AIV words to 0 or 1. NONE preserves a single word."""
+
+    NONE = "none"
+    OR = "or"
+    AND = "and"
+
+
+@dataclass(frozen=True, kw_only=True)
+class CtrlPipe:
+    """Static A5 SSBUF policy shared by the two endpoints of a UINT32 FIFO."""
+
+    aivs: CtrlAivs
+    merge: CtrlMerge = CtrlMerge.NONE
+    enable_forward: bool = True
+    enable_backward: bool = True
+
+    def __post_init__(self) -> None:
+        _check_enum(self.aivs, CtrlAivs, "aivs", "CtrlPipe")
+        _check_enum(self.merge, CtrlMerge, "merge", "CtrlPipe")
+        if type(self.enable_forward) is not bool or type(self.enable_backward) is not bool:
+            raise TypeError("CtrlPipe sync options must be bool")
+
+
+def _initialize_pipe(  # noqa: PLR0913
+    side: str,
+    c2v_consumer_buf: PipeBufOperand,
+    v2c_consumer_buf: PipeBufOperand,
+    gm_slot_tensor: Expr | _UnwrapsToExpr | None,
+    dir_mask: int,
+    slot_size: int | None,
+    slot_num: int | None,
+    local_slot_num: int | None,
+    id: int | None,
+    c2v_dtype: DataType | None,
+    pre_relu: bool,
+    ptoas_plan_memory: bool,
+    ptoas_buffer_id_sync: bool,
+    nosplit: bool | None,
+    acc_push_epilogue: dict[str, str] | None,
+    ctrl: object,
+    channel: str | None,
+    peer_func: str | None,
+    span: Span,
+) -> Call:
+    if ctrl is not None:
+        if not isinstance(ctrl, CtrlPipe):
+            raise TypeError("ctrl must be a CtrlPipe")
+        if not channel or not peer_func or slot_num is None:
+            raise ValueError("Control pipes require channel, peer_func and slot_num")
+        if (
+            not all(isinstance(buf, int) and buf == 0 for buf in (c2v_consumer_buf, v2c_consumer_buf))
+            or any(
+                option is not None
+                for option in (
+                    gm_slot_tensor,
+                    slot_size,
+                    local_slot_num,
+                    c2v_dtype,
+                    nosplit,
+                    acc_push_epilogue,
+                )
+            )
+            or pre_relu
+            or ptoas_plan_memory
+            or ptoas_buffer_id_sync
+        ):
+            raise ValueError("Control pipes cannot use Tile or GM FIFO options")
+        return _ir_core.create_op_call(
+            f"system.{side}_initialize_ctrl_pipe",
+            [],
+            {
+                "dir_mask": dir_mask,
+                "slot_num": slot_num,
+                "id": 0 if id is None else id,
+                "channel": channel,
+                "peer_func": peer_func,
+                "aivs": ctrl.aivs.value,
+                "merge": ctrl.merge.value,
+                "enable_forward": ctrl.enable_forward,
+                "enable_backward": ctrl.enable_backward,
+            },
+            span,
+        )
+    if channel is not None or peer_func is not None:
+        raise ValueError("channel and peer_func require ctrl")
+    if slot_size is None:
+        raise TypeError("initialize_pipe requires slot_size for Tile and GM pipes")
+    kwargs = _build_pipe_init_kwargs(
+        dir_mask,
+        slot_size,
+        slot_num,
+        local_slot_num,
+        id,
+        c2v_dtype,
+        pre_relu,
+        ptoas_plan_memory,
+        ptoas_buffer_id_sync,
+        (nosplit, acc_push_epilogue),
+    )
+    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, span, gm_slot_tensor)
+    return _ir_core.create_op_call(f"system.{side}_initialize_pipe", args, kwargs, span)
+
+
 def aic_initialize_pipe(  # noqa: PLR0913
     c2v_consumer_buf: PipeBufOperand = 0,
     v2c_consumer_buf: PipeBufOperand = 0,
     *,
     gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
-    slot_size: int,
+    slot_size: int | None = None,
+    ctrl: CtrlPipe | None = None,
+    channel: str | None = None,
+    peer_func: str | None = None,
     slot_num: int | None = None,
     local_slot_num: int | None = None,
     id: int | None = None,
@@ -866,7 +982,10 @@ def aic_initialize_pipe(  # noqa: PLR0913
         gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
             Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
-        slot_size: Size of each pipe slot
+        ctrl: A5 scalar control policy. Requires a positive slot_num.
+        channel: Shared name of the control FIFO.
+        peer_func: Opposite kernel symbol in the same module.
+        slot_size: Size of each pipe slot. Omit for control pipes.
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its
             default (8 unidirectional, 4 per direction bidirectional).
         local_slot_num: Optional local slot count (a2/a3 only, must be
@@ -889,8 +1008,11 @@ def aic_initialize_pipe(  # noqa: PLR0913
             Mutually exclusive with c2v_dtype/pre_relu.
         span: Optional source span
     """
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    kwargs = _build_pipe_init_kwargs(
+    return _initialize_pipe(
+        "aic",
+        c2v_consumer_buf,
+        v2c_consumer_buf,
+        gm_slot_tensor,
         dir_mask,
         slot_size,
         slot_num,
@@ -900,10 +1022,13 @@ def aic_initialize_pipe(  # noqa: PLR0913
         pre_relu,
         ptoas_plan_memory,
         ptoas_buffer_id_sync,
-        (nosplit, acc_push_epilogue),
+        nosplit,
+        acc_push_epilogue,
+        ctrl,
+        channel,
+        peer_func,
+        _get_span_or_capture(span, frame_offset=1),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
-    return _ir_core.create_op_call("system.aic_initialize_pipe", args, kwargs, actual_span)
 
 
 def aiv_initialize_pipe(  # noqa: PLR0913
@@ -912,7 +1037,10 @@ def aiv_initialize_pipe(  # noqa: PLR0913
     *,
     gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
-    slot_size: int,
+    slot_size: int | None = None,
+    ctrl: CtrlPipe | None = None,
+    channel: str | None = None,
+    peer_func: str | None = None,
     slot_num: int | None = None,
     local_slot_num: int | None = None,
     id: int | None = None,
@@ -932,7 +1060,10 @@ def aiv_initialize_pipe(  # noqa: PLR0913
         gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
             Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
-        slot_size: Size of each pipe slot
+        ctrl: A5 scalar control policy. Requires a positive slot_num.
+        channel: Shared name of the control FIFO.
+        peer_func: Opposite kernel symbol in the same module.
+        slot_size: Size of each pipe slot. Omit for control pipes.
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its
             default (8 unidirectional, 4 per direction bidirectional).
         local_slot_num: Optional local slot count (a2/a3 only, must be
@@ -953,8 +1084,11 @@ def aiv_initialize_pipe(  # noqa: PLR0913
             Mutually exclusive with c2v_dtype/pre_relu.
         span: Optional source span
     """
-    actual_span = _get_span_or_capture(span, frame_offset=1)
-    kwargs = _build_pipe_init_kwargs(
+    return _initialize_pipe(
+        "aiv",
+        c2v_consumer_buf,
+        v2c_consumer_buf,
+        gm_slot_tensor,
         dir_mask,
         slot_size,
         slot_num,
@@ -964,10 +1098,55 @@ def aiv_initialize_pipe(  # noqa: PLR0913
         pre_relu,
         ptoas_plan_memory,
         ptoas_buffer_id_sync,
-        (nosplit, acc_push_epilogue),
+        nosplit,
+        acc_push_epilogue,
+        ctrl,
+        channel,
+        peer_func,
+        _get_span_or_capture(span, frame_offset=1),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
-    return _ir_core.create_op_call("system.aiv_initialize_pipe", args, kwargs, actual_span)
+
+
+def tpush_ctrl_to_aic(value: Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Send a UINT32 control word to AIC."""
+    return _ir_core.create_op_call(
+        "system.tpush_ctrl_to_aic", [value], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
+
+
+def tpop_ctrl_from_aic(*, id: int = 0, span: Span | None = None) -> Call:
+    """Receive a UINT32 control word from AIC."""
+    return _ir_core.create_op_call(
+        "system.tpop_ctrl_from_aic", [], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
+
+
+def tfree_ctrl_to_aic(*, id: int = 0, span: Span | None = None) -> Call:
+    """Return the oldest outstanding credit to AIC."""
+    return _ir_core.create_op_call(
+        "system.tfree_ctrl_to_aic", [], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
+
+
+def tpush_ctrl_to_aiv(value: Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Send a UINT32 control word to AIV."""
+    return _ir_core.create_op_call(
+        "system.tpush_ctrl_to_aiv", [value], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
+
+
+def tpop_ctrl_from_aiv(*, id: int = 0, span: Span | None = None) -> Call:
+    """Receive a UINT32 control word from AIV."""
+    return _ir_core.create_op_call(
+        "system.tpop_ctrl_from_aiv", [], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
+
+
+def tfree_ctrl_to_aiv(*, id: int = 0, span: Span | None = None) -> Call:
+    """Return the oldest outstanding credit to AIV."""
+    return _ir_core.create_op_call(
+        "system.tfree_ctrl_to_aiv", [], {"id": id}, _get_span_or_capture(span, frame_offset=1)
+    )
 
 
 def _global_entry(

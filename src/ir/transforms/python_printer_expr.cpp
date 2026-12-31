@@ -677,6 +677,12 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
+  const bool ctrl_init =
+      IsOp(op, "system.aic_initialize_ctrl_pipe") || IsOp(op, "system.aiv_initialize_ctrl_pipe");
+  if (ctrl_init) {
+    op_name = IsOp(op, "system.aic_initialize_ctrl_pipe") ? "system.aic_initialize_pipe"
+                                                          : "system.aiv_initialize_pipe";
+  }
   const bool gm_entry = op_predicates::IsGmFifoEntryOp(op);
   if (gm_entry) op_name = GmEntryDslName(op);
   const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
@@ -1138,7 +1144,27 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     stream_ << "]";
     need_comma = true;
   }
+  if (ctrl_init) {
+    const auto lanes = op->GetKwarg<std::string>("aivs");
+    const auto merge = op->GetKwarg<std::string>("merge");
+    stream_ << "ctrl=" << prefix_ << ".CtrlPipe(aivs=" << prefix_ << ".CtrlAivs."
+            << (lanes == "aiv0"   ? "AIV0"
+                : lanes == "aiv1" ? "AIV1"
+                                  : "BOTH")
+            << ", merge=" << prefix_ << ".CtrlMerge."
+            << (merge == "none" ? "NONE"
+                : merge == "or" ? "OR"
+                                : "AND")
+            << ", enable_forward=" << (op->GetKwarg<bool>("enable_forward", true) ? "True" : "False")
+            << ", enable_backward=" << (op->GetKwarg<bool>("enable_backward", true) ? "True" : "False")
+            << ")";
+    need_comma = true;
+  }
   for (const auto& [key, value] : op->kwargs_) {
+    if (ctrl_init &&
+        (key == "aivs" || key == "merge" || key == "enable_forward" || key == "enable_backward")) {
+      continue;
+    }
     if (key == "as_ptr" && (IsOp(op, "system.reserve_buffer") || IsOp(op, "system.import_peer_buffer"))) {
       continue;
     }

@@ -194,6 +194,10 @@ Matmul 的 `acc_phase` 仅接受关键字传参；`matmul_acc` 保留现有 `ini
 | [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | 等待并取得对端 GM 槽的可读视图 |
 | [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | 完成最后一次读取后归还 GM 槽 |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | 建立跨核管道 |
+| `CtrlPipe` `CtrlAivs` `CtrlMerge` | `pl.` | 配置 A5 标量 FIFO、参与的 AIV 和归并方式 |
+| `tpush_ctrl_to_aic` `tpush_ctrl_to_aiv` | `pl.` | 向对端发送一个 UINT32 值 |
+| `tpop_ctrl_from_aic` `tpop_ctrl_from_aiv` | `pl.` | 从对端接收一个 UINT32 值 |
+| `tfree_ctrl_to_aic` `tfree_ctrl_to_aiv` | `pl.` | 释放已消费的控制 FIFO 槽位 |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | 设置 FP32 标量或 packed 64-bit 向量 Fixpipe 控制字 |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | 在 AIV lane 间分片 / 在 AIC 上聚回 |
 | `AUTO` | `pl.` | 由编译器选择管道参数的哨兵值 |

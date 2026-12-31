@@ -48,6 +48,7 @@ from .region_context import RegionContext
 from .syntax_helpers import (
     ENUM_VALUE_TYPES,
     PLD_CATEGORIES,
+    is_pl_call,
     references_ir_binding,
 )
 from .type_resolver import (
@@ -633,7 +634,15 @@ class OpParser:
             if key == "attrs":
                 continue
 
-            if key == "acc_push_epilogue" and isinstance(value, ast.Dict):
+            if key == "ctrl" and is_pl_call(value, "CtrlPipe"):
+                span = self.services.span_tracker.get_span(value)
+                if value.args or any(kw.arg is None or kw.arg == "attrs" for kw in value.keywords):
+                    raise ParserTypeError("CtrlPipe takes named policy options", span=span)
+                try:
+                    kwargs[key] = _dsl_system.CtrlPipe(**self.parse_op_kwargs(value))
+                except (TypeError, ValueError) as exc:
+                    raise ParserTypeError(str(exc), span=span) from exc
+            elif key == "acc_push_epilogue" and isinstance(value, ast.Dict):
                 kwargs[key] = self.attrs.parse_acc_push_epilogue(value)
             elif key in expression_keywords:
                 # Operand literals need the same dtype as positional operands;

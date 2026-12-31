@@ -380,8 +380,14 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
    public:
     bool found = false;
     bool manual_sync = false;
+    bool control_pipe = false;
 
    protected:
+    void VisitExpr_(const ir::CallPtr& call) override {
+      control_pipe |= ir::IsOp(call, "system.aic_initialize_ctrl_pipe") ||
+                      ir::IsOp(call, "system.aiv_initialize_ctrl_pipe");
+      ir::IRVisitor::VisitExpr_(call);
+    }
     void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
       found = true;
       manual_sync |= !scope->AutoSync();
@@ -396,6 +402,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
   if (detector.found && !vf_emitter_->IsSeparateVF()) {
+    CHECK_SPAN(!detector.control_pipe, program->span_) << "Control pipes require A5 EmitC";
     stream_ << ", pto.backend = \"vpto\"";
   }
   stream_ << "} {\n";

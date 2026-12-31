@@ -59,7 +59,7 @@ from pypto._target import runtime_implementation_name
 from pypto.backend import driver
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
 from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
-from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
+from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER, format_ptoas_diagnostic
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
 from pypto.backend._ptoas_config import get_ptoas_timeout as _get_ptoas_timeout
 from pypto.backend._ptoas_fp4 import check_native_fp4_mx_support, uses_native_fp4_mx
@@ -268,6 +268,7 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
+        detail = format_ptoas_diagnostic(detail)
         raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 
@@ -1789,9 +1790,14 @@ def _extract_group_member_names(
 def _extract_peer_function_names(
     func: _ir_core.Function,
 ) -> list[str]:
-    """Extract peer function names referenced by import_peer_buffer ops."""
+    """Extract peer function names referenced by peer buffers and control channels."""
     peer_names: list[str] = []
     seen_names: set[str] = set()
+    peer_ops = {
+        _ir_core.get_op("system.import_peer_buffer").name,
+        _ir_core.get_op("system.aic_initialize_ctrl_pipe").name,
+        _ir_core.get_op("system.aiv_initialize_ctrl_pipe").name,
+    }
     stmts = _ir_core.flatten_to_stmts(func.body)
     for stmt in stmts:
         call = None
@@ -1802,7 +1808,7 @@ def _extract_peer_function_names(
         if not isinstance(call, _ir_core.Call):
             continue
         op = getattr(call, "op", None)
-        if not isinstance(op, _ir_core.Op) or op.name != _ir_core.get_op("system.import_peer_buffer").name:
+        if not isinstance(op, _ir_core.Op) or op.name not in peer_ops:
             continue
         kwargs = getattr(call, "kwargs", {}) or {}
         peer_func = kwargs.get("peer_func", "")

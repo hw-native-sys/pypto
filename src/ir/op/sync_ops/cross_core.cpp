@@ -60,6 +60,52 @@ OpArgEffectSpec::Resolver GmRingEffect(int producer_direction) {
   };
 }
 
+using CtrlAttrs = std::vector<std::pair<std::string, std::any>>;
+
+TypePtr DeduceCtrlInit(const std::vector<ExprPtr>& args, const CtrlAttrs& kwargs) {
+  CHECK(args.empty()) << "Control pipes do not take buffer operands";
+  CHECK(GetIntKwarg(kwargs, "id", 0) >= 0) << "Control pipe id must be non-negative";
+  CHECK(GetIntKwarg(kwargs, "slot_num", 0) > 0) << "Control pipe requires positive slot_num";
+  const int dir = GetIntKwarg(kwargs, "dir_mask", 0);
+  CHECK(dir == 1 || dir == 2) << "Control pipe requires dir_mask=1 or 2";
+  const auto lanes = GetKwargOr<std::string>(kwargs, "aivs", "");
+  const auto merge = GetKwargOr<std::string>(kwargs, "merge", "");
+  CHECK(lanes == "aiv0" || lanes == "aiv1" || lanes == "both") << "Invalid control pipe aivs";
+  CHECK(merge == "none" || merge == "or" || merge == "and") << "Invalid control pipe merge";
+  CHECK(dir != 1 || merge == "none") << "C2V control pipes require merge=NONE";
+  CHECK(dir != 2 || lanes != "both" || merge != "none") << "Dual AIV V2C requires OR or AND";
+  for (const auto* key : {"channel", "peer_func"}) {
+    const auto name = GetKwargOr<std::string>(kwargs, key, "");
+    CHECK(!name.empty() &&
+          name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
+              std::string::npos &&
+          (name.front() < '0' || name.front() > '9'))
+        << "Control pipe requires an identifier for " << key;
+  }
+  return GetUnknownType();
+}
+
+TypePtr DeduceCtrlPush(const std::vector<ExprPtr>& args, const CtrlAttrs& kwargs) {
+  CHECK(GetIntKwarg(kwargs, "id", 0) >= 0) << "Control pipe id must be non-negative";
+  CHECK(args.size() == 1) << "Control push requires one message";
+  const auto type = As<ScalarType>(args.front()->GetType());
+  CHECK_SPAN(type && type->dtype_ == DataType::UINT32, args.front()->span_)
+      << "Control push requires a UINT32 scalar";
+  return GetUnknownType();
+}
+
+TypePtr DeduceCtrlPop(const std::vector<ExprPtr>& args, const CtrlAttrs& kwargs) {
+  CHECK(GetIntKwarg(kwargs, "id", 0) >= 0) << "Control pipe id must be non-negative";
+  CHECK(args.empty()) << "Control pop takes no operands";
+  return std::make_shared<ScalarType>(DataType::UINT32);
+}
+
+TypePtr DeduceCtrlFree(const std::vector<ExprPtr>& args, const CtrlAttrs& kwargs) {
+  CHECK(GetIntKwarg(kwargs, "id", 0) >= 0) << "Control pipe id must be non-negative";
+  CHECK(args.empty()) << "Control free takes no operands";
+  return GetUnknownType();
+}
+
 TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
   // One Tensor binds a caller-owned GM ring. The Tile form instead binds two
@@ -339,6 +385,86 @@ REGISTER_OP("system.talloc_to_aiv")
     .set_attr<int>("id")
     .set_attr<int>("split")
     .f_deduce_type(DeduceUnknownType);
+
+REGISTER_OP("system.aic_initialize_ctrl_pipe")
+    .no_argument()
+    .set_description("Init A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .set_attr<int>("dir_mask")
+    .set_attr<int>("slot_num")
+    .set_attr<std::string>("channel")
+    .set_attr<std::string>("peer_func")
+    .set_attr<std::string>("aivs")
+    .set_attr<std::string>("merge")
+    .set_attr<bool>("enable_forward")
+    .set_attr<bool>("enable_backward")
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlInit);
+
+REGISTER_OP("system.tpush_ctrl_to_aiv")
+    .set_description("Push A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .add_argument("message", "UINT32 control word")
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlPush);
+
+REGISTER_OP("system.tpop_ctrl_from_aiv")
+    .no_argument()
+    .set_description("Pop A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlPop);
+
+REGISTER_OP("system.tfree_ctrl_to_aiv")
+    .no_argument()
+    .set_description("Free A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlFree);
+
+REGISTER_OP("system.aiv_initialize_ctrl_pipe")
+    .no_argument()
+    .set_description("Init A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_attr<int>("dir_mask")
+    .set_attr<int>("slot_num")
+    .set_attr<std::string>("channel")
+    .set_attr<std::string>("peer_func")
+    .set_attr<std::string>("aivs")
+    .set_attr<std::string>("merge")
+    .set_attr<bool>("enable_forward")
+    .set_attr<bool>("enable_backward")
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlInit);
+
+REGISTER_OP("system.tpush_ctrl_to_aic")
+    .set_description("Push A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .add_argument("message", "UINT32 control word")
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlPush);
+
+REGISTER_OP("system.tpop_ctrl_from_aic")
+    .no_argument()
+    .set_description("Pop A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlPop);
+
+REGISTER_OP("system.tfree_ctrl_to_aic")
+    .no_argument()
+    .set_description("Free A5 scalar control FIFO")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceCtrlFree);
 
 // Initialize pipe on AIC side
 REGISTER_OP("system.aic_initialize_pipe")

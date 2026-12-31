@@ -29,7 +29,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
-#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
@@ -51,6 +50,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/utils/call_argument_attrs.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
@@ -207,7 +207,7 @@ bool IsCanonicalGroupMemberCall(const CallPtr& call, const FunctionPtr& callee, 
   return true;
 }
 
-/// Rewrite import_peer_buffer(peer_func=...) when a reused pair receives
+/// Rewrite peer_func references when a reused pair receives
 /// Group-private adapter names.
 class PeerFuncRewriter : public IRMutator {
  public:
@@ -219,8 +219,7 @@ class PeerFuncRewriter : public IRMutator {
     auto visited = As<Call>(IRMutator::VisitExpr_(op));
     INTERNAL_CHECK_SPAN(visited != nullptr, op->span_) << "Call mutation produced a non-Call expression";
 
-    auto builtin = As<Op>(visited->op_);
-    if (!builtin || !IsOp(builtin, "system.import_peer_buffer")) return visited;
+    if (!IsPeerReference(visited->op_)) return visited;
 
     auto kwargs = visited->kwargs_;
     bool changed = false;

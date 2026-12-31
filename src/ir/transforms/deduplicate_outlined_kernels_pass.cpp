@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/call_shape_binding.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 #include "utils/bounded_kernel_index.h"
 #include "utils/structural_inspection.h"
 
@@ -44,8 +45,6 @@ namespace pypto::ir {
 namespace {
 using structural_comparison_detail::Inspection;
 using Names = std::map<std::string, std::string>;
-
-bool IsPeerImport(const OpPtr& op) { return As<Op>(op) && IsOp(op, "system.import_peer_buffer"); }
 
 // Callee replacement does not change arguments or caller-coordinate result types.
 // Memoization keeps shared expression DAGs shared during the single rewrite.
@@ -139,7 +138,7 @@ class CalleeRewriter : public IRMutator {
   }
   bool RewritePeer(const OpPtr& op, std::vector<std::pair<std::string, std::any>>& kwargs) const {
     const bool registration = IsOp(op, "pld.system.register_ccu");
-    if (!IsPeerImport(op) && !registration) return false;
+    if (!IsPeerReference(op) && !registration) return false;
     bool changed = false;
     for (auto& [key, value] : kwargs) {
       if (registration ? (key != "callee" && key != "chip_callee") : key != "peer_func") continue;
@@ -293,7 +292,7 @@ FunctionInfo InspectFunction(const FunctionPtr& function) {
       op = submit->op_;
       kwargs = &submit->kwargs_;
     }
-    if (!op || !IsPeerImport(op)) continue;
+    if (!op || !IsPeerReference(op)) continue;
     bool found = false;
     for (const auto& [key, value] : *kwargs) {
       if (key != "peer_func") continue;
@@ -305,7 +304,7 @@ FunctionInfo InspectFunction(const FunctionPtr& function) {
     if (!found) info.eligible = false;
   }
   for (const auto& [op, rewritable] : info.inspection.operators) {
-    if (IsPeerImport(op) && !rewritable) info.eligible = false;
+    if (IsPeerReference(op) && !rewritable) info.eligible = false;
     if (As<GlobalVar>(op)) {
       info.callees.push_back(op->name_);
     } else if (!OpRegistry::GetInstance().IsRegistered(op->name_)) {

@@ -25,11 +25,13 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 
 namespace pypto {
 namespace ir {
@@ -85,7 +87,8 @@ StmtDependencyGraph BuildStmtDependencyGraph(const StmtPtr& region, const Progra
       IRVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const CallPtr& call) override {
-      if (IsOp(call, "pld.system.wait_event") || IsOp(call, "pld.system.set_session_config")) {
+      if (IsControlPipeOp(call) || IsOp(call, "pld.system.wait_event") ||
+          IsOp(call, "pld.system.set_session_config")) {
         has_ordering_effect = true;
       }
       auto callee = program ? program->GetFunction(call->op_->name_) : nullptr;

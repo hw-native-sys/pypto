@@ -206,6 +206,10 @@ The mixed-kernel surface — AIC and AIV cooperating inside one InCore function.
 | [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | Wait for a readable view of the peer's GM slot |
 | [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | Release the GM slot after the last read |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | Set up the cross-core pipe |
+| `CtrlPipe` `CtrlAivs` `CtrlMerge` | `pl.` | Configure an A5 scalar FIFO, participating lanes and reduction |
+| `tpush_ctrl_to_aic` `tpush_ctrl_to_aiv` | `pl.` | Send one UINT32 word to the peer |
+| `tpop_ctrl_from_aic` `tpop_ctrl_from_aiv` | `pl.` | Receive one UINT32 word from the peer |
+| `tfree_ctrl_to_aic` `tfree_ctrl_to_aiv` | `pl.` | Release a consumed control FIFO slot |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | Set FP32 scalar / packed 64-bit vector Fixpipe controls |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | Shard across AIV lanes / gather back on AIC |
 | `AUTO` | `pl.` | Sentinel for compiler-chosen pipe parameters |
