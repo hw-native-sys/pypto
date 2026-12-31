@@ -163,8 +163,14 @@ Callbacks follow the same transport selection as other tasks. Both transports
 serialize callbacks, including tensors captured by a closure. Declare each
 result as a writable task argument so the scheduler can track its dependencies.
 Use `compiled.prepare(l2_transport="mpi")` to require Direct MPI.
-Each MPI SubWorker task can stage up to 1 MiB of Host data and
-write back up to 1 MiB. Select mailbox for larger local callbacks.
+On the same host, a CPU SubWorker can share Host memory with the caller.
+Writes to shared views may be visible even if the task fails or is cancelled.
+Restore or overwrite those ranges before reusing them.
+For cross-host or unshareable views, each task can stage up to 512 MiB
+and write back up to 512 MiB, excluding shared views. If either total
+exceeds 1 MiB, Direct MPI transfers the data in chunks.
+Copied outputs are written back only after the task succeeds without
+cancellation and the worker validates the results.
 A3 Host windows and domains with SDMA or
 RDMA workspaces require onboard `tensormap_and_ringbuffer` execution with all
 members on the L3 host.
