@@ -390,7 +390,34 @@ def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monke
     assert not (tmp_path / "readonly-runs").exists()
 
 
-def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, monkeypatch):
+@pytest.mark.parametrize("kind", list(BuildKind))
+def test_private_a5_load_keeps_inline_vf_policy(tmp_path, fake_runtime, monkeypatch, kind):
+    from pypto._environment import inline_vf_enabled  # noqa: PLC0415
+
+    monkeypatch.setenv("PYPTO_INLINE_VF", "1")
+    _generated(tmp_path, kind, platform="a5")
+    cls = CompiledProgram if kind is BuildKind.SINGLE_CHIP else DistributedCompiledProgram
+    compiled = cls.from_dir(tmp_path)
+    monkeypatch.delenv("PYPTO_INLINE_VF")
+    modes = []
+
+    def observe(root, platform, **kwargs):
+        modes.append(inline_vf_enabled(platform))
+        return SimpleNamespace(sig_count=0), "test_runtime", {}
+
+    fake_runtime.runner._compile_and_assemble.side_effect = observe
+    if kind is BuildKind.SINGLE_CHIP:
+        compiled.load()
+        assert modes == [True]
+    else:
+        compiled.get_simpler_callable("right")
+        _assemble_chip_callables(compiled)
+        assert modes == [True, True, True]
+    assert not inline_vf_enabled("a5")
+
+
+@pytest.fixture
+def jit_sdk_flags(monkeypatch):
     from pypto._identity import ComponentInputs, ToolchainInputs  # noqa: PLC0415
     from pypto.backend import pto_backend  # noqa: PLC0415
     from pypto.jit import _build_identity, _toolchain, decorator  # noqa: PLC0415
@@ -418,6 +445,56 @@ def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, 
         "_run_ptoas",
         lambda source, target, **kwargs: Path(target).write_text("// external PTOAS output\n"),
     )
+    return flags
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_lazy_a5_build_uses_requested_inline_vf(tmp_path, fake_runtime, jit_sdk_flags, monkeypatch, enabled):
+    from pypto._environment import inline_vf_enabled  # noqa: PLC0415
+
+    @pl.jit.incore
+    def add(x: pl.Tensor[[16, 16], pl.FP32], y: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        tile = pl.load(x, [0, 0], [16, 16])
+        return pl.store(pl.add(tile, tile), [0, 0], y)
+
+    @pl.jit
+    def entry(x: pl.Tensor[[16, 16], pl.FP32], y: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        return add(x, y)
+
+    config = RunConfig(
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+    )
+    assemble = fake_runtime.runner._compile_and_assemble
+    publish = assemble.side_effect
+    modes = []
+
+    def record_build(root, platform, **kwargs):
+        modes.append(inline_vf_enabled(platform))
+        return publish(root, platform, **kwargs)
+
+    assemble.side_effect = record_build
+    with passes.PassContext([]):
+        monkeypatch.setenv("PYPTO_INLINE_VF", str(int(enabled)))
+        compiled = entry.compile(config=config)
+        assert not modes
+        monkeypatch.setenv("PYPTO_INLINE_VF", str(int(not enabled)))
+        compiled.load()
+        assert modes == [enabled]
+        assert inline_vf_enabled("a5") is not enabled
+        monkeypatch.setenv("PYPTO_INLINE_VF", str(int(enabled)))
+        entry._artifact_objects.clear()
+        before = cache_stats()
+        entry.compile(config=config).load()
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        assert modes == [enabled]
+
+
+def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, monkeypatch, jit_sdk_flags):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    flags = jit_sdk_flags
     assemble = fake_runtime.runner._compile_and_assemble
     publish = assemble.side_effect
 

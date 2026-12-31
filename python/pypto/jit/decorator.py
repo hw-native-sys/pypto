@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from pypto._artifact_contract import ArtifactExecutionMode
 from pypto._cache_config import capture_cache_config, record_stats, time_stage
+from pypto._environment import inline_vf_scope
 from pypto._external_source import external_source_digest
 from pypto._identity import digest_record
 from pypto._target import _parse_platform, _platform_string, runtime_implementation_name
@@ -1131,6 +1132,7 @@ class JITFunction:
         )
 
     @capture_namespaces()
+    @inline_vf_scope()
     def _resolve_compiled(
         self,
         args: tuple[Any, ...],

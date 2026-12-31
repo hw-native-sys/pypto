@@ -1382,6 +1382,7 @@ jobs:
       needs.changes.outputs.ptoas_version_changed == 'true'
     permissions:
       contents: read
+      pull-requests: read
     uses: hw-native-sys/pypto-serving/.github/workflows/ci.yml@main
     with:
       platform: a2a3
@@ -1402,6 +1403,7 @@ jobs:
       needs.changes.outputs.ptoas_version_changed == 'true'
     permissions:
       contents: read
+      pull-requests: read
     uses: hw-native-sys/pypto-serving/.github/workflows/ci.yml@main
     with:
       platform: a5

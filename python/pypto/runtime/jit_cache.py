@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from pypto._environment import explicit_env_request
+from pypto._environment import explicit_env_request, inline_vf_enabled
 from pypto._target import _platform_string, runtime_implementation_name
 from pypto.backend._sync_strategy import validate_sync_strategy
 from pypto.backend.pto_backend import emit_source_loc_default
@@ -229,7 +229,7 @@ def compile_option_identity(
         None,
         _passes.MemoryPlanner.PYPTO,
     )
-    return (
+    options: tuple[Any, ...] = (
         ("analyze_auto_scopes_for_deps", analyze_auto_scopes_for_deps),
         ("emit_source_loc", emit_source_loc),
         ("memory_planner", None if memory_planner is None else str(memory_planner)),
@@ -243,6 +243,11 @@ def compile_option_identity(
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
     )
+    # The in-process specialization cache can hit before any toolchain lookup.
+    # Keep the default key stable for existing callers and non-A5 targets.
+    if platform is not None and inline_vf_enabled(platform):
+        options += (("inline_vf", True),)
+    return options
 
 
 def run_config_compile_identity(run_config: "RunConfig | CompileOptions | None") -> tuple[Any, ...]:

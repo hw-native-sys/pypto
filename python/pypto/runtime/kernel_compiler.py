@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, cast
 
-from pypto._environment import toolchain_probe_env
+from pypto._environment import inline_vf_enabled, toolchain_probe_env
 from pypto._external_source import pto_isa_include_dirs
 from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
@@ -58,7 +58,7 @@ class KernelCompiler:
 
     _sanitizers = ""
 
-    def __init__(self, platform: str = "a2a3"):
+    def __init__(self, platform: str = "a2a3", *, inline_vf: bool | None = None):
         """Load SDK metadata and the per-process compiler timeout in seconds.
 
         ``PYPTO_COMPILER_TIMEOUT`` defaults to 900 seconds and must be positive
@@ -74,6 +74,7 @@ class KernelCompiler:
         if not math.isfinite(self._timeout_s) or self._timeout_s <= 0:
             raise ValueError(f"PYPTO_COMPILER_TIMEOUT must be positive finite seconds, got {timeout!r}")
         self.platform = platform
+        self._inline_vf = inline_vf_enabled(platform) if inline_vf is None else platform == "a5" and inline_vf
         self.sdk = _SimplerCompilerSDK(platform)
         self._sanitizers = self._sanitizers or getattr(self.sdk, "_sanitizers", "")
         if self._sanitizers:
@@ -202,7 +203,8 @@ class KernelCompiler:
         ``build_dir`` optionally selects the parent for temporary build files.
         ``vpto_sources`` supplies A5 VF/SIMT or scalar GM access helpers. The device linker
         resolves references across the caller and helper objects before the
-        persistent loader extracts .text.
+        persistent loader extracts .text. Set PYPTO_INLINE_VF=1 before creating
+        the compiler to import generated A5 VF wrappers into the caller.
         ``text_only=True`` admits only A5 compiler-produced, static zero-stack
         callees. It discards unreachable sections and validates the final ELF
         and compiler stack report before returning bytes. It does not establish
@@ -251,14 +253,21 @@ class KernelCompiler:
                 str(output),
                 str(compiler_visible_path(source)),
             ]
+            # Keep the original helper set for final ELF validation even when
+            # every helper is imported and the linker sees only kernel.o.
+            separate = helpers
+            if self._inline_vf and helpers and _vpto_snapshot is not None:
+                wrappers, separate, _vpto_snapshot = _vpto.partition_vf_helpers(helpers, _vpto_snapshot)
+                if wrappers:
+                    cmd[1:1] = self._inline_vf_args(wrappers, output.parent)
             binary = self._run(cmd, output, "Incore")
             if simulation:
                 return binary
             assert self.sdk.ccec is not None, "Device linking requires the CCEC toolchain"
             linked = output.with_suffix(".elf")
             helper_objects = (
-                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot, core_type)
-                if helpers
+                self._compile_vpto_helpers(separate, output.parent, _vpto_snapshot, core_type)
+                if separate
                 else []
             )
             # The loader starts at offset zero. Use the same section order as
@@ -340,7 +349,12 @@ class KernelCompiler:
         """
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
         _vpto.validate_target(self.platform, core_type, sources, snapshots)
-        effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
+        effective_flags = tuple(
+            _vpto.ptoas_flags_for_source(
+                text, emit_llvm=self._inline_vf and _vpto.generated_vf_symbol(text) is not None
+            )
+            for text in snapshots
+        )
         ptoas, bisheng = self._vpto_toolchain()
         result = subprocess.run(
             [bisheng, "--version"],
@@ -389,6 +403,34 @@ class KernelCompiler:
                 digest.update(len(payload).to_bytes(8, "little"))
                 digest.update(payload)
         return digest.hexdigest()
+
+    def _inline_vf_args(self, wrappers: list[tuple[str, str]], directory: Path) -> list[str]:
+        """Lower each scope with its own sync policy, then import the wrappers before AIV optimization."""
+        ptoas, bisheng = self._vpto_toolchain()
+        # The stack guard belongs to the entire Bisheng invocation. Do not
+        # silently drop one scope's guard or impose it on an unguarded scope.
+        guarded = {_vpto.REG_SPILL_DENY_MARKER in text.splitlines() for _, text in wrappers}
+        if len(guarded) != 1:
+            raise ValueError("PYPTO_INLINE_VF=1 requires one reg_spill policy per AIV kernel")
+        modules: list[str] = []
+        for index, (symbol, text) in enumerate(wrappers):
+            source = directory / f"vf_{index}.pto"
+            source.write_text(text)
+            llvm = source.with_suffix(".ll")
+            flags = _vpto.ptoas_flags_for_source(text, emit_llvm=True)
+            ir = self._run([ptoas, str(source), *flags, "-o", str(llvm)], llvm, "VF lowering")
+            llvm.write_text(_vpto.inline_vf_llvm(ir.decode(), symbol))
+            modules.append(str(llvm))
+
+        # CCEC imports binary bitcode. Use the SDK's llvm-link so its bitcode
+        # version matches the caller compiler even with a host LLVM on PATH.
+        link = str(Path(bisheng).with_name("llvm-link"))
+        bitcode = directory / "vf.bc"
+        self._run([link, *modules, "-o", str(bitcode)], bitcode, "VF bitcode link")
+        args = ["-Xclang", "-mlink-builtin-bitcode", "-Xclang", str(bitcode)]
+        if True in guarded:
+            args.insert(0, _vpto.REG_SPILL_GUARD_FLAG)
+        return args
 
     def _compile_vpto_helpers(
         self,

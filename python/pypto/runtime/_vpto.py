@@ -173,6 +173,44 @@ def prepare_llvm_for_bisheng(text: str) -> str:
     return text
 
 
+def generated_vf_symbol(source: str) -> str | None:
+    """Restrict cross-module inlining to PyPTO's named RegScope entry points."""
+    if REG_AUTO_SYNC_PREFIX not in source or device_callable_header(source):
+        return None
+    match = re.search(r"^[ \t]*func\.func @(__pypto_vf_\w+)\(", source, re.MULTILINE)
+    return match[1] if match else None
+
+
+def partition_vf_helpers(
+    paths: tuple[str, ...], snapshots: tuple[str, ...]
+) -> tuple[list[tuple[str, str]], tuple[str, ...], tuple[str, ...]]:
+    """Collect VF symbols and preserve the path/snapshot pairing for separate objects."""
+    wrappers: list[tuple[str, str]] = []
+    remaining: list[tuple[str, str]] = []
+    for path, text in zip(paths, snapshots, strict=True):
+        symbol = generated_vf_symbol(text)
+        if symbol is None:
+            remaining.append((path, text))
+        else:
+            wrappers.append((symbol, text))
+    return wrappers, tuple(path for path, _ in remaining), tuple(text for _, text in remaining)
+
+
+def inline_vf_llvm(text: str, symbol: str) -> str:
+    """Mark only the exported scalar wrapper. VF threads retain their own attributes."""
+    # PTOAS can share an attribute group across functions. Annotating that
+    # group (or assuming its number) would also affect unrelated definitions.
+    text, count = re.subn(
+        rf"^(define void @{re.escape(symbol)}\([^\n]*\))(?= +(?:#\d+ +)?\{{)",
+        r"\1 alwaysinline",
+        prepare_llvm_for_bisheng(text),
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise ValueError(f"Expected one PTOAS VF definition for {symbol}, found {count}")
+    return text
+
+
 def device_callable_llvm(text: str, symbol: str) -> str:
     """Make the scalar VPTO helper callable from the EmitC kernel.
 

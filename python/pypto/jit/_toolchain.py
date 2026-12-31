@@ -33,7 +33,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
-from pypto._environment import toolchain_probe_env
+from pypto._environment import inline_vf_enabled, toolchain_probe_env
 from pypto._external_source import pto_isa_include_dirs
 from pypto._identity import (
     ComponentInputs,
@@ -1253,6 +1253,10 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             ("loader_cwd", loader_cwd),
             ("PYTHONOPTIMIZE", os.environ.get("PYTHONOPTIMIZE")),
         )
+        # A READY hit bypasses KernelCompiler and its per-kernel VPTO cache.
+        inline_vf = inline_vf_enabled(platform)
+        if inline_vf:
+            build_context_fields += (("PYPTO_INLINE_VF", "1"),)
         build_identity_context = tuple(value for _, value in build_context_fields)
         rediscovery_context = (
             build_identity_context,
@@ -1297,7 +1301,7 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
                     inputs = discover_builds(lambda: compiler, ptoas, runtime_name)
                 identity = _identity_cache.capture(inputs)
                 if identity.usable:
-                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
+                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH") or inline_vf:
                         identity = replace(
                             identity, pypto=digest_record((identity.pypto, build_identity_context))
                         )

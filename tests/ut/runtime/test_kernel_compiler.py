@@ -41,6 +41,7 @@ def test_native_callable_preserves_device_alignment(device_elf):
 def compiler_module(monkeypatch, tmp_path, simpler_elf):
     """Exercise PyPTO commands without requiring an installed device SDK."""
     monkeypatch.delenv("PYPTO_COMPILER_TIMEOUT", raising=False)
+    monkeypatch.delenv("PYPTO_INLINE_VF", raising=False)
     tool = SimpleNamespace(
         cxx_path="compiler",
         linker_path="linker",
@@ -861,6 +862,102 @@ def test_vpto_compilation_links_helpers(compiler_module, monkeypatch, tmp_path, 
         assert "--cce-generic-addrspace=off" in commands[2]
     assert "-ffunction-sections" in commands[0]
     assert not list(tmp_path.glob("pypto-incore-*"))
+
+
+@pytest.mark.parametrize(("spill", "mixed"), [("deny", True), ("allow", False)])
+def test_inline_vf_keeps_sync_spill_and_other_helpers(
+    compiler_module, monkeypatch, tmp_path, device_elf, spill, mixed
+):
+    """The caller imports two VF wrappers. Any SIMT helper still needs a separate object."""
+    monkeypatch.setenv("PYPTO_INLINE_VF", "1")
+    compiler = compiler_module.KernelCompiler("a5")
+    monkeypatch.setattr(compiler, "_vpto_toolchain", lambda: ("ptoas", "sdk/bin/bisheng"))
+    wrappers = {
+        f"__pypto_vf_test_{i}": f"// pypto.reg_spill: {spill}\n// pypto.reg_auto_sync: {sync}\n"
+        f"module {{\n  func.func @__pypto_vf_test_{i}() attributes {{pto.aiv}} {{ return }}\n}}"
+        for i, sync in enumerate(("true", "false"))
+    }
+    simt = "module { func.func @other() attributes {pto.simt_entry} { return } }"
+    snapshot = (*wrappers.values(), simt) if mixed else tuple(wrappers.values())
+    # Only the frozen snapshot may be used. No original paths exist on disk.
+    sources = [str(tmp_path / f"helper{i}.pto") for i in range(len(snapshot))]
+    commands = []
+
+    def run(cmd, output, label, **kwargs):
+        commands.append(Path(cmd[0]).name)
+        if cmd[0] == "ptoas":
+            assert "--emit-vpto-llvm-ir" in cmd
+            text = Path(cmd[1]).read_text()
+            if text == simt:
+                output.write_text("define simt_entry void @other() { ret void }")
+                return output.read_bytes()
+            symbol = next(name for name, source in wrappers.items() if source == text)
+            sync = "false" if symbol.endswith("_1") else "true"
+            assert f"--enable-vecscope-mem-bar={sync}" in cmd
+            return (
+                f"define void @{symbol}(ptr addrspace(6) %0) #7 {{ ret void }}\n"
+                "define void @thread() #7 { ret void }\n"
+                "attributes #7 = { nounwind memory(none) }\n"
+            ).encode()
+        if Path(cmd[0]).name == "llvm-link":
+            assert Path(cmd[0]) == Path("sdk/bin/llvm-link")
+            for path, symbol in zip(cmd[1:-2], wrappers, strict=True):
+                ir = Path(path).read_text()
+                assert f"@{symbol}(ptr addrspace(6) %0) alwaysinline #7" in ir
+                assert ir.count("alwaysinline") == 1 and "memory(" not in ir
+            output.write_bytes(b"bitcode")
+        if cmd[0] == "compiler":
+            assert ("--cce-disable-vf-stack-reserved-ubuf" in cmd) == (spill == "deny")
+            pos = cmd.index("-mlink-builtin-bitcode")
+            assert cmd[pos - 1] == cmd[pos + 1] == "-Xclang"
+            assert Path(cmd[pos + 2]).read_bytes() == b"bitcode"
+        if cmd[0] == "linker":
+            linked = [Path(p).name for p in cmd[cmd.index("-o") + 2 :]]
+            assert linked == (["kernel.o", "vpto_0.o"] if mixed else ["kernel.o"])
+            return device_elf()
+        return b"object"
+
+    monkeypatch.setattr(compiler, "_run", run)
+    validate = Mock(wraps=compiler_module._vpto.validate_device_image)
+    monkeypatch.setattr(compiler_module._vpto, "validate_device_image", validate)
+    compiler.compile_incore(
+        _source(tmp_path), pto_isa_root=str(tmp_path), vpto_sources=sources, _vpto_snapshot=snapshot
+    )
+    validate.assert_called_once()
+    separate = ["ptoas", "bisheng"] if mixed else []
+    assert commands == ["ptoas", "ptoas", "llvm-link", "compiler", *separate, "linker"]
+
+
+def test_inline_vf_rejects_conflicting_stack_guards(compiler_module, monkeypatch, tmp_path):
+    compiler = compiler_module.KernelCompiler("a5")
+    monkeypatch.setattr(compiler, "_vpto_toolchain", lambda: ("ptoas", "bisheng"))
+    wrappers = [("first", "// pypto.reg_spill: deny"), ("second", "// pypto.reg_spill: allow")]
+    with pytest.raises(ValueError, match="reg_spill"):
+        compiler._inline_vf_args(wrappers, tmp_path)
+
+
+def test_inline_vf_refuses_missing_definition(compiler_module):
+    with pytest.raises(ValueError, match="__pypto_vf_missing"):
+        compiler_module._vpto.inline_vf_llvm("define void @other() { ret void }", "__pypto_vf_missing")
+
+
+def test_inline_vf_cache_uses_snapshot_and_mode(compiler_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(compiler_module.KernelCompiler, "_vpto_toolchain", lambda self: ("ptoas", "bisheng"))
+    monkeypatch.setattr(compiler_module, "check_ptoas_version", lambda _: "ptoas 0.86")
+    monkeypatch.setattr(
+        compiler_module.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="bisheng", stderr="")
+    )
+    helper = tmp_path / "helper.pto"
+    helper.write_text("// pypto.reg_auto_sync: true\nmodule {\n  func.func @__pypto_vf_test_0() {}\n}")
+    sources = (str(helper),)
+    native = compiler_module.KernelCompiler("a5")
+    key = native.vpto_cache_identity(sources, "aiv")
+    monkeypatch.setenv("PYPTO_INLINE_VF", "1")
+    inline = compiler_module.KernelCompiler("a5")
+    assert inline.vpto_cache_identity(sources, "aiv") != key
+    # Legacy, unmarked VF objects keep the original native linking contract.
+    helper.write_text("module {\n  func.func @__pypto_vf_test_0() {}\n}")
+    assert inline.vpto_cache_identity(sources, "aiv") == native.vpto_cache_identity(sources, "aiv")
 
 
 def _native_vpto_object(exports):
