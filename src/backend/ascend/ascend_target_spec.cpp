@@ -42,6 +42,12 @@ bool AscendMemorySpec::SupportsNzDmaDataType(DataType dtype) const {
                                             dtype == DataType::FP8E8M0 || dtype == DataType::HF8);
 }
 
+bool AscendMemorySpec::SupportsVecTextractDataType(DataType dtype) const {
+  if (supports_extended_vec_textract_types) return true;
+  return dtype == DataType::INT8 || dtype == DataType::FP16 || dtype == DataType::BF16 ||
+         dtype == DataType::FP32;
+}
+
 // Function-local statics let backend registration query the specs during
 // static initialization in any translation unit.
 const AscendTargetSpec& GetAscend910TargetSpec() {
@@ -71,7 +77,8 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
        /*requires_sdma_for_host_peers=*/true,
        // FP32 HOST sweeps on 910B2. Small messages lost parallelism with
        // a 16 KiB stripe.
-       {/*min_payload_bytes=*/64 * 1024, /*striped_tile_bytes=*/16 * 1024}},
+       {/*min_payload_bytes=*/64 * 1024, /*striped_tile_bytes=*/16 * 1024},
+       /*supports_extended_vec_textract_types=*/false},
       /*supports_matmul_tf32=*/false,
       /*supports_extended_cache_policy=*/false,
       /*supports_scalar_dcache_bypass=*/false,
@@ -105,7 +112,9 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/128, /*supports_extended_nz_dma_types=*/true,
-       /*requires_sdma_for_host_peers=*/false},
+       /*requires_sdma_for_host_peers=*/false,
+       /*host_collectives=*/{},
+       /*supports_extended_vec_textract_types=*/true},
       /*supports_matmul_tf32=*/true,
       /*supports_extended_cache_policy=*/true,
       /*supports_scalar_dcache_bypass=*/true,
