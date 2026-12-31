@@ -53,9 +53,9 @@ struct PreparedProblem {
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
 
 /// Analyze the function once and partition its allocation facts by physical memory space.
-[[nodiscard]] PreparedProblems BuildProblems(
-    const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
-    const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend);
+[[nodiscard]] PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& allocation_plan,
+                                             const MemoryAllocatorPolicy& policy,
+                                             const backend::Backend* backend);
 
 struct PipelineSolveResult {
   dsa::DsaResult result;

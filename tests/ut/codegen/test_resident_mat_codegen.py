@@ -629,4 +629,5 @@ def test_group_mat_offset(tmp_path, planner):
     cpp = _read_cpp(tmp_path, "pair")
     cube, vec = cpp.split("#if defined(__DAV_VEC__)", 1)
     assert _mat_address(cube, 64, 32) == _mat_address(vec, 64, 32) == 12288
-    assert _mat_address(cube, 32, 32) >= 16384
+    scratch_addr = _mat_address(cube, 32, 32)
+    assert scratch_addr + 2048 <= 8192 or scratch_addr >= 16384

@@ -255,7 +255,7 @@ def test_invalid_fixpipe_contract(kwargs, message):
         backend.reset_for_testing()
         backend.set_backend_type(backend.BackendType.Ascend910)
     program = _program(**options)
-    with pytest.raises(Error, match=message):
+    with pytest.raises((Error, ValueError), match=message):
         _generate(
             _PipeBufferAliases(4, 4, offset=offset).visit_program(program) if offset is not None else program
         )

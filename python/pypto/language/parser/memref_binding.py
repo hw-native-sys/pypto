@@ -40,6 +40,42 @@ def _called_self_method(node: ast.AST) -> str | None:
     return None
 
 
+def _is_peer_buffer_call(node: ast.Call) -> bool:
+    """Match pl.[system.]reserve_buffer(...) and pl.[system.]import_peer_buffer(...)."""
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr not in ("reserve_buffer", "import_peer_buffer"):
+        return False
+    root = func.value
+    if isinstance(root, ast.Attribute) and root.attr == "system":
+        root = root.value
+    return isinstance(root, ast.Name) and root.id == "pl"
+
+
+class _PeerFuncRewriter(ir.IRMutator):
+    """Rewrite system.import_peer_buffer peer_func to the cloned sibling in the same Group."""
+
+    def __init__(self, renames: dict[str, str]) -> None:
+        super().__init__()
+        self._renames = renames
+        self._import_op = ir.get_op("system.import_peer_buffer").name
+
+    def visit_call(self, op: ir.Call) -> ir.Expr:
+        mutated = super().visit_call(op)
+        if not isinstance(mutated, ir.Call) or mutated.op.name != self._import_op:
+            return mutated
+        peer = mutated.kwargs.get("peer_func")
+        if not isinstance(peer, str):
+            return mutated
+        new_peer = self._renames.get(peer)
+        if new_peer is None or new_peer == peer:
+            return mutated
+        new_kwargs = dict(mutated.kwargs)
+        new_kwargs["peer_func"] = new_peer
+        return ir.Call(
+            mutated.op, list(mutated.args), new_kwargs, dict(mutated.attrs), mutated.type, mutated.span
+        )
+
+
 def _memref_param_names(func_def: ast.FunctionDef) -> list[str]:
     return [
         arg.arg
@@ -152,29 +188,45 @@ class ProgramMemRefs:
                 if macro is not None:
                     pending.append(macro)
 
-    def _group_members(self) -> set[str]:
-        """Follow Group launch wrappers up to each core boundary."""
-        members: set[str] = set()
-        pending = [name for name, role in self._types.items() if role == ir.FunctionType.Group]
-        seen = set(pending)
+    def _group_member_sets(self) -> dict[str, set[str]]:
+        """Follow each Group's launch wrappers up to its AIC/AIV core boundaries."""
+        group_members: dict[str, set[str]] = {}
+        for group_name, group_role in self._types.items():
+            if group_role != ir.FunctionType.Group:
+                continue
+            members: set[str] = set()
+            pending = [group_name]
+            seen = {group_name}
+            while pending:
+                for node, _ in self._inline_nodes(self._defs[pending.pop()]):
+                    target = _called_self_method(node)
+                    if target is None:
+                        continue
+                    role = self._types.get(target)
+                    if role in (ir.FunctionType.AIC, ir.FunctionType.AIV):
+                        members.add(target)
+                    elif role == ir.FunctionType.Inline and target not in seen:
+                        seen.add(target)
+                        pending.append(target)
+            group_members[group_name] = members
+        return group_members
+
+    @staticmethod
+    def _propagate(affected: set[str], dependents: dict[str, set[str]]) -> None:
+        pending = list(affected)
         while pending:
-            for node, _ in self._inline_nodes(self._defs[pending.pop()]):
-                target = _called_self_method(node)
-                if target is None:
-                    continue
-                role = self._types.get(target)
-                if role in (ir.FunctionType.AIC, ir.FunctionType.AIV):
-                    members.add(target)
-                elif role == ir.FunctionType.Inline and target not in seen:
-                    seen.add(target)
-                    pending.append(target)
-        return members
+            for name in dependents.get(pending.pop(), ()):
+                if name not in affected:
+                    affected.add(name)
+                    pending.append(name)
 
     def _binding_scopes(self) -> tuple[set[str], set[str]]:
         """Find methods whose declarations must be bound at the call site."""
-        members = self._group_members()
+        group_members = self._group_member_sets()
+        members: set[str] = {m for ms in group_members.values() for m in ms}
         scoped = {name for name, params in self._params.items() if params}
         fresh: set[str] = set()
+        peer_buf_funcs: set[str] = set()
         callers: dict[str, set[str]] = {}
         for name, fd in self._defs.items():
             if name not in members and self._types[name] != ir.FunctionType.Inline:
@@ -188,22 +240,63 @@ class ProgramMemRefs:
                     scoped.add(name)
                     if TypeResolver.is_unnamed_memref_decl(node):
                         fresh.add(name)
+                elif _is_peer_buffer_call(node):
+                    peer_buf_funcs.add(name)
                 elif (target := _called_self_method(node)) is not None:
                     callers.setdefault(target, set()).add(name)
 
         # A wrapper inherits the scope needs of the helpers it expands.
-        for affected in (scoped, fresh):
-            pending = list(affected)
-            while pending:
-                for caller in callers.get(pending.pop(), ()):
-                    if caller not in affected:
-                        affected.add(caller)
-                        pending.append(caller)
+        self._propagate(fresh, callers)
+        self._propagate(peer_buf_funcs, callers)
+
+        # A specialized caller needs its peer-buffer helpers in the same scope.
+        # Route sibling edges through the Group so shared members connect all
+        # their Groups without constructing a clique or depending on source order.
+        dependents = {name: parents.copy() for name, parents in callers.items()}
+        for callee in peer_buf_funcs:
+            for caller in callers.get(callee, ()):
+                dependents.setdefault(caller, set()).add(callee)
+        for group, kernels in group_members.items():
+            dependents[group] = kernels & peer_buf_funcs
+            for kernel in kernels:
+                dependents.setdefault(kernel, set()).add(group)
+        self._propagate(scoped, dependents)
+        scoped.difference_update(group_members)
+
         # A kernel is specialized once per Group. Only inline expansions need
         # a fresh allocation on each call within that Group.
         return scoped, fresh - members
 
-    def bind(self, ordered: list[ast.FunctionDef], parse: _ParseMethod) -> list[str]:
+    def sync_peer_funcs(self, gvar_to_func: dict[ir.GlobalVar, ir.Function]) -> None:
+        """Rewrite system.import_peer_buffer peer_func to match cloned siblings in each Group."""
+        by_scope: dict[int, list[MethodBindings]] = {}
+        for variants in self._variants.values():
+            for method in variants.values():
+                if self._types[method.source.name] != ir.FunctionType.Group:
+                    by_scope.setdefault(id(method.symbols), []).append(method)
+
+        for methods in by_scope.values():
+            orig_to_names: dict[str, set[str]] = {}
+            for method in methods:
+                orig_to_names.setdefault(method.source.name, set()).add(method.name)
+            renames = {
+                orig: next(iter(names))
+                for orig, names in orig_to_names.items()
+                if len(names) == 1 and next(iter(names)) != orig
+            }
+            if not renames:
+                continue
+            rewriter = _PeerFuncRewriter(renames)
+            for method in methods:
+                gvar = self.global_vars[method.name]
+                gvar_to_func[gvar] = rewriter.visit_function(gvar_to_func[gvar])
+
+    def bind(
+        self,
+        ordered: list[ast.FunctionDef],
+        parse: _ParseMethod,
+        gvar_to_func: dict[ir.GlobalVar, ir.Function] | None = None,
+    ) -> list[str]:
         """Declare ordinary methods first. Parse templates when the caller knows its arguments."""
         for name, role in self._types.items():
             if self._params[name] and role not in _ALLOWED_CALLEE_TYPES:
@@ -230,6 +323,8 @@ class ProgramMemRefs:
         for fd in reversed(ordered):
             if not self._variants[fd.name] and not self._params[fd.name]:
                 self._instantiate(fd, MemRefSymbols(), {}, parse)
+        if gvar_to_func is not None:
+            self.sync_peer_funcs(gvar_to_func)
         result: list[str] = []
         for name, variants in self._variants.items():
             if not variants:

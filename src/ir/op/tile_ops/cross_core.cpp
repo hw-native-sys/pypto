@@ -719,7 +719,8 @@ REGISTER_OP("tile.bind_reserved_mat")
       // The two-operand form is retained for previously generated internal IR.
       CHECK(shape && shape->elements_.size() == 2) << "tile.bind_reserved_mat requires a rank-2 shape";
       if (args.size() == 2) {
-        CHECK(addr && addr->dtype_ == DataType::INT32) << "Legacy Mat binding requires an i32 address";
+        CHECK(As<PtrType>(args[0]->GetType()) || (addr && addr->dtype_ == DataType::INT32))
+            << "Legacy Mat binding requires an i32 or Ptr address";
       } else {
         CHECK(As<PtrType>(args[0]->GetType())) << "tile.from_buffer requires a pl.Ptr reservation";
         const auto offset = As<ConstInt>(args[2]);

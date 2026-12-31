@@ -49,7 +49,7 @@ def test_local_depth_unblocks_capacity_without_shrinking_gm_ring(tmp_path: Path,
     ir.compile(_program(depth, 1), output_dir=str(output), skip_ptoas=True, dump_passes=True)
     pto = "\n".join(p.read_text() for p in (output / "kernels").glob("*.pto"))
     assert pto.count(f"slot_num = {depth}, local_slot_num = 1") == 2
-    assert 'name = "main_incore_0_c2v_slot_buffer", size = 65536' in pto
+    assert 'name = "main_incore_0_x3a_x3apipe_0_c2v", size = 65536' in pto
     # The injected IR tensor is a placeholder. Orchestration codegen sizes it
     # in float32 elements per block, multiplying by the four SPMD blocks.
     orchestration = (output / "orchestration" / "main.cpp").read_text()

@@ -207,8 +207,35 @@ bool IsCanonicalGroupMemberCall(const CallPtr& call, const FunctionPtr& callee, 
   return true;
 }
 
-/// Rewrite import_peer_buffer(peer_func=...) when a reused pair receives
-/// Group-private adapter names.
+/// Detect AIC/AIV kernels that participate in Tile FIFO or reserved-buffer storage.
+/// Reused across multiple Groups, such members need 1:1:1 Group-private copies so
+/// each Group owns isolated FIFO ring allocations and peer_func pairings.
+bool HasTileFifoOrReservedStorage(const FunctionPtr& func) {
+  if (!func || !func->body_ || func->HasAttr(kAttrExternalSource) || func->requires_runtime_binding_) {
+    return false;
+  }
+  class Detector : public IRVisitor {
+   public:
+    bool found = false;
+
+   protected:
+    void VisitExpr_(const CallPtr& op) override {
+      if (found) return;
+      if (op_predicates::IsTilePipeInitializer(op) || IsOp(op, "system.reserve_buffer") ||
+          IsOp(op, "system.import_peer_buffer") || IsOp(op, "tile.bind_reserved_mat") ||
+          (IsOp(op, "tile.alloc") && op->HasKwarg("shared_id"))) {
+        found = true;
+        return;
+      }
+      IRVisitor::VisitExpr_(op);
+    }
+  } detector;
+  detector.VisitStmt(func->body_);
+  return detector.found;
+}
+
+/// Rewrite import_peer_buffer / remote tile.alloc peer_func when a reused pair
+/// receives Group-private adapter names.
 class PeerFuncRewriter : public IRMutator {
  public:
   explicit PeerFuncRewriter(std::unordered_map<std::string, std::string> rename_map)
@@ -220,7 +247,10 @@ class PeerFuncRewriter : public IRMutator {
     INTERNAL_CHECK_SPAN(visited != nullptr, op->span_) << "Call mutation produced a non-Call expression";
 
     auto builtin = As<Op>(visited->op_);
-    if (!builtin || !IsOp(builtin, "system.import_peer_buffer")) return visited;
+    const bool is_peer_op =
+        builtin && (IsOp(builtin, "system.import_peer_buffer") ||
+                    (IsOp(builtin, "tile.alloc") && visited->GetKwarg<bool>("is_remote", false)));
+    if (!is_peer_op) return visited;
 
     auto kwargs = visited->kwargs_;
     bool changed = false;
@@ -824,6 +854,7 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
 
   std::unordered_set<std::string> used_names;
   std::unordered_map<std::string, FunctionPtr> replacements;
+  std::unordered_map<std::string, size_t> redirected_calls;
   std::vector<FunctionPtr> adapters;
   CalleeOutputSummaries output_summaries;
   for (const auto& func : functions) used_names.insert(func->name_);
@@ -848,7 +879,16 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
         !IsCanonicalGroupMemberCall(aiv.inner_call, aiv.inner_callee, group);
     const bool needs_dual_aiv_dispatch = NeedsInferredNoSplitDualAivDispatch(aiv.inner_callee);
     const bool needs_mixed_barrier_isolation = NeedsMixedHardBarrierIsolation(aiv.inner_callee, call_counter);
-    if (!needs_abi_normalization && !needs_dual_aiv_dispatch && !needs_mixed_barrier_isolation) continue;
+    const bool needs_fifo_group_isolation =
+        (call_counter.Count(aic.inner_callee->name_) > 1 ||
+         call_counter.Count(aiv.inner_callee->name_) > 1) &&
+        !aic.inner_callee->HasAttr(kAttrExternalSource) && !aiv.inner_callee->HasAttr(kAttrExternalSource) &&
+        !aic.inner_callee->requires_runtime_binding_ && !aiv.inner_callee->requires_runtime_binding_ &&
+        (HasTileFifoOrReservedStorage(aic.inner_callee) || HasTileFifoOrReservedStorage(aiv.inner_callee));
+    if (!needs_abi_normalization && !needs_dual_aiv_dispatch && !needs_mixed_barrier_isolation &&
+        !needs_fifo_group_isolation) {
+      continue;
+    }
 
     if (needs_abi_normalization) {
       CHECK_SPAN(!aic.inner_callee->HasAttr(kAttrExternalSource) &&
@@ -905,8 +945,12 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
       if (adapt_aic) replacements[aic_name] = normalized_aic.function;
       replacements[aiv_name] = normalized_aiv.function;
     } else {
-      if (adapt_aic) adapters.push_back(normalized_aic.function);
+      if (adapt_aic) {
+        adapters.push_back(normalized_aic.function);
+        ++redirected_calls[aic.inner_callee->name_];
+      }
       adapters.push_back(normalized_aiv.function);
+      ++redirected_calls[aiv.inner_callee->name_];
     }
 
     replacements[group->name_] = mutable_group;
@@ -917,7 +961,17 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
   result.insert(result.end(), adapters.begin(), adapters.end());
   for (const auto& func : functions) {
     auto it = replacements.find(func->name_);
-    result.push_back(it == replacements.end() ? func : it->second);
+    if (it == replacements.end()) {
+      const size_t total_calls = call_counter.Count(func->name_);
+      auto redir = redirected_calls.find(func->name_);
+      if (total_calls > 0 && redir != redirected_calls.end() && redir->second == total_calls &&
+          HasTileFifoOrReservedStorage(func)) {
+        continue;
+      }
+      result.push_back(func);
+    } else {
+      result.push_back(it->second);
+    }
   }
   return {std::move(result)};
 }

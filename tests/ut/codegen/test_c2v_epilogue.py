@@ -272,12 +272,18 @@ class Invalid:
         codegen.PTOCodegen().generate(program)
 
 
+@pytest.mark.parametrize("relu", [False, True])
+def test_mismatched_pre_relu_is_rejected_during_lowering(relu):
+    program = make_program(relu=relu, peer_relu=not relu)
+    with pytest.raises(ValueError, match="FIFO contract mismatch.*pre_relu"):
+        lower(program)
+
+
 @pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is not available")
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("kwargs", [{"peer_relu": False}, {"split": 1}])
-def test_inconsistent_pipe_contract_is_rejected(tmp_path, kwargs):
-    _, text = lower(make_program(**kwargs))
-    with pytest.raises(RuntimeError, match="(?i)epilogue|consumer|peer|split|element type"):
+def test_ptoas_rejects_split_fixpipe_tpop(tmp_path):
+    _, text = lower(make_program(split=1))
+    with pytest.raises(RuntimeError, match=r"(?i)split\s*=\s*0"):
         pto_backend._compile_pto_module(text, "producer", str(tmp_path))
 
 

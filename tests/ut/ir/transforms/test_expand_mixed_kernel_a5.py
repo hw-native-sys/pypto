@@ -32,6 +32,7 @@ from pypto import ir, passes
 
 
 _AUTO_PIPE_SETUP_OPS = {
+    ir.get_op("tile.alloc").name,
     ir.get_op("system.reserve_buffer").name,
     ir.get_op("system.import_peer_buffer").name,
     ir.get_op("system.aic_initialize_pipe").name,
@@ -101,7 +102,14 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
     class Expected:
         @pl.function(type=pl.FunctionType.AIC, attrs={"split_aiv": True})
         def main_aic(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
-            pipe = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+            pipe: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                2048,
+                pinned=True,
+                shared_id="main::pipe_0_c2v",
+                is_remote=True,
+                peer_func="main_aiv",
+            )
             pl.system.aic_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             lhs = pl.move(mat, target_memory=pl.Mem.Left)
@@ -111,7 +119,7 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split_aiv": True})
         def main_aiv(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
-            pipe = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=2048, base=-1)
+            pipe: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048, pinned=True, shared_id="main::pipe_0_c2v")
             pl.system.aiv_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             vec: pl.Tile[
                 [16, 16],
@@ -228,7 +236,9 @@ import pypto.language.distributed as pld
 class Expected:
     @pl.function(type=pl.FunctionType.AIC)
     def main_aic(self, {params}):
-        buf = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+        buf: pl.Ptr = pl.tile.alloc(
+            pl.Mem.Vec, 8192, pinned=True, shared_id="main::pipe_0_c2v", is_remote=True, peer_func="main_aiv"
+        )
         pl.system.aic_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
         lm = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
         rm = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
@@ -242,7 +252,7 @@ class Expected:
 
     @pl.function(type=pl.FunctionType.AIV)
     def main_aiv(self, {params}) -> {output}:
-        buf = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=8192, base=-1)
+        buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 8192, pinned=True, shared_id="main::pipe_0_c2v")
         pl.system.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
         data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec,
                       pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)] = (
@@ -651,9 +661,9 @@ def test_mixed_pipe_propagates_ptoas_planning_and_buffer_sync_options():
             _acc = pl.matmul(x_left, y_right)
 
     after = _expand_raw(Before)
-    for name, buffer_op in (
-        ("main_aic", "system.import_peer_buffer"),
-        ("main_aiv", "system.reserve_buffer"),
+    for name, expected_remote in (
+        ("main_aic", True),
+        ("main_aiv", False),
     ):
         function = after.get_function(name)
         assert function is not None
@@ -668,9 +678,10 @@ def test_mixed_pipe_propagates_ptoas_planning_and_buffer_sync_options():
             and _get_stmt_op_name(stmt) in _AUTO_PIPE_SETUP_OPS
         ]
         assert len(buffers) == 1
-        assert buffers[0].op.name == buffer_op
-        assert buffers[0].kwargs["name"] == "c2v"
-        if name == "main_aic":
+        assert buffers[0].op.name == ir.get_op("tile.alloc").name
+        assert buffers[0].kwargs["shared_id"] == "c2v"
+        assert bool(buffers[0].kwargs.get("is_remote", False)) is expected_remote
+        if expected_remote:
             assert buffers[0].kwargs["peer_func"] == "main_aiv"
 
 
@@ -688,12 +699,12 @@ def test_nested_mixed_pipe_options_override_existing_false_attributes():
         ):
             pl.func_attr({"ptoas_plan_memory": False, "ptoas_buffer_id_sync": False})
             c2v_import = pl.import_peer_buffer(name="c2v", peer_func="")
-            c2v_local = pl.reserve_buffer(name="c2v", size=1024, base=pl.AUTO)
+            c2v_local = pl.reserve_buffer(name="c2v", size=4096, base=pl.AUTO)
             pl.aic_initialize_pipe(c2v_import, dir_mask=1, slot_size=512)
             pl.aiv_initialize_pipe(c2v_local, dir_mask=1, slot_size=512)
             if enabled:
                 extra_import = pl.import_peer_buffer(name="extra")
-                extra_local = pl.reserve_buffer(name="extra", size=1024, base=pl.AUTO)
+                extra_local = pl.reserve_buffer(name="extra", size=4096, base=pl.AUTO)
                 pl.aic_initialize_pipe(
                     extra_import,
                     dir_mask=1,
@@ -717,9 +728,9 @@ def test_nested_mixed_pipe_options_override_existing_false_attributes():
             _acc = pl.matmul(x_left, y_right)
 
     after = _expand_raw(Before)
-    for name, buffer_op in (
-        ("main_aic", "system.import_peer_buffer"),
-        ("main_aiv", "system.reserve_buffer"),
+    for name, expected_remote in (
+        ("main_aic", True),
+        ("main_aiv", False),
     ):
         function = after.get_function(name)
         assert function is not None
@@ -734,9 +745,10 @@ def test_nested_mixed_pipe_options_override_existing_false_attributes():
             and isinstance(stmt.value, ir.Call)
             and _get_stmt_op_name(stmt) in _AUTO_PIPE_SETUP_OPS
         )
-        assert buffer.op.name == buffer_op
-        assert buffer.kwargs["name"] == "extra"
-        if name == "main_aic":
+        assert buffer.op.name == ir.get_op("tile.alloc").name
+        assert buffer.kwargs["shared_id"] == "extra"
+        assert bool(buffer.kwargs.get("is_remote", False)) is expected_remote
+        if expected_remote:
             assert buffer.kwargs["peer_func"] == "main_aiv"
 
 
@@ -3459,7 +3471,7 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[16, 16], pl.BF16],
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                buffer = pl.reserve_buffer(name="main_c2v_slot_buffer", size=2048)
+                buffer: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048, pinned=True, shared_id="main::pipe_0_c2v")
                 pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
                 received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(split=0)
                 flat = pl.reshape(received, [256])
@@ -3527,7 +3539,7 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[16, 16], pl.BF16],
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                buffer = pl.reserve_buffer(name="main_c2v_slot_buffer", size=2048)
+                buffer: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048, pinned=True, shared_id="main::pipe_0_c2v")
                 pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
                 first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(split=0)
                 second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(split=0)
@@ -3585,7 +3597,7 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[16, 16], pl.BF16],
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                buffer = pl.reserve_buffer(name="main_c2v_slot_buffer", size=2048)
+                buffer: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048, pinned=True, shared_id="main::pipe_0_c2v")
                 pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
                 for _ in pl.range(4):
                     received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(
@@ -3646,7 +3658,7 @@ class TestAutoPipeSetup:
                 count: pl.Scalar[pl.INDEX],
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                buffer = pl.reserve_buffer(name="main_c2v_slot_buffer", size=2048)
+                buffer: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048, pinned=True, shared_id="main::pipe_0_c2v")
                 pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
                 received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(split=0)
                 flat = pl.reshape(received, [256])
@@ -3977,9 +3989,16 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ):
-                v2c = pl.reserve_buffer(name="main_incore_0_v2c_slot_buffer", size=16384)
-                c2v = pl.import_peer_buffer(
-                    name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+                v2c: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat, 16384, pinned=True, shared_id="main_incore_0::pipe_0_v2c"
+                )
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec,
+                    16384,
+                    pinned=True,
+                    shared_id="main_incore_0::pipe_0_c2v",
+                    is_remote=True,
+                    peer_func="main_incore_0_aiv",
                 )
                 pl.aic_initialize_pipe(c2v, v2c, dir_mask=3, slot_size=8192, slot_num=2)
                 x_sum_mat: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tpop_from_aiv(
@@ -4001,10 +4020,17 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
-                v2c = pl.import_peer_buffer(
-                    name="main_incore_0_v2c_slot_buffer", peer_func="main_incore_0_aic"
+                v2c: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat,
+                    16384,
+                    pinned=True,
+                    shared_id="main_incore_0::pipe_0_v2c",
+                    is_remote=True,
+                    peer_func="main_incore_0_aic",
                 )
-                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=16384)
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 16384, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
+                )
                 pl.aiv_initialize_pipe(c2v, v2c, dir_mask=3, slot_size=8192, slot_num=2)
                 x_tile = pl.load(x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Vec)
                 x_sum = pl.add(x_tile, x_tile)
@@ -4043,8 +4069,13 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ):
-                c2v = pl.import_peer_buffer(
-                    name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec,
+                    16384,
+                    pinned=True,
+                    shared_id="main_incore_0::pipe_0_c2v",
+                    is_remote=True,
+                    peer_func="main_incore_0_aiv",
                 )
                 pl.aic_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=8192, slot_num=2)
                 x_mat = pl.load(x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat)
@@ -4063,7 +4094,9 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
-                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=16384)
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 16384, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
+                )
                 pl.aiv_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=8192, slot_num=2)
                 z_vec: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(
                     shape=[16, 128], dtype=pl.FP32, split=0
@@ -4112,11 +4145,15 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 64], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ):
-                main_incore_0_v2c_slot_buffer = pl.reserve_buffer(
-                    name="main_incore_0_v2c_slot_buffer", size=8192
+                main_incore_0_v2c_slot_buffer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat, 8192, pinned=True, shared_id="main_incore_0::pipe_0_v2c"
                 )
-                main_incore_0_c2v_slot_buffer_import = pl.import_peer_buffer(
-                    name="main_incore_0_c2v_slot_buffer",
+                main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec,
+                    8192,
+                    pinned=True,
+                    shared_id="main_incore_0::pipe_0_c2v",
+                    is_remote=True,
                     peer_func="main_incore_0_aiv",
                 )
                 pl.aic_initialize_pipe(
@@ -4185,8 +4222,8 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[128, 16], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                main_incore_0_c2v_slot_buffer = pl.reserve_buffer(
-                    name="main_incore_0_c2v_slot_buffer", size=2048
+                main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 2048, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
                 )
                 pl.aiv_initialize_pipe(
                     main_incore_0_c2v_slot_buffer,
@@ -4246,8 +4283,13 @@ class TestAutoPipeSetup:
         class Expected:
             @pl.function(type=pl.FunctionType.AIC)
             def main_incore_0_aic(self):
-                main_incore_0_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.import_peer_buffer(
-                    name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+                main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec,
+                    2048,
+                    pinned=True,
+                    shared_id="main_incore_0_c2v_slot_buffer",
+                    is_remote=True,
+                    peer_func="main_incore_0_aiv",
                 )
                 pl.aic_initialize_pipe(
                     main_incore_0_c2v_slot_buffer_import,
@@ -4256,7 +4298,7 @@ class TestAutoPipeSetup:
                     slot_size=1024,
                     slot_num=2,
                 )
-                local = pl.reserve_buffer(name="manual", size=1024, base=pl.AUTO)
+                local: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 1024, pinned=True, shared_id="manual")
                 pl.aic_initialize_pipe(
                     pl.const(0, pl.INT32), local, dir_mask=2, slot_size=512, slot_num=2, id=1
                 )
@@ -4268,8 +4310,8 @@ class TestAutoPipeSetup:
 
             @pl.function(type=pl.FunctionType.AIV)
             def main_incore_0_aiv(self):
-                main_incore_0_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.reserve_buffer(
-                    name="main_incore_0_c2v_slot_buffer", size=2048, base=pl.AUTO
+                main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 2048, pinned=True, shared_id="main_incore_0_c2v_slot_buffer"
                 )
                 pl.aiv_initialize_pipe(
                     main_incore_0_c2v_slot_buffer,
@@ -4278,7 +4320,14 @@ class TestAutoPipeSetup:
                     slot_size=1024,
                     slot_num=2,
                 )
-                peer = pl.import_peer_buffer(name="manual", peer_func="main_incore_0_aic")
+                peer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat,
+                    1024,
+                    pinned=True,
+                    shared_id="manual",
+                    is_remote=True,
+                    peer_func="main_incore_0_aic",
+                )
                 pl.aiv_initialize_pipe(
                     pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, slot_num=2, id=1
                 )
@@ -4336,7 +4385,9 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[32, 32], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
             ) -> pl.Tensor[[4, 32], pl.FP32]:
-                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=1024)
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 1024, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
+                )
                 pl.aiv_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=512, slot_num=2)
                 z_vec: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(
                     shape=[4, 32], dtype=pl.FP32, split=0
@@ -4398,7 +4449,9 @@ class TestAutoPipeSetup:
                 y: pl.Tensor[[32, 32], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
             ) -> pl.Tensor[[4, 32], pl.FP32]:
-                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=1024)
+                c2v: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Vec, 1024, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
+                )
                 pl.aiv_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=512, slot_num=2)
                 z_vec: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(
                     shape=[4, 32], dtype=pl.FP32, split=0
@@ -6372,7 +6425,7 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                v2c = pl.reserve_buffer(name="v2c_slot_buffer", size=8192, base=pl.AUTO)
+                v2c: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 8192, pinned=True, shared_id="v2c_slot_buffer")
                 pl.aic_initialize_pipe(pl.const(0, pl.INT32), v2c, dir_mask=2, slot_size=1024, id=1)
                 lhs_mat: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=1)
                 lhs_left = pl.move(lhs_mat, target_memory=pl.MemorySpace.Left)
@@ -6389,7 +6442,14 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ):
-                v2c_peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="manual_aic")
+                v2c_peer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat,
+                    8192,
+                    pinned=True,
+                    shared_id="v2c_slot_buffer",
+                    is_remote=True,
+                    peer_func="manual_aic",
+                )
                 pl.aiv_initialize_pipe(pl.const(0, pl.INT32), v2c_peer, dir_mask=2, slot_size=1024, id=1)
                 a_tile = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
                 doubled = pl.add(a_tile, a_tile)
@@ -6470,7 +6530,7 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                v2c = pl.reserve_buffer(name="v2c_slot_buffer", size=8192, base=pl.AUTO)
+                v2c: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 8192, pinned=True, shared_id="v2c_slot_buffer")
                 pl.aic_initialize_pipe(pl.const(0, pl.INT32), v2c, dir_mask=2, slot_size=1024, id=1)
                 lhs_mat: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=1)
                 lhs_left = pl.move(lhs_mat, target_memory=pl.MemorySpace.Left)
@@ -6487,7 +6547,14 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ):
-                v2c_peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="manual_aic")
+                v2c_peer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat,
+                    8192,
+                    pinned=True,
+                    shared_id="v2c_slot_buffer",
+                    is_remote=True,
+                    peer_func="manual_aic",
+                )
                 pl.aiv_initialize_pipe(pl.const(0, pl.INT32), v2c_peer, dir_mask=2, slot_size=1024, id=1)
                 a_tile = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
                 doubled = pl.add(a_tile, a_tile)
@@ -6571,7 +6638,7 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                v2c: pl.Scalar[pl.INT32] = pl.reserve_buffer(name="v2c_slot_buffer", size=8192, base=pl.AUTO)
+                v2c: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 8192, pinned=True, shared_id="v2c_slot_buffer")
                 pl.aic_initialize_pipe(pl.const(0, pl.INT32), v2c, dir_mask=2, slot_size=1024, id=1)
                 lhs_mat: pl.Tile[[16, 16], pl.FP32, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=1)
                 lhs_left: pl.Tile[[16, 16], pl.FP32, pl.Mem.Left] = pl.tile.move(
@@ -6594,8 +6661,13 @@ class Before:
                 a: pl.Tensor[[16, 16], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ):
-                v2c_peer: pl.Scalar[pl.INT32] = pl.import_peer_buffer(
-                    name="v2c_slot_buffer", peer_func="manual_aic"
+                v2c_peer: pl.Ptr = pl.tile.alloc(
+                    pl.Mem.Mat,
+                    8192,
+                    pinned=True,
+                    shared_id="v2c_slot_buffer",
+                    is_remote=True,
+                    peer_func="manual_aic",
                 )
                 pl.aiv_initialize_pipe(pl.const(0, pl.INT32), v2c_peer, dir_mask=2, slot_size=1024, id=1)
                 a_tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(

@@ -81,6 +81,15 @@ class Shared:
 """)
 
 
+def _assert_only_reserved_allocs(program: ir.Program, expected_count: int) -> None:
+    text = str(program)
+    assert "system.reserve_buffer" not in text
+    assert "system.import_peer_buffer" not in text
+    alloc_lines = [line for line in text.splitlines() if "tile.alloc(" in line]
+    assert len(alloc_lines) == expected_count, text
+    assert all("pinned=True" in line and "shared_id=" in line for line in alloc_lines), alloc_lines
+
+
 def test_reserved_mat_views_share_storage_and_roundtrip():
     program = _group()
     expanded = passes.expand_mixed_kernel()(program)
@@ -89,7 +98,10 @@ def test_reserved_mat_views_share_storage_and_roundtrip():
     passes.verify_properties(properties, expanded, "test")
     ir.assert_structural_equal(expanded, pl.parse_program(str(expanded)))
     lowered = passes.init_mem_ref()(expanded)
-    assert "tile.alloc(" not in str(lowered)
+    _assert_only_reserved_allocs(lowered, expected_count=2)
+    # Re-reading a window's materialized MemRef must not turn it into another consumer.
+    for program in (lowered, pl.parse_program(lowered.as_python())):
+        ir.assert_structural_equal(passes.init_mem_ref()(program), lowered)
 
 
 @pytest.mark.parametrize(
@@ -162,7 +174,7 @@ def test_inline_view_capacity(size):
             passes.expand_mixed_kernel()(inlined)
     else:
         expanded = passes.expand_mixed_kernel()(inlined)
-        assert "tile.alloc(" not in str(passes.init_mem_ref()(expanded))
+        _assert_only_reserved_allocs(passes.init_mem_ref()(expanded), expected_count=1)
 
 
 def test_miswired_handles_with_matching_counts():
@@ -230,7 +242,7 @@ def test_reserved_mat_slice_join(column):
         with pytest.raises(ValueError, match="same window"):
             passes.init_mem_ref()(expanded)
     else:
-        assert "tile.alloc(" not in str(passes.init_mem_ref()(expanded))
+        _assert_only_reserved_allocs(passes.init_mem_ref()(expanded), expected_count=1)
 
 
 def test_reserved_mat_branch_inside_loop():
@@ -250,7 +262,7 @@ def test_reserved_mat_branch_inside_loop():
                 _result = pl.yield_(selected)
 
     lowered = passes.init_mem_ref()(passes.expand_mixed_kernel()(Shared))
-    assert "tile.alloc(" not in str(lowered)
+    _assert_only_reserved_allocs(lowered, expected_count=1)
     props = passes.IRPropertySet()
     props.insert(passes.IRProperty.HasMemRefs)
     passes.verify_properties(props, lowered, "test")
@@ -298,7 +310,7 @@ class Shared:
             passes.expand_mixed_kernel()(program)
     else:
         lowered = passes.init_mem_ref()(passes.expand_mixed_kernel()(program))
-        assert "tile.alloc(" not in str(lowered)
+        _assert_only_reserved_allocs(lowered, expected_count=4)
 
 
 def test_reserved_mat_conditional_peer_owner():
@@ -459,6 +471,7 @@ def test_jit_ptr_reservation():
         ("a = pl.tile.from_buffer(fifo,[64,32],pl.FP16)", "pl.Ptr"),
         ("a = pl.tile.from_buffer(0,[64,32],pl.FP16)", "pl.Ptr"),
         ("pl.system.aic_initialize_pipe(v2c_consumer_buf=buf.base, dir_mask=2,slot_size=512)", "base"),
+        ("pl.system.aic_initialize_pipe(None, buf, dir_mask=2, slot_size=512)", "FIFO"),
     ],
 )
 def test_ptr_dsl_rejections(statement, message):

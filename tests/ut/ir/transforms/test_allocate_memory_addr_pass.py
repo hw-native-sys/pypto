@@ -94,7 +94,8 @@ def test_writeback_remaps_call_attributes(planner):
     definitions = {s.var.name_hint: s for s in body.stmts if isinstance(s, ir.AssignStmt)}
     reservation = definitions["_prefix"].value
     assert isinstance(reservation, ir.Call)
-    assert reservation.kwargs["base"] == 0
+    assert reservation.op.name == ir.get_op("tile.alloc").name
+    assert reservation.kwargs["addr"] == 0
     assert reservation.attrs["marker"] == 3
     tile = definitions["a"].var.type
     assert isinstance(tile, ir.TileType) and tile.memref is not None
@@ -180,7 +181,7 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
-            _: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(name="c2v_slot_buffer", size=4096, base=0)
+            _: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4096, pinned=True, shared_id="c2v_slot_buffer", addr=0)
             tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemRef(mem_vec_2, 4096, 16384), pl.Mem.Vec] = pl.tile.load(
                 input_a, [0, 0], [64, 64], [64, 64], target_memory=pl.Mem.Vec
             )
@@ -198,23 +199,31 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
 
 
 def test_allocate_memory_addr_rejects_overlapping_reserve_buffer_ranges():
-    """Explicit reserve_buffer bases must not overlap previously reserved ranges."""
+    """Explicit fixed_base ranges must not overlap; movable reserves pack around fixed_base."""
 
     @pl.program
-    class Before:
+    class MovablePlusFixed:
         @pl.function(type=pl.FunctionType.AIV)
         def main(self):
             _first_buf = pl.reserve_buffer(name="first_slot_buffer", size=4096)
+            _fixed_buf = pl.reserve_buffer(name="fixed_slot_buffer", size=1024, base=2048)
+
+    # Movable reserve packs cleanly after [2048, 3072) without overlap.
+    planned = passes.allocate_memory_addr()(passes.init_mem_ref()(MovablePlusFixed))
+    assert planned is not None
+
+    @pl.program
+    class OverlappingFixed:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self):
+            _first_buf = pl.reserve_buffer(name="first_slot_buffer", size=4096, base=0)
             _overlap_buf = pl.reserve_buffer(name="overlap_slot_buffer", size=1024, base=2048)
 
-    with pytest.raises(
-        # Message is now emitted by the shared reserve_buffer_utils resolver (used by both
-        # AllocateMemoryAddr and MemoryReuse), so match the pass-agnostic substring.
-        pypto.InternalError,
-        match=re.escape("overlapping reserve_buffer ranges"),
-    ):
-        program = passes.init_mem_ref()(Before)
-        passes.allocate_memory_addr()(program)
+    for planner in (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            with pytest.raises(ValueError, match="(?i)overlap"):
+                program = passes.init_mem_ref()(OverlappingFixed)
+                passes.allocate_memory_addr()(program)
 
 
 def test_allocate_memory_addr_reuses_right_buffer_when_moves_sink_to_consumer():
@@ -628,17 +637,17 @@ def test_ring_capacity_default_pipeline(ascend_backend, planner, buffer_ir, dept
         if depth + with_exp <= 2:
             assert manager.run_passes(program) is not None
             return
-        if depth == 2 and planner == passes.MemoryPlanner.DSA_RP:
-            # The reservation fits. Only the solver can reject the combined placement.
-            with pytest.raises(ValueError, match="within the Vec capacity"):
+        if planner == passes.MemoryPlanner.DSA_RP:
+            with pytest.raises(ValueError, match="within the Vec capacity") as exc:
                 manager.run_passes(program)
+            if depth == 4:
+                assert f"{depth * 65536} bytes of that space are reserved" in str(exc.value)
+                assert "local_slot_num" in str(exc.value)
             return
-        # PyPTO reports the entire footprint. DSA-RP rejects the prefix before solving.
-        private_tiles = int(with_exp) if planner == passes.MemoryPlanner.PYPTO else 0
-        used = (depth + private_tiles) * 65536
+        used = (depth + int(with_exp)) * 65536
         with pytest.raises(ValueError, match=rf"Vec buffer usage \({used} bytes\).*188416 bytes") as exc:
             manager.run_passes(program)
-        assert f"The first {depth * 65536} bytes" in str(exc.value)
+        assert f"{depth * 65536} bytes of that space are reserved" in str(exc.value)
         assert "local_slot_num" in str(exc.value)
 
 
@@ -652,25 +661,42 @@ def _reserve_only(core: str, base: int, size: int) -> ir.Program:
     )
 
 
+def _addressed_reserve_only(core: str, space: str, base: int, size: int) -> ir.Program:
+    return parse_program(
+        "@pl.program\nclass Scratch:\n"
+        f"    @pl.function(type=pl.FunctionType.{core})\n"
+        "    def main(self):\n"
+        f"        first: pl.Ptr = pl.tile.alloc(\n"
+        f"            pl.Mem.{space}, 1, pinned=True, shared_id='first', fixed_base=0, addr=0\n"
+        "        )\n"
+        f"        last: pl.Ptr = pl.tile.alloc(\n"
+        f"            pl.Mem.{space}, {size}, pinned=True, shared_id='last',\n"
+        f"            fixed_base={base}, addr={base},\n"
+        "        )\n"
+    )
+
+
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(("core", "space", "limit"), [("AIC", "Mat", 524288), ("AIV", "Vec", 188416)])
 def test_reserve_only_capacity(ascend_backend, planner, core, space, limit):
     """The aligned maximum end includes the gap and can equal the space limit."""
-    fits = _reserve_only(core, limit - 32, 1)
-    overflow = _reserve_only(core, limit, 1)
+    fits = passes.init_mem_ref()(_reserve_only(core, limit - 32, 1))
+    overflow = passes.init_mem_ref()(_reserve_only(core, limit, 1))
     with passes.PassContext([], memory_planner=planner):
-        assert passes.allocate_memory_addr()(fits) is not None
+        allocated_fits = passes.allocate_memory_addr()(fits)
+        assert allocated_fits is not None
         with pytest.raises(ValueError, match=rf"{space} buffer usage \({limit + 32} bytes\)") as exc:
             passes.allocate_memory_addr()(overflow)
         assert "cross_core_slot" not in str(exc.value)
 
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.AllocatedMemoryAddr)
-    assert not passes.PropertyVerifierRegistry.verify(properties, fits)
-    diagnostics = passes.PropertyVerifierRegistry.verify(properties, overflow)
+    assert not passes.PropertyVerifierRegistry.verify(properties, allocated_fits)
+    addressed_overflow = _addressed_reserve_only(core, space, limit, 1)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, addressed_overflow)
     assert len(diagnostics) == 1
     assert f"{space} buffer usage ({limit + 32} bytes)" in diagnostics[0].message
-    assert f"The first {limit + 32} bytes" in diagnostics[0].message
+    assert "bytes of that space are reserved" in diagnostics[0].message
 
 
 def test_reserve_only_capacity_without_backend():
@@ -678,36 +704,42 @@ def test_reserve_only_capacity_without_backend():
     prior = get_backend_type() if is_backend_configured() else None
     reset_for_testing()
     try:
-        program = _reserve_only("AIV", 262144, 32)
-        assert passes.allocate_memory_addr()(program) is not None
+        program = passes.init_mem_ref()(_reserve_only("AIV", 262144, 32))
+        allocated = passes.allocate_memory_addr()(program)
+        assert allocated is not None
         properties = passes.IRPropertySet()
         properties.insert(passes.IRProperty.AllocatedMemoryAddr)
-        assert not passes.PropertyVerifierRegistry.verify(properties, program)
+        assert not passes.PropertyVerifierRegistry.verify(properties, allocated)
     finally:
         if prior is not None:
             set_backend_type(prior)
 
 
-@pytest.mark.parametrize(("reserved", "used"), [(188416, 192512), (262144, 262144)])
-def test_verifier_combines_reserved_and_addressed_high_water(ascend_backend, reserved, used):
+@pytest.mark.parametrize(("reserved", "tile_addr", "used"), [(188416, 188416, 192512), (258048, 0, 262144)])
+def test_verifier_combines_reserved_and_addressed_high_water(ascend_backend, reserved, tile_addr, used):
     """The verifier reports the larger end once, even if both ends overflow."""
-
-    @pl.program
-    class Addressed:
-        @pl.function(type=pl.FunctionType.AIV)
-        def main(self, a: pl.Tensor[[32, 32], pl.FP32]):
-            _prefix = pl.reserve_buffer(name="scratch", size=reserved, base=0)
-            buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4096)
-            _tile: pl.Tile[[32, 32], pl.FP32, pl.MemRef(buf, 188416, 4096), pl.Mem.Vec] = pl.tile.load(
-                a, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Vec
-            )
+    reserve_base = 0 if tile_addr > 0 else 4096
+    Addressed = parse_program(f"""
+@pl.program
+class Addressed:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[32, 32], pl.FP32]):
+        _prefix: pl.Ptr = pl.tile.alloc(
+            pl.Mem.Vec, {reserved}, pinned=True, shared_id="scratch",
+            fixed_base={reserve_base}, addr={reserve_base},
+        )
+        buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4096)
+        _tile: pl.Tile[[32, 32], pl.FP32, pl.MemRef(buf, {tile_addr}, 4096), pl.Mem.Vec] = pl.tile.load(
+            a, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Vec
+        )
+""")
 
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.AllocatedMemoryAddr)
     diagnostics = passes.PropertyVerifierRegistry.verify(properties, Addressed)
     assert len(diagnostics) == 1
     assert f"Vec buffer usage ({used} bytes)" in diagnostics[0].message
-    assert f"The first {reserved} bytes" in diagnostics[0].message
+    assert f"{reserved} bytes of that space are reserved" in diagnostics[0].message
 
 
 def _overflowing_mat_program(buffer_name, size=524288):
@@ -715,7 +747,7 @@ def _overflowing_mat_program(buffer_name, size=524288):
 
     Named ``kernel_aic`` on purpose: ExpandMixedKernel names the cube half
     ``<mixed kernel>_aic`` and BuildAutomaticPipeSetup names its ring
-    ``<mixed kernel>_v2c_slot_buffer``, so only that pairing is the real pipe ring.
+    ``<mixed kernel>::pipe_0_v2c``, so only that pairing is the real pipe ring.
 
     The single L1 tile is consumed the only way L1 can be drained — moved into
     L0A/L0B and multiplied, then stored out of L0C. (``tile.store`` reads Vec or
@@ -723,30 +755,29 @@ def _overflowing_mat_program(buffer_name, size=524288):
     described a kernel with no hardware form.) L0A/L0B/L0C are separate spaces,
     so the Mat high-water is still exactly reserve + one tile.
     """
-
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.AIC)
-        def kernel_aic(
-            self,
-            input_a: pl.Tensor[[64, 64], pl.BF16],
-            out_0: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-        ) -> pl.Tensor[[64, 64], pl.FP32]:
-            _ = pl.reserve_buffer(name=buffer_name, size=size)
-            tile_a: pl.Tile[[64, 64], pl.BF16] = pl.load(
-                input_a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat
-            )
-            lhs: pl.Tile[[64, 64], pl.BF16, pl.Mem.Left] = pl.tile.move(
-                tile_a, target_memory=pl.MemorySpace.Left
-            )
-            rhs: pl.Tile[[64, 64], pl.BF16, pl.Mem.Right] = pl.tile.move(
-                tile_a, target_memory=pl.MemorySpace.Right
-            )
-            acc: pl.Tile[[64, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs, rhs)
-            result: pl.Tensor[[64, 64], pl.FP32] = pl.store(acc, [0, 0], out_0)
-            return result
-
-    return Before
+    return parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel_aic(
+        self,
+        input_a: pl.Tensor[[64, 64], pl.BF16],
+        out_0: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        _: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, {size}, pinned=True, shared_id={buffer_name!r})
+        tile_a: pl.Tile[[64, 64], pl.BF16] = pl.load(
+            input_a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat
+        )
+        lhs: pl.Tile[[64, 64], pl.BF16, pl.Mem.Left] = pl.tile.move(
+            tile_a, target_memory=pl.MemorySpace.Left
+        )
+        rhs: pl.Tile[[64, 64], pl.BF16, pl.Mem.Right] = pl.tile.move(
+            tile_a, target_memory=pl.MemorySpace.Right
+        )
+        acc: pl.Tile[[64, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs, rhs)
+        result: pl.Tensor[[64, 64], pl.FP32] = pl.store(acc, [0, 0], out_0)
+        return result
+""")
 
 
 def _overflow_message(program):
@@ -770,21 +801,16 @@ def _overflow_message(program):
 
 @pytest.mark.parametrize("reserved", [524288, 1048576])
 def test_overflow_diagnostic_attributes_the_cross_core_pipe_ring(ascend_backend, reserved):
-    """An overflow dominated by a reserve_buffer must SAY so.
+    """An overflow dominated by a cross-core pipe ring tile.alloc must SAY so.
 
-    A reserve_buffer is not a MemRef — every tile is allocated above it — so it is
-    counted in the high-water mark yet invisible in the per-tile accounting an
-    author can inspect. For the automatic cross-core pipe ring (named by
-    BuildPipeBufferName) the diagnostic must also name pl.cross_core_slot, the
-    knob that actually shrinks those bytes.
+    For the automatic cross-core pipe ring (named by BuildPipeBufferName) the
+    diagnostic must also name pl.cross_core_slot, the knob that actually shrinks
+    those bytes.
     """
-    message = _overflow_message(_overflowing_mat_program("kernel_v2c_slot_buffer", reserved))
+    message = _overflow_message(_overflowing_mat_program("kernel::pipe_0_v2c", reserved))
     # Even a reservation that overflows on its own must include the private tile in the total.
     assert f"Mat buffer usage ({reserved + 8192} bytes) exceeds platform limit (524288 bytes)" in message
-    # Stated as the allocation FLOOR, not as "bytes the buffers occupy": an
-    # explicitly based buffer or an alignment gap makes the floor exceed the
-    # summed sizes, and the floor is what this overflow was charged.
-    assert f"The first {reserved} bytes of that space are reserved by system.reserve_buffer" in message
+    assert f"{reserved} bytes of that space are reserved" in message
     assert "cross-core pipe ring" in message
     assert "pl.cross_core_slot(slot_num=N)" in message
 
@@ -808,20 +834,17 @@ def test_overflow_diagnostic_omits_ring_knob_for_a_hand_authored_buffer(ascend_b
     shrink a buffer the author sized themselves.
     """
     message = _overflow_message(_overflowing_mat_program("my_scratch_buffer"))
-    assert "The first 524288 bytes of that space are reserved by system.reserve_buffer" in message
+    assert "524288 bytes of that space are reserved" in message
     assert "cross-core pipe ring" not in message
     assert "cross_core_slot" not in message
 
 
 def test_overflow_diagnostic_omits_ring_knob_on_a_pipe_name_collision(ascend_backend):
-    """`pl.reserve_buffer` takes an ARBITRARY name, so the pipe-ring test cannot be a
-    suffix match: a hand-authored "scratch_v2c_slot_buffer" ends in the pipe suffix
-    yet is not the ring, and pl.cross_core_slot cannot resize it. The expected name
-    is reconstructed exactly (BuildPipeBufferName of this function's kernel name),
-    so the collision is rejected.
+    """A hand-authored buffer whose suffix resembles the pipe ring must not trigger
+    the cross_core_slot knob when the kernel prefix does not match BuildPipeBufferName.
     """
-    message = _overflow_message(_overflowing_mat_program("scratch_v2c_slot_buffer"))
-    assert "The first 524288 bytes of that space are reserved by system.reserve_buffer" in message
+    message = _overflow_message(_overflowing_mat_program("scratch::pipe_0_v2c"))
+    assert "524288 bytes of that space are reserved" in message
     assert "cross-core pipe ring" not in message
     assert "cross_core_slot" not in message
 
@@ -843,7 +866,7 @@ def test_overflow_diagnostic_omits_ring_note_for_an_unrelated_space(ascend_backe
             out_0: pl.Out[pl.Tensor[[64, 752], pl.FP32]],
         ) -> pl.Tensor[[64, 752], pl.FP32]:
             # Small Mat ring; the overflow is in Vec (192512 > 188416).
-            _ = pl.reserve_buffer(name="kernel_v2c_slot_buffer", size=4096)
+            _: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 4096, pinned=True, shared_id="kernel::pipe_0_v2c")
             tile_a: pl.Tile[[64, 752], pl.FP32] = pl.load(
                 input_a, [0, 0], [64, 752], target_memory=pl.Mem.Vec
             )
@@ -852,7 +875,7 @@ def test_overflow_diagnostic_omits_ring_note_for_an_unrelated_space(ascend_backe
 
     message = _overflow_message(Before)
     assert re.search(r"Vec buffer usage .* exceeds platform limit", message)
-    assert "reserved by system.reserve_buffer" not in message
+    assert "bytes of that space are reserved" not in message
 
 
 def test_dsa_rp_fallback_capacity_includes_mx_alignment_after_reservation():
@@ -868,7 +891,7 @@ def test_dsa_rp_fallback_capacity_includes_mx_alignment_after_reservation():
             sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
             sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
         ):
-            _prefix = pl.reserve_buffer(name="prefix", size=512)
+            _prefix = pl.reserve_buffer(name="prefix", size=512, base=0)
             a = pl.load(lhs, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
             b = pl.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
             _result = pl.tile.matmul_mx(a, sa, b, sb)
@@ -1337,7 +1360,7 @@ def test_allocate_memory_addr_resolves_aic_reserve_buffer_in_mat_space():
             mem_left_3: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 8192)
             mem_right_4: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 8192)
             mem_acc_5: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 16384)
-            _: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(name="aic_slot_buffer", size=4096, base=0)
+            _: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 4096, pinned=True, shared_id="aic_slot_buffer", addr=0)
             # Mat tile is pushed past the 4096-byte reserved Mat window.
             tile_a: pl.Tile[[64, 64], pl.BF16, pl.MemRef(mem_mat_2, 4096, 8192), pl.Mem.Mat] = pl.tile.load(
                 input_a, [0, 0], [64, 64], [64, 64], target_memory=pl.Mem.Mat
@@ -1363,17 +1386,7 @@ def test_allocate_memory_addr_resolves_aic_reserve_buffer_in_mat_space():
 
 
 def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
-    """An explicit reserve_buffer base= is honored verbatim and bounds tile placement.
-
-    With base provided (>= 0), resolved_base = base (pass src lines 122-123) — the
-    pass does NOT fill the [0, base) gap below it. The reserved end is
-    align32(base + size); tiles start there (pass src lines 309-313). Here
-    base=8192, size=4096 -> reserved_end[Vec] = align32(12288) = 12288, so:
-
-      tile_a -> 12288, tile_b -> align32(12288 + 16384) = 28672
-
-    The base kwarg is left as the supplied 8192 (pass src lines 234-242).
-    """
+    """Explicit reserve_buffer base= maps to fixed_base/addr; tiles exceeding [0, base) pack above."""
 
     @pl.program
     class Before:
@@ -1399,10 +1412,15 @@ def test_allocate_memory_addr_honors_explicit_reserve_buffer_base():
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             mem_vec_2: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
             mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
-            _: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="explicit_slot_buffer", size=4096, base=8192
+            _: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                4096,
+                pinned=True,
+                shared_id="explicit_slot_buffer",
+                fixed_base=8192,
+                addr=8192,
             )
-            # Reserved window is [8192, 12288); the [0, 8192) gap below base stays unused.
+            # Reserved [8192, 12288); 16384-byte tiles exceed [0, 8192) and pack at 12288 / 28672.
             tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemRef(mem_vec_2, 12288, 16384), pl.Mem.Vec] = pl.tile.load(
                 input_a, [0, 0], [64, 64], [64, 64], target_memory=pl.Mem.Vec
             )

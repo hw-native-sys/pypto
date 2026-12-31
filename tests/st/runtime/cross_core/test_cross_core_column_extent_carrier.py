@@ -39,7 +39,8 @@ from harness.core.test_runner import TestRunner
 
 ROWS, COLS = 16, 16
 SLOT = ROWS * COLS * 4
-BUF = SLOT * 4
+SLOT_COUNT = 4
+BUF = SLOT * SLOT_COUNT
 
 
 def _row_ramp() -> torch.Tensor:
@@ -61,7 +62,7 @@ def _program(vr: int, vc: int) -> Any:
             output: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
         ):
             peer = pl.import_peer_buffer(name="slot_buf", peer_func="vector_consumer")
-            pl.aic_initialize_pipe(dir_mask=1, slot_size=SLOT, c2v_consumer_buf=peer)
+            pl.aic_initialize_pipe(dir_mask=1, slot_size=SLOT, slot_num=SLOT_COUNT, c2v_consumer_buf=peer)
             a_mat: pl.Tile[[ROWS, COLS], pl.BF16, pl.Mem.Mat] = pl.load(
                 a, [0, 0], [ROWS, COLS], target_memory=pl.MemorySpace.Mat
             )
@@ -88,7 +89,7 @@ def _program(vr: int, vc: int) -> Any:
             output: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
         ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
             buf = pl.reserve_buffer(name="slot_buf", size=BUF, base=0x2000)
-            pl.aiv_initialize_pipe(dir_mask=1, slot_size=SLOT, c2v_consumer_buf=buf)
+            pl.aiv_initialize_pipe(dir_mask=1, slot_size=SLOT, slot_num=SLOT_COUNT, c2v_consumer_buf=buf)
             popped: pl.Tile[[ROWS, COLS], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[vr, vc])] = (
                 pl.tpop_from_aic(split=1)
             )

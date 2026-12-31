@@ -491,15 +491,18 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
   `[9, 128]` on lane 0 and `[8, 128]` on lane 1 under `split = 3`.
 - `system.tfree_*` derives `split` from its tile argument, so the frontend must free the exact SSA value produced by `tile.tpop_*`, even though the PTO instruction itself does not take the tile as an explicit operand
 - `ExpandMixedKernel` now auto-generates consumer-side `system.tfree_*` after split-generated `tile.tpop_*`, preserving `tpop -> direct users -> tfree -> next tpop`
-- `reserve_buffer` and `import_reserved_buffer` return `i32` SSA values; `initialize_pipe` references them as operands
-- Under `memory_planner=PYPTO` or `DSA_RP`, `AllocateMemoryAddr` resolves
-  `reserve_buffer(base=AUTO)` before PTO emission, so PTO emits
+- Normalized cross-core FIFO and reserved-Mat `tile.alloc` roots lower to `pto.reserve_buffer` (owner) and `pto.import_reserved_buffer` (`is_remote=True` peer carrying `peer_func`), returning `i32` SSA values that `initialize_pipe` references as operands. Ordinary and direct-shared `pl.MemRef` `tile.alloc` statements emit neither op.
+- Under `memory_planner=PYPTO` or `DSA_RP`, `AllocateMemoryAddr` writes the
+  resolved `addr` onto owner `tile.alloc` roots before PTO emission, so PTO emits
   `auto = false, base = <value>`. Under `memory_planner=PTOAS` that pass is
   skipped, so PTO emits `auto = true` with `base` omitted (ptoas rejects both
-  attributes together) and ptoas `PlanMemory` places the reserved region
-- `reserve_buffer` location is `mat` for AIC functions, `vec` for AIV/InCore functions
-- `import_reserved_buffer` uses MLIR symbol syntax (`@func_name`) for `peer_func`
-- Buffer name and peer_func strings are validated by `CheckSafeIdentifier` (alphanumeric + underscore only)
+  attributes together) and ptoas `PlanMemory` places the reserved region.
+  An explicit `reserve_buffer(base=...)` address, including zero, requires
+  `PYPTO` or `DSA_RP`. PyPTO reports an error if the kernel delegates placement
+  to PTOAS because level 2 cannot honor a fixed address.
+- `pto.reserve_buffer` location is derived from the `tile.alloc` memory space (`mat` for AIC / L1, `vec` for AIV / UB)
+- `pto.import_reserved_buffer` uses MLIR symbol syntax (`@func_name`) for `peer_func`
+- Owner and peer names use the same encoding of `shared_id`. `SanitizePtoIdentifier` escapes punctuation as `_xHH` and escapes literal `_x` prefixes, keeping qualified names distinct from user names.
 
 ### Parameter Type Handling
 

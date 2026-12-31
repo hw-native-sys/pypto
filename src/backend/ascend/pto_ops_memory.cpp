@@ -48,6 +48,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -914,11 +915,37 @@ static std::string MakeTileMgatherCodegenPTO(AscendPtoTarget pto_target, const C
   return "";
 }
 
-// Helper function for tile.alloc (no-op: allocation handled elsewhere)
+// Emit PTO reserve/import markers only for FIFO and reserved-Mat `tile.alloc` roots;
+// ordinary and direct-shared `pl.MemRef` allocations emit no `pto.reserve_buffer`.
 static std::string MakeTileAllocCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
-  (void)op;
-  (void)codegen_base;
-  return "";  // No MLIR emission - pto.alloc_tile generated from MemRefs in TileTypes
+  auto& codegen = AsPto(codegen_base);
+  if (op->GetKwarg<bool>("is_remote", false)) {
+    const auto peer_func = op->GetKwarg<std::string>("peer_func", "");
+    if (peer_func.empty()) return "";
+    const auto shared_id = op->GetKwarg<std::string>("shared_id", "");
+    pto_ops_detail::EmitPeerImport(ir::cross_core_pipe::SanitizePtoIdentifier(shared_id), peer_func,
+                                   op->span_, codegen);
+    return "";
+  }
+  const auto shared_id = op->GetKwarg<std::string>("shared_id", "");
+  const bool has_resolved_base = op->HasKwarg("addr") || op->HasKwarg("fixed_base");
+  const bool emit_reserve = codegen.EmitTileAddr() ? has_resolved_base : !shared_id.empty();
+  if (!emit_reserve) return "";
+
+  INTERNAL_CHECK_SPAN(op->args_.size() >= 2, op->span_) << "tile.alloc requires (memory_space, size)";
+  const auto size_c = As<ir::ConstInt>(op->args_[1]);
+  INTERNAL_CHECK_SPAN(size_c && size_c->value_ > 0 && size_c->value_ <= std::numeric_limits<int>::max(),
+                      op->span_)
+      << "tile.alloc requires positive int size for peer reservation";
+  const int planned = codegen.EmitTileAddr() ? op->GetKwarg<int>("addr", -1) : -1;
+  const int base = op->GetKwarg<int>("fixed_base", planned);
+  const std::string raw_name =
+      !shared_id.empty() ? shared_id
+                         : (codegen.GetCurrentResultVar() ? codegen.GetCurrentResultVar()->name_hint_
+                                                          : std::string("reserved_buf"));
+  pto_ops_detail::EmitPeerReserve(ir::cross_core_pipe::SanitizePtoIdentifier(raw_name),
+                                  static_cast<int>(size_c->value_), base, op->span_, codegen);
+  return "";
 }
 
 // Get or emit a flat offset SSA value for a MakeTuple of indices and shape.

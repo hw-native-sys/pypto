@@ -977,6 +977,22 @@ TypePtr DeduceTileAllocType(const std::vector<ExprPtr>& args,
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
+  bool is_remote = false;
+  bool has_peer_func = false;
+  for (const auto& [key, value] : kwargs) {
+    if (key == "is_remote") {
+      is_remote = AnyCast<bool>(value, op_name + " kwarg: is_remote");
+    } else if (key == "fixed_base" || key == "addr") {
+      const int v = AnyCast<int>(value, op_name + " kwarg: " + key);
+      CHECK(v >= 0) << op_name << " '" << key << "' must be non-negative, got " << v;
+    } else if (key == "peer_func") {
+      const auto peer = AnyCast<std::string>(value, op_name + " kwarg: peer_func");
+      CHECK(!peer.empty()) << op_name << " 'peer_func' must be non-empty";
+      has_peer_func = true;
+    }
+  }
+  CHECK(!has_peer_func || is_remote) << op_name << " 'peer_func' requires is_remote=True";
+
   return GetPtrType();
 }
 
@@ -1964,6 +1980,17 @@ REGISTER_OP("tile.alloc")
     // SRAM (resolved via `shared_id`) rather than allocating local memory.
     // Omitted on ordinary allocations.
     .set_attr<bool>("is_remote")
+    // `fixed_base` records an authored absolute byte base from legacy
+    // `reserve_buffer(base=X >= 0)`. Planners treat it as a read-only input
+    // constraint and never mutate it. Omitted on movable allocations.
+    .set_attr<int>("fixed_base")
+    // `addr` records the physical byte address assigned by AllocateMemoryAddr
+    // under PyPTO/DSA_RP for owner FIFO/reserved-Mat allocations. Omitted under
+    // MemoryPlanner::PtoAS and on ordinary/direct-shared allocations.
+    .set_attr<int>("addr")
+    // `peer_func` names the peer owner kernel on `is_remote=True` allocations
+    // that emit `pto.import_reserved_buffer` in single-function PTO codegen.
+    .set_attr<std::string>("peer_func")
     .no_memory_spec()
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {

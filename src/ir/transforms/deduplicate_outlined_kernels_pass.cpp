@@ -47,6 +47,15 @@ using Names = std::map<std::string, std::string>;
 
 bool IsPeerImport(const OpPtr& op) { return As<Op>(op) && IsOp(op, "system.import_peer_buffer"); }
 
+bool HasRemotePeerFunc(const OpPtr& op, const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  if (IsPeerImport(op)) return true;
+  if (!As<Op>(op) || !IsOp(op, "tile.alloc")) return false;
+  for (const auto& [key, value] : kwargs) {
+    if (key == "peer_func") return true;
+  }
+  return false;
+}
+
 // Callee replacement does not change arguments or caller-coordinate result types.
 // Memoization keeps shared expression DAGs shared during the single rewrite.
 class CalleeRewriter : public IRMutator {
@@ -139,7 +148,7 @@ class CalleeRewriter : public IRMutator {
   }
   bool RewritePeer(const OpPtr& op, std::vector<std::pair<std::string, std::any>>& kwargs) const {
     const bool registration = IsOp(op, "pld.system.register_ccu");
-    if (!IsPeerImport(op) && !registration) return false;
+    if (!HasRemotePeerFunc(op, kwargs) && !registration) return false;
     bool changed = false;
     for (auto& [key, value] : kwargs) {
       if (registration ? (key != "callee" && key != "chip_callee") : key != "peer_func") continue;
@@ -293,7 +302,7 @@ FunctionInfo InspectFunction(const FunctionPtr& function) {
       op = submit->op_;
       kwargs = &submit->kwargs_;
     }
-    if (!op || !IsPeerImport(op)) continue;
+    if (!op || !HasRemotePeerFunc(op, *kwargs)) continue;
     bool found = false;
     for (const auto& [key, value] : *kwargs) {
       if (key != "peer_func") continue;

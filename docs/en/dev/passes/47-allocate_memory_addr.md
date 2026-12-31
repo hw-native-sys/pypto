@@ -4,12 +4,13 @@ Assigns real memory addresses to MemRefs backed by existing allocations.
 
 ## Overview
 
-This pass allocates concrete memory addresses for non-DDR MemRefs. The
-`tile.alloc` statements declare allocation roots and sizes, so their pointer
-results and Call arguments remain unchanged; addressed MemRefs live on tile and
-tensor types. The pass also resolves
-`system.reserve_buffer(base=AUTO)` before PTO code generation. Address
-placement is selected by `MemoryPlanner`:
+This pass allocates concrete memory addresses for non-DDR MemRefs and standalone
+`tile.alloc` roots (such as normalized Tile FIFO rings and reserved Mat storage).
+Ordinary tile `tile.alloc` statements stay pointer-and-size declarations with
+addressed MemRefs on tile and tensor types; owner `tile.alloc` roots referenced
+by `initialize_pipe` or `tile.bind_reserved_mat` receive their resolved `addr`
+attribute before PTO code generation. Address placement is selected by
+`MemoryPlanner`:
 
 - `PYPTO` uses the deterministic sequential allocator after `MemoryReuse`.
 - `DSA_RP` constructs and solves capacity-constrained dynamic storage
@@ -18,13 +19,14 @@ placement is selected by `MemoryPlanner`:
 
 **Key responsibilities**:
 
-- Collect unique MemRef objects from TileType variables
-- Resolve `system.reserve_buffer` bases to explicit addresses per function
+- Collect live `tile.alloc` roots and unique MemRef objects from TileType variables
+- Place movable and fixed-base (`fixed_base >= 0`) owner `tile.alloc` roots
+  alongside tiles, writing back `addr` on owner roots that need explicit addresses
 - Allocate aligned addresses within each independent memory space
 - Under `DSA_RP`, preserve correctness constraints and minimize recognized
   costly reuse among capacity-fitting placements
 - Update MemRefs in variable types and preserve call attributes such as `completion_mode` when rewriting scratch operands
-- Preserve `tile.alloc` pointer declarations while updating every MemRef use
+- Preserve `tile.alloc` pointer identities while updating every MemRef use
 
 **When to use**: Final memory-management pass before code generation. Under
 `PYPTO` it runs after `MemoryReuse`; under `DSA_RP`, `MemoryReuse` is skipped
@@ -63,17 +65,23 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ## Algorithm
 
-1. Resolve AUTO reservations and exclude their ranges from ordinary placement.
-2. Collect unique MemRefs and their offsets relative to the allocation base.
-3. Both planners record one byte address per allocation, keyed by the base
-   `Var` identity. `PYPTO` places buffers in policy order with the required
-   alignment. `DSA_RP` validates each space's solution and translates its
-   local buffer IDs to allocation bases.
+1. Collect live `tile.alloc` roots (`CollectLiveAllocRoots`) together with
+   unique MemRefs and their offsets relative to each allocation base.
+2. Reserve fixed-base owner roots (`fixed_base >= 0`) at their requested ranges
+   in both planners (`SpaceFootprint::ReserveFixed` under `PYPTO` and
+   `DsaProblem::Reserve` under `DSA_RP`), verifying alignment and non-overlap
+   while leaving free space below `fixed_base` available to movable buffers.
+3. Both planners record one byte address per owner allocation, keyed by the
+   base `Var` identity, excluding remote (`is_remote=True`) proxies from local
+   placement. `PYPTO` places movable roots and buffers in policy order via
+   `SpaceFootprint` with the required alignment. `DSA_RP` models standalone
+   movable owner roots as whole-function pinned buffers, validates each space's
+   solution, and translates local buffer IDs to allocation bases.
 4. Once all spaces succeed, shared writeback gives each MemRef a fresh
    identity at `base address + relative offset`. Views keep their symbolic
    offsets and slot metadata. The IR mutator rewrites references in types,
-   operands and call attributes together and sets the resolved `base` on
-   `system.reserve_buffer`.
+   operands and call attributes together and writes back the resolved `addr`
+   attribute on owner `tile.alloc` roots that need explicit addresses.
 
 ### Shared on-chip storage
 
@@ -195,10 +203,16 @@ profiling interface.
 
 ### Sequential `PYPTO` policy
 
-- Each memory space has its own address space starting from 0 unless `system.reserve_buffer` already reserved a leading window in that space
+- Each memory space has its own address space starting from 0. Fixed-base
+  `tile.alloc` roots reserve their `[fixed_base, aligned_end)` intervals in
+  `SpaceFootprint`, and movable buffers fill the first aligned free interval
+  (including space below a high `fixed_base`). When no fixed-base root is
+  present, `SpaceFootprint` keeps a single interval `[0, ∞)` and matches a
+  monotonic cursor byte-for-byte.
 - The default policy orders MemRefs by name. The first occurrence of a base
   determines its position before `SpaceFootprint` accounts for stricter
-  alignment requirements such as those of MX FP8 operands.
+  alignment requirements such as those of MX FP8 operands, cross-core Mat
+  (512 B), and explicit-address Vec FIFO roots (256 B).
 - DDR MemRefs are skipped (addresses managed externally)
 
 **View MemRefs (slices) share one slot**:
@@ -269,8 +283,8 @@ Pass AllocateMemoryAddr();
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result
 - `MemRefUpdateMutator` updates MemRefs in variable and expression types and
-  rewrites resolved `system.reserve_buffer` bases in one traversal; `tile.alloc`
-  remains a pointer-and-size declaration
+  writes resolved `addr` attributes onto owner `tile.alloc` roots that require
+  explicit addresses; ordinary tile `tile.alloc` declarations stay unchanged
 
 **Python binding**: `python/bindings/modules/passes.cpp`
 
@@ -341,24 +355,29 @@ class MyBackend : public Backend {
 
 ## Capacity verification
 
-Both planners count the aligned maximum reservation end even when a space
-has no tiles. A reservation ending exactly at the limit fits. `PlanWithPyPTO`
-checks the full footprint, including private tiles, unbound slots and symbolic
-offsets. `AllocateMemoryAddr` rejects oversized reservations before building
-`DSA_RP` problems. The solver enforces capacity in each space and the allocator
-checks the solution.
+Both planners count every live owner `tile.alloc` root (fixed-base and movable)
+even when a space has no tiles. An allocation ending exactly at the limit fits.
+`PlanWithPyPTO` checks the full footprint, including private tiles, unbound
+slots and symbolic offsets. `AllocateMemoryAddr` rejects oversized fixed-base
+reservations before building `DSA_RP` problems. The solver enforces capacity in
+each space and the allocator checks the solution.
 
-The standalone `AllocatedMemoryAddr` verifier checks the larger of the reservation
-end and the highest static tile end (`addr + size`). It reports one capacity
-diagnostic per overflowing space. Tile addresses already include the reserved
-prefix. An unknown limit skips the capacity check.
+The standalone `AllocatedMemoryAddr` verifier checks the highest static end
+(`addr + size`) across owner `tile.alloc` roots and allocated tiles, verifies
+alignment and non-overlap among owner roots, and validates that every
+`is_remote=True` root matches a unique owner `shared_id` with identical space
+and size. It reports one capacity diagnostic per overflowing space. An unknown
+limit skips the capacity check.
 
-Because `system.reserve_buffer` reserves a leading window that every tile is then allocated *above*, its bytes are counted in the high-water mark but are **not** a MemRef — they are invisible in the per-tile accounting an author can inspect. When the overflowing space is the one that pays for a reserve buffer, the diagnostic therefore names that window explicitly. It is stated as the allocation **floor** (`reserved_end_by_space`, the aligned max-END tiles are placed above) rather than as "bytes the buffers occupy": an explicitly based buffer or an alignment gap makes the floor exceed the summed buffer sizes, and the floor is what the overflow was charged.
+When the overflowing space holds an explicit-address FIFO or reserved-Mat
+`tile.alloc` root, those bytes are counted in the high-water mark even though
+they have no static `TileType` MemRef in the per-tile accounting an author can
+inspect. The diagnostic therefore attributes those reserved bytes explicitly:
 
 ```text
 Function 'qk_pv_aic': Mat buffer usage (1064960 bytes) exceeds platform limit (524288 bytes).
-The first 1048576 bytes of that space are reserved by system.reserve_buffer, so tiles
-are allocated above them — this is the cross-core pipe ring. Lower its depth with
+1048576 bytes of that space are occupied by reserved cross-core tile.alloc buffers —
+this is the cross-core pipe ring. Lower its depth with
 optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or shrink the
 tile that crosses the cube/vector boundary
 ```

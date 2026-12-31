@@ -100,8 +100,13 @@ def test_aiv_shard_folds_into_cube_to_vector_boundary():
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ):
             # AIC: pushes the FULL tile (the unadapted qk parameter), split == 1.
-            split_aiv_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_c2v_slot_buffer", peer_func="split_aiv_aiv"
+            split_aiv_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                131072,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_c2v",
+                is_remote=True,
+                peer_func="split_aiv_aiv",
             )
             pl.system.aic_initialize_pipe(
                 split_aiv_c2v_slot_buffer_import,
@@ -123,8 +128,8 @@ def test_aiv_shard_folds_into_cube_to_vector_boundary():
             qk: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec],
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
-            split_aiv_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_c2v_slot_buffer", size=131072, base=-1
+            split_aiv_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 131072, pinned=True, shared_id="split_aiv::pipe_0_c2v"
             )
             pl.system.aiv_initialize_pipe(
                 split_aiv_c2v_slot_buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=65536, slot_num=2
@@ -324,8 +329,13 @@ def test_folded_transport_carries_the_left_right_odd_code():
             out_0: pl.Out[pl.Tensor[[128, 8], pl.FP32]],
         ):
             pl.func_attr({"split": pl.SplitMode.LEFT_RIGHT, "split_aiv": True})
-            split_aiv_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_c2v_slot_buffer", peer_func="split_aiv_aiv"
+            split_aiv_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                15360,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_c2v",
+                is_remote=True,
+                peer_func="split_aiv_aiv",
             )
             pl.system.aic_initialize_pipe(
                 split_aiv_c2v_slot_buffer_import,
@@ -344,8 +354,8 @@ def test_folded_transport_carries_the_left_right_odd_code():
             out_0: pl.Out[pl.Tensor[[128, 8], pl.FP32]],
         ) -> pl.Tensor[[128, 8], pl.FP32]:
             pl.func_attr({"split": pl.SplitMode.LEFT_RIGHT, "split_aiv": True})
-            split_aiv_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_c2v_slot_buffer", size=15360, base=-1
+            split_aiv_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 15360, pinned=True, shared_id="split_aiv::pipe_0_c2v"
             )
             pl.system.aiv_initialize_pipe(
                 split_aiv_c2v_slot_buffer,
@@ -667,11 +677,16 @@ def test_aic_gather_folds_into_vector_to_cube_boundary():
             b: pl.Tile[[128, 128], pl.FP32, pl.Mem.Right],
             out_0: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         ):
-            split_aiv_v2c_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_v2c_slot_buffer", size=131072, base=-1
+            split_aiv_v2c_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Mat, 131072, pinned=True, shared_id="split_aiv::pipe_0_v2c"
             )
-            split_aiv_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_c2v_slot_buffer", peer_func="split_aiv_aiv"
+            split_aiv_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                131072,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_c2v",
+                is_remote=True,
+                peer_func="split_aiv_aiv",
             )
             pl.system.aic_initialize_pipe(
                 split_aiv_c2v_slot_buffer_import,
@@ -704,11 +719,16 @@ def test_aic_gather_folds_into_vector_to_cube_boundary():
             b: pl.Tile[[128, 128], pl.FP32, pl.Mem.Right],
             out_0: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         ) -> pl.Tensor[[128, 128], pl.FP32]:
-            split_aiv_v2c_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_v2c_slot_buffer", peer_func="split_aiv_aic"
+            split_aiv_v2c_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Mat,
+                131072,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_v2c",
+                is_remote=True,
+                peer_func="split_aiv_aic",
             )
-            split_aiv_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_c2v_slot_buffer", size=131072, base=-1
+            split_aiv_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 131072, pinned=True, shared_id="split_aiv::pipe_0_c2v"
             )
             pl.system.aiv_initialize_pipe(
                 split_aiv_c2v_slot_buffer,
@@ -854,8 +874,13 @@ def test_region_placed_notify_lands_on_aiv_lane_only():
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ):
             pl.func_attr({"split": pl.SplitMode.UP_DOWN, "split_aiv": True})
-            split_aiv_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_c2v_slot_buffer", peer_func="split_aiv_aiv"
+            split_aiv_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                131072,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_c2v",
+                is_remote=True,
+                peer_func="split_aiv_aiv",
             )
             pl.system.aic_initialize_pipe(
                 split_aiv_c2v_slot_buffer_import,
@@ -875,8 +900,8 @@ def test_region_placed_notify_lands_on_aiv_lane_only():
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             pl.func_attr({"split": pl.SplitMode.UP_DOWN, "split_aiv": True})
-            split_aiv_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_c2v_slot_buffer", size=131072, base=-1
+            split_aiv_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 131072, pinned=True, shared_id="split_aiv::pipe_0_c2v"
             )
             pl.system.aiv_initialize_pipe(
                 split_aiv_c2v_slot_buffer,
@@ -930,8 +955,13 @@ def test_unplaced_notify_is_duplicated_onto_both_lanes():
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ):
             pl.func_attr({"split": pl.SplitMode.UP_DOWN, "split_aiv": True})
-            split_aiv_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.system.import_peer_buffer(
-                name="split_aiv_c2v_slot_buffer", peer_func="split_aiv_aiv"
+            split_aiv_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                131072,
+                pinned=True,
+                shared_id="split_aiv::pipe_0_c2v",
+                is_remote=True,
+                peer_func="split_aiv_aiv",
             )
             pl.system.aic_initialize_pipe(
                 split_aiv_c2v_slot_buffer_import,
@@ -953,8 +983,8 @@ def test_unplaced_notify_is_duplicated_onto_both_lanes():
             out_0: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             pl.func_attr({"split": pl.SplitMode.UP_DOWN, "split_aiv": True})
-            split_aiv_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.system.reserve_buffer(
-                name="split_aiv_c2v_slot_buffer", size=131072, base=-1
+            split_aiv_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 131072, pinned=True, shared_id="split_aiv::pipe_0_c2v"
             )
             pl.system.aiv_initialize_pipe(
                 split_aiv_c2v_slot_buffer,

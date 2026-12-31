@@ -297,7 +297,7 @@ def test_uint8_ub_fp4_alias_rejects_memref_less_tpop(planner, source_dtype, targ
         @pl.function(type=pl.FunctionType.AIV)
         def main(self, output: pl.Out[pl.Tensor[[32, 512], pl.BF16]]) -> pl.Tensor[[32, 512], pl.BF16]:
             buf = pl.reserve_buffer(name="c2v_slot_buffer", size=16384, base=0x1000)
-            pl.aiv_initialize_pipe(dir_mask=1, slot_size=8192, c2v_consumer_buf=buf)
+            pl.aiv_initialize_pipe(dir_mask=1, slot_size=8192, slot_num=2, c2v_consumer_buf=buf)
             payload: pl.Tile[[32, 256], source_dtype, pl.MemorySpace.Vec] = pl.tpop_from_aic(split=0)
             alias = pl.reinterpret_view(payload, target_dtype)
             bridge = pl.reinterpret_view(alias, bridge_dtype)

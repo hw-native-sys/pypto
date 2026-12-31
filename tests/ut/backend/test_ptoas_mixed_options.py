@@ -50,9 +50,9 @@ def test_local_ptoas_planning_legalizes_mixed_fp4_cast_before_outlining(tmp_path
             out: pl.Out[pl.Tensor[[32, 256], pl.FP8E4M3FN]],
         ) -> pl.Tensor[[32, 256], pl.FP8E4M3FN]:
             peer = pl.import_peer_buffer(name="c2v")
-            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=512, ptoas_plan_memory=True)
+            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=512, slot_num=2, ptoas_plan_memory=True)
             local = pl.reserve_buffer(name="c2v", size=1024)
-            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=512, ptoas_plan_memory=True)
+            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=512, slot_num=2, ptoas_plan_memory=True)
             packed = pl.load(src, [0, 0], [32, 128])
             decoded = pl.cast(packed, pl.FP8E4M3FN)
             return pl.store(decoded, [0, 0], out)

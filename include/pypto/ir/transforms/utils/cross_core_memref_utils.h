@@ -16,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -23,6 +24,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 
 namespace pypto::ir {
@@ -96,27 +98,28 @@ namespace pypto::ir {
   return group_name + "::" + base_name;
 }
 
-/// Collect base Ptrs of top-level non-remote cross-core `Mat` (L1) allocations.
+/// Collect base Ptrs of non-remote cross-core `Mat` (L1) allocations.
 /// Shared by `MemoryReuse` (capacity fitting) and `AllocateMemoryAddr`
 /// (placement) so both assign the exact same 512 B base alignment.
 [[nodiscard]] inline std::set<const Var*> CollectSharedMatOwnerBases(const StmtPtr& body) {
-  std::set<const Var*> bases;
-  if (!body) return bases;
-  auto record = [&](const StmtPtr& stmt) {
-    if (!GetSharedAllocId(stmt) || IsRemoteAllocStmt(stmt)) return;
-    auto [assign, call] = MatchAllocStmt(stmt);
-    if (!call || call->args_.empty() || !assign || !assign->var_) return;
-    if (auto space = As<ConstInt>(call->args_[0]);
-        space && static_cast<MemorySpace>(space->value_) == MemorySpace::Mat) {
-      bases.insert(assign->var_.get());
+  class Collector : public IRVisitor {
+   public:
+    std::set<const Var*> bases;
+    void VisitStmt_(const AssignStmtPtr& stmt) override {
+      if (GetSharedAllocId(stmt) && !IsRemoteAllocStmt(stmt)) {
+        auto [assign, call] = MatchAllocStmt(stmt);
+        if (call && !call->args_.empty() && assign && assign->var_) {
+          if (auto space = As<ConstInt>(call->args_[0]);
+              space && static_cast<MemorySpace>(space->value_) == MemorySpace::Mat) {
+            bases.insert(assign->var_.get());
+          }
+        }
+      }
+      IRVisitor::VisitStmt_(stmt);
     }
-  };
-  if (auto seq = As<SeqStmts>(body)) {
-    for (const auto& stmt : seq->stmts_) record(stmt);
-  } else {
-    record(body);
-  }
-  return bases;
+  } collector;
+  if (body) collector.VisitStmt(body);
+  return std::move(collector.bases);
 }
 
 }  // namespace pypto::ir

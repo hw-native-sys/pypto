@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -59,15 +60,89 @@ struct Binding {
 class ReservedBases : public IRVisitor {
  public:
   std::set<const Var*> bases;
+
   void VisitStmt_(const AssignStmtPtr& stmt) override {
-    auto call = As<Call>(stmt->value_);
-    if (As<PtrType>(stmt->var_->GetType()) &&
-        (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer"))) {
-      bases.insert(stmt->var_.get());
+    if (As<PtrType>(stmt->var_->GetType())) {
+      if (auto call = As<Call>(stmt->value_); IsOp(call, "system.reserve_buffer") ||
+                                              IsOp(call, "system.import_peer_buffer") ||
+                                              IsOp(call, "tile.alloc")) {
+        roots_[stmt->var_.get()] = stmt->var_.get();
+        if (!IsOp(call, "tile.alloc")) bases.insert(stmt->var_.get());
+      } else if (auto src = AsVarLike(stmt->value_)) {
+        if (auto it = roots_.find(src.get()); it != roots_.end()) {
+          roots_[stmt->var_.get()] = it->second;
+        }
+      }
     }
     IRVisitor::VisitStmt_(stmt);
   }
+
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tile.bind_reserved_mat") && !call->args_.empty()) {
+      if (auto var = AsVarLike(call->args_.front())) {
+        if (auto it = roots_.find(var.get()); it != roots_.end()) {
+          bases.insert(it->second);
+        } else {
+          bases.insert(var.get());
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  std::map<const Var*, const Var*> roots_;
 };
+
+struct ReservationView {
+  bool is_alloc = false;
+  bool is_owner = false;
+  bool is_ptr = false;
+  std::string name;
+  std::string peer_func;
+  int size = 0;
+  int base = -1;
+  MemorySpace space = MemorySpace::Mat;
+};
+
+std::optional<ReservationView> ParseReservation(const CallPtr& call) {
+  if (!call) return std::nullopt;
+  if (IsOp(call, "system.reserve_buffer")) {
+    return ReservationView{false,
+                           true,
+                           call->GetKwarg<bool>("as_ptr", false),
+                           call->GetKwarg<std::string>("name", ""),
+                           "",
+                           call->GetKwarg<int>("size", 0),
+                           call->GetKwarg<int>("base", -1),
+                           MemorySpace::Mat};
+  }
+  if (IsOp(call, "system.import_peer_buffer")) {
+    return ReservationView{false,
+                           false,
+                           call->GetKwarg<bool>("as_ptr", false),
+                           call->GetKwarg<std::string>("name", ""),
+                           call->GetKwarg<std::string>("peer_func", ""),
+                           0,
+                           -1,
+                           MemorySpace::Mat};
+  }
+  if (IsOp(call, "tile.alloc") && call->HasKwarg("shared_id") && call->args_.size() == 2) {
+    auto space_c = As<ConstInt>(call->args_[0]);
+    auto size_c = As<ConstInt>(call->args_[1]);
+    if (!space_c || !size_c) return std::nullopt;
+    const bool is_remote = call->GetKwarg<bool>("is_remote", false);
+    return ReservationView{true,
+                           !is_remote,
+                           true,
+                           call->GetKwarg<std::string>("shared_id", ""),
+                           call->GetKwarg<std::string>("peer_func", ""),
+                           static_cast<int>(size_c->value_),
+                           call->GetKwarg<int>("fixed_base", -1),
+                           static_cast<MemorySpace>(space_c->value_)};
+  }
+  return std::nullopt;
+}
 
 class MatBindings : public IRVisitor {
  public:
@@ -84,10 +159,12 @@ class MatBindings : public IRVisitor {
     for (const auto& [key, address] : imports_) {
       auto it = reservations_.find(key);
       if (it != reservations_.end() && !it->second.duplicate) {
-        CHECK_SPAN(address->GetKwarg<bool>("as_ptr", false) ==
-                       it->second.declaration->GetKwarg<bool>("as_ptr", false),
-                   address->span_)
-            << "Ptr and FIFO reservation kinds must match for '" << key.second << "'";
+        auto addr_info = ParseReservation(address);
+        auto decl_info = ParseReservation(it->second.declaration);
+        if (addr_info && decl_info && !addr_info->is_alloc && !decl_info->is_alloc) {
+          CHECK_SPAN(addr_info->is_ptr == decl_info->is_ptr, address->span_)
+              << "Ptr and FIFO reservation kinds must match for '" << key.second << "'";
+        }
       }
     }
     std::map<std::string, std::set<std::string>> owners;
@@ -124,15 +201,18 @@ class MatBindings : public IRVisitor {
 
  private:
   static Key StorageKey(const Function* func, const CallPtr& address) {
-    const auto owner = IsOp(address, "system.import_peer_buffer")
-                           ? address->GetKwarg<std::string>("peer_func", "")
-                           : func->name_;
-    return {owner, address->GetKwarg<std::string>("name")};
+    auto info = ParseReservation(address);
+    INTERNAL_CHECK_SPAN(info.has_value(), address->span_) << "Expected reservation op";
+    const auto owner = info->is_owner ? func->name_ : info->peer_func;
+    return {owner, info->name};
   }
 
   static void CheckView(Reservation& reservation, const CallPtr& view) {
     const auto& decl = reservation.declaration;
-    const int base = decl->GetKwarg<int>("base", -1);
+    auto info = ParseReservation(decl);
+    INTERNAL_CHECK_SPAN(info.has_value(), decl->span_) << "Expected reservation declaration";
+    CHECK_SPAN(info->space == MemorySpace::Mat, decl->span_) << "tile.from_buffer requires a Mat reservation";
+    const int base = info->base;
     CHECK_SPAN(base == -1 || (base >= 0 && DefaultMemoryAllocatorPolicy().AlignAddress(
                                                base, MemorySpace::Mat) == static_cast<uint64_t>(base)),
                decl->span_)
@@ -157,13 +237,13 @@ class MatBindings : public IRVisitor {
                view->span_)
         << "tile.from_buffer requires a static non-negative integer byte_offset";
     const uint64_t start = offset ? static_cast<uint64_t>(offset->value_) : 0;
-    const int capacity = decl->GetKwarg<int>("size");
+    const int capacity = info->size;
     const auto row_bytes = storage_size::StaticStorageBytes(cols->value_, tile->dtype_);
     CHECK_SPAN(capacity > 0 && start <= static_cast<uint64_t>(capacity) && row_bytes &&
                    *row_bytes <= (capacity - start) / rows->value_,
                view->span_)
-        << "tile.from_buffer view exceeds capacity of reservation '" << decl->GetKwarg<std::string>("name")
-        << "' (" << capacity << " bytes)";
+        << "tile.from_buffer view exceeds capacity of reservation '" << info->name << "' (" << capacity
+        << " bytes)";
     CHECK_SPAN(DefaultMemoryAllocatorPolicy().AlignAddress(start, MemorySpace::Mat) == start, view->span_)
         << "tile.from_buffer requires an aligned Mat byte_offset";
     // NZ column blocks are 32 bytes wide for both the BF16 carrier and FP8.
@@ -206,7 +286,7 @@ class MatBindings : public IRVisitor {
                  stmt->span_)
           << "tile.from_buffer result must retain its inferred Mat descriptor";
     }
-    if (IsOp(origin, "system.import_peer_buffer") && origin->GetKwarg<bool>("as_ptr", false)) {
+    if (auto info = ParseReservation(origin); info && !info->is_owner && info->is_ptr) {
       // InitMemRef reuses one import per peer/name. A branch-local definition
       // cannot supply an SSA address to its sibling or to the enclosing scope.
       auto [first, inserted] = first_imports_.try_emplace(StorageKey(function_, origin), stmt->var_.get());
@@ -214,11 +294,11 @@ class MatBindings : public IRVisitor {
           << "Repeated Mat imports require a dominating first import";
     }
     if (!origin) origin = Origin(stmt->value_);
-    if (IsOp(origin, "system.reserve_buffer") || IsOp(origin, "system.import_peer_buffer")) {
-      CHECK_SPAN(
-          static_cast<bool>(As<PtrType>(stmt->var_->GetType())) == origin->GetKwarg<bool>("as_ptr", false),
-          stmt->span_)
-          << "Reservation variable and producer must agree on Ptr type";
+    if (auto info = ParseReservation(origin)) {
+      if (!info->is_alloc) {
+        CHECK_SPAN(static_cast<bool>(As<PtrType>(stmt->var_->GetType())) == info->is_ptr, stmt->span_)
+            << "Reservation variable and producer must agree on Ptr type";
+      }
       definitions_[stmt->var_.get()] = origin;
       if (control_depth_ > 0) locals_.push_back(stmt->var_.get());
     } else {
@@ -228,27 +308,28 @@ class MatBindings : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& call) override {
-    if (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer")) {
-      const bool ptr = call->GetKwarg<bool>("as_ptr", false);
-      const auto scalar = As<ScalarType>(call->GetType());
-      CHECK_SPAN(
-          ptr ? static_cast<bool>(As<PtrType>(call->GetType())) : scalar && scalar->dtype_ == DataType::INT32,
-          call->span_)
-          << "Reservation type must match as_ptr";
-      const bool owner = IsOp(call, "system.reserve_buffer");
-      if (!owner) imports_.emplace_back(StorageKey(function_, call), call);
-      if (ptr) {
-        CHECK_SPAN(function_->func_type_ == (owner ? FunctionType::AIC : FunctionType::AIV), call->span_)
-            << "A Mat Ptr requires an AIC reservation and AIV peer import";
-        bindings_.push_back({function_, call, nullptr});
+    if (auto info = ParseReservation(call)) {
+      if (!info->is_alloc) {
+        const auto scalar = As<ScalarType>(call->GetType());
+        CHECK_SPAN(info->is_ptr ? static_cast<bool>(As<PtrType>(call->GetType()))
+                                : scalar && scalar->dtype_ == DataType::INT32,
+                   call->span_)
+            << "Reservation type must match as_ptr";
+        if (!info->is_owner) imports_.emplace_back(StorageKey(function_, call), call);
+        if (info->is_ptr) {
+          CHECK_SPAN(function_->func_type_ == (info->is_owner ? FunctionType::AIC : FunctionType::AIV),
+                     call->span_)
+              << "A Mat Ptr requires an AIC reservation and AIV peer import";
+          bindings_.push_back({function_, call, nullptr});
+        }
       }
-    }
-    if (IsOp(call, "system.reserve_buffer")) {
-      auto& slot = reservations_[StorageKey(function_, call)];
-      slot.duplicate = slot.declaration != nullptr;
-      slot.conditional = control_depth_ > 0;
-      slot.owner = function_;
-      slot.declaration = call;
+      if (info->is_owner) {
+        auto& slot = reservations_[StorageKey(function_, call)];
+        slot.duplicate = slot.declaration != nullptr;
+        slot.conditional = control_depth_ > 0;
+        slot.owner = function_;
+        slot.declaration = call;
+      }
     } else if (IsOp(call, "tile.bind_reserved_mat")) {
       CHECK_SPAN(call->args_.size() == 2 || call->args_.size() == 3, call->span_)
           << "tile.from_buffer requires a reservation and shape";
@@ -256,17 +337,24 @@ class MatBindings : public IRVisitor {
       const bool cube = function_->func_type_ == FunctionType::AIC;
       CHECK_SPAN(cube || function_->func_type_ == FunctionType::AIV, call->span_)
           << "tile.from_buffer requires an AIC or AIV kernel";
-      CHECK_SPAN(cube ? IsOp(origin, "system.reserve_buffer") : IsOp(origin, "system.import_peer_buffer"),
-                 call->span_)
+      const auto info = ParseReservation(origin);
+      CHECK_SPAN(info.has_value() && info->is_owner == cube, call->span_)
           << "tile.from_buffer requires a dominating " << (cube ? "reserve_buffer" : "import_peer_buffer")
           << " handle or a direct SSA alias";
-      CHECK_SPAN(origin->GetKwarg<bool>("as_ptr", false) == (call->args_.size() == 3), call->span_)
-          << "tile.from_buffer requires a Ptr reservation for a byte_offset";
+      if (!info->is_alloc) {
+        CHECK_SPAN(info->is_ptr == (call->args_.size() == 3), call->span_)
+            << "tile.from_buffer requires a Ptr reservation for a byte_offset";
+      }
       bindings_.push_back({function_, origin, call});
     } else if (op_predicates::IsTilePipeInitializer(call)) {
       for (const auto& arg : call->args_) {
-        CHECK_SPAN(!As<PtrType>(arg->GetType()), call->span_) << "FIFO initialization cannot consume a Ptr";
-        if (auto address = Origin(arg)) fifo_.insert(StorageKey(function_, address));
+        auto address = Origin(arg);
+        if (!IsOp(address, "tile.alloc")) {
+          CHECK_SPAN(!As<PtrType>(arg->GetType()), call->span_) << "FIFO initialization cannot consume a Ptr";
+        }
+        if (address && ParseReservation(address).has_value()) {
+          fifo_.insert(StorageKey(function_, address));
+        }
       }
     }
     IRVisitor::VisitExpr_(call);

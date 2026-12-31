@@ -63,7 +63,8 @@ ROWS = 16
 COLS = 16
 HALF = ROWS // 2
 SLOT_SIZE_BYTES = ROWS * COLS * 4
-BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * 4
+SLOT_COUNT = 4
+BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * SLOT_COUNT
 
 
 # Operands whose product varies on both axes -- see define_tensors below. Named
@@ -98,6 +99,7 @@ def _build_c2v_ud_program() -> Any:
             pl.aic_initialize_pipe(
                 dir_mask=1,
                 slot_size=SLOT_SIZE_BYTES,
+                slot_num=SLOT_COUNT,
                 c2v_consumer_buf=c2v_peer,
             )
 
@@ -139,6 +141,7 @@ def _build_c2v_ud_program() -> Any:
             pl.aiv_initialize_pipe(
                 dir_mask=1,
                 slot_size=SLOT_SIZE_BYTES,
+                slot_num=SLOT_COUNT,
                 c2v_consumer_buf=c2v_buf,
             )
 
@@ -201,6 +204,7 @@ def _build_c2v_lr_program() -> Any:
             pl.aic_initialize_pipe(
                 dir_mask=1,
                 slot_size=SLOT_SIZE_BYTES,
+                slot_num=SLOT_COUNT,
                 c2v_consumer_buf=c2v_peer,
             )
 
@@ -242,6 +246,7 @@ def _build_c2v_lr_program() -> Any:
             pl.aiv_initialize_pipe(
                 dir_mask=1,
                 slot_size=SLOT_SIZE_BYTES,
+                slot_num=SLOT_COUNT,
                 c2v_consumer_buf=c2v_buf,
             )
 
