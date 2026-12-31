@@ -18,7 +18,7 @@ import textwrap
 import types
 import warnings
 from collections.abc import Callable, Sequence
-from itertools import product
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast, overload
 
@@ -37,8 +37,10 @@ from .diagnostics import (
 )
 from .dispatch_semantics import validate_placement_callee
 from .enum_utils import FUNCTION_TYPE_MAP, LEVEL_MAP, ROLE_MAP, SPLIT_MODE_MAP, extract_enum_value
+from .memref_binding import MethodBindings, ProgramMemRefs
 from .parser_state import JIT_GRAPH_REBINDS_ATTR, JIT_SUBMIT_RETURNS_ATTR
 from .source_lookup import DuplicateClassDefinitionError, get_class_source_lines
+from .span_tracker import SpanTracker
 from .type_semantics import ParameterReturnDims, derive_return_types_from_body
 
 
@@ -125,6 +127,23 @@ class InlineFunction:
         return {**self.closure_vars, **caller_closure}
 
 
+def resolve_inline_reference(
+    name: str, closure: dict[str, Any], visited: set[tuple[int, frozenset[tuple[str, int]]]]
+) -> tuple[ast.FunctionDef, dict[str, Any]] | None:
+    """Visit a macro once per effective closure during dependency and MemRef discovery."""
+    macro = closure.get(name)
+    if not isinstance(macro, InlineFunction):
+        return None
+    bindings = macro.closure_for_call(closure)
+    # A non-macro binding can shadow a macro from the definition closure.
+    # Mark before descent so cycles terminate without changing parser diagnostics.
+    key = (id(macro), frozenset((name, id(value)) for name, value in bindings.items()))
+    if key in visited:
+        return None
+    visited.add(key)
+    return macro.func_def, bindings
+
+
 def _strip_self_parameter(func_def: ast.FunctionDef) -> ast.FunctionDef:
     """Return a copy of func_def with the leading 'self' parameter removed.
 
@@ -198,18 +217,9 @@ def _order_function_defs_by_dependencies(
             if isinstance(ref, ast.Attribute):
                 visit(ref.attr)
                 continue
-            callee = closure.get(ref.id)
-            if not isinstance(callee, InlineFunction):
-                continue
-            inline_closure = callee.closure_for_call(closure)
-            # Presence of a non-inline binding matters too: it shadows a macro
-            # from the definition closure. Retain every binding in the identity.
-            # Mark before descent so repeated/cyclic macro references terminate
-            # discovery; actual body parsing retains its existing cycle rules.
-            key = (id(callee), frozenset((name, id(value)) for name, value in inline_closure.items()))
-            if key not in visited_inline:
-                visited_inline.add(key)
-                visit_references(callee.func_def, inline_closure)
+            macro = resolve_inline_reference(ref.id, closure, visited_inline)
+            if macro is not None:
+                visit_references(*macro)
 
     def visit(name: str) -> None:
         if name in visited or name in visiting:
@@ -1309,17 +1319,11 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
             class_def = _find_ast_node(tree, ast.ClassDef, c.__name__, "class")
             pending_comments = extract_line_comments(source_code)
 
-            # Pass 1: Collect all @pl.function methods and create GlobalVars
-            global_vars: dict[str, ir.GlobalVar] = {}
-            func_defs: list[ast.FunctionDef] = []
-
-            for node in class_def.body:
-                if isinstance(node, ast.FunctionDef):
-                    if _has_pl_function_decorator(node):
-                        # Create GlobalVar for this function
-                        gvar = ir.GlobalVar(node.name)
-                        global_vars[node.name] = gvar
-                        func_defs.append(node)
+            func_defs = [
+                node
+                for node in class_def.body
+                if isinstance(node, ast.FunctionDef) and _has_pl_function_decorator(node)
+            ]
 
             if not func_defs:
                 raise ParserSyntaxError(
@@ -1363,15 +1367,23 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     end = max((fd.end_lineno or fd.lineno), max(pending_comments, default=fd.lineno))
                 method_boundaries[id(fd)] = (start, end)
 
+            bindings = ProgramMemRefs(
+                func_defs,
+                _extract_function_type_from_decorator,
+                closure_vars,
+                SpanTracker(source_file, source_lines, line_offset, col_offset),
+            )
+            global_vars = bindings.global_vars
+
             submit_return_arities: dict[str, int] = getattr(c, JIT_SUBMIT_RETURNS_ATTR, {})
             jit_graph_rebinds: dict[str, dict[str, str | int]] = getattr(c, JIT_GRAPH_REBINDS_ATTR, {})
-            for signature_only, func_def in product(
-                (True, False), _order_function_defs_by_dependencies(func_defs, closure_vars)
-            ):
+
+            def parse_method(method: MethodBindings, signature_only: bool) -> None:
+                func_def = method.runtime_definition()
                 # Extract function type, level/role, and attrs from decorator
                 func_type = _extract_function_type_from_decorator(func_def)
                 func_level, func_role = _extract_function_level_role_from_decorator(func_def)
-                method_obj = getattr(c, func_def.name, None)
+                method_obj = getattr(c, method.source.name, None)
                 evaluated_attrs = getattr(method_obj, "_pl_function_attrs", None)
                 func_attrs = (
                     dict(evaluated_attrs)
@@ -1418,7 +1430,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     inline_body = None
                     func_def_to_parse = _strip_self_parameter(func_def)
 
-                method_start, method_end = method_boundaries[id(func_def)]
+                method_start, method_end = method_boundaries[id(method.source)]
                 method_comments = {
                     k: list(v) for k, v in pending_comments.items() if method_start <= k <= method_end
                 }
@@ -1435,8 +1447,13 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     dyn_var_cache=dyn_var_cache,
                     pending_comments=method_comments,
                     alloc_window_buffer_names=alloc_window_buffer_names,
+                    bind_memrefs=partial(bindings.bind_call, method, parse_method),
+                    memref_symbols=method.symbols,
+                    default_memref_scope=(
+                        ir.MemRefScope.Group if method.group_launch else ir.MemRefScope.Local
+                    ),
                 )
-                parser.function.jit_graph_rebinds = jit_graph_rebinds.get(func_def.name)
+                parser.function.jit_graph_rebinds = jit_graph_rebinds.get(method.source.name)
 
                 try:
                     ir_func = parser.parse_function(
@@ -1448,6 +1465,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         inline_body=inline_body,
                         requires_runtime_binding=requires_runtime_binding,
                         signature_only=signature_only,
+                        prebound_memrefs=method.arguments,
                     )
                 except SyntaxError as e:
                     raise ParserSyntaxError(
@@ -1484,11 +1502,13 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                             )
                         external_functions[ext_name] = ext_func
 
+            ordered = _order_function_defs_by_dependencies(func_defs, closure_vars)
+            method_names = bindings.bind(ordered, parse_method)
             for caller_level, target, span, has_worker in pending_placements:
                 validate_placement_callee(caller_level, gvar_to_func[target], span, has_worker=has_worker)
 
             # Combine internal and external functions
-            all_functions = [gvar_to_func[global_vars[definition.name]] for definition in func_defs]
+            all_functions = [gvar_to_func[global_vars[name]] for name in method_names]
             all_functions.extend(external_functions.values())
 
             # Create Program with class name and span. ``col_offset`` is the

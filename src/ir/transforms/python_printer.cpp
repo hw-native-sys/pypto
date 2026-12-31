@@ -52,6 +52,7 @@ std::string IRPythonPrinter::Print(const IRNodePtr& node) {
   stream_.str("");
   stream_.clear();
   indent_level_ = 0;
+  shared_memref_bases_.clear();
 
   // Try each type in order
   if (auto program = As<Program>(node)) {
@@ -107,9 +108,126 @@ std::string IRPythonPrinter::PrintSubExpr(const ExprPtr& expr, bool typed_index)
   sub_printer.var_rename_map_ = var_rename_map_;
   sub_printer.dyn_var_rename_map_ = dyn_var_rename_map_;
   sub_printer.free_body_vars_ = free_body_vars_;
+  sub_printer.shared_memref_bases_ = shared_memref_bases_;
   sub_printer.typed_index_consts_ = typed_index;
   return sub_printer.Print(expr);
 }
+
+namespace {
+
+// Collect distinct unallocated MemRef::base_ pointers in DFS discovery order.
+struct UnallocatedMemRefBaseCollector : public IRVisitor {
+  const std::unordered_set<const Var*>& defined;
+  const std::unordered_set<const Var*>& param_set;
+  std::unordered_set<const Var*> seen;
+  std::unordered_set<const Var*> pinned_set;
+  std::vector<const Var*> order;
+
+  UnallocatedMemRefBaseCollector(const std::unordered_set<const Var*>& def,
+                                 const std::unordered_set<const Var*>& p)
+      : defined(def), param_set(p) {}
+
+  void RecordMemRef(const MemRefPtr& memref) {
+    if (!memref || !memref->base_) return;
+    const Var* base = memref->base_.get();
+    if (defined.count(base) || param_set.count(base)) return;
+    if (memref->is_pinned_) pinned_set.insert(base);
+    if (seen.insert(base).second) order.push_back(base);
+  }
+
+  void CollectType(const TypePtr& type) {
+    if (!type) return;
+    if (auto tuple = As<TupleType>(type)) {
+      for (const auto& elem : tuple->types_) CollectType(elem);
+      return;
+    }
+    if (auto shaped = As<ShapedType>(type); shaped && shaped->memref_.has_value()) {
+      RecordMemRef(*shaped->memref_);
+    }
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    if (expr) CollectType(expr->GetType());
+    IRVisitor::VisitExpr(expr);
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (auto assign = As<AssignStmt>(stmt); assign && assign->var_) {
+      CollectType(assign->var_->GetType());
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(control)) {
+        for (const auto& ia : loop->iter_args_) {
+          if (ia) CollectType(ia->GetType());
+        }
+      }
+      for (const auto& rv : control->return_vars_) {
+        if (rv) CollectType(rv->GetType());
+      }
+    }
+    IRVisitor::VisitStmt(stmt);
+  }
+};
+
+// A string alone cannot represent distinct declarations with the same
+// spelling, or preserve a single declaration across lexical scopes. Emit
+// explicit module-level Ptrs for exactly those cases.
+std::vector<std::pair<const Var*, std::string>> CollectSharedMemRefBases(
+    const std::vector<std::pair<GlobalVarPtr, FunctionPtr>>& sorted_functions,
+    const std::unordered_map<const Var*, std::string>& dyn_var_rename_map, const std::string& prefix,
+    const std::string& program_name) {
+  std::set<std::string> reserved_names{prefix, "pld", "pypto", program_name};
+  for (const auto& [_, dyn_name] : dyn_var_rename_map) {
+    reserved_names.insert(dyn_name);
+  }
+
+  std::vector<const Var*> order;
+  std::unordered_map<const Var*, size_t> use_counts;
+  std::unordered_map<std::string, size_t> name_counts;
+  for (const auto& [gvar, func] : sorted_functions) {
+    if (!func) continue;
+    reserved_names.insert(func->name_);
+    std::unordered_set<const Var*> param_ptrs;
+    for (const auto& p : func->params_) param_ptrs.insert(p.get());
+    var_collectors::VarDefUseCollector body_collector;
+    if (func->body_) body_collector.VisitStmt(func->body_);
+    UnallocatedMemRefBaseCollector base_collector(body_collector.var_defs, param_ptrs);
+    for (const auto& p : func->params_) {
+      if (p) base_collector.CollectType(p->GetType());
+    }
+    if (func->body_) base_collector.VisitStmt(func->body_);
+    for (const auto& type : func->return_types_) base_collector.CollectType(type);
+    for (const Var* base : base_collector.order) {
+      if (!base_collector.pinned_set.count(base)) continue;
+      if (++use_counts[base] == 1) {
+        order.push_back(base);
+        ++name_counts[base->name_hint_];
+      }
+    }
+    if (base_collector.pinned_set.empty()) continue;
+    // Reserve the identifiers as printed, including SSA suffixes.
+    std::vector<const Var*> refs;
+    for (const auto& p : func->params_) refs.push_back(p.get());
+    refs.insert(refs.end(), body_collector.var_defs_ordered.begin(), body_collector.var_defs_ordered.end());
+    refs.insert(refs.end(), body_collector.var_uses_ordered.begin(), body_collector.var_uses_ordered.end());
+    refs.erase(
+        std::remove_if(refs.begin(), refs.end(), [&](const Var* v) { return dyn_var_rename_map.count(v); }),
+        refs.end());
+    std::unordered_map<const Var*, std::string> names;
+    auto_name::BuildRenameMapForDefs(refs, names, /*include_unique_names=*/true);
+    for (const Var* ref : refs) reserved_names.insert(names.at(ref));
+  }
+  auto_name::NameSuffixCursors cursors;
+  std::vector<std::pair<const Var*, std::string>> result;
+  for (const Var* base : order) {
+    if (use_counts.at(base) == 1 && name_counts.at(base->name_hint_) == 1 && !base->name_hint_.empty()) {
+      continue;
+    }
+    result.emplace_back(base, auto_name::ReserveUniqueName("_inline_base", reserved_names, &cursors));
+  }
+  return result;
+}
+
+}  // namespace
 
 void IRPythonPrinter::BuildVarRenameMap(const std::vector<VarPtr>& params, const StmtPtr& body,
                                         bool is_function, const std::vector<ExprPtr>& yield_values) {
@@ -128,6 +246,7 @@ void IRPythonPrinter::BuildVarRenameMap(const std::vector<VarPtr>& params, const
   body_defined_vars_.clear();
   printed_assignment_vars_ = param_ptrs;
   free_body_vars_.clear();
+  memref_base_rename_map_.clear();
   if (body) {
     var_collectors::VarDefUseCollector body_collector;
     body_collector.VisitStmt(body);
@@ -167,6 +286,17 @@ void IRPythonPrinter::BuildVarRenameMap(const std::vector<VarPtr>& params, const
     }
   }
   auto_name::BuildRenameMapForDefs(ordered_refs, var_rename_map_);
+
+  // Disambiguate distinct unallocated MemRef::base_ pointers that share a
+  // name_hint_ (e.g. caller local vs unrelated inlined callee local before
+  // InitMemRef).
+  UnallocatedMemRefBaseCollector base_collector(body_defined_vars_, param_ptrs);
+  for (const auto& p : params) base_collector.CollectType(p->GetType());
+  if (body) base_collector.VisitStmt(body);
+  for (const auto& value : yield_values) {
+    if (value) base_collector.VisitExpr(value);
+  }
+  auto_name::BuildRenameMapForDefs(base_collector.order, memref_base_rename_map_);
 }
 
 void IRPythonPrinter::VisitFunction(const FunctionPtr& func) {
@@ -644,14 +774,24 @@ void IRPythonPrinter::VisitProgram(const ProgramPtr& program) {
     stream_ << "\n";
   }
 
-  // Print as @pl.program class with @pl.function methods
-  stream_ << "@" << prefix_ << ".program\n";
-  stream_ << "class " << (program->name_.empty() ? "Program" : program->name_) << ":\n";
-
-  IncreaseIndent();
-
   // Sort functions in dependency order (called functions before callers)
   auto sorted_functions = TopologicalSortFunctions(program->functions_);
+
+  const std::string program_name = program->name_.empty() ? "Program" : program->name_;
+  auto shared_bases = CollectSharedMemRefBases(sorted_functions, dyn_var_rename_map_, prefix_, program_name);
+  if (!shared_bases.empty()) {
+    for (const auto& [base, name] : shared_bases) {
+      shared_memref_bases_.emplace(base, name);
+      stream_ << name << " = " << prefix_ << ".MemRef(" << std::quoted(base->name_hint_) << ").base_\n";
+    }
+    stream_ << "\n";
+  }
+
+  // Print as @pl.program class with @pl.function methods
+  stream_ << "@" << prefix_ << ".program\n";
+  stream_ << "class " << program_name << ":\n";
+
+  IncreaseIndent();
 
   // Print each function as a method, delegating to VisitFunction
   // Setting current_program_ enables self parameter and self.method() call printing

@@ -23,7 +23,7 @@ from pypto.language.typing.array import Array
 from pypto.language.typing.constexpr import ConstexprMarker, constexpr
 from pypto.language.typing.direction import InOut, Out
 from pypto.language.typing.dynamic import DynVar, dynamic
-from pypto.language.typing.memref import MemRef
+from pypto.language.typing.memref import MemRef, MemRefScope
 from pypto.language.typing.prefetch_handle import AsyncEvent, AsyncSession, PrefetchAsyncContext
 from pypto.language.typing.ptr import Ptr
 from pypto.language.typing.reg import Reg
@@ -64,6 +64,7 @@ __all__ = [
     "InOut",
     "IntLike",
     "MemRef",
+    "MemRefScope",
     "Out",
     "PrefetchAsyncContext",
     "Ptr",

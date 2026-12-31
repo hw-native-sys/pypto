@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -24,6 +25,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
+#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verification_error.h"
 #include "pypto/ir/verifier/verifier.h"
 
@@ -85,6 +87,9 @@ class UseAfterDefChecker : public IRVisitor {
   void VisitVarLike_(const VarPtr& op) override {
     if (!op) return;
     if (!in_scope_.count(op.get())) {
+      // A call and its binding can share the same annotation. Diagnose each
+      // missing dependency once, but check visibility at every lexical site.
+      if (visiting_type_ && !reported_type_uses_.emplace(visiting_type_, op.get()).second) return;
       std::ostringstream msg;
       msg << "Variable '" << op->name_hint_ << "' used before definition"
           << " in function '" << func_name_ << "'";
@@ -92,15 +97,15 @@ class UseAfterDefChecker : public IRVisitor {
                                 static_cast<int>(use_after_def::ErrorType::USE_BEFORE_DEF), msg.str(),
                                 op->span_);
     }
-    // Visit variable references in type expressions (valid_shape, stride, etc.)
-    // to detect undefined vars in type metadata.  Guard against recursion:
-    // vars found inside type expressions are typically scalars whose types
-    // don't contain further view expressions, but the flag ensures safety.
-    if (!visiting_type_) {
-      visiting_type_ = true;
-      var_collectors::VisitTypeExprFields(*this, op->GetType());
-      visiting_type_ = false;
-    }
+    VisitTypeUses(op);
+  }
+
+  void VisitExpr_(const CallPtr& op) override {
+    if (!op) return;
+    // Inter-function (GlobalVar) calls may carry callee-local return-type
+    // dimension symbols before InlineFunctions splices and substitutes them.
+    if (!As<GlobalVar>(op->op_)) VisitTypeUses(op);
+    IRVisitor::VisitExpr_(op);
   }
 
   void VisitStmt_(const SimtLaunchStmtPtr& op) override {
@@ -111,8 +116,9 @@ class UseAfterDefChecker : public IRVisitor {
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op) return;
-    // Evaluate RHS first (use site), then define LHS.
+    // Evaluate RHS and LHS type metadata (e.g. MemRef::slot_index_) first, then define LHS.
     if (op->value_) VisitExpr(op->value_);
+    VisitTypeUses(op->var_);
     AddDefinition(op->var_.get());
   }
 
@@ -130,8 +136,10 @@ class UseAfterDefChecker : public IRVisitor {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
 
-    // Evaluate a while condition in the same scope as the loop body.
+    // Validate carry types (after all header binders are in scope) and while
+    // condition in the same scope as the loop body.
     const auto visit_body = [&] {
+      for (const auto& iter_arg : op->iter_args_) VisitTypeUses(iter_arg);
       if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
         VisitExpr(while_stmt->condition_);
       }
@@ -144,6 +152,7 @@ class UseAfterDefChecker : public IRVisitor {
       visit_body();
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
+      for (const auto& result : op->return_vars_) VisitTypeUses(result);
       return;
     }
 
@@ -165,6 +174,7 @@ class UseAfterDefChecker : public IRVisitor {
       for (const auto& rv : op->return_vars_) {
         if (rv) in_scope_.insert(rv.get());
       }
+      for (const auto& rv : op->return_vars_) VisitTypeUses(rv);
     }
     // Leak mode: body-local definitions remain visible after the loop.
   }
@@ -181,6 +191,7 @@ class UseAfterDefChecker : public IRVisitor {
       if (op->HasElse() && op->else_body_) VisitControlFlowBody(op->else_body_);
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
+      for (const auto& result : op->return_vars_) VisitTypeUses(result);
       return;
     }
 
@@ -201,6 +212,7 @@ class UseAfterDefChecker : public IRVisitor {
       for (const auto& rv : op->return_vars_) {
         if (rv) in_scope_.insert(rv.get());
       }
+      for (const auto& rv : op->return_vars_) VisitTypeUses(rv);
     } else {
       // Leak mode: branch-local definitions are visible after the if.
       // UseAfterDef does not check leak validity — that is SSAVerify's job.
@@ -211,6 +223,14 @@ class UseAfterDefChecker : public IRVisitor {
   }
 
  private:
+  void VisitTypeUses(const ExprPtr& expr) {
+    if (!expr || visiting_type_) return;
+    const auto type = expr->GetType();
+    visiting_type_ = type.get();
+    var_collectors::VisitTypeExprFields(*this, type);
+    visiting_type_ = nullptr;
+  }
+
   void RestoreLexicalScope(size_t checkpoint) {
     // Existing outer bindings never enter this log, so removing a local
     // redefinition cannot accidentally hide a parameter or enclosing binding.
@@ -225,7 +245,8 @@ class UseAfterDefChecker : public IRVisitor {
   std::vector<Diagnostic>& diagnostics_;
   std::string func_name_;
   bool lexical_scopes_;
-  bool visiting_type_ = false;
+  const Type* visiting_type_ = nullptr;
+  std::set<std::pair<const Type*, const Var*>> reported_type_uses_;
 };
 
 class UseAfterDefPropertyVerifierImpl : public PropertyVerifier {

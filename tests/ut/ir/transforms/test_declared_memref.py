@@ -23,6 +23,7 @@ The feature spans three passes, so the tests are grouped by what they pin down:
 """
 
 import re
+import textwrap
 
 import pypto.language as pl
 import pytest
@@ -30,6 +31,8 @@ from pypto import ir, passes
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.diagnostics import ParserTypeError
+
+from .storage_test_utils import without_call_memrefs
 
 
 def _tile_memrefs(program: ir.Program) -> dict[str, ir.MemRef]:
@@ -2431,6 +2434,1157 @@ class TestLoopCarryRoundtrip:
         assert var_type.memory_space == ir.MemorySpace.Vec, "a Vec-only op was dragged into DDR"
         # ...and the binding stays internally consistent, so it round-trips.
         assert value_type.memory_space == var_type.memory_space
+
+
+class TestSubOffsetOverlapValidation:
+    """Co-liveness validation must check physical byte ranges across sub-offset views."""
+
+    @staticmethod
+    def _run_default_a5(program: ir.Program, planner: passes.MemoryPlanner) -> ir.Program:
+        from pypto import backend  # noqa: PLC0415
+
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+        with passes.PassContext([], memory_planner=planner):
+            return PassManager(OptimizationStrategy.Default).run_passes(program)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("shift", [0, 32])
+    def test_rejects_colive_overlapping_sub_offset_views(self, planner, shift):
+        """Partial overlap ([0, 1024) vs [32, 1056)) and exact overlap must both be rejected."""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Overlap:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset={shift})
+        a: pl.Tile[[16, 16], pl.FP32, low] = pl.tile.load(x, [0, 0], [16, 16])
+        b: pl.Tile[[16, 16], pl.FP32, high] = pl.tile.load(y, [0, 0], [16, 16])
+        return pl.tile.store(pl.tile.add(a, b), [0, 0], out)
+""")
+        expected_pattern = (
+            r"Tiles 'a[^']*' and 'b[^']*'.*same slot.*live at the same time"
+            if shift == 0
+            else (
+                r"Tiles 'a[^']*' \(bytes \[0, 1024\)\) and 'b[^']*' \(bytes \[32, 1056\)\)"
+                r".*live at the same time"
+            )
+        )
+        with pytest.raises(ValueError, match=expected_pattern):
+            self._run_default_a5(program, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_rejects_contained_sub_offset_view(self, planner):
+        """A smaller subview strictly contained in a larger co-live tile must be rejected."""
+        program = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Contained:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[32, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out1: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+        out2: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        wide = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        inner = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=512)
+        a: pl.Tile[[32, 16], pl.FP32, wide] = pl.tile.load(x, [0, 0], [32, 16])
+        b: pl.Tile[[16, 16], pl.FP32, inner] = pl.tile.load(y, [0, 0], [16, 16])
+        pl.tile.store(a, [0, 0], out1)
+        pl.tile.store(b, [0, 0], out2)
+""")
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Tiles 'a[^']*' \(bytes \[0, 2048\)\) and 'b[^']*' \(bytes \[512, 1536\)\)"
+                r".*live at the same time"
+            ),
+        ):
+            self._run_default_a5(program, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_allows_adjacent_disjoint_and_lifetime_separated_sub_offsets(self, planner):
+        """Adjacent subviews ([0, 1024) + [1024, 2048)) and lifetime-separated overlap stay legal."""
+        adjacent = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Adjacent:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=1024)
+        a: pl.Tile[[16, 16], pl.FP32, low] = pl.tile.load(x, [0, 0], [16, 16])
+        b: pl.Tile[[16, 16], pl.FP32, high] = pl.tile.load(y, [0, 0], [16, 16])
+        return pl.tile.store(pl.tile.add(a, b), [0, 0], out)
+""")
+        after = self._run_default_a5(adjacent, planner)
+        memrefs = _tile_memrefs(after)
+        a_mr = next(v for k, v in memrefs.items() if k == "a" or k.startswith("a__ssa_v"))
+        b_mr = next(v for k, v in memrefs.items() if k == "b" or k.startswith("b__ssa_v"))
+        assert _const_offset(b_mr) - _const_offset(a_mr) == 1024
+
+        sequential = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class SequentialOverlap:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out1: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        out2: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        shifted = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=32)
+        a: pl.Tile[[16, 16], pl.FP32, low] = pl.tile.load(x, [0, 0], [16, 16])
+        pl.tile.store(a, [0, 0], out1)
+        b: pl.Tile[[16, 16], pl.FP32, shifted] = pl.tile.load(y, [0, 0], [16, 16])
+        pl.tile.store(b, [0, 0], out2)
+""")
+        self._run_default_a5(sequential, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("shift", [0, 32, 512, 544, 1024])
+    @pytest.mark.parametrize("late_view", [False, True])
+    def test_live_slice_protects_only_its_bytes(self, planner, shift, late_view):
+        """Moving a descriptor across a write cannot change which bytes the add needs."""
+        view = "part = pl.tile.slice(full, [8, 16], [8, 0])"
+        write = "second: pl.Tile[[8, 16], pl.FP32, sub] = pl.tile.load(y, [0, 0], [8, 16])"
+        first_stmt, second_stmt = (write, view) if late_view else (view, write)
+        program = pl.parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], y: pl.Tensor[[8, 16], pl.FP32],
+               out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]):
+        buf = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        sub = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset={shift})
+        full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        {first_stmt}
+        {second_stmt}
+        return pl.tile.store(pl.tile.add(part, second), [0, 0], out)
+""")
+        if shift < 1024 and shift + 512 > 512:
+            with pytest.raises(ValueError, match=r"and 'second[^']*'.*live at the same time"):
+                self._run_default_a5(program, planner)
+        else:
+            after = self._run_default_a5(program, planner)
+            refs = _tile_memrefs(after)
+            part = next(m for n, m in refs.items() if n.startswith("part"))
+            second = next(m for n, m in refs.items() if n.startswith("second"))
+            assert part.base_.same_as(second.base_)
+            assert _const_offset(second) - _const_offset(part) == shift - 512
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_descriptor_reads_can_overlap_a_live_value(self, planner):
+        """Opening a second read view does not overwrite the first view's storage."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[24, 16], pl.FP32]]):
+                buf = pl.MemRef("buf", pl.Mem.Vec)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                part = buf.tile([8, 16], pl.FP32, offset=512)
+                out = pl.tile.store(part, [0, 0], out)
+                return pl.tile.store(full, [8, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[24, 16], pl.FP32]]):
+                buf = pl.MemRef("buf", pl.Mem.Vec)
+                sub = pl.MemRef("buf", pl.Mem.Vec, offset=512)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                part: pl.Tile[[8, 16], pl.FP32, sub] = pl.tile.create(
+                    [8, 16], pl.FP32, target_memory=pl.Mem.Vec
+                )
+                out = pl.tile.store(part, [0, 0], out)
+                return pl.tile.store(full, [8, 0], out)
+
+        after = self._run_default_a5(Before, planner)
+        ir.assert_structural_equal(after, self._run_default_a5(Expected, planner))
+        refs = _tile_memrefs(after)
+        full = next(m for n, m in refs.items() if n.startswith("full"))
+        part = next(m for n, m in refs.items() if n.startswith("part"))
+        assert full.base_.same_as(part.base_)
+        assert _const_offset(part) - _const_offset(full) == 512
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_loop_reads_an_outer_value_through_an_inner_view(self, planner):
+        """A write after the last local read would clobber the next iteration's input."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 16], pl.FP32],
+                y: pl.Tensor[[8, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ):
+                buf = pl.MemRef("buf", pl.Mem.Vec)
+                upper = pl.MemRef("buf", pl.Mem.Vec, offset=512)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                for i in pl.range(2):
+                    part = pl.tile.slice(full, [8, 16], [8, 0])
+                    out = pl.tile.store(part, [8 * i, 0], out)
+                    next_tile: pl.Tile[[8, 16], pl.FP32, upper] = pl.tile.load(y, [0, 0], [8, 16])
+                    out = pl.tile.store(next_tile, [16 + 8 * i, 0], out)
+                return out
+
+        with pytest.raises(ValueError, match=r"Tiles 'part[^']*'.*'next_tile[^']*'.*live at the same time"):
+            self._run_default_a5(Before, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_last_loop_write_cannot_clobber_the_next_iteration(self, planner):
+        """A loop backedge keeps the outer payload live even without an explicit yield."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+                buf = pl.MemRef(pl.Mem.Vec)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                for i in pl.range(2):
+                    part = pl.tile.slice(full, [8, 16], [8, 0])
+                    pl.tile.store(part, [8 * i, 0], out)
+                    dst = buf.tile([8, 16], pl.FP32, offset=512)
+                    pl.tile.write(dst, [0, 0], pl.const(37.0, pl.FP32))
+
+        with pytest.raises(ValueError, match=r"Tiles 'part[^']*'.*'dst[^']*'.*live at the same time"):
+            self._run_default_a5(Before, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_write_through_descriptor_checks_other_readers(self, planner):
+        """The actual update conflicts with full, even when dst itself lives longer."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                x: pl.Tensor[[16, 16], pl.FP32],
+                y: pl.Tensor[[8, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ):
+                buf = pl.MemRef(pl.Mem.Vec)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                dst = buf.tile([8, 16], pl.FP32, offset=512)
+                patch = pl.tile.load(y, [0, 0], [8, 16])
+                updated = pl.tile.assemble(dst, patch, [0, 0])
+                out = pl.tile.store(updated, [0, 0], out)
+                out = pl.tile.store(full, [8, 0], out)
+                return pl.tile.store(dst, [24, 0], out)
+
+        with pytest.raises(ValueError, match=r"Tiles 'full[^']*'.*'updated[^']*'.*live at the same time"):
+            self._run_default_a5(Before, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_write_result_observes_the_updated_destination(self, planner):
+        """The destination and result of a read-modify-write denote a single write."""
+
+        before = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        dst: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        updated = pl.tile.write(dst, [0, 0], pl.const(37.0, pl.FP32))
+        out = pl.tile.store(updated, [0, 0], out)
+        return pl.tile.store(dst, [16, 0], out)
+""")
+        refs = _tile_memrefs(self._run_default_a5(before, planner))
+        dst = next(m for n, m in refs.items() if n.startswith("dst"))
+        updated = next(m for n, m in refs.items() if n.startswith("updated"))
+        assert dst.base_.same_as(updated.base_)
+        ir.assert_structural_equal(updated, dst)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_statement_write_checks_live_values_at_the_write(self, planner):
+        """An unassigned tile.write still modifies payload through its destination."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[24, 16], pl.FP32]]):
+                buf = pl.MemRef(pl.Mem.Vec)
+                full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                dst = buf.tile([8, 16], pl.FP32, offset=512)
+                pl.tile.write(dst, [0, 0], pl.const(37.0, pl.FP32))
+                out = pl.tile.store(dst, [0, 0], out)
+                return pl.tile.store(full, [8, 0], out)
+
+        with pytest.raises(ValueError, match=r"Tiles 'full[^']*'.*'dst[^']*'.*live at the same time"):
+            self._run_default_a5(Before, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_row_plus_one_padding_counts_toward_sub_offset_overlap(self, planner):
+        """A [16, 16] BF16 RowPlusOne tile occupies 544 B, so offset 512 overlaps by 32 B."""
+        overlap_src = """
+import pypto.language as pl
+
+@pl.program
+class PaddedOverlap:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        y: pl.Tensor[[16, 16], pl.BF16],
+        out1: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
+        out2: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=SHIFT)
+        a = low.tile(
+            [16, 16],
+            pl.BF16,
+            view=pl.TileView(
+                blayout=pl.TileLayout.col_major,
+                slayout=pl.TileLayout.row_major,
+                fractal=512,
+                compact=pl.CompactMode.row_plus_one,
+            ),
+        )
+        b: pl.Tile[[16, 16], pl.BF16, high] = pl.tile.load(y, [0, 0], [16, 16])
+        pl.tile.store(a, [0, 0], out1)
+        pl.tile.store(b, [0, 0], out2)
+"""
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Tiles 'a[^']*' \(bytes \[0, 544\)\) and 'b[^']*' \(bytes \[512, 1024\)\)"
+                r".*live at the same time"
+            ),
+        ):
+            self._run_default_a5(pl.parse_program(overlap_src.replace("SHIFT", "512")), planner)
+        # Offset 544 starts right after the 17th padded row (17 * 16 * 2 = 544 B).
+        self._run_default_a5(pl.parse_program(overlap_src.replace("SHIFT", "544")), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_multislot_sub_offset_distinguishes_same_vs_different_slots(self, planner):
+        """Different slots stay disjoint; overlapping sub-offsets inside one slot are rejected."""
+        diff_slots = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class DiffSlotSubOffset:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        ring_lo = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=2048)
+        ring_hi = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=2048, offset=32)
+        a: pl.Tile[[16, 16], pl.FP32, ring_lo[0]] = pl.tile.load(x, [0, 0], [16, 16])
+        b: pl.Tile[[16, 16], pl.FP32, ring_hi[1]] = pl.tile.load(y, [0, 0], [16, 16])
+        return pl.tile.store(pl.tile.add(a, b), [0, 0], out)
+""")
+        self._run_default_a5(diff_slots, planner)
+
+        same_slot = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class SameSlotSubOffset:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        ring_lo = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=2048)
+        ring_hi = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=2048, offset=32)
+        a: pl.Tile[[16, 16], pl.FP32, ring_lo[1]] = pl.tile.load(x, [0, 0], [16, 16])
+        b: pl.Tile[[16, 16], pl.FP32, ring_hi[1]] = pl.tile.load(y, [0, 0], [16, 16])
+        return pl.tile.store(pl.tile.add(a, b), [0, 0], out)
+""")
+        with pytest.raises(ValueError, match=r"Tiles 'a[^']*'.*'b[^']*'.*live at the same time"):
+            self._run_default_a5(same_slot, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("write_first", [False, True])
+    def test_branch_may_overwrite_a_value_only_read_in_the_other_arm(self, planner, write_first):
+        """Swapping the two arms cannot turn a mutually exclusive read into a conflict."""
+        read = """part = pl.tile.slice(full, [8, 16], [8, 0])
+            pl.tile.store(part, [0, 0], out)"""
+        write = """other: pl.Tile[[8, 16], pl.FP32, upper] = pl.tile.load(y, [0, 0], [8, 16])
+            pl.tile.store(other, [0, 0], out)"""
+        first, second = (write, read) if write_first else (read, write)
+        src = f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, cond: pl.Scalar[pl.BOOL], x: pl.Tensor[[16, 16], pl.FP32],
+               y: pl.Tensor[[8, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        buf = pl.MemRef("buf", pl.Mem.Vec)
+        upper = pl.MemRef("buf", pl.Mem.Vec, offset=512)
+        full: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        if cond:
+            {first}
+        else:
+            {second}
+"""
+        self._run_default_a5(pl.parse_program(src), planner)
+        after_join = src + "        pl.tile.store(full, [0, 0], out)\n"
+        with pytest.raises(ValueError, match=r"Tiles 'full[^']*'.*'other[^']*'.*live at the same time"):
+            self._run_default_a5(pl.parse_program(after_join), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_mutually_exclusive_branches_allow_overlapping_sub_offsets_until_join(self, planner):
+        """Opposite if/else arms may use overlapping sub-offsets; a post-join overlapping write fails."""
+        branch_ok = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class BranchSubOffsetOk:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=32)
+        if cond:
+            a: pl.Tile[[16, 16], pl.FP32, low] = pl.tile.load(x, [0, 0], [16, 16])
+            chosen = pl.yield_(a)
+        else:
+            b: pl.Tile[[16, 16], pl.FP32, high] = pl.tile.load(y, [0, 0], [16, 16])
+            chosen = pl.yield_(b)
+        return pl.tile.store(chosen, [0, 0], out)
+""")
+        self._run_default_a5(branch_ok, planner)
+
+        branch_clobber = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class BranchSubOffsetClobber:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out1: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        out2: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        low = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=32)
+        mid = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=2048, offset=512)
+        if cond:
+            a: pl.Tile[[16, 16], pl.FP32, low] = pl.tile.load(x, [0, 0], [16, 16])
+            chosen = pl.yield_(a)
+        else:
+            b: pl.Tile[[16, 16], pl.FP32, high] = pl.tile.load(y, [0, 0], [16, 16])
+            chosen = pl.yield_(b)
+        clobber: pl.Tile[[16, 16], pl.FP32, mid] = pl.tile.load(x, [0, 0], [16, 16])
+        pl.tile.store(clobber, [0, 0], out1)
+        pl.tile.store(chosen, [0, 0], out2)
+""")
+        with pytest.raises(ValueError, match=r"and 'clobber[^']*'.*live at the same time"):
+            self._run_default_a5(branch_clobber, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("late_view", [False, True])
+    @pytest.mark.parametrize("slot", [0, 1])
+    def test_join_preserves_observed_declared_window(self, planner, late_view, slot):
+        """A compiler-inserted copy must not change a later read through another handle."""
+        helper = """
+    @pl.function(type=pl.FunctionType.Inline)
+    def get(self, buf: pl.MemRef) -> pl.Tile[[16, 16], pl.FP32]:
+        return buf.tile([16, 16], pl.FP32)
+"""
+        observe = f"other = self.get(ring[{slot}])"
+        source = f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+{helper}
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[32, 16], pl.FP32], cond: pl.Scalar[pl.BOOL],
+               out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        ring = pl.MemRef(pl.Mem.Vec, slots=2)
+        a: pl.Tile[[16, 16], pl.FP32, ring[0]] = pl.tile.load(x, [0, 0], [16, 16])
+        b: pl.Tile[[16, 16], pl.FP32, ring[1]] = pl.tile.load(x, [16, 0], [16, 16])
+        {"" if late_view else observe}
+        if cond:
+            choice = pl.yield_(a)
+        else:
+            choice = pl.yield_(b)
+        {observe if late_view else ""}
+        out = pl.tile.store(other, [0, 0], out)
+        return pl.tile.store(choice, [16, 0], out)
+"""
+        before = pl.parse_program(source)
+        expected = pl.parse_program(
+            source.replace("class Before:", "class Expected:")
+            .replace(helper, "")
+            .replace(observe, f"other = ring[{slot}].tile([16, 16], pl.FP32)")
+        )
+        after = self._run_default_a5(before, planner)
+        ir.assert_structural_equal(after, self._run_default_a5(expected, planner))
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        branch = next(s for s in ir.flatten_to_stmts(kernel.body) if isinstance(s, ir.IfStmt))
+        tile = branch.return_vars[0].type
+        assert isinstance(tile, ir.TileType) and tile.memref is not None
+        result = tile.memref
+        other = next(m for name, m in _tile_memrefs(after).items() if name.startswith("other"))
+        # Only the then slot is a candidate copy destination. A read of the other
+        # slot must not force an additional allocation.
+        assert result.base_.same_as(other.base_) == (slot == 1)
+        assert _const_offset(result) != _const_offset(other)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_pure_write_refreshes_descriptor_and_respects_branches(self, planner):
+        """ArgEffect::Write ops refresh view descriptors along their path without masking real clobbers."""
+        # Sequential reuse after a dead write and loop-hoisted descriptor reuse must pass.
+        seq_ok = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class SeqRefresh:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        c: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        out = pl.tile.store(c, [0, 0], out)
+        pl.tile.mark_remote_written(v)
+        return pl.tile.store(v, [16, 0], out)
+""")
+        self._run_default_a5(seq_ok, planner)
+
+        hoisted_ok = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class HoistedLoopRefresh:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        for i in pl.range(0, 4):
+            pl.tile.mark_remote_written(v)
+            out = pl.tile.store(v, [16, 0], out)
+            c: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+            out = pl.tile.store(c, [0, 0], out)
+        return out
+""")
+        self._run_default_a5(hoisted_ok, planner)
+
+        extract_ok = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class ExtractIntoRefresh:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Left)
+        v = buf.tile([16, 16], pl.FP16)
+        m0: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tile.load(x, [0, 0], [16, 16])
+        c: pl.Tile[[16, 16], pl.FP16, buf] = pl.tile.move(m0, target_memory=pl.Mem.Left)
+        r0: pl.Tile[[16, 16], pl.FP16, pl.Mem.Right] = pl.tile.move(m0, target_memory=pl.Mem.Right)
+        acc0: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(c, r0)
+        out = pl.tile.store(acc0, [0, 0], out)
+        _u = pl.tile.extract_into(v, m0, 0, 0)
+        acc1: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(v, r0)
+        return pl.tile.store(acc1, [0, 0], out)
+""")
+        self._run_default_a5(extract_ok, planner)
+
+        both_arms_ok = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class BothArmsRefresh:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        c: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        out = pl.tile.store(c, [0, 0], out)
+        if cond:
+            pl.tile.mark_remote_written(v)
+        else:
+            d: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+            out = pl.tile.store(d, [0, 0], out)
+            pl.tile.mark_remote_written(v)
+        return pl.tile.store(v, [16, 0], out)
+""")
+        self._run_default_a5(both_arms_ok, planner)
+
+        # Real clobbers (after refresh, one-arm-only refresh, or arm clobber after refresh) must fail.
+        for bad_src in [
+            """
+import pypto.language as pl
+
+@pl.program
+class ClobberAfterRefresh:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        pl.tile.mark_remote_written(v)
+        c: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        out = pl.tile.store(c, [0, 0], out)
+        return pl.tile.store(v, [16, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class OneArmRefreshOnly:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        c: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        out = pl.tile.store(c, [0, 0], out)
+        if cond:
+            pl.tile.mark_remote_written(v)
+        return pl.tile.store(v, [16, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class ClobberAfterThenRefresh:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        if cond:
+            pl.tile.mark_remote_written(v)
+            clobber: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+            out = pl.tile.store(clobber, [0, 0], out)
+        else:
+            pl.tile.mark_remote_written(v)
+        return pl.tile.store(v, [16, 0], out)
+""",
+        ]:
+            with pytest.raises(ValueError, match=r"live at the same time"):
+                self._run_default_a5(pl.parse_program(bad_src), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("control", ["if cond", "for i in pl.range(4)", "for i in pl.range(n)"])
+    def test_descriptor_observation_survives_control_flow(self, planner, control):
+        """Skipping the body preserves the entry value. Executing it must restore the bytes."""
+        source = f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, cond: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX], x: pl.Tensor[[16, 16], pl.FP32],
+               out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        pl.tile.mark_remote_written(v)
+        {control}:
+            out = pl.tile.store(v, [16, 0], out)
+            temp: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+            out = pl.tile.store(temp, [0, 0], out)
+            pl.tile.mark_remote_written(v)
+        return pl.tile.store(v, [16, 0], out)
+"""
+        after = self._run_default_a5(pl.parse_program(source), planner)
+        assert len(_alloc_lines(after)) == 1
+        # A real stale read remains illegal on either the backedge or the exit.
+        stale = source.replace("            pl.tile.mark_remote_written(v)", "")
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(stale), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_nested_choices_preserve_entry_writes_per_range(self, planner):
+        """Joining a skipped region keeps the incoming writer for every untouched byte."""
+        count = 16
+        offsets = range(0, 32 * count, 32)
+        views = "\n".join(
+            f"        v{i} = buf.tile([1, 8], pl.FP32, offset={offset})" for i, offset in enumerate(offsets)
+        )
+        seed = "\n".join(f"        pl.tile.mark_remote_written(v{i})" for i in range(count))
+        guards = "\n".join("    " * (i + 2) + f"if depth > {i}:" for i in range(count))
+        indent = "    " * (count + 2)
+        refresh = "\n".join(f"{indent}pl.tile.mark_remote_written(v{i})" for i in range(count))
+        source = f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, depth: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec, slot_bytes={32 * count})
+{views}
+        other = buf.tile([1, 8], pl.FP32, offset=32)
+{seed}
+{guards}
+{refresh}
+        return pl.tile.store(v1, [0, 0], out)
+"""
+        self._run_default_a5(pl.parse_program(source), planner)
+        # One path skips all refreshes. It must still expose a conflicting
+        # entry write, without making the adjacent interval stale.
+        stale = source.replace(guards, "        pl.tile.mark_remote_written(other)\n" + guards)
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(stale), planner)
+        self._run_default_a5(pl.parse_program(stale.replace("store(v1,", "store(v0,")), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_backedge_checks_only_read_and_written_bytes(self, planner):
+        """A rival write on one arm can reach the opposite arm only on a later iteration."""
+        source = """
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, n: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec, slot_bytes=1024)
+        whole = buf.tile([16, 16], pl.FP32)
+        other = buf.tile([8, 16], pl.FP32, offset=512)
+        pl.tile.mark_remote_written(whole)
+        for i in pl.range(2):
+            if i < n:
+                pl.tile.mark_remote_written(other)
+            else:
+                part = pl.tile.slice(whole, [8, 16], [0, 0])
+                out = pl.tile.store(part, [0, 0], out)
+        return out
+"""
+        self._run_default_a5(pl.parse_program(source), planner)
+        stale = source.replace("[8, 16], [0, 0]", "[8, 16], [8, 0]")
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(stale), planner)
+        self._run_default_a5(pl.parse_program(stale.replace("range(2)", "range(1)")), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_scaling_writes_in_exclusive_arms_keep_async_lifetimes(self, planner, ascend_backend):
+        """TPUSH can still read its controls after leaving the branch that set them."""
+        source = """
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, cond: pl.Scalar[pl.BOOL]):
+        buf = pl.MemRef("ctrl", pl.Mem.Scaling, slot_bytes=512)
+        high = pl.MemRef("ctrl", pl.Mem.Scaling, slot_bytes=512, offset=256)
+        src = pl.tile.create([1, 32], pl.UINT64, target_memory=pl.Mem.Mat, flat_layout=True)
+        if cond:
+            a: pl.Tile[[1, 32], pl.UINT64, buf] = pl.tile.move(src, target_memory=pl.Mem.Scaling)
+            pl.system.set_quant_vector(a)
+        else:
+            b: pl.Tile[[1, 32], pl.UINT64, high] = pl.tile.move(src, target_memory=pl.Mem.Scaling)
+            pl.system.set_quant_vector(b)
+"""
+        with passes.PassContext([], memory_planner=planner):
+            refs = _tile_memrefs(_run_memory_pipeline(pl.parse_program(source)))
+            assert refs["a"].base_.same_as(refs["b"].base_)
+            assert _const_offset(refs["b"]) - _const_offset(refs["a"]) == 256
+            with pytest.raises(ValueError, match="live at the same time"):
+                _run_memory_pipeline(pl.parse_program(source.replace("offset=256", "offset=0")))
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_refresh_and_later_overwrite_cover_different_bytes(self, planner):
+        """After a full refresh only the subsequently overwritten half is stale."""
+        source = """
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], cond: pl.Scalar[pl.BOOL],
+               out: pl.Out[pl.Tensor[[24, 16], pl.FP32]]):
+        buf = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=1024)
+        high = pl.MemRef("buf", pl.Mem.Vec, slot_bytes=1024, offset=512)
+        v = buf.tile([16, 16], pl.FP32)
+        pl.tile.mark_remote_written(v)
+        if cond:
+            a: pl.Tile[[8, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [8, 16])
+            out = pl.tile.store(a, [0, 0], out)
+            pl.tile.mark_remote_written(v)
+            b: pl.Tile[[8, 16], pl.FP32, high] = pl.tile.load(x, [8, 0], [8, 16])
+            out = pl.tile.store(b, [8, 0], out)
+        part = pl.tile.slice(v, [8, 16], [0, 0])
+        return pl.tile.store(part, [16, 0], out)
+"""
+        after = self._run_default_a5(pl.parse_program(source), planner)
+        refs = _tile_memrefs(after)
+        part = next(ref for name, ref in refs.items() if name.startswith("part"))
+        first = next(ref for name, ref in refs.items() if name.startswith("a__"))
+        assert part.base_.same_as(first.base_) and _const_offset(part) == _const_offset(first)
+        stale = source.replace("slice(v, [8, 16], [0, 0])", "slice(v, [8, 16], [8, 0])")
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(stale), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_loop_read_depends_only_on_unrefreshed_bytes(self, planner):
+        """The next whole-tile read takes only its second half from the previous iteration."""
+        source = """
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[8, 16], pl.FP32], out: pl.Out[pl.Tensor[[24, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        pl.tile.mark_remote_written(v)
+        for i in pl.range(2):
+            first = pl.tile.slice(v, [8, 16], [0, 0])
+            pl.tile.mark_remote_written(first)
+            out = pl.tile.store(v, [0, 0], out)
+            temp: pl.Tile[[8, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [8, 16])
+            out = pl.tile.store(temp, [16, 0], out)
+        return out
+"""
+        after = self._run_default_a5(pl.parse_program(source), planner)
+        assert len(_alloc_lines(after)) == 1
+        stale = source.replace("slice(v, [8, 16], [0, 0])", "slice(v, [8, 16], [8, 0])")
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(stale), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_refresh_must_reach_each_observing_backedge(self, planner):
+        """A refresh after the inner loop is too late for its second iteration."""
+        source = """
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        v = buf.tile([16, 16], pl.FP32)
+        pl.tile.mark_remote_written(v)
+        for i in pl.range(3):
+            for j in pl.range(2):
+                view = pl.tile.slice(v, [8, 16], [8, 0])
+                out = pl.tile.store(view, [16, 0], out)
+                temp: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+                out = pl.tile.store(temp, [0, 0], out)
+            pl.tile.mark_remote_written(v)
+        return out
+"""
+        with pytest.raises(ValueError, match="live at the same time"):
+            self._run_default_a5(pl.parse_program(source), planner)
+        # A fresh descriptor observes the bytes present at this iteration's entry.
+        # A slice of the original descriptor still needs the original payload.
+        fresh = source.replace("pl.tile.slice(v, [8, 16], [8, 0])", "buf.tile([8, 16], pl.FP32, offset=512)")
+        refresh = "            pl.tile.mark_remote_written(v)"
+        one_trip = source.replace("range(2)", "range(1)")
+        for valid in (fresh, one_trip, source.replace(refresh, "    " + refresh)):
+            self._run_default_a5(pl.parse_program(valid), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_interleaved_multislot_agreeing_yield_slices(self, planner):
+        """Agreeing overlapping yield copies across interleaved slots of one MemRef must pass."""
+        program = pl.parse_program("""
+import pypto.language as pl
+
+@pl.program
+class InterleavedMultiSlot:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x0: pl.Tensor[[16, 16], pl.FP32],
+        x1: pl.Tensor[[16, 16], pl.FP32],
+        y0: pl.Tensor[[16, 16], pl.FP32],
+        y1: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        ring = pl.MemRef(pl.Mem.Vec, slots=2)
+        if cond:
+            a0: pl.Tile[[16, 16], pl.FP32, ring[0]] = pl.tile.load(x0, [0, 0], [16, 16])
+            b0: pl.Tile[[16, 16], pl.FP32, ring[1]] = pl.tile.load(x1, [0, 0], [16, 16])
+            s1 = pl.tile.slice(a0, [8, 16], [0, 0])
+            s2 = pl.tile.slice(a0, [8, 16], [4, 0])
+            t1 = pl.tile.slice(b0, [8, 16], [0, 0])
+            t2 = pl.tile.slice(b0, [8, 16], [4, 0])
+            r0, r1, r2, r3 = pl.yield_(s1, t1, s2, t2)
+        else:
+            a1: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(y0, [0, 0], [16, 16])
+            b1: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(y1, [0, 0], [16, 16])
+            s1 = pl.tile.slice(a1, [8, 16], [0, 0])
+            s2 = pl.tile.slice(a1, [8, 16], [4, 0])
+            t1 = pl.tile.slice(b1, [8, 16], [0, 0])
+            t2 = pl.tile.slice(b1, [8, 16], [4, 0])
+            r0, r1, r2, r3 = pl.yield_(s1, t1, s2, t2)
+        out = pl.tile.store(r0, [0, 0], out)
+        out = pl.tile.store(r1, [8, 0], out)
+        out = pl.tile.store(r2, [16, 0], out)
+        return pl.tile.store(r3, [24, 0], out)
+""")
+        self._run_default_a5(program, planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_reopened_accumulator_accepts_a_new_seed_per_outer_iteration(self, planner):
+        """A fresh seed and later updates must use one declared accumulator without an Acc copy."""
+        source = """
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(
+        self, x: pl.Tensor[[16, 16], pl.BF16], y: pl.Tensor[[16, 16], pl.BF16],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ) -> pl.Tensor[[32, 16], pl.FP32]:
+        for row in pl.range(2):
+            scratch = pl.MemRef("scratch", pl.Mem.Acc)
+            acc = scratch.tile([16, 16], pl.FP32)
+            for k in pl.range(4):
+                left = pl.tile.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                right = pl.tile.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                if k == 0:
+                    acc = pl.tile.matmul(left, right)
+                else:
+                    acc = pl.tile.matmul_acc(acc, left, right)
+            out = pl.tile.store(acc, [row * 16, 0], out)
+        return out
+"""
+        expected = source.replace(
+            "acc = pl.tile.matmul(",
+            "acc: pl.Tile[[16, 16], pl.FP32, scratch] = pl.tile.matmul(",
+        )
+        after = self._run_default_a5(pl.parse_program(source), planner)
+        pinned = self._run_default_a5(pl.parse_program(expected), planner)
+        ir.assert_structural_equal(without_call_memrefs(after), without_call_memrefs(pinned))
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize(("bounds", "earlier"), [("1, 8, 2", "step < 6"), ("7, 0, -2", "step > 0")])
+    def test_forwarding_a_dead_carry_at_loop_exit_does_not_read_it(self, planner, bounds, earlier):
+        """Only the last iteration may reuse the carry's bytes without updating the carry."""
+        source = f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[24, 16], pl.FP32]],
+        cond: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        acc: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i in pl.range({bounds}):
+            step = i - 1
+            if {earlier} or cond:
+                acc: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.add(acc, acc)
+                out = pl.tile.store(acc, [0, 0], out)
+            else:
+                part = buf.tile([8, 16], pl.FP32, offset=512)
+                pl.tile.write(part, [0, 0], pl.const(1.0, pl.FP32))
+                out = pl.tile.store(part, [16, 0], out)
+        return out
+"""
+        after = self._run_default_a5(pl.parse_program(source), planner)
+        assert len(_alloc_lines(after)) == 1
+        # An inner exit can still be observed on the enclosing loop's backedge.
+        body = source[source.index("        for i in ") : source.index("        return out")]
+        nested = source.replace(body, "        for outer in pl.range(2):\n" + textwrap.indent(body, "    "))
+        for stale in (
+            nested,
+            source.replace("return out", "return pl.tile.store(acc, [0, 0], out)"),
+            source.replace(f"{earlier} or cond", "cond"),
+            source.replace(f"pl.range({bounds})", "pl.range(n)"),
+        ):
+            with pytest.raises(ValueError, match="live at the same time"):
+                self._run_default_a5(pl.parse_program(stale), planner)
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_loop_carried_accumulator_on_declared_memref(self, planner):
+        """Legal loop-carried updates on a declared slot pass while real seed/carry clobbers fail."""
+        for ok_src in [
+            """
+import pypto.language as pl
+
+@pl.program
+class PlainLoopAcc:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        acc: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i in pl.range(0, 4):
+            tmp = pl.tile.load(y, [0, 0], [16, 16])
+            acc = pl.tile.add(acc, tmp)
+        return pl.tile.store(acc, [0, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class ConditionalLoopAcc:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        cond: pl.Scalar[pl.BOOL],
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        acc: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i in pl.range(0, 4):
+            if cond:
+                tmp = pl.tile.load(y, [0, 0], [16, 16])
+                acc = pl.tile.add(acc, tmp)
+        return pl.tile.store(acc, [0, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class WhileLoopAcc:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        seed: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        k0 = pl.const(0, pl.INDEX)
+        for k, carry in pl.while_(init_values=(k0, seed)):
+            pl.cond(k < 4)
+            tmp = pl.tile.load(y, [0, 0], [16, 16])
+            nxt: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.add(carry, tmp)
+            _, final = pl.yield_(k + 1, nxt)
+        return pl.tile.store(final, [0, 0], out)
+""",
+        ]:
+            self._run_default_a5(pl.parse_program(ok_src), planner)
+
+        for bad_src in [
+            """
+import pypto.language as pl
+
+@pl.program
+class ReadOldSeedAfterLoop:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        seed: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i, (carry,) in pl.range(0, 4, init_values=(seed,)):
+            tmp = pl.tile.load(y, [0, 0], [16, 16])
+            nxt: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.add(carry, tmp)
+            final = pl.yield_(nxt)
+        out = pl.tile.store(seed, [0, 0], out)
+        return pl.tile.store(final, [16, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class ReadOldSeedAfterBackedgeMove:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+        buf = pl.MemRef(pl.Mem.Vec)
+        seed: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i, (carry,) in pl.range(0, 4, init_values=(seed,)):
+            nxt = pl.tile.recip(carry)
+            final = pl.yield_(nxt)
+        out = pl.tile.store(seed, [0, 0], out)
+        return pl.tile.store(final, [16, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class ClobberCarryBeforeRead:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        seed: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i, (carry,) in pl.range(0, 4, init_values=(seed,)):
+            tmp: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(y, [0, 0], [16, 16])
+            nxt = pl.tile.add(carry, tmp)
+            final = pl.yield_(nxt)
+        return pl.tile.store(final, [0, 0], out)
+""",
+            """
+import pypto.language as pl
+
+@pl.program
+class ClobberUnchangedCarry:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        x: pl.Tensor[[16, 16], pl.FP32],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+    ):
+        buf = pl.MemRef(pl.Mem.Vec)
+        seed: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(x, [0, 0], [16, 16])
+        for i, (carry,) in pl.range(0, 4, init_values=(seed,)):
+            junk: pl.Tile[[16, 16], pl.FP32, buf] = pl.tile.load(y, [0, 0], [16, 16])
+            out = pl.tile.store(junk, [0, 0], out)
+            final = pl.yield_(carry)
+        return pl.tile.store(final, [16, 0], out)
+""",
+        ]:
+            with pytest.raises(ValueError, match=r"live at the same time"):
+                self._run_default_a5(pl.parse_program(bad_src), planner)
 
 
 if __name__ == "__main__":

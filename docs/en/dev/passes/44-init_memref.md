@@ -89,15 +89,11 @@ same one-argument form inline, which is what the printer emits). Tiles referenci
 same allocation share it; `MemoryReuse` never packs anything else into it. This is manual reuse control — see
 [MemoryReuse](46-memory_reuse.md#declared-allocations) for why an author would want it.
 
-**How the declaration reaches this pass.** The parser resolves a one-argument
-`pl.MemRef` to a `MemRef` whose `base_` Ptr is interned by name (so two annotations
-naming one allocation share one base), with `byte_offset = 0`, no size, and
-**`is_pinned_` set**. That flag is what identifies a declaration — re-parsing a
-post-allocation dump also puts MemRefs on `TileType`s, and those are the compiler's.
-Recording it explicitly rather than inferring it (from a sentinel size, or from where in
-the pipeline the pass sits) keeps the classification a property of the data, and lets
-the printer emit the one-argument form so a dump round-trips without inventing a size or
-address.
+**How the declaration reaches this pass.** The frontend gives each declared
+allocation a `base_` Ptr. A handle passed to a helper or captured by a closure
+retains that identity. The parser marks its views with `is_pinned_`, a byte
+offset within the slot, and no resolved size. The printer emits an explicit Ptr
+where a string would lose the sharing relationship on reparse.
 
 This pass **consumes** the declaration: the MemRef it produces is an ordinary one
 carrying the derived size, with the flag cleared. From there on the allocation's
@@ -172,10 +168,12 @@ Explicit result annotations survive SSA and type re-inference until this check.
 An unannotated reassignment follows its new source's binding; an older inferred
 binding on the same variable name does not constrain the new definition.
 
-A fourth rule — tiles bound to **one slot** must not be live at the same time — needs
-lifetime information and is therefore checked in
-[MemoryReuse](46-memory_reuse.md#declared-allocations). Tiles on *different* slots are
-meant to be live together; that is what a multi-slot declaration is for.
+A fourth rule — tiles bound to **overlapping physical byte ranges** must not be
+overwritten while still live on the same control-flow path — is checked during
+allocation-constraint validation in
+[MemoryReuse](46-memory_reuse.md#declared-allocations) (and before solving in
+`DSA_RP`). Tiles on *different* slots or disjoint byte sub-ranges may be live
+together.
 
 ```python
 ping, pong = pl.MemRef(), pl.MemRef()
@@ -194,14 +192,19 @@ pong: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384, pinned=True)
 
 ### Shared allocations in an A5 core group
 
-An AIC owns Mat (L1) storage and an AIV owns Vec (UB) storage. Within a
-Group, a named `pl.MemRef("data")` used on the other core refers to the
-owner's unique declaration of that name. Two ordinary local declarations
-do not request sharing. At the IR level, a peer that explicitly requests
-`ir.MemRefScope.Group` needs a Group declaration on the owner as well.
-`declared_space` must agree with the tile and both cores must agree on the
-slot count. A kernel participating in this binding must already belong to
-one Group. Ambiguous bindings fail before placement.
+An AIC owns Mat (L1) storage and an AIV owns Vec (UB) storage. Within a Group
+the frontend binds explicit declarations such as `pl.MemRef("data")` for a
+shared space to the same base. Equal local variable names do not create a link.
+Separate Groups and the two cores' private storage remain independent.
+When Groups reuse a kernel with an implicit declaration, the frontend binds
+the kernel in each Group's scope, including declarations in inline helpers.
+Each resulting IR member belongs to one Group.
+
+`InitMemRef` pairs a peer with its owner by `base_` identity alone. This applies
+both to an implicit peer access and to an explicit `ir.MemRefScope.Group`
+declaration. Direct IR builders must supply the same Ptr to both views.
+An explicit Group peer also requires Group scope on the owner. Space, slot
+count, capacity and unique Group membership are checked before placement.
 
 The pass sizes each slot for the largest physical view including its byte
 offset on either core. A nonzero `slot_bytes` sets the capacity before

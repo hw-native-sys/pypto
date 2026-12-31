@@ -197,6 +197,30 @@ class TestInferTileMemorySpaceKwargOps:
         After = passes.infer_tile_memory_space()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_unconstrained_load_preserves_staging_annotation(self):
+        """A transfer with no source constraint must not turn a declared Mat load into Vec."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP16]):
+                src: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tile.load(x, [0, 0], [16, 16])
+                dst = pl.tile.move(src, target_memory=pl.Mem.Left)
+                return dst
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[16, 16], pl.FP16]):
+                src: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tile.load(
+                    x, [0, 0], [16, 16], target_memory=pl.Mem.Mat
+                )
+                dst = pl.tile.move(src, target_memory=pl.Mem.Left)
+                return dst
+
+        After = passes.infer_tile_memory_space()(Before)
+        ir.assert_structural_equal(After, Expected)
+
     def test_move_with_left_kwarg(self):
         """tile.move(target_memory=Left) -> Left."""
 

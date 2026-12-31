@@ -195,17 +195,66 @@ for i, (acc,) in pl.range(N, init_values=(out,)):
     a: pl.Tile[[M, N], pl.FP32, l0c[i % 2], pl.Mem.Acc] = pl.tile.matmul(q_l0, b_l0)
 ```
 
-在 `@pl.jit` 下请用内联命名形式 `pl.MemRef("l0c", slots=2)[i % 2]`,而不是把声明绑到一个
-Python 变量上。`@pl.jit` 会在一个新的模块命名空间里重新解析生成的源码,变量里持有的声明在
-那里不可见;命名形式是自包含的(也正是 IR printer 输出的形式),两种场景都可用。
+声明式 `pl.MemRef` 还可显式携带内存空间（位置参数或 `memory=`）以及对齐前的单槽容量
+`slot_bytes=`。
 
-`InitMemRef` 按绑定到**任意**槽位的最大 tile 确定单个槽位的大小——槽位是等大的,按槽位分别
-定尺寸会让步长不一致——并把下标折算成字节偏移 `index * slot_size`。常量下标在这里就折成常量,
-走原有的常量地址路径;运行期下标则留成表达式,在运行时成为 tile 的地址。
+```python
+act_l1 = pl.MemRef(pl.Mem.Mat, slots=4)
+scratch = pl.MemRef(pl.Mem.Vec)
+ring = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=4096)
+```
 
-共存检查**按槽位**进行,而不是按分配:不同槽位上的两个 tile 本来就应该同时存活,只有落在
-**同一**槽位的两个 tile 才会互相破坏。下标是运行期表达式时,没有静态的槽位归属可比,该检查
-被跳过——轮转的正确性由作者负责——而与其他分配之间的隔离依然成立。
+当声明已携带内存空间时，`pl.Tile[[shape], dtype, mr[slot]]` 可省略末尾的 `pl.Mem.X`
+（若显式写出则校验一致），且 `mr[slot].tile(...)` / `mr.tile(...)` 会创建绑定到该槽位的零拷贝
+`tile.create` 描述符：
+
+```python
+# Zero-copy view descriptor (for remote reads, assemble dst, or tpush_to_aiv dst)
+view = act_l1[slot].tile([64, 256], pl.FP32, valid_shape=[rows, 256])
+
+# Write-op target binding (memory space inherited from act_l1)
+w: pl.Tile[[32, 256], pl.FP32, act_l1[slot]] = pl.load(w_gm, [0, 0], [32, 256])
+```
+
+参数 `view=` 和 `valid_shape=` 只能选一个。`offset=` 是相对于所选槽位起点的常量字节偏移。
+槽位必须能容纳完整的物理视图。
+
+在 `@pl.program` 中，可以在 `FunctionType.Group` 方法里声明一次句柄，并通过标注为
+`pl.MemRef` 的形参将整个句柄或编译期常量槽位选择（如 `ring[0]`）传给 `AIC`、`AIV` 和
+`Inline` 方法。Group 中的声明默认采用 `pl.MemRefScope.Group`。编译时，解析器在调用点按
+调用方的作用域绑定句柄，再从设备函数签名和调用实参中移除句柄。分支或循环内声明的句柄只在
+该路径内可见。若要用运行期下标或 `pl.unroll` 循环变量选槽，请传递完整句柄，在被调方法内选槽。
+
+内联辅助函数可以接收同一个句柄，也可以从外层作用域捕获它。辅助函数内的匿名声明在每个调用点
+独立分配。两个方法中同名的局部变量不会建立共享关系。`pl.MemRef("mailbox")` 这样的显式名称
+在同一 Group 的同一存储空间内指向同一块分配。不同 Group 及两核私有的 Mat 和 Vec 分配
+可以使用相同的名字。声明时若省略存储空间，首次使用该句柄创建 tile 时就会确定其存储空间。
+将句柄传给内联辅助函数后，仍沿用同一存储空间。
+
+#### 跨核共享分配（A5）
+
+在 Ascend A5（`BackendType.Ascend950`）且使用 `MemoryPlanner.PYPTO` 或
+`MemoryPlanner.DSA_RP` 时，可以从 Group 传入句柄，也可以在
+`with pl.at(level=pl.Level.CORE_GROUP):` 代码块内直接使用同一份声明。
+
+- **`pl.Mem.Mat`（L1）** 物理归属 `AIC`，允许 `AIV` 远端访问。
+- **`pl.Mem.Vec`（UB）** 物理归属 `AIV`，允许 `AIC` 远端访问。
+- 由物理所有者核单点分配，并向对端单向回填基址与统一 `slot_size`，不发射
+  `pto.reserve_buffer` 或 `pto.import_reserved_buffer`。
+- 同步仍显式通过 `pl.system.set_intra_block` / `wait_intra_block` 完成。
+- 在 A2/A3（`BackendType.Ascend910`）及 `MemoryPlanner.PTOAS` 下会拒绝跨核片上
+  `pl.MemRef`；Cube 私有空间（`Left`、`Right`、`Acc`、`Bias`、`LeftScale`、`RightScale`、
+  `Scaling`）禁止跨核共享或由 `AIV` 分配。
+
+`InitMemRef` 为一块分配的所有槽位计算统一的对齐步长。所需容量取所有视图中
+「偏移加物理大小」的最大值。视图的字节偏移为 `index * slot_size + offset`。
+常量下标在编译期折叠，动态下标保留到运行时计算。
+
+共存检查**按控制流路径上的物理字节区间**进行，而不是按整块分配粗粒度检查：落在不同槽位
+或互不相交的 `offset=` / `tile.slice` 子字节区间上的 tile 可以同时存活，且互斥 `if`/`else`
+分支中的写入互不冲突；只有在同一路径上、某 tile 产出（或经 `mark_remote_written` 等纯写
+操作刷新）与其后续读取之间出现重叠写入时才会报错。槽位下标为运行期表达式时，没有静态字节
+窗口可比，该重叠检查会被跳过——轮转正确性由作者负责——而与其他分配之间的隔离依然成立。
 
 ##### 在 ptoas 内存规划器下
 

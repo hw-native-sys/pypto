@@ -52,7 +52,7 @@ def _patch_declared_memrefs(
     """Return a copy of ``program`` with selected ``ir.MemRef`` fields overridden.
 
     ``overrides`` maps ``(func_name, memref_base_name)`` to any subset of
-    ``declared_space``, ``scope``, ``slot_bytes``, and ``byte_offset`` (int).
+    ``base``, ``declared_space``, ``scope``, ``slot_bytes``, and ``byte_offset`` (int).
     Uses the integer ``byte_offset`` overload of ``ir.MemRef`` so ``is_pinned_``
     is preserved faithfully (the ``Expr`` overload hardcodes ``is_pinned=False``).
     Preserves each function's ``param_directions`` when rebuilding ``ir.Function``.
@@ -68,7 +68,7 @@ def _patch_declared_memrefs(
             )
             byte_offset = int(old_mr.byte_offset_.value)
         return ir.MemRef(
-            old_mr.base_,
+            rule.get("base", old_mr.base_),
             byte_offset,
             old_mr.size_,
             old_mr.span,
@@ -778,12 +778,14 @@ class SharedAcrossTwoGroups:
     def grp1(self, x: pl.Tensor[[32, 32], pl.FP32]):
         self.aic(x)
         self.aiv(x)
-
-    @pl.function(type=pl.FunctionType.Group)
-    def grp2(self, x: pl.Tensor[[32, 32], pl.FP32]):
-        self.aic(x)
-        self.aiv(x)
 """)
+    # Construct a second Group directly in IR. The DSL gives each Group its own members.
+    group = program.get_function("grp1")
+    assert group is not None
+    x = ir.Var("x", group.params[0].type, group.span)
+    body, _ = ir.deep_clone(group.body, [(group.params[0], x)])
+    other = ir.Function("grp2", [x], [], body, group.span, ir.FunctionType.Group)
+    program = ir.Program([*program.functions.values(), other], program.name, program.span)
     program = _patch_declared_memrefs(
         program,
         {
@@ -793,6 +795,46 @@ class SharedAcrossTwoGroups:
     )
     with pytest.raises(ValueError, match="multiple pl.group functions"):
         passes.init_mem_ref()(program)
+
+
+@pytest.mark.parametrize("scope", [ir.MemRefScope.Local, ir.MemRefScope.Group])
+def test_pairing_requires_shared_base_in_ir(scope: ir.MemRefScope):
+    """The DSL binds explicit names. Rebuilding a peer with a fresh same-named base breaks the link."""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Pair:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self):
+        dst: pl.Tile[[16, 16], pl.FP16, pl.MemRef("mbox", scope=pl.MemRefScope.{scope.name}), pl.Mem.Vec] = (
+            pl.tile.create([16, 16], pl.FP16, target_memory=pl.Mem.Vec)
+        )
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self):
+        msg: pl.Tile[[16, 16], pl.FP16, pl.MemRef("mbox", scope=pl.MemRefScope.{scope.name}), pl.Mem.Vec] = (
+            pl.tile.create([16, 16], pl.FP16, target_memory=pl.Mem.Vec)
+        )
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(self):
+        self.cube()
+        self.vector()
+""")
+    cube = program.get_function("cube")
+    vector = program.get_function("vector")
+    assert cube is not None and vector is not None
+    assert _tile_memref(cube, "dst").base_.same_as(_tile_memref(vector, "msg").base_)
+    expected = passes.init_mem_ref()(program)
+    common = ir.Var("mbox", ir.PtrType(), program.span)
+    paired = _patch_declared_memrefs(
+        program, {(name, "mbox"): {"base": common} for name in ("cube", "vector")}
+    )
+    ir.assert_structural_equal(passes.init_mem_ref()(paired), expected)
+    separate = _patch_declared_memrefs(program, {("cube", "mbox"): {"base": common}})
+    with pytest.raises(ValueError, match="no matching declaration in owner kernel"):
+        passes.init_mem_ref()(separate)
 
 
 def test_reject_implicit_shared_owner_in_multiple_groups():
@@ -821,13 +863,15 @@ def test_reject_implicit_shared_owner_in_multiple_groups():
             self.cube()
             self.peer()
 
-        @pl.function(type=pl.FunctionType.Group)
-        def second(self):
-            self.cube()
-            self.other()
-
+    # Bypass DSL specialization so both Groups intentionally call the very same owner.
+    span = Before.span
+    calls: list[ir.Stmt] = [
+        ir.EvalStmt(ir.Call(ir.GlobalVar(name), [], span), span) for name in ("cube", "other")
+    ]
+    second = ir.Function("second", [], [], ir.SeqStmts(calls, span), span, ir.FunctionType.Group)
+    program = ir.Program([*Before.functions.values(), second], Before.name, span)
     with pytest.raises(ValueError, match="cube.*multiple pl.group functions"):
-        passes.init_mem_ref()(Before)
+        passes.init_mem_ref()(program)
 
 
 @pytest.mark.parametrize("explicit_group", [True, False])

@@ -212,17 +212,44 @@ The cost is the author's to manage: pinning trades capacity for parallelism, and
 over-pinned kernel surfaces as a hard `AllocateMemoryAddr` overflow rather than being
 silently coalesced back.
 
-**Overlap check.** Two tiles independently bound to the **same slot** must not be live at
-the same time — that is not reuse, it is the later write destroying data the earlier tile
-still needs. The check is per slot, not per allocation: two tiles on *different* slots of a
-`pl.MemRef(slots=N)` declaration are meant to be live together (that is the ping-pong), and
-only tiles landing on one slot can corrupt each other. A runtime slot index (`l0c[i % 2]`)
-has no static slot to attribute a tile to, so the check is skipped there — the rotation is
-the author's to get right — while isolation from every other allocation still holds. This pass owns the check because it is where lifetimes are computed
-(`AnalyzeAllocationLifetimes`); the rule matches the packer's own `var_overlap`, so *touching* is
-allowed (one tile's last read may be the statement that produces the next member).
-A tile yielded from `then` can share its slot with a tile defined in the matching `else`
-arm. After the join, a write to that slot still conflicts if the yielded value is needed later.
+**Overlap check.** Independently written tiles whose static physical byte ranges
+overlap must not clobber a value that is still read later on the same control-flow path.
+For each byte range, `DeclaredStorageValidator` in `AnalyzeAllocationConstraints`
+tracks the reads that can observe the incoming value, the last writes that can
+reach the exit and whether a path preserves the incoming value. It combines
+branch alternatives before checking the preceding writes. At a loop backedge,
+only reads of values defined before the loop can conflict with the previous
+iteration's writes.
+
+With N accesses and control-flow nodes, the balanced interval tree has O(log N)
+levels. Each access splits at most two boundary intervals per level. A merge
+takes constant time when either side is uniform. Merging two split intervals
+consumes one split before recursing, so all merges together take O(N log N) time.
+
+Tiles on *different* slots of a `pl.MemRef(slots=N)` declaration or disjoint `offset=` /
+`tile.slice` sub-ranges may be live together, and touching lifetimes remain legal
+(a tile's last read may be the statement that overwrites its bytes, including in-place
+loop-carried accumulators). A pure-write operation (`ArgEffect::Write` without read,
+such as `tile.mark_remote_written` or `tile.extract_into`) refreshes a descriptor
+view's observation point along the path where it executes. A path that skips the
+write retains its incoming value. Every path reaching a read must supply valid
+bytes, including each loop backedge and the path that skips a loop entirely.
+
+Forwarding a tile through a yield in the same physical window needs no copy.
+When a counted loop can no longer repeat, the validator checks such a yield
+only if the result can still be observed. It keeps the check on possible
+backedges and on transfers between different windows. For a declared accumulator,
+a loop-local descriptor can receive a new seed on each outer iteration.
+
+When a branch result needs a copy, its destination must preserve later reads of
+the declared bytes, even through a descriptor created after the branch.
+A runtime slot index
+(`l0c[i % 2]`) has no static byte window, so the overlap check is skipped there — the
+rotation is the author's to get right — while isolation from every other allocation
+still holds.
+A tile written or yielded in `then` never conflicts with reads or writes in the matching
+`else` arm; after the join, a write overlapping the yielded range still conflicts if the
+result is needed later.
 Scaling buffers retain their asynchronous TPUSH lifetime.
 When a branch returns two tiles in swapped slots, the compiler uses a temporary to preserve both values.
 If a branch yields a tile and its slice, assigning the slice to another name before the yield

@@ -102,6 +102,13 @@ class ControlFlowParser:
             self.flow.current_yield_vars = prev_vars
             self.flow.current_yield_types = prev_types
 
+    def _exit_scope(self, *, leak_vars: bool) -> None:
+        # Only runtime values can be carried out by an implicit SSA merge.
+        # A declaration on one path remains local to that path.
+        scopes = self.services.scope_manager
+        local = {name for name, value in scopes.scopes[-1].items() if isinstance(value, ir.MemRef)}
+        scopes.exit_scope(leak_vars=leak_vars, exclude_names=local)
+
     def track_yield_var(self, var_name: str, yield_exprs: list[ir.Expr]) -> None:
         """Track a yielded variable name and infer its type.
 
@@ -427,7 +434,7 @@ class ControlFlowParser:
                     self.set_implicit_loop_yield(loop, iter_args_node, span)
 
             should_leak = is_simple_for and not loop_output_vars
-            self.services.scope_manager.exit_scope(leak_vars=should_leak)
+            self._exit_scope(leak_vars=should_leak)
             self.flow.loop_kind_stack.pop()
             self.flow.in_for_loop = prev_in_for_loop
             self.flow.in_while_loop = prev_in_while_loop
@@ -811,7 +818,7 @@ class ControlFlowParser:
                 condition, "while", self.services.span_tracker.get_span(stmt.body[0])
             )
 
-            self.services.scope_manager.exit_scope(leak_vars=False)
+            self._exit_scope(leak_vars=False)
             self.flow.loop_kind_stack.pop()
             self.flow.in_for_loop = prev_in_for_loop
             self.flow.in_while_loop = prev_in_while_loop
@@ -850,7 +857,7 @@ class ControlFlowParser:
             self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
 
             # Variables leak to outer scope (ConvertToSSA will handle)
-            self.services.scope_manager.exit_scope(leak_vars=True)
+            self._exit_scope(leak_vars=True)
             self.flow.loop_kind_stack.pop()
             self.flow.in_for_loop = prev_in_for_loop
             self.flow.in_while_loop = prev_in_while_loop
@@ -901,7 +908,7 @@ class ControlFlowParser:
                 self.comments.discard_tail_block_comments(
                     stmt.body, upper_line=self.comments.then_branch_tail_upper(stmt)
                 )
-                self.services.scope_manager.exit_scope(leak_vars=should_leak)
+                self._exit_scope(leak_vars=should_leak)
 
                 # Parse else branch if present
                 if stmt.orelse:
@@ -909,7 +916,7 @@ class ControlFlowParser:
                     self.services.scope_manager.enter_scope("else")
                     self.callbacks.body(stmt.orelse)
                     self.comments.discard_tail_block_comments(stmt.orelse, upper_line=stmt.end_lineno)
-                    self.services.scope_manager.exit_scope(leak_vars=should_leak)
+                    self._exit_scope(leak_vars=should_leak)
 
                 # Declare return vars AFTER parsing branches so captured yield types
                 # are available for unannotated yields (fixes issue #233 / #234)

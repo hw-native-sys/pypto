@@ -165,6 +165,14 @@ class IRPythonPrinter : public IRVisitor {
   // Built by BuildVarRenameMap() at the start of each function to handle SSA name shadowing.
   std::unordered_map<const Var*, std::string> var_rename_map_;
 
+  // Per-function rename map for unallocated MemRef::base_ pointers printed as
+  // string literals, kept separate from var_rename_map_ so ordinary variables
+  // do not collide with declared MemRef names.
+  std::unordered_map<const Var*, std::string> memref_base_rename_map_;
+
+  // Program-level Ptr bindings for shared declarations and name collisions.
+  std::unordered_map<const Var*, std::string> shared_memref_bases_;
+
   // Vars defined in the current function body (for PrintMemRef formatting).
   std::unordered_set<const Var*> body_defined_vars_;
 

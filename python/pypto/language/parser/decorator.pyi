@@ -41,6 +41,10 @@ class InlineFunction:
         """Resolve a macro's closure with caller bindings taking precedence."""
         ...
 
+def resolve_inline_reference(
+    name: str, closure: dict[str, Any], visited: set[tuple[int, frozenset[tuple[str, int]]]]
+) -> tuple[FunctionDef, dict[str, Any]] | None: ...
+
 class DSLFunction(ir.Function, Generic[_R_co]):
     """Typing-only view of a decorated DSL function.
 

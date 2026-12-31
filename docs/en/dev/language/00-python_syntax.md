@@ -215,21 +215,74 @@ for i, (acc,) in pl.range(N, init_values=(out,)):
     a: pl.Tile[[M, N], pl.FP32, l0c[i % 2], pl.Mem.Acc] = pl.tile.matmul(q_l0, b_l0)
 ```
 
-Under `@pl.jit`, name the declaration inline — `pl.MemRef("l0c", slots=2)[i % 2]` — rather
-than binding it to a Python variable. `@pl.jit` re-parses a generated source in a fresh
-module namespace, so a declaration held in a variable is not in scope there. The named form
-is self-contained (and is what the IR printer emits), so it works in both.
+A declared `pl.MemRef` can also carry an explicit memory space (positionally or via
+`memory=`) and a per-slot capacity in bytes before alignment (`slot_bytes=`).
 
-`InitMemRef` sizes one slot to the largest tile bound to *any* slot — the slots are
-uniform, so a per-slot size would make the stride inconsistent — and turns the index into
-the byte offset `index * slot_size`. A constant index folds there and takes the ordinary
-constant-address path; a runtime one survives as an expression that becomes the tile's
-address at run time.
+```python
+act_l1 = pl.MemRef(pl.Mem.Mat, slots=4)
+scratch = pl.MemRef(pl.Mem.Vec)
+ring = pl.MemRef("ring", pl.Mem.Vec, slots=2, slot_bytes=4096)
+```
 
-Co-liveness is checked **per slot**, not per allocation: two tiles on different slots are
-meant to be live together, and only two tiles landing on the *same* slot can corrupt each
-other. When the index is a runtime expression there is no static slot to attribute a tile
-to, so the check is skipped — the rotation is yours to get right — while isolation from
+When a declaration carries a memory space, `pl.Tile[[shape], dtype, mr[slot]]` may omit
+the trailing `pl.Mem.X` (if written, it must match), and `mr[slot].tile(...)` /
+`mr.tile(...)` creates a zero-copy `tile.create` descriptor bound to that slot:
+
+```python
+# Zero-copy view descriptor (for remote reads, assemble dst, or tpush_to_aiv dst)
+view = act_l1[slot].tile([64, 256], pl.FP32, valid_shape=[rows, 256])
+
+# Write-op target binding (memory space inherited from act_l1)
+w: pl.Tile[[32, 256], pl.FP32, act_l1[slot]] = pl.load(w_gm, [0, 0], [32, 256])
+```
+
+Use either `view=` or `valid_shape=`. A constant `offset=` is measured in bytes from
+the start of the selected slot. The complete physical view must fit in the slot.
+
+In an `@pl.program`, a `FunctionType.Group` method can declare a handle and pass it
+— or a compile-time constant slot selection such as `ring[0]` — to `AIC`, `AIV`, and
+`Inline` methods through parameters annotated with `pl.MemRef`. A declaration in the
+Group defaults to `pl.MemRefScope.Group`. The parser resolves handles in the caller's
+scope at the call site, then removes them from the device signature and arguments.
+A declaration inside a branch or loop stays local to that path. To select a slot
+using a runtime index or a `pl.unroll` loop variable, pass the full handle and
+index it inside the callee.
+
+Inline helpers can accept the same handle or capture it from the enclosing scope.
+An unnamed declaration inside a helper creates a fresh allocation at each call site.
+Writing the same local variable name in two methods does not link their allocations.
+Explicit names such as `pl.MemRef("mailbox")` identify one allocation within the
+same Group and storage space. Separate Groups and private Mat and Vec allocations
+can reuse the same spelling. If a declaration omits its storage space, its first
+tile use fixes that space for the handle, including uses in inline helpers.
+
+#### Cross-Core Shared Allocations (A5)
+
+On Ascend A5 (`BackendType.Ascend950`) under `MemoryPlanner.PYPTO` or
+`MemoryPlanner.DSA_RP`, pass the handle from the Group or use the same declaration
+inside a `with pl.at(level=pl.Level.CORE_GROUP):` block.
+
+- **`pl.Mem.Mat` (L1)** is owned by `AIC` and may be accessed remotely by `AIV`.
+- **`pl.Mem.Vec` (UB)** is owned by `AIV` and may be accessed remotely by `AIC`.
+- The physical owner allocates once and backfills the peer's base address and unified
+  `slot_size` without emitting `pto.reserve_buffer` or `pto.import_reserved_buffer`.
+- Synchronization remains explicit via `pl.system.set_intra_block` / `wait_intra_block`.
+- Cross-core on-chip `pl.MemRef` is rejected on A2/A3 (`BackendType.Ascend910`) and
+  under `MemoryPlanner.PTOAS`; Cube-private spaces (`Left`, `Right`, `Acc`, `Bias`,
+  `LeftScale`, `RightScale`, `Scaling`) cannot be shared or allocated by `AIV`.
+
+`InitMemRef` computes one aligned stride for the allocation. The required capacity is
+the largest `offset + physical_view_bytes` across all uses. The byte offset of a view
+is `index * slot_size + offset`. A constant index folds at compile time. A dynamic
+index remains an expression evaluated at run time.
+
+Co-liveness is checked **by physical byte range along each control-flow path**, not
+just per allocation: two tiles on disjoint slots or disjoint `offset=` / `tile.slice`
+byte sub-ranges may be live together, and writes in opposite `if`/`else` arms do not
+conflict with each other; only an overlapping write between a tile's production (or
+pure-write refresh such as `mark_remote_written`) and a subsequent read is rejected.
+When the slot index is a runtime expression there is no static byte window to check, so
+the overlap check is skipped — the rotation is yours to get right — while isolation from
 every other allocation still holds.
 
 ##### Under the ptoas memory planner

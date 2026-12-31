@@ -5457,5 +5457,78 @@ def test_terminal_scope_does_not_export_workspace_writer_results():
     assert isinstance(outlined.return_types[0], ir.TensorType)
 
 
+def test_outline_loop_carry_type_referencing_sibling_iter_arg():
+    """Loop-carry types referencing a sibling IterArg must not capture that IterArg as live-in."""
+    from pypto import DataType, backend  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    s = ir.Span.unknown()
+    base = ir.Var("ring", ir.PtrType(), s)
+
+    def c(n: int) -> ir.ConstInt:
+        return ir.ConstInt(n, DataType.INDEX, s)
+
+    def tile(slot: ir.Expr) -> ir.TileType:
+        m = ir.MemRef(base, 0, 0, s, is_pinned=True, slots=2, slot=slot, declared_space=ir.MemorySpace.Vec)
+        return ir.TileType([c(16), c(16)], DataType.FP32, memref=m, memory_space=ir.MemorySpace.Vec)
+
+    # Case 1: Carry tile slot references sibling IterArg `idx`, while outer_slot is a real capture.
+    outer_slot = ir.Var("outer_slot", ir.ScalarType(DataType.INDEX), s)
+    seed = ir.Var("seed", tile(outer_slot), s)
+    init = ir.Call(ir.Op("tile.create"), [ir.MakeTuple([c(16), c(16)], s)], {}, None, seed.type, s)
+    idx = ir.IterArg("idx", ir.ScalarType(DataType.INDEX), c(0), s)
+    carry = ir.IterArg("carry", tile(idx), seed, s)
+    body = ir.ControlFlowBody([], [idx, carry], s)
+    idx_r = ir.Var("idx_r", idx.type, s)
+    result = ir.Var("result", seed.type, s)
+    loop = ir.ForStmt(ir.Var("i", idx.type, s), c(0), c(4), c(1), [idx, carry], body, [idx_r, result], s)
+    block = ir.InCoreScopeStmt(body=ir.SeqStmts([ir.AssignStmt(seed, init, s), loop], s), span=s)
+    fn = ir.Function(
+        "main",
+        [outer_slot],
+        [],
+        ir.SeqStmts([block, ir.ReturnStmt(s)], s),
+        s,
+        type=ir.FunctionType.Orchestration,
+    )
+    program = ir.Program([fn], "LoopSiblingCarrySlot", s)
+
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.UseAfterDef)
+    props.insert(passes.IRProperty.SSAForm)
+    assert not passes.PropertyVerifierRegistry.verify(props, program)
+
+    # Disable text roundtrip because python_print omits distinct IterArg type annotations on pl.range.
+    with passes.PassContext([]):
+        outlined = passes.outline_incore_scopes()(program)
+    assert not passes.PropertyVerifierRegistry.verify(props, outlined)
+    incore = next(f for f in outlined.functions.values() if f.func_type == ir.FunctionType.InCore)
+    # Only the genuine enclosing scalar `outer_slot` is captured (once); `idx` stays local.
+    assert [p.name_hint for p in incore.params] == ["outer_slot"]
+
+    # Case 2: Loop result type referencing sibling return_var `idx_r` also stays local.
+    sibling_result = ir.Var("result", tile(idx_r), s)
+    loop2 = ir.ForStmt(
+        ir.Var("i", idx.type, s), c(0), c(4), c(1), [idx, carry], body, [idx_r, sibling_result], s
+    )
+    block2 = ir.InCoreScopeStmt(body=ir.SeqStmts([ir.AssignStmt(seed, init, s), loop2], s), span=s)
+    fn2 = ir.Function(
+        "main",
+        [outer_slot],
+        [],
+        ir.SeqStmts([block2, ir.ReturnStmt(s)], s),
+        s,
+        type=ir.FunctionType.Orchestration,
+    )
+    program2 = ir.Program([fn2], "LoopSiblingResultSlot", s)
+    assert not passes.PropertyVerifierRegistry.verify(props, program2)
+    with passes.PassContext([]):
+        outlined2 = passes.outline_incore_scopes()(program2)
+    assert not passes.PropertyVerifierRegistry.verify(props, outlined2)
+    incore2 = next(f for f in outlined2.functions.values() if f.func_type == ir.FunctionType.InCore)
+    assert [p.name_hint for p in incore2.params] == ["outer_slot"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

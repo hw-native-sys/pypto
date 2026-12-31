@@ -131,7 +131,11 @@ class NativeVecToMatTransferValidator : public IRVisitor {
         const bool nz_insert =
             spec &&
             spec->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
-        CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!nz_insert || call->HasAttr(resident_mat::kReservation)),
+        // A declared Mat destination stays accessible on the vector side
+        // through its shared MemRef. The insert executes there with both handles.
+        const bool vector_insert = insert && ClassifyCallAffinity(call) == CoreAffinity::VECTOR;
+        CHECK_SPAN(!source->dtype_.IsPackedFp4() &&
+                       (!nz_insert || vector_insert || call->HasAttr(resident_mat::kReservation)),
                    call->span_)
             << (nz_insert ? "A5 " + DataTypeToString(source->dtype_) + " NZ" : "Packed FP4")
             << " Vec-to-Mat transfer in a generic InCore function is unsupported "
