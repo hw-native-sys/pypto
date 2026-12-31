@@ -49,7 +49,23 @@ _identity_cache = InstallationIdentityCache()
 _discovery_lock = threading.Lock()
 # ldd is subprocess-bound, not CPU-bound; this only caps how many run at once.
 _LDD_WORKERS = 32
+_SHORT_DIGEST_LEN = 12
 _identities: dict[tuple[Any, ...], ToolchainIdentity] = {}
+_identity_diagnostics: dict[str, dict[str, str]] = {}
+
+
+def get_build_context_digests(identity: ToolchainIdentity) -> dict[str, str]:
+    """Return short per-field digests for folded build-context inputs, without raw values.
+
+    Returns an empty mapping when build context was not folded into ``identity``
+    (for example under ``PYPTO_CACHE_IDENTITY=content`` without ``PYPTO_CACHE_EPOCH``).
+    """
+    digest = identity.digest
+    if digest is None:
+        return {}
+    with _discovery_lock:
+        stored = _identity_diagnostics.get(digest)
+        return dict(stored) if stored is not None else {}
 
 
 def _run(command: list[str], *, cwd: Path | None = None) -> str:
@@ -1218,30 +1234,36 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
         # process lifetime. Re-resolve on selection changes, including cwd for
         # relative search roots; do not probe every executable on an object hit.
         loader_path = os.environ.get("LD_LIBRARY_PATH")
-        # The loader accepts both ':' and ';'; an empty entry also means cwd.
+        # The loader accepts both ':' and ';'; an empty entry within a non-empty
+        # value also means cwd, whereas an unset or empty value adds no entries.
         loader_cwd = (
             os.getcwd()
-            if loader_path is not None and any(not os.path.isabs(p) for p in re.split("[:;]", loader_path))
+            if loader_path and any(not os.path.isabs(p) for p in re.split("[:;]", loader_path))
             else None
         )
-        build_context = (
-            policy,
-            os.environ.get("PYPTO_CACHE_EPOCH"),
-            platform,
-            runtime_name,
-            sanitizers,
-            incore_options,
+        normalized_loader_path = loader_path or None
+        build_context_fields = (
+            ("policy", policy),
+            ("PYPTO_CACHE_EPOCH", os.environ.get("PYPTO_CACHE_EPOCH")),
+            ("platform", platform),
+            ("runtime_name", runtime_name),
+            ("sanitizers", sanitizers),
+            ("incore_options", incore_options),
+            ("LD_LIBRARY_PATH", normalized_loader_path),
+            ("loader_cwd", loader_cwd),
+            ("PYTHONOPTIMIZE", os.environ.get("PYTHONOPTIMIZE")),
+        )
+        build_identity_context = tuple(value for _, value in build_context_fields)
+        rediscovery_context = (
+            build_identity_context,
             os.environ.get("ASCEND_HOME_PATH"),
             os.environ.get("PTOAS_ROOT"),
-            loader_path,
-            loader_cwd,
             os.environ.get("PTOAS_PYTHON"),
             os.environ.get("PYTHONPATH"),
             os.environ.get("PYTHONHOME"),
             os.environ.get("PYTHONUSERBASE"),
             os.environ.get("PYTHONNOUSERSITE"),
             os.environ.get("PYTHONSAFEPATH"),
-            os.environ.get("PYTHONOPTIMIZE"),
             # A wrapper's selection overrides pick a compiler exactly as PATH
             # does, so a change to one has to re-run discovery rather than
             # reuse the identity of the compiler previously chosen. Read by
@@ -1255,11 +1277,12 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             os.environ.get("CCACHE_PREFIX"),
             os.environ.get("CCACHE_PREFIX_CPP"),
         )
-        # cwd/PATH select tools and trigger rediscovery. Their raw spelling is
-        # not build evidence: unchanged effective tools may reuse disk entries.
-        # Retain other overrides conservatively (e.g. loader/interpreter flags
-        # can affect execution even when selected executable paths are equal).
-        selected = (os.getcwd(), os.environ.get("PATH"), build_context)
+        # cwd, PATH, and tool-selection env vars trigger rediscovery. Their raw
+        # spelling is not build evidence: unchanged effective tools may reuse
+        # disk entries. Retain policy and execution overrides conservatively
+        # (e.g. loader/interpreter flags can affect execution even when selected
+        # executable paths are equal).
+        selected = (os.getcwd(), os.environ.get("PATH"), rediscovery_context)
         with _discovery_lock:
             identity = _identities.get(selected)
             if identity is None:
@@ -1275,7 +1298,15 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
                 identity = _identity_cache.capture(inputs)
                 if identity.usable:
                     if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
-                        identity = replace(identity, pypto=digest_record((identity.pypto, build_context)))
+                        identity = replace(
+                            identity, pypto=digest_record((identity.pypto, build_identity_context))
+                        )
+                        digest = identity.digest
+                        if digest is not None:
+                            _identity_diagnostics[digest] = {
+                                f"build_context.{name}": digest_record(value)[:_SHORT_DIGEST_LEN]
+                                for name, value in build_context_fields
+                            }
                     _identities[selected] = identity
             return identity
     except Exception as exc:

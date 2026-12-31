@@ -73,6 +73,7 @@ from .window_sources import bind_window_initializers, normalize_window_sources
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from simpler.buffer_export import BufferExport
     from simpler.task_interface import TaskArgs, Tensor
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
@@ -665,6 +666,41 @@ def _allocate_host_scratch(specs: Any, tensors: dict[str, Any]) -> None:
             tensors[name] = torch.zeros(shape, dtype=torch.uint8).view(dtype).share_memory_()
         else:
             tensors[name] = torch.zeros(shape, dtype=dtype).share_memory_()
+
+
+_ForkShmSignature = tuple[tuple[str, tuple[int, ...], torch.dtype], ...]
+
+
+def _fork_shm_signature(tensors: Mapping[str, Any]) -> _ForkShmSignature:
+    """Return the canonical sorted ``(name, shape, dtype)`` signature of a FORK_SHM layout."""
+    entries: list[tuple[str, tuple[int, ...], torch.dtype]] = []
+    for name, value in tensors.items():
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(
+                f"FORK_SHM layout entry {name!r} must be a torch.Tensor, got {type(value).__name__}"
+            )
+        entries.append((name, tuple(int(d) for d in value.shape), value.dtype))
+    entries.sort(key=lambda entry: entry[0])
+    return tuple(entries)
+
+
+def _diff_fork_shm_signatures(expected: _ForkShmSignature, actual: _ForkShmSignature) -> list[str]:
+    """Return human-readable per-key diffs between *expected* and *actual* FORK_SHM signatures."""
+    expected_map = {name: (shape, dtype) for name, shape, dtype in expected}
+    actual_map = {name: (shape, dtype) for name, shape, dtype in actual}
+    diffs: list[str] = []
+    for name in sorted(expected_map.keys() | actual_map.keys()):
+        if name not in actual_map:
+            exp_shape, exp_dtype = expected_map[name]
+            diffs.append(f"removed {name!r}: expected ({exp_shape}, {exp_dtype})")
+        elif name not in expected_map:
+            act_shape, act_dtype = actual_map[name]
+            diffs.append(f"added {name!r}: got ({act_shape}, {act_dtype})")
+        elif expected_map[name] != actual_map[name]:
+            exp_shape, exp_dtype = expected_map[name]
+            act_shape, act_dtype = actual_map[name]
+            diffs.append(f"{name!r}: expected ({exp_shape}, {exp_dtype}), got ({act_shape}, {act_dtype})")
+    return diffs
 
 
 def _load_sub_worker_fns(output_dir: Path) -> dict[str, Any]:
@@ -2232,6 +2268,7 @@ class DistributedWorker(Worker):
         self._mpi_tensor_cv = threading.Condition()
         self._mpi_tensors: dict[int, DeviceTensor] = {}
         self._mpi_initializing: set[int] = set()
+        self._mpi_exporting = 0
         self._buffer_owner_id: bytes | None = None
         self._buffer_id_seq = 0
         # One Buffer object per canonical inherited host span, not per copy. Reusing only its
@@ -2553,13 +2590,15 @@ class DistributedWorker(Worker):
         worker_id: int = 0,
         exportable: bool = False,
     ) -> DeviceTensor:
-        """Allocate on a logical chip, with an address-free tensor for MPI."""
+        """Allocate on a logical chip, with an address-free tensor for MPI.
+
+        Pass ``exportable=True`` to allocate onboard VMM storage suitable for
+        :meth:`export_buffer` on either mailbox or Direct MPI transport.
+        """
         if not self._uses_direct_mpi:
             return self._alloc_pointer_tensor(
                 shape, dtype, init=init, worker_id=worker_id, exportable=exportable
             )
-        if exportable:
-            raise NotImplementedError("exportable tensors require the local mailbox path")
         if type(worker_id) is not int or not 0 <= worker_id < self._world_size:
             raise ValueError(
                 f"worker_id must be a logical rank in [0, {self._world_size}), got {worker_id!r}"
@@ -2582,7 +2621,11 @@ class DistributedWorker(Worker):
             self._require_open("alloc_tensor")
             if self._closing:
                 raise RuntimeError("DistributedWorker.alloc_tensor() called while closing")
-            handle = allocate_simpler_buffer(self._w, nbytes, worker_id=target)
+            handle = (
+                allocate_simpler_buffer(self._w, nbytes, worker_id=target, exportable=True)
+                if exportable
+                else allocate_simpler_buffer(self._w, nbytes, worker_id=target)
+            )
             try:
                 tensor = DeviceTensor._from_mpi(shape, dtype, handle, worker_id, self._mpi_tensor_owner)
             except BaseException:
@@ -2625,6 +2668,49 @@ class DistributedWorker(Worker):
                     "MPI device tensor belongs to a different rank: "
                     f"owning logical rank {tensor.worker_id}, got worker_id={worker_id!r}"
                 )
+
+    def export_buffer(self, tensor: DeviceTensor, *, worker_id: int | None = None) -> BufferExport:
+        """Export a live tensor's backing to one trusted consumer.
+
+        Supports both mailbox pointer-backed tensors and Direct MPI tensors
+        allocated on this worker with ``exportable=True``.
+        """
+        if not tensor.is_mpi:
+            return super().export_buffer(tensor, worker_id=0 if worker_id is None else worker_id)
+        with self._mpi_tensor_cv:
+            self._require_open("export_buffer")
+            if self._closing:
+                raise RuntimeError("DistributedWorker.export_buffer() called while closing")
+            if tensor._owner is not self._mpi_tensor_owner:
+                raise ValueError("MPI device tensor belongs to a different DistributedWorker")
+            if tensor.byte_offset != 0:
+                raise ValueError("export_buffer requires the owning allocation, not a view")
+            key = id(tensor.buffer)
+            registered = self._mpi_tensors.get(key)
+            if registered is not None and registered is not tensor:
+                raise ValueError("export_buffer requires the owning allocation, not a view")
+            if worker_id is not None:
+                if type(worker_id) is not int:
+                    raise ValueError(f"worker_id must be an int or None, got {worker_id!r}")
+                if worker_id != tensor.worker_id:
+                    raise ValueError(
+                        "MPI device tensor belongs to a different rank: "
+                        f"owning logical rank {tensor.worker_id}, got worker_id={worker_id!r}"
+                    )
+            if registered is None:
+                raise ValueError("MPI device tensor is not a live allocation of this DistributedWorker")
+            if key in self._mpi_initializing:
+                raise RuntimeError("MPI device tensor is still uploading its initial contents")
+            buffer = tensor.buffer
+            if buffer is None:
+                raise RuntimeError("Direct MPI DeviceTensor has no allocation Buffer")
+            self._mpi_exporting += 1
+        try:
+            return self._w.export_buffer(buffer)
+        finally:
+            with self._mpi_tensor_cv:
+                self._mpi_exporting -= 1
+                self._mpi_tensor_cv.notify_all()
 
     def free_tensor(self, t: DeviceTensor, *, worker_id: int | None = None) -> None:
         """Release an owning tensor and leave borrowed views to their owner."""
@@ -3624,20 +3710,21 @@ class DistributedWorker(Worker):
         with self._dispatch_submit_mu:
             if self._close_complete or self._closing:
                 return
-            self._w.check_exports_retired()
             with self._mpi_tensor_cv:
                 self._closing = True
             first_attempt = not self._closed
-            if first_attempt:
-                with self._dispatch_cv:
-                    self._accepting_dispatches = False
-                    self._dispatch_cv.notify_all()
 
         try:
-            # Stop admitting allocations before waiting. Drop the scheduler
-            # locks, so uploads can finish staging, copying and rollback.
+            # Stop admitting allocations and exports before waiting. Drop the
+            # scheduler locks so in-flight uploads and exports can finish.
             with self._mpi_tensor_cv:
-                self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing)
+                self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing and self._mpi_exporting == 0)
+            with self._dispatch_submit_mu:
+                self._w.check_exports_retired()
+                if first_attempt:
+                    with self._dispatch_cv:
+                        self._accepting_dispatches = False
+                        self._dispatch_cv.notify_all()
             first_error: BaseException | None = None
             if first_attempt:
                 drain_error = self._drain_dispatch_handles(unwinding=unwinding)
@@ -3667,6 +3754,7 @@ class DistributedWorker(Worker):
         finally:
             with self._dispatch_submit_mu, self._mpi_tensor_cv:
                 self._closing = False
+                self._mpi_tensor_cv.notify_all()
 
     def _release_mpi_tensors(self, first_error: BaseException | None) -> BaseException | None:
         with self._mpi_tensor_cv:
@@ -3837,6 +3925,79 @@ class DistributedWorker(Worker):
             raise ValueError(f"window_sources keys are not used by this program: {unused_sources}")
         return {key: window_sources_map[key] for key in source_keys}
 
+    def _registered_fork_shm_layout_locked(
+        self,
+        compiled: DistributedCompiledProgram,
+    ) -> dict[str, Any] | None:
+        """Return *compiled*'s recorded FORK_SHM layout when live (caller holds ``_dispatch_submit_mu``)."""
+        state = self._states.get(compiled)
+        if state is None or state.get("_unregistering"):
+            return None
+        return cast(
+            "dict[str, Any]",
+            state.get("base_tensor_layout", state["base_tensor_frames"][0]),
+        )
+
+    def fork_shm_layout_signature(
+        self,
+        compiled: DistributedCompiledProgram,
+    ) -> tuple[tuple[str, tuple[int, ...], torch.dtype], ...]:
+        """Return the canonical sorted ``(name, shape, dtype)`` FORK_SHM scratch signature.
+
+        If *compiled* is currently registered on this worker (and not awaiting
+        unregister retry), the signature is computed directly from its recorded
+        pre-fork layout without re-invoking the generated allocator. Otherwise,
+        *compiled*'s orchestration entry is loaded and probed into a temporary dict.
+
+        Args:
+            compiled: Compiled distributed program to inspect.
+
+        Returns:
+            Sorted tuple of ``(buffer_name, shape, dtype)`` triples describing
+            the program's pre-fork ``FORK_SHM`` scratch tensors, or ``()`` when
+            it requires none.
+
+        Raises:
+            TypeError: A layout entry is not a ``torch.Tensor``.
+        """
+        with self._dispatch_submit_mu:
+            layout = self._registered_fork_shm_layout_locked(compiled)
+            if layout is not None:
+                return _fork_shm_signature(layout)
+        _, alloc_fn = _load_orch_entry(compiled.output_dir)
+        if alloc_fn is None:
+            return ()
+        probe_tensors: dict[str, Any] = {}
+        alloc_fn(probe_tensors)
+        return _fork_shm_signature(probe_tensors)
+
+    def is_fork_shm_layout_compatible(
+        self,
+        donor: DistributedCompiledProgram,
+        candidate: DistributedCompiledProgram,
+    ) -> bool:
+        """Return whether *candidate* can reuse *donor*'s pre-fork ``FORK_SHM`` frames.
+
+        A candidate with no ``FORK_SHM`` scratch tensors is always compatible.
+        Otherwise *donor* must be registered on this worker (and not awaiting
+        unregister retry) with an identical canonical layout signature.
+
+        Args:
+            donor: Registered donor program supplying pre-fork ``FORK_SHM`` frames.
+            candidate: Program being checked for post-init registration or hot-swap.
+
+        Returns:
+            ``True`` when *candidate* can safely reuse *donor*'s frames, else ``False``.
+        """
+        candidate_sig = self.fork_shm_layout_signature(candidate)
+        if not candidate_sig:
+            return True
+        with self._dispatch_submit_mu:
+            donor_layout = self._registered_fork_shm_layout_locked(donor)
+            if donor_layout is None:
+                return False
+            return candidate_sig == _fork_shm_signature(donor_layout)
+
     def _prepare_dynamic_base_tensors(
         self,
         alloc_fn: Any,
@@ -3848,24 +4009,40 @@ class DistributedWorker(Worker):
             alloc_fn(probe_tensors)
         if not probe_tensors:
             return tuple({} for _ in self._dispatch_frames), {}
-        if reuse_base_tensors_from is not None:
-            donor = self._states.get(reuse_base_tensors_from)
-            if donor is not None and not donor.get("_unregistering"):
-                donor_layout = cast(
-                    "dict[str, Any]",
-                    donor.get("base_tensor_layout", donor["base_tensor_frames"][0]),
-                )
-                if self._match_base_tensors(probe_tensors, donor_layout):
-                    # Pre-fork FORK_SHM buffers live in the worker's two global _DispatchFrame
-                    # slots; probe_tensors are post-fork and must never reach dispatch. Aliasing
-                    # donor frames stays valid across dispatches and after donor unregistration
-                    # because _dispatch_submit_mu serializes frame reuse and the inherited
-                    # mappings outlive any single program entry.
-                    return cast("tuple[dict[str, Any], ...]", donor["base_tensor_frames"]), donor_layout
+        probe_sig = _fork_shm_signature(probe_tensors)
+        if reuse_base_tensors_from is None:
+            raise RuntimeError(
+                "Post-init DistributedWorker.register_program cannot create new pre-fork FORK_SHM "
+                f"intermediate tensors {sorted(probe_tensors)} without a compatible "
+                "reuse_base_tensors_from program"
+            )
+        donor = self._states.get(reuse_base_tensors_from)
+        if donor is None:
+            raise RuntimeError(
+                "Post-init DistributedWorker.register_program cannot reuse FORK_SHM layout from "
+                "reuse_base_tensors_from because the donor program is not registered on this worker"
+            )
+        if donor.get("_unregistering"):
+            raise RuntimeError(
+                "Post-init DistributedWorker.register_program cannot reuse FORK_SHM layout from "
+                "reuse_base_tensors_from because the donor program has an incomplete unregister"
+            )
+        donor_layout = cast(
+            "dict[str, Any]",
+            donor.get("base_tensor_layout", donor["base_tensor_frames"][0]),
+        )
+        donor_sig = _fork_shm_signature(donor_layout)
+        if probe_sig == donor_sig:
+            # Pre-fork FORK_SHM buffers live in the worker's two global _DispatchFrame
+            # slots; probe_tensors are post-fork and must never reach dispatch. Aliasing
+            # donor frames stays valid across dispatches and after donor unregistration
+            # because _dispatch_submit_mu serializes frame reuse and the inherited
+            # mappings outlive any single program entry.
+            return cast("tuple[dict[str, Any], ...]", donor["base_tensor_frames"]), donor_layout
+        diffs = "; ".join(_diff_fork_shm_signatures(donor_sig, probe_sig))
         raise RuntimeError(
-            "Post-init DistributedWorker.register_program cannot create new pre-fork FORK_SHM "
-            f"intermediate tensors {sorted(probe_tensors)} without a compatible "
-            "reuse_base_tensors_from program"
+            "Post-init DistributedWorker.register_program cannot reuse FORK_SHM layout from "
+            f"reuse_base_tensors_from due to intermediate layout mismatch: {diffs}"
         )
 
     def _rollback_registered_handles(self, handles: Sequence[Any], primary_exc: BaseException) -> None:
@@ -4073,7 +4250,9 @@ class DistributedWorker(Worker):
         self._states.pop(compiled)
         for info in state["param_infos"]:
             for frame in self._dispatch_frames:
-                self._bound_host_views.pop((frame.slot_id, id(info)), None)
+                cache_key = (frame.slot_id, id(info))
+                self._bound_host_views.pop(cache_key, None)
+                self._validated_shards.pop(cache_key, None)
         if domain_prefix:
             self._ready_domain_prefixes.discard(domain_prefix)
         self._sync_dispatch_selection()
@@ -4085,7 +4264,8 @@ class DistributedWorker(Worker):
         Drains pending dispatches (rejecting concurrent ``close()`` and abandoned
         native frames), releases retained persistent internal ``CommDomain`` handles
         scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``,
-        and unregisters all chip/sub-worker handles from ``self._w``.
+        unregisters all chip/sub-worker handles from ``self._w``, and synchronously
+        evicts the program's cached ``_bound_host_views`` and ``_validated_shards`` entries.
 
         On partial failure, unresolved domains and callable handles stay tracked in
         ``self._states[compiled]`` so retrying ``unregister_program(compiled)`` completes

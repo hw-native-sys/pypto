@@ -330,7 +330,10 @@ file-bearing preprocessor or assembler constructs are not supported. The caller
 must establish complete input identity before publication; this packager does
 not discover a toolchain inventory or make an arbitrary C++ build hermetic.
 `UnsupportedArtifactInput`, available from `pypto.runtime._artifact_sources`, is
-a dedicated `ValueError` subclass for these packaging limitations. Adapters may
+a dedicated `ValueError` subclass for these packaging limitations. To probe
+whether an extern source tree is cacheable without mutating it, call
+`pypto.runtime.check_extern_cacheable(...)`, which returns `None` when packaging
+succeeds or the `UnsupportedArtifactInput` message string otherwise. Adapters may
 catch only this exception to bypass persistent publication and compile the
 original input privately. Packaging mutates a private staging tree: discard that
 tree on fallback. Filesystem failures and malformed input/configuration errors

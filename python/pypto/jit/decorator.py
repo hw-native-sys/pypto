@@ -64,8 +64,9 @@ import json
 import os
 import re
 import threading
+import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -1597,6 +1598,143 @@ class JITFunction:
             specialization.per_func_dyn,
             pl,
         )
+
+    def specialize_program(
+        self,
+        annotations: Mapping[str, Any] | None = None,
+        *,
+        auto_scope: bool | None = None,
+    ) -> _ir.Program:
+        """Specialize this JIT function from signature annotations into pre-pass IR.
+
+        Runs specialization on an isolated shallow clone of the wrapped function
+        so overriding ``annotations`` or ``auto_scope`` never mutates ``self`` or
+        its underlying function object. Uses signature-variant context building so
+        helpers called with distinct tensor shapes within the same body receive
+        separate specialized definitions.
+
+        Args:
+            annotations: Optional mapping of parameter names to annotation
+                overrides merged on top of the function's existing annotations.
+            auto_scope: Optional override for ``auto_scope`` on the isolated
+                specialization driver. Only supported for ``orchestration``,
+                ``host``, and ``inline`` functions; defaults to this
+                function's own setting.
+
+        Returns:
+            The parsed ``ir.Program``, before any pass has run.
+
+        Raises:
+            TypeError: ``annotations`` is not a mapping with string keys, or
+                ``auto_scope`` is passed for a function kind other than
+                ``orchestration``, ``host``, or ``inline``.
+            ValueError: This function has ``func_type='extern'``, or specialization
+                discovers a provider binding that requires ``compile()``.
+        """
+        import pypto.language as pl  # noqa: PLC0415
+
+        if self._func_type == "extern":
+            raise ValueError(
+                f"@pl.jit function '{self.__name__}': specialize_program() does not support "
+                "func_type='extern'"
+            )
+        if auto_scope is not None and self._func_type not in ("orchestration", "host", "inline"):
+            raise TypeError(
+                f"@pl.jit.{self._func_type} does not accept an auto_scope= argument "
+                "(auto_scope is only meaningful for the Orchestration entry, the "
+                "HOST orchestrator, and inline sub-functions)"
+            )
+        if annotations is not None:
+            raw_annotations = cast(object, annotations)
+            if not isinstance(raw_annotations, Mapping):
+                raise TypeError(
+                    f"@pl.jit function '{self.__name__}': annotations must be a Mapping or None, "
+                    f"got {type(raw_annotations).__name__}"
+                )
+            for key in cast(Mapping[object, object], raw_annotations):
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"@pl.jit function '{self.__name__}': annotation keys must be str, "
+                        f"got {type(key).__name__} ({key!r})"
+                    )
+
+        source = self._func
+        bound = types.FunctionType(
+            source.__code__,
+            source.__globals__,
+            source.__name__,
+            source.__defaults__,
+            source.__closure__,
+        )
+        bound.__kwdefaults__ = source.__kwdefaults__
+        bound.__module__ = source.__module__
+        bound.__qualname__ = source.__qualname__
+        bound.__doc__ = source.__doc__
+        merged_annotations = dict(source.__annotations__)
+        resolved_overrides: dict[str, Any] = {}
+        if annotations is not None:
+            ann_ns = (
+                func_name_lookup(source)
+                if any(isinstance(value, str) for value in annotations.values())
+                else None
+            )
+            for key, value in annotations.items():
+                if isinstance(value, str) and ann_ns is not None:
+                    try:
+                        # Trusted input: caller-supplied annotation expression evaluated in the
+                        # function's own globals+closure namespace (same as _bind_signature_args).
+                        value = eval(value, dict(ann_ns))  # noqa: S307
+                    except Exception:  # noqa: BLE001 - leave unresolvable string for signature validation
+                        pass
+                resolved_overrides[key] = value
+            merged_annotations.update(resolved_overrides)
+        bound.__annotations__ = merged_annotations
+
+        driver = JITFunction(
+            bound,
+            func_type=self._func_type,
+            level=self._level,
+            auto_scope=self._auto_scope if auto_scope is None else auto_scope,
+        )
+
+        with capture_namespaces():
+            spec, _ = driver._resolve_specialization((), {}, allow_signature_mode=True)
+            contexts = _build_signature_contexts(
+                driver,
+                spec.tensor_meta,
+                spec.scalar_dtypes,
+                spec.constexpr_values,
+                spec.per_func_dyn,
+                discover=_discover_dep_bindings,
+                allocate_names=_allocate_generated_names,
+                resolve_peers=_resolve_peer_func_names,
+            )
+            if any(ctx.external_binding is not None for ctx in contexts):
+                raise ValueError("Provider bindings require compile() with an explicit target platform")
+            if resolved_overrides:
+                contexts = [
+                    *contexts[:-1],
+                    replace(contexts[-1], annotation_overrides=dict(resolved_overrides)),
+                ]
+            specializer = Specializer(f"_jit_{driver.__name__}", contexts)
+            code = specializer.specialize()
+            rename_map = specializer.rename_map
+            try:
+                parsed = pl.parse(
+                    code,
+                    filename=driver._diagnostic_filename,
+                    source_map=specializer.source_map,
+                )
+            except Exception as exc:
+                rewritten = _rewrite_jit_error(exc, rename_map)
+                if rewritten is exc:
+                    raise
+                raise rewritten from exc
+            if not isinstance(parsed, _ir.Program):
+                raise TypeError(
+                    f"@pl.jit function '{driver.__name__}': expected ir.Program, got {type(parsed).__name__}"
+                )
+            return parsed
 
     @property
     def param_names(self) -> tuple[str, ...]:

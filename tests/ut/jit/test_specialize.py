@@ -1254,5 +1254,216 @@ def test_dead_only_jit_dependency_retains_its_local_tensor_metadata(take_outer):
     assert [dim.value for dim in callee.params[0].type.shape] == [16, 32]
 
 
+def test_specialize_program_overrides_annotations_without_mutation():
+    @pl.jit.inline
+    def kernel(x: pl.Tensor, out: pl.Tensor):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    original_annotations = dict(kernel._func.__annotations__)
+    first = kernel.specialize_program(
+        {
+            "x": pl.Tensor[[16, 32], pl.FP32],
+            "out": pl.Tensor[[16, 32], pl.FP32],
+        },
+        auto_scope=False,
+    )
+    second = kernel.specialize_program(
+        {
+            "x": pl.Tensor[[32, 64], pl.FP16],
+            "out": pl.Tensor[[32, 64], pl.FP16],
+        },
+    )
+
+    assert isinstance(first, ir.Program)
+    assert isinstance(second, ir.Program)
+    assert kernel._func.__annotations__ == original_annotations
+    first_fn = first.get_function("kernel")
+    second_fn = second.get_function("kernel")
+    assert first_fn is not None and second_fn is not None
+    first_type = first_fn.params[0].type
+    second_type = second_fn.params[0].type
+    assert isinstance(first_type, ir.TensorType)
+    assert isinstance(second_type, ir.TensorType)
+    assert [d.value for d in first_type.shape if isinstance(d, ir.ConstInt)] == [16, 32]
+    assert first_type.dtype == DataType.FP32
+    assert first_fn.attrs.get("auto_scope") is False
+    assert [d.value for d in second_type.shape if isinstance(d, ir.ConstInt)] == [32, 64]
+    assert second_type.dtype == DataType.FP16
+    assert "auto_scope" not in second_fn.attrs
+
+
+def test_specialize_program_builds_signature_variants():
+    @pl.jit.inline
+    def copy_helper(src: pl.Tensor, dst: pl.Tensor):
+        return pl.store(pl.load(src, [0, 0], [src.shape[0], src.shape[1]]), [0, 0], dst)
+
+    @pl.jit.inline
+    def caller(
+        a: pl.Tensor,
+        b: pl.Tensor,
+        out_a: pl.Tensor,
+        out_b: pl.Tensor,
+    ):
+        out_a = copy_helper(a, out_a)
+        out_b = copy_helper(b, out_b)
+        return out_a
+
+    program = caller.specialize_program(
+        {
+            "a": pl.Tensor[[8, 16], pl.FP32],
+            "b": pl.Tensor[[16, 8], pl.FP32],
+            "out_a": pl.Tensor[[8, 16], pl.FP32],
+            "out_b": pl.Tensor[[16, 8], pl.FP32],
+        },
+        auto_scope=False,
+    )
+    helpers = [fn for fn in program.functions.values() if fn.name.startswith("copy_helper")]
+    assert len(helpers) == 2
+    shapes = sorted(tuple(d.value for d in fn.params[0].type.shape) for fn in helpers)
+    assert shapes == [(8, 16), (16, 8)]
+
+
+def test_specialize_program_rejects_invalid_annotations_and_extern(tmp_path):
+    @pl.jit.inline
+    def valid_inline(x: pl.Tensor[[16, 16], pl.FP32]):
+        return x
+
+    with pytest.raises(TypeError, match="annotations must be a Mapping"):
+        valid_inline.specialize_program([("x", pl.Tensor[[16, 16], pl.FP32])])  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="annotation keys must be str"):
+        valid_inline.specialize_program({123: pl.Tensor[[16, 16], pl.FP32]})  # type: ignore[dict-item]
+
+    cpp = tmp_path / "dummy.cpp"
+    cpp.write_text("// stub\n", encoding="utf-8")
+
+    @pl.jit.extern(source=str(cpp), core_type="aiv")
+    def extern_stub(x: pl.Tensor[[16, 16], pl.FP32]): ...
+
+    with pytest.raises(ValueError, match="extern"):
+        extern_stub.specialize_program()
+
+
+@pytest.mark.parametrize("auto_scope", [False, True])
+def test_specialize_program_rejects_auto_scope_for_unsupported_kinds(auto_scope):
+    @pl.jit.incore
+    def incore_fn(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    @pl.jit.opaque
+    def opaque_fn(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        return pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+
+    with pytest.raises(TypeError, match="auto_scope"):
+        incore_fn.specialize_program(auto_scope=auto_scope)
+
+    with pytest.raises(TypeError, match="auto_scope"):
+        opaque_fn.specialize_program(auto_scope=auto_scope)
+
+
+def test_specialize_program_annotation_overrides_apply_to_classification():
+    @pl.jit
+    def scaled_copy(
+        x: pl.Tensor[[8], pl.FP32],
+        out: pl.Tensor[[8], pl.FP32],
+        n: pl.Scalar[pl.INT32],
+    ):
+        return out
+
+    orig_annotations = dict(scaled_copy._func.__annotations__)
+    program = scaled_copy.specialize_program(
+        {
+            "out": pl.Out[pl.Tensor[[16], pl.FP32]],
+            "x": pl.Tensor[[16], pl.FP32],
+            "n": pl.Scalar[pl.INT64],
+        }
+    )
+    entry = next(fn for fn in program.functions.values() if fn.name == "scaled_copy")
+    assert entry.params[0].type.shape[0].value == 16
+    assert entry.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out, ir.ParamDirection.In]
+    assert entry.params[2].type.dtype == DataType.INT64
+    assert dict(scaled_copy._func.__annotations__) == orig_annotations
+
+    @pl.jit.inline
+    def identity(x):
+        return x
+
+    id_prog = identity.specialize_program({"x": pl.Tensor[[8], pl.FP32]})
+    id_entry = next(fn for fn in id_prog.functions.values() if fn.name == "identity")
+    assert tuple(d.value for d in id_entry.params[0].type.shape) == (8,)
+    assert id_entry.params[0].type.dtype == DataType.FP32
+
+
+def test_specialize_program_resolves_string_annotation_overrides(monkeypatch):
+    @pl.jit
+    def string_copy(
+        x: pl.Tensor[[8], pl.FP32],
+        out: pl.Tensor[[8], pl.FP32],
+        inout: pl.Tensor[[8], pl.FP32],
+        n: pl.Scalar[pl.INT32],
+    ):
+        return out
+
+    monkeypatch.setitem(string_copy._func.__globals__, "_str_override_extent", 16)
+    orig_annotations = dict(string_copy._func.__annotations__)
+    program = string_copy.specialize_program(
+        {
+            "x": "pl.Tensor[[_str_override_extent], pl.FP32]",
+            "out": "pl.Out[pl.Tensor[[_str_override_extent], pl.FP32]]",
+            "inout": "pl.InOut[pl.Tensor[[_str_override_extent], pl.FP32]]",
+            "n": "pl.Scalar[pl.INT64]",
+        }
+    )
+    entry = next(fn for fn in program.functions.values() if fn.name == "string_copy")
+    assert [tuple(d.value for d in entry.params[i].type.shape) for i in range(3)] == [
+        (16,),
+        (16,),
+        (16,),
+    ]
+    assert entry.param_directions == [
+        ir.ParamDirection.In,
+        ir.ParamDirection.Out,
+        ir.ParamDirection.InOut,
+        ir.ParamDirection.In,
+    ]
+    assert entry.params[3].type.dtype == DataType.INT64
+    assert dict(string_copy._func.__annotations__) == orig_annotations
+
+    @pl.jit.inline
+    def identity_unannotated(x):
+        return x
+
+    id_prog = identity_unannotated.specialize_program({"x": "pl.Tensor[[8], pl.FP32]"})
+    id_entry = next(fn for fn in id_prog.functions.values() if fn.name == "identity_unannotated")
+    assert tuple(d.value for d in id_entry.params[0].type.shape) == (8,)
+    assert id_entry.params[0].type.dtype == DataType.FP32
+
+    @pl.jit
+    def chip_copy(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out[:, :] = state[:, :]
+
+    @pl.jit.host
+    def host_array_copy(state, out):
+        for r in pl.range(2):
+            x = pl.array.get_element(state, r)
+            chip_copy(x, out[r], worker=r)
+
+    arr_prog = host_array_copy.specialize_program(
+        {
+            "state": "pl.Array[2, pl.Tensor[[8, 8], pl.FP32]]",
+            "out": "pl.Out[pl.Array[2, pl.Tensor[[8, 8], pl.FP32]]]",
+        }
+    )
+    arr_entry = arr_prog.get_function("host_array_copy")
+    assert arr_entry is not None
+    assert arr_entry.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out]
+    for param in arr_entry.params:
+        assert isinstance(param.type, ir.TensorArrayType)
+        assert param.type.extent == 2
+        assert [d.value for d in param.type.element_type.shape if isinstance(d, ir.ConstInt)] == [8, 8]
+        assert param.type.element_type.dtype == DataType.FP32
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

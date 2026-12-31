@@ -56,14 +56,15 @@ PyPTO 的编译与执行入口比它拥有的概念要多，而且好几个名�
 | `ir.compile` | 编译驱动 | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 | `JITFunction.compile` | 特化 + 驱动 | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
 | `JITFunction.lower` | 只做特化，止于 `ir.Program` | 同上 |
+| `JITFunction.specialize_program` | 支持注解覆写的签名模式特化，止于 pass 前 `ir.Program` | 同上 |
 | `device_runner._compile_and_assemble` | 装配 | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
 | `device_runner._compile_single_kernel` / `_compile_single_orchestration` | 装配 | 同上 |
 | `KernelCompiler.compile_incore` | 调用 ptoas | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
 
-只有 `ir.compile` 是受支持的入口；表中其余项列在这里，是为了让 traceback 里出现的
-名字能被定位到某一层。它还遮蔽了 Python 内置的 `compile`，因此更推荐
-`from pypto import ir` 后调用 `ir.compile`，而不是直接导入这个名字。它接受的每个
-选项都是关键字参数；`program` 是唯一的位置参数。
+`ir.compile` 与 `JITFunction.specialize_program` 是受支持的公开入口；表中其余项列在
+这里，是为了让 traceback 里出现的名字能被定位到某一层。`ir.compile` 还遮蔽了 Python
+内置的 `compile`，因此更推荐 `from pypto import ir` 后调用 `ir.compile`，而不是直接导入
+这个名字。它接受的每个选项都是关键字参数；`program` 是唯一的位置参数。
 
 它的参数在[编译](../user/execution/00-compile.md)中有说明。
 
@@ -318,7 +319,8 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 [`ir/param_info.py`](../../../python/pypto/ir/param_info.py) —— 一个不从
 `pypto.runtime` 导入任何东西的叶子模块 —— 重放脚本生成器改从那里读；
 `compiled_program` 重新导出这些名字，所以别处什么都不用动。有一个单测把这个叶子性质
-钉住，因为往里拉进任何一个 runtime 导入都会让环回来。
+钉住，因为往里拉进任何一个 runtime 导入都会让环回来。IR 到 PyTorch dtype 的转换
+函数 `to_torch_dtype` 也从 `pypto.ir` 导出。
 
 `pypto.runtime` 直接导入 `pypto.ir.distributed_compiled_program` —— 箭头唯一反向的
 那一处 —— **确实**是为了避开导入环，保持原样。
