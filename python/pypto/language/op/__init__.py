@@ -74,9 +74,9 @@ from .tensor_ops import (
     scatter,
 )
 
-# Promoted tile-only ops (accessible as pl.load, etc.). ``abs`` and the
-# bitwise family are re-exported below from ``unified_ops`` instead so the
-# unified Tensor/Tile dispatch wins.
+# Promoted tile-only ops (accessible as pl.load, etc.). ``abs`` and
+# ``create_tile`` are re-exported below from ``unified_ops`` instead so
+# the unified Tensor/Tile dispatch wins.
 from .tile_ops import (
     addc,
     addsc,
@@ -110,9 +110,6 @@ from .tile_ops import (
     subc,
     subsc,
     tri,
-)
-from .tile_ops import (
-    create as create_tile,
 )
 from .tile_ops import (
     tmov_x2zz as tmov_x2zz,
@@ -149,6 +146,7 @@ from .unified_ops import (
     col_sum,
     concat,
     cos,
+    create_tile,
     dequant,
     div,
     exp,

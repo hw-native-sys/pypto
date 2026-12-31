@@ -35,9 +35,12 @@ Typical use sites for ``world_size``:
 """
 
 from collections.abc import Sequence
+from typing import Any
 
 from pypto.ir.op.distributed import system_ops as _ir_system
+from pypto.language.ambient import active_frame
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar, Tile
+from pypto.pypto_core import ir
 from pypto.pypto_core.ir import AsyncSubmitMode, Call, CommEngine, NotifyOp, UrmaCqePolicy, WaitCmp
 
 from ..typing.comm_ctx import CommCtx
@@ -125,6 +128,15 @@ def rank_idx() -> Scalar:
     return Scalar(expr=_ir_system.rank_idx())
 
 
+def _check_orchestration_scope(op_name: str) -> None:
+    frame = active_frame()
+    if frame is not None and frame.is_inside_device_scope():
+        raise TypeError(
+            f"{op_name} can only be called in HOST or CLUSTER_0 orchestration context "
+            "(not inside InCore / SPMD scopes); the call is not lowerable in device code"
+        )
+
+
 def num_workers() -> Scalar:
     """Return the immediate-child count as an INT64 Scalar.
 
@@ -134,6 +146,7 @@ def num_workers() -> Scalar:
     CLUSTER_0 parsing is supported; executable cluster lowering is not yet
     available. In HOST codegen the value uses the existing world_size binding.
     """
+    _check_orchestration_scope("pld.num_workers()")
     return Scalar(expr=_ir_system.num_workers())
 
 
@@ -148,6 +161,7 @@ def world_size() -> Scalar:
 
        The parser accepts this call in HOST and CLUSTER_0 orchestration,
        including HOST group templates, outside nested device scopes.
+       Executed calls check the active frame's lexical scope.
 
     .. seealso::
 
@@ -155,6 +169,7 @@ def world_size() -> Scalar:
        kernels, called on a :class:`CommCtx` obtained via
        :func:`get_comm_ctx`.
     """
+    _check_orchestration_scope("pld.world_size()")
     return Scalar(expr=_ir_system.world_size())
 
 
@@ -217,6 +232,7 @@ def notify(
     value: IntLike,
     *,
     op: NotifyOp,
+    attrs: dict[str, object] | None = None,
 ) -> Call:
     """Cross-rank notify: deposit ``value`` at the peer rank's slot of ``target``.
 
@@ -242,8 +258,10 @@ def notify(
         value: Scalar payload to deposit at the peer slot.
         op: :class:`pld.NotifyOp` selecting atomic-add vs set semantics
             (keyword-only).
+        attrs: Call-site attributes emitted by the printer, such as core placement.
     """
-    return _ir_system.notify(_unwrap(target), _unwrap(peer), _normalize_intlike(offsets), _unwrap(value), op)
+    call = _ir_system.notify(_unwrap(target), _unwrap(peer), _normalize_intlike(offsets), _unwrap(value), op)
+    return ir.set_call_attrs(call, attrs) if attrs else call
 
 
 def wait(
@@ -311,3 +329,14 @@ __all__ = [
     "wait_event",
     "world_size",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Identify the distributed namespace when an operation is unknown."""
+    raise AttributeError(f"pld.system.{name} is not a known distributed operation")
+
+
+# Share the operation boundary with the single-device DSL.
+from pypto.language.op._validation import wrap_module_ops  # noqa: E402
+
+wrap_module_ops(__name__)

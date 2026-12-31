@@ -14,7 +14,7 @@ matching IR builder in :mod:`pypto.ir.op.distributed.tile_ops`.
 """
 
 from collections.abc import Sequence
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from pypto.ir.op.distributed import tile_ops as _ir_tile
 from pypto.language.op._utils import _tile_read_cache_policy
@@ -100,6 +100,11 @@ def remote_load(
         )
         raise TypeError(f"pld.tile.remote_load expects a DistributedTensor target (window-bound); got {got}")
 
+    if not isinstance(offsets, (list, tuple)):
+        raise TypeError(
+            f"pld.tile.remote_load: offsets must be a list of indices, got {offsets!r} "
+            f"({type(offsets).__name__})"
+        )
     normalized_valid_shape = None if valid_shape is None else _normalize_intlike(valid_shape)
     call = _ir_tile.remote_load(
         target_expr,
@@ -322,3 +327,14 @@ def get(
 
 
 __all__ = ["get", "remote_load", "remote_store", "put"]
+
+
+def __getattr__(name: str) -> Any:
+    """Identify the distributed namespace when an operation is unknown."""
+    raise AttributeError(f"pld.tile.{name} is not a known distributed operation")
+
+
+# Share the operation boundary with the single-device DSL.
+from pypto.language.op._validation import wrap_module_ops  # noqa: E402
+
+wrap_module_ops(__name__)

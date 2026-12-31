@@ -19,11 +19,17 @@ from pypto.pypto_core.ir import Expr
 
 
 def _wrap_async_transfer_result(dst: TensorT, call: _ir.Call) -> tuple[TensorT, AsyncEvent]:
-    """Project the destination alias and event from one transfer submission."""
-    return (
-        dst.__class__(expr=_ir.TupleGetItemExpr(call, 0, call.span)),
-        AsyncEvent(expr=_ir.TupleGetItemExpr(call, 1, call.span)),
+    """Return the staged tuple producer for one transfer submission.
+
+    The runtime Tuple facade keeps direct and traced calls on the same
+    structural path. It also lets the op boundary attach call-site attrs to
+    the shared producer before callers project the destination and event.
+    """
+    from pypto.language.typing.type_utils import (  # noqa: PLC0415 - avoid the distributed typing cycle
+        wrap_expr,
     )
+
+    return wrap_expr(call, call.type)  # type: ignore[return-value]
 
 
 def _unwrap(value: Any) -> Any:

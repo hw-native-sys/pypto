@@ -9,14 +9,15 @@
 
 """Tile matrix products and MX quantization."""
 
+from typing import cast
+
 from pypto.ir.op import tile_ops as _ir_ops
 from pypto.pypto_core import DataType
-from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import (
     AccPhase,
 )
 
-from ..typing import BoolLike, Tile, predicate_to_expr
+from ..typing import BoolLike, Tile, predicate_to_expr, wrap_expr
 
 
 def quant(src: Tile, scale: Tile, offset: Tile | None = None) -> Tile:
@@ -91,11 +92,9 @@ def quant_mx(
     call_expr = _ir_ops.tquant_mx(
         src.unwrap(), dtype=dtype, group_axis=group_axis, quant_scale_alg=quant_scale_alg
     )
-    span = call_expr.span
-    return (
-        Tile(expr=_ir_core.TupleGetItemExpr(call_expr, 0, span)),
-        Tile(expr=_ir_core.TupleGetItemExpr(call_expr, 1, span)),
-    )
+    # The staged multi-result value: unpacking shares one _tuple_tmp temp
+    # (the parser's _bind_unpack_target shape), not a host (Tile, Tile).
+    return cast(tuple[Tile, Tile], wrap_expr(call_expr, call_expr.type))
 
 
 def quant_mx_raw(
@@ -154,11 +153,7 @@ def quant_mx_raw(
         interleave=interleave,
         canonical_axis1=canonical_axis1,
     )
-    span = call_expr.span
-    return (
-        Tile(expr=_ir_core.TupleGetItemExpr(call_expr, 0, span)),
-        Tile(expr=_ir_core.TupleGetItemExpr(call_expr, 1, span)),
-    )
+    return cast(tuple[Tile, Tile], wrap_expr(call_expr, call_expr.type))
 
 
 def tmov_x2zz(
@@ -667,3 +662,8 @@ def gemv_bias(
     """
     call_expr = _ir_ops.gemv_bias(lhs.unwrap(), rhs.unwrap(), bias.unwrap(), acc_phase=acc_phase)
     return Tile(expr=call_expr)
+
+
+from ._validation import wrap_module_ops  # noqa: E402
+
+wrap_module_ops(__name__)

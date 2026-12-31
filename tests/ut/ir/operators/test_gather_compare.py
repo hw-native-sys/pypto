@@ -312,7 +312,7 @@ class TestTensorGatherCompareTypes:
                 ) -> pl.Tensor[[32, 8], pl.FP32]:
                     return pl.assemble(
                         destination,
-                        pl.tensor.gather(src, dim=-1, index=idx, kvalue=kv, cmp_mode="eq", out_cols=8),
+                        pl.tensor.gather(src, dim=-1, index=idx, kvalue=kv, cmp_mode="eq", out_cols=8),  # pyright: ignore[reportCallIssue]  # intentional mutually exclusive forms
                         [0, 0],
                     )
 
@@ -330,7 +330,7 @@ class TestTensorGatherCompareTypes:
                 ) -> pl.Tensor[[32, 8], pl.INT32]:
                     return pl.assemble(
                         destination,
-                        pl.tensor.gather(src, mask_pattern=1, kvalue=kv, cmp_mode="eq", out_cols=8),
+                        pl.tensor.gather(src, mask_pattern=1, kvalue=kv, cmp_mode="eq", out_cols=8),  # pyright: ignore[reportCallIssue]  # intentional mutually exclusive forms
                         [0, 0],
                     )
 
