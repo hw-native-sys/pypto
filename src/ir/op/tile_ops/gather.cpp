@@ -89,6 +89,16 @@ static TypePtr DeduceTileGatherType(const std::vector<ExprPtr>& args,
   CHECK(tmp_type) << "The operator " << op_name << " requires third argument to be a TileType, but got "
                   << args[2]->GetType()->TypeName();
 
+  // Direct C2V packs a column with a single row of indices. The column owns
+  // the load's allocation and mutable descriptor. Only the native gather
+  // instruction sees a row view of that destination.
+  if (GetKwargOr<bool>(kwargs, "column_result", false)) {
+    const auto& shape = idx_type->shape_;
+    CHECK(src_type->dtype_ == DataType::FP32 && shape.size() == 2 && IsConstValue(shape[0], 1))
+        << op_name << " column_result requires an FP32 source and [1, N] indices";
+    return std::make_shared<TileType>(std::vector<ExprPtr>{shape[1], shape[0]}, src_type->dtype_);
+  }
+
   // Output: shape from indices tile, dtype from src tile, propagate tile_view
   TileView tile_view;
   tile_view.valid_shape = idx_type->shape_;
@@ -106,6 +116,7 @@ REGISTER_OP("tile.gather")
     .add_argument("src", "Source tile (FP16, FP32, INT16, or INT32)")
     .add_argument("indices", "Index tile (INT32 any src, or INT16 with a 16-bit src)")
     .add_argument("tmp", "Temporary workspace tile (any Vec dtype; A2/A3 constrains at PTOAS)")
+    .set_attr<bool>("column_result")
     // A2/A3's 16-bit path writes tmp; other paths may leave it unused.
     .set_arg_effect(2, ArgEffect::Write)
     .set_workspace_arg(2)

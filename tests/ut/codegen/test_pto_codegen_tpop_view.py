@@ -747,6 +747,22 @@ class Program:
         assert cpp.index(f"TRESHAPE({view}, {source});") < cpp.index(f"{view}.SetValidShape(")
 
 
+def _gather_column_owner(body: str, height: int) -> str:
+    """Only the native gather's destination operand should be a row view."""
+    (gather,) = [line for line in body.splitlines() if "pto.tgather ins(" in line]
+    assert "dtype=f32, rows=32, cols=32" in gather
+    assert f"dtype=f32, rows=1, cols={height}," in gather
+    (packed,) = re.findall(r"outs\((%[\w.$]+)", gather)
+    (column,) = re.findall(rf"{re.escape(packed)} = pto.treshape (%[\w.$]+) ", body)
+    alloc = next(line for line in body.splitlines() if f"{column} = pto.alloc_tile " in line)
+    assert f"rows={height}, cols=1, v_row=?, v_col=?, blayout=col_major" in alloc
+    assert body.index(alloc) < body.index(f"{packed} = pto.treshape") < body.index(gather)
+    assert f"pto.set_validshape {packed}," not in body
+    assert "pto.tmov " not in body
+    assert "pto.tinsert " not in body
+    return column
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("buffer_ir", [True, False])
@@ -757,7 +773,7 @@ class Program:
 def test_direct_c2v_column_codegen(
     tmp_path: Path, height: int, valid: int, index_dtype, planner: passes.MemoryPlanner, buffer_ir: bool
 ):
-    """A single A5 column reader can pack a row directly from its live C2V slot (#3897)."""
+    """A single A5 column reader gathers directly from its live C2V slot (#3897)."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
@@ -795,18 +811,11 @@ def test_direct_c2v_column_codegen(
         )
     mlir = (tmp_path / ("ptoas" if has_ptoas else "kernels") / "kernel.pto").read_text()
     body = _function_body(mlir, "kernel_aiv")
-    (gather,) = [line for line in body.splitlines() if "pto.tgather ins(" in line]
-    assert "dtype=f32, rows=32, cols=32" in gather
-    assert f"dtype=f32, rows=1, cols={height}," in gather
-    assert "pto.tmov " not in body
-    assert "pto.tinsert " not in body
+    column = _gather_column_owner(body, height)
     if valid < height:
         assert body.index("pto.tmins") < body.index("pto.tgather")
-        (packed,) = re.findall(r"outs\((%[\w.$]+)", gather)
-        assert body.index("pto.tgather") < body.index(f"pto.set_validshape {packed},")
-        if planner == passes.MemoryPlanner.PTOAS:
-            view = next(line for line in body.splitlines() if f"pto.treshape {packed} " in line)
-            assert f"rows={height}, cols=1, v_row={valid}, v_col=1" in view
+        setter = f"pto.set_validshape {column}, %c{valid}_index, %c1_index"
+        assert body.index("pto.tgather") < body.index(setter)
     else:
         assert "pto.set_validshape" not in body
     if has_ptoas:
@@ -816,6 +825,67 @@ def test_direct_c2v_column_codegen(
         consumer = aiv.split("TPOP<", 1)[1]
         assert consumer.index("TGATHER(") < consumer.index("TFREE<")
         assert "TMOV(" not in consumer
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("buffer_ir", [True, False])
+@pytest.mark.parametrize("valid", [16, 8])
+def test_direct_c2v_column_load_metadata(
+    tmp_path: Path, planner: passes.MemoryPlanner, buffer_ir: bool, valid: int
+):
+    """A promoted load keeps its declared storage and accepts a later dynamic valid shape."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    # Only the addressed planner supports single-slot user bindings.
+    binding = ""
+    if planner == passes.MemoryPlanner.PYPTO:
+        binding = (
+            ': pl.Tile[[16, 1], pl.FP32, pl.MemRef("col_buf"), pl.Mem.Vec, '
+            f"pl.TileView(valid_shape=[{valid}, 1])]"
+        )
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 32], pl.BF16], scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
+               out: pl.Out[pl.Tensor[[16, 1], pl.FP32]], rows: pl.Scalar[pl.INDEX]
+               ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        scratch = pl.store(acc, [0, 0], scratch)
+        value{binding} = pl.load(scratch, [0, 7], [16, 1], valid_shape=[{valid}, 1])
+        narrowed = pl.set_validshape(value, rows, 1)
+        result = pl.add(narrowed, 1.0)
+        out = pl.store(result, [0, 0], out)
+        return scratch, out
+""")
+    has_ptoas = find_ptoas_binary() is not None
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=bool(binding),
+            skip_ptoas=not has_ptoas,
+        )
+    mlir = (tmp_path / ("ptoas" if has_ptoas else "kernels") / "kernel.pto").read_text()
+    body = _function_body(mlir, "kernel_aiv")
+    column = _gather_column_owner(body, 16)
+    assert body.index("pto.tgather") < body.index(f"pto.set_validshape {column}, %arg")
+    if binding:
+        (dump,) = (tmp_path / "passes_dump").glob("*_after_InitMemRef.py")
+        owner = next(
+            line for line in dump.read_text().splitlines() if line.strip().startswith(f"{column[1:]}:")
+        )
+        assert "pl.MemRef(col_buf," in owner
+    if has_ptoas:
+        aiv = (tmp_path / "kernels" / "aiv" / "kernel_aiv.cpp").read_text()
+        (row,) = re.findall(r"TGATHER\((\w+),", aiv)
+        (owner,) = re.findall(rf"TRESHAPE\({row}, (\w+)\);", aiv)
+        assert aiv.index("TGATHER(") < aiv.index(f"{owner}.SetValidShape(")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/deferred_wait_contract.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
@@ -1469,14 +1470,17 @@ CallPtr GatherDirectC2VColumn(ExprPtr source, const CallPtr& load, const VarPtr&
   // For a single immediate reader, prepare indices before waiting for the
   // payload. TGATHER produces independent storage and is the slot's last use.
   if (const auto transfer = As<Call>(source)) source = bind("payload", transfer);
-  auto packed = bind("packed", registry.Create("tile.gather", {source, indices, tmp}, span));
-  if (height != valid_rows) {
-    // Only the owning tile can be narrowed. Reshape carries [1, valid_rows]
-    // into the column view as [valid_rows, 1].
-    const auto count = MakeIndexConst(valid_rows, span);
-    packed = bind("valid", registry.Create("tile.set_validshape", {packed, one, count}, span));
-  }
-  return registry.Create("tile.reshape", {packed, load->args_[2]}, span);
+  // Bind the original load result to an owning column. A row followed by
+  // tile.reshape would leave a read-only view under the PTOAS planner.
+  auto gather = registry.Create("tile.gather", {source, indices, tmp}, {{"column_result", true}}, span);
+  if (height == valid_rows) return gather;
+
+  // Narrowing aliases the full column, so the gather must already write
+  // into any storage the caller selected for the load (including its slot).
+  auto column = std::make_shared<Var>(result->name_hint_ + "_c2v_column",
+                                      WithCarriedMemRef(gather->GetType(), result->GetType()), span);
+  emitted.push_back(std::make_shared<AssignStmt>(column, gather, span));
+  return registry.Create("tile.set_validshape", {column, MakeIndexConst(valid_rows, span), one}, span);
 }
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not

@@ -279,12 +279,15 @@ the destination, the pass first packs the multi-column window with `tile.extract
 For an FP32 `[N, 1]` load from a wider snapshot, a per-row vector move can
 misalign the source at the column offset and the destination at its four-byte
 row stride. The pass gathers from the aligned matrix base using element indices
-`(row + i) * width + col`, then reshapes the contiguous `[1, N]` result into
-a column. For a tail with `V` valid rows, it clamps the row indices to
-`row + V - 1` before gathering. It sets `valid_shape=[1, V]` on the gathered
-row before reshape so the column view inherits `[V, 1]`. The physical row
-stays aligned even when only one element is valid. If a single
-full-matrix store is immediately followed by its only load at the top level,
+`(row + i) * width + col`. Its internal `tile.gather` uses `column_result=True`
+so the original `[N, 1]` load owns the result and retains any explicit `MemRef`.
+Codegen gives `TGATHER` a temporary `[1, N]` view of that storage. This writes
+the column contiguously without a copy and leaves the column descriptor
+available for later `pl.set_validshape` calls.
+For a tail with `V` valid rows, the pass clamps the row indices to
+`row + V - 1` before gathering and sets `valid_shape=[V, 1]` on the column
+afterward. The physical row stays aligned even when only one element is valid.
+If a single full-matrix store is immediately followed by its only top-level load,
 the gather reads the received tile directly. The pass prepares indices before
 the pop and frees the FIFO slot after the gather. Other readers use the private
 snapshot so a slot never has to span a loop, branch, or another transfer.

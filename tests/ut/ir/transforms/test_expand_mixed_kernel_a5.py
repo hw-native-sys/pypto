@@ -7039,13 +7039,20 @@ def test_direct_c2v_column_copy():
                 blayout=pl.TileLayout.row_major,
                 slayout=pl.TileLayout.none_box,
             )
-            packed = pl.tile.gather(payload, indices, tmp)
-            value = pl.tile.reshape(packed, [32, 1])
+            value = pl._dump.call(
+                "tile.gather",
+                [payload, indices, tmp],
+                pl.Tile[[32, 1], pl.FP32, pl.Mem.Vec],
+                kwargs={"column_result": True},
+            )
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
             return scratch, out
 
-    ir.assert_structural_equal(_expand_raw(Before), _expand_raw(Expected), enable_auto_mapping=True)
+    after = _expand_raw(Before)
+    ir.assert_structural_equal(after, _expand_raw(Expected), enable_auto_mapping=True)
+    # The compiler-only column layout must survive a pass dump and reload.
+    ir.assert_structural_equal(after, pl.parse_program(ir.python_print(after)), enable_auto_mapping=True)
 
 
 def test_direct_c2v_padded_columns_share_snapshot():
@@ -7091,9 +7098,9 @@ class Program:
         offsets = pl.tile.muls(bounded, 16)
         indices = pl.tile.adds(offsets, {col})
         tmp = pl.create_tile([1, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-        packed = pl.tile.gather(snapshot, indices, tmp)
-        valid = pl.tile.set_validshape(packed, 1, 8)
-        {result} = pl.tile.reshape(valid, [16, 1])
+        column = pl._dump.call("tile.gather", [snapshot, indices, tmp], pl.Tile[[16, 1], pl.FP32, pl.Mem.Vec],
+                               kwargs={{"column_result": True}})
+        {result} = pl.tile.set_validshape(column, 8, 1)
 """
     before = pl.parse_program(prefix + loads + suffix)
     props = passes.IRPropertySet()
@@ -7103,7 +7110,7 @@ class Program:
     expected = _expand_raw(pl.parse_program(prefix + transfers + suffix))
     ir.assert_structural_equal(after, expected, enable_auto_mapping=True)
     text = ir.python_print(after)
-    assert text.index("pl.system.tfree_to_aic") < text.index("pl.tile.gather")
+    assert text.index("pl.system.tfree_to_aic") < text.index('"tile.gather"')
 
 
 if __name__ == "__main__":
