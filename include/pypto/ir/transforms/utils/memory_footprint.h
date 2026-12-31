@@ -15,28 +15,27 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <vector>
 
+#include "pypto/core/logging.h"
 #include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
 
 namespace pypto {
 namespace ir {
 
-/// The ordering + alignment bump walk shared by AllocateMemoryAddr (to emit each physical buffer's
-/// base address) and MemoryReuse (to track the per-space high-water mark). Driving both from one
-/// walk guarantees the packer's fit check equals the allocator's realized footprint — the
-/// "footprint = allocator" invariant that keeps a capacity-gated reuse decision from separating
-/// operands the allocator can't actually place (#1475).
+/// The ordering + alignment placement model shared by AllocateMemoryAddr (to emit each physical
+/// buffer's base address) and MemoryReuse (to track the per-space high-water mark). Driving both
+/// from one model guarantees the packer's fit check equals the allocator's realized footprint — the
+/// "footprint = allocator" invariant (#1475).
 ///
-/// A space's physical buffers are placed sequentially starting at `reserved_start` (the end of any
-/// reserved region). Each buffer of `slot_size` bytes — a base-group sized to its largest member —
-/// lands at the current bump position, then the cursor advances to
-/// `policy.AlignAddress(base + slot_size, space)`. The high-water mark is the final cursor.
+/// Reserve fixed intervals first, then open movable buffers in OrderBuffers order. Without
+/// reservations this is a bump cursor. With reservations, use the first aligned gap that fits.
 class SpaceFootprint {
  public:
-  SpaceFootprint(MemorySpace space, const MemoryAllocatorPolicy& policy, uint64_t reserved_start = 0)
-      : space_(space), policy_(&policy), current_addr_(reserved_start) {}
+  SpaceFootprint(MemorySpace space, const MemoryAllocatorPolicy& policy) : space_(space), policy_(&policy) {}
 
   struct BufferPlacement {
     size_t index;
@@ -73,22 +72,104 @@ class SpaceFootprint {
     return ordered;
   }
 
-  /// Reserve one physical buffer of `slot_size` bytes. Returns its base address and advances the
-  /// high-water mark past it. `slot_size` is the buffer's largest member (a base-group's slot size).
+  /// Reserve a fixed aligned half-open interval `[base, AlignAddress(base + size, space))`.
+  /// Returns false if `base` is misaligned, overflows, or overlaps a previous reservation.
+  [[nodiscard]] bool ReserveFixed(uint64_t base, uint64_t size) {
+    if (policy_->AlignAddress(base, space_) != base) return false;
+    if (size > std::numeric_limits<uint64_t>::max() - base) return false;
+    const uint64_t end = policy_->AlignAddress(base + size, space_);
+    if (end < base + size) return false;
+    if (end == base) return true;
+
+    if (free_.empty()) free_.emplace(std::numeric_limits<uint64_t>::max(), high_water_);
+    auto gap = free_.upper_bound(base);
+    if (gap == free_.end() || gap->second > base || end > gap->first) return false;
+    Take(gap, base, end);
+    fixed_bytes_ += end - base;
+    indexed_alignment_ = 0;
+    return true;
+  }
+
+  /// Place one movable physical buffer and return its aligned base.
   [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size, uint64_t alignment = 1) {
-    const uint64_t base = (current_addr_ + alignment - 1) & ~(alignment - 1);
-    current_addr_ = policy_->AlignAddress(base + slot_size, space_);
+    const uint64_t align = std::max<uint64_t>(1, alignment);
+    const uint64_t bytes = policy_->AlignAddress(slot_size, space_);
+    CHECK(bytes >= slot_size) << "Aligned buffer size overflow";
+    if (free_.empty()) {
+      const uint64_t base = Align(high_water_, align);
+      CHECK(bytes <= std::numeric_limits<uint64_t>::max() - base) << "Buffer address overflow";
+      high_water_ = base + bytes;
+      return base;
+    }
+
+    if (align != indexed_alignment_) IndexGaps(align);
+    CHECK(max_free_[1] >= bytes) << "Buffer address overflow";
+    const size_t leaves = max_free_.size() / 2;
+    size_t node = 1;
+    while (node < leaves) {
+      node *= 2;
+      if (max_free_[node] < bytes) ++node;
+    }
+    auto gap = free_.find(ends_[node - leaves]);
+    const uint64_t base = Align(gap->second, align);
+    Take(gap, base, base + bytes);
+    max_free_[node] = Available(*gap);
+    while ((node /= 2) != 0) Update(node);
     return base;
   }
 
-  /// The realized footprint so far — identical to the address AllocateMemoryAddr bumps to after the
-  /// same sequence of buffers. Compare against the space capacity for the reuse fit check.
-  [[nodiscard]] uint64_t HighWater() const { return current_addr_; }
+  /// The realized footprint so far — identical to the highest aligned end address reached.
+  [[nodiscard]] uint64_t HighWater() const { return high_water_; }
+
+  /// Sum of aligned bytes consumed by `ReserveFixed` calls in this space.
+  [[nodiscard]] uint64_t FixedBytes() const { return fixed_bytes_; }
 
  private:
+  // Key a gap [lo, hi) by hi so taking its aligned front leaves the suffix in place.
+  using Gaps = std::map<uint64_t, uint64_t>;
+
+  static uint64_t Align(uint64_t value, uint64_t alignment) {
+    CHECK(alignment - 1 <= std::numeric_limits<uint64_t>::max() - value) << "Buffer alignment overflow";
+    return (value + alignment - 1) & ~(alignment - 1);
+  }
+
+  void Take(Gaps::iterator gap, uint64_t base, uint64_t end) {
+    if (gap->second < base) free_.emplace_hint(gap, base, gap->second);
+    gap->second = end;
+    high_water_ = std::max(high_water_, end);
+  }
+
+  [[nodiscard]] uint64_t Available(const Gaps::value_type& gap) const {
+    const auto base = Align(gap.second, indexed_alignment_);
+    return gap.first > base ? gap.first - base : 0;
+  }
+
+  void Update(size_t node) { max_free_[node] = std::max(max_free_[2 * node], max_free_[2 * node + 1]); }
+
+  // A skipped prefix cannot fit another buffer of this alignment. Include it on the
+  // next (smaller) power-of-two alignment. Each phase builds a linear-size max tree
+  // once, then finds and updates the leftmost fitting gap in logarithmic time.
+  void IndexGaps(uint64_t alignment) {
+    indexed_alignment_ = alignment;
+    size_t leaves = 1;
+    while (leaves < free_.size()) leaves *= 2;
+    max_free_.assign(leaves * 2, 0);
+    ends_.clear();
+    for (const auto& gap : free_) {
+      max_free_[leaves + ends_.size()] = Available(gap);
+      ends_.push_back(gap.first);
+    }
+    for (size_t i = leaves - 1; i > 0; --i) Update(i);
+  }
+
   MemorySpace space_;
   const MemoryAllocatorPolicy* policy_;
-  uint64_t current_addr_;
+  Gaps free_;
+  uint64_t indexed_alignment_ = 0;
+  std::vector<uint64_t> ends_;
+  std::vector<uint64_t> max_free_;
+  uint64_t high_water_ = 0;
+  uint64_t fixed_bytes_ = 0;
 };
 
 }  // namespace ir

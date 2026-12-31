@@ -79,7 +79,7 @@ const auto& FlattenBody = transform_utils::FlattenToStmts;
 
 bool IsAutoPlaceholderBufferOperand(const ExprPtr& e) {
   auto c = As<ConstInt>(e);
-  return c != nullptr && c->value_ == 0;
+  return c != nullptr && (c->value_ == 0 || c->value_ == cross_core_pipe::kAutoBufferBase);
 }
 
 void VerifySingleInitializePipeCall(const CallPtr& call, const std::string& func_name,
@@ -147,18 +147,17 @@ void VerifySingleInitializePipeCall(const CallPtr& call, const std::string& func
   const bool v2c_active = (dir_mask & kDirMaskV2C) != 0;
 
   auto check_operand = [&](const ExprPtr& arg, bool active, const char* role) {
-    const bool placeholder = IsAutoPlaceholderBufferOperand(arg);
     if (active) {
-      if (placeholder) {
+      if (IsAutoPlaceholderBufferOperand(arg)) {
         diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
                                  "Function '" + func_name + "': '" + op_name + "' enables " + role +
                                      " for this dir_mask but operand is ConstInt(0/-1) placeholder; use a "
-                                     "concrete i32 SSA (Var or "
-                                     "reserve/import Call)",
+                                     "concrete tile.alloc or reserve/import SSA handle",
                                  call->span_);
       }
     } else {
-      if (!placeholder) {
+      auto c = As<ConstInt>(arg);
+      if (c == nullptr || c->value_ != 0) {
         diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
                                  "Function '" + func_name + "': '" + op_name + "' does not use " + role +
                                      " for this dir_mask; operand must be ConstInt(0) placeholder",
@@ -270,34 +269,128 @@ void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, int mat_a
   int required_import_count = func->func_type_ == FunctionType::AIV ? mat_addresses : 0;
   WalkStmtsCountReserveImport(FlattenBody(func->body_), reserve_count, import_count, required_reserve_count,
                               required_import_count, func->func_type_);
-  if (reserve_count < required_reserve_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has fewer 'system.reserve_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
+  if (reserve_count > 0 || import_count > 0) {
+    if (reserve_count < required_reserve_count) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                               "Function '" + func->name_ +
+                                   "' has fewer 'system.reserve_buffer' calls than initialized pipe "
+                                   "directions require",
+                               func->span_);
+    }
+    if (reserve_count > required_reserve_count) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                               "Function '" + func->name_ +
+                                   "' has more 'system.reserve_buffer' calls than initialized pipe "
+                                   "directions require",
+                               func->span_);
+    }
+    if (import_count < required_import_count) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                               "Function '" + func->name_ +
+                                   "' has fewer 'system.import_peer_buffer' calls than initialized pipe "
+                                   "directions require",
+                               func->span_);
+    }
+    if (import_count > required_import_count) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                               "Function '" + func->name_ +
+                                   "' has more 'system.import_peer_buffer' calls than initialized pipe "
+                                   "directions require",
+                               func->span_);
+    }
+    return;
   }
-  if (reserve_count > required_reserve_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has more 'system.reserve_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
-  }
-  if (import_count < required_import_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has fewer 'system.import_peer_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
-  }
-  if (import_count > required_import_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has more 'system.import_peer_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
-  }
+
+  // Post-normalization IR uses canonical tile.alloc bindings on every active
+  // initialize_pipe direction rather than legacy reserve_buffer/import_peer_buffer.
+  class PipeAllocChecker : public IRVisitor {
+   public:
+    PipeAllocChecker(const FunctionPtr& f, std::vector<Diagnostic>& diags) : func_(f), diags_(diags) {}
+
+   protected:
+    void VisitStmt_(const AssignStmtPtr& stmt) override {
+      if (auto call = As<Call>(stmt->value_)) {
+        defs_[stmt->var_.get()] = call;
+      } else if (auto var = AsVarLike(stmt->value_)) {
+        auto it = defs_.find(var.get());
+        if (it != defs_.end()) defs_[stmt->var_.get()] = it->second;
+      }
+      IRVisitor::VisitStmt_(stmt);
+    }
+
+    void VisitExpr_(const CallPtr& call) override {
+      // VerifyInitializePipeOperands reports malformed arity separately.
+      if (op_predicates::IsTilePipeInitializer(call) && call->args_.size() == 2) {
+        const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
+        for (int d = 0; d < 2; ++d) {
+          const int bit = (d == 0) ? kDirMaskC2V : kDirMaskV2C;
+          if ((dir_mask & bit) == 0) continue;
+          const bool expect_owner = (func_->func_type_ == FunctionType::AIV && d == 0) ||
+                                    (func_->func_type_ == FunctionType::AIC && d == 1);
+          const MemorySpace expect_space = (d == 0) ? MemorySpace::Vec : MemorySpace::Mat;
+          CallPtr origin;
+          if (auto direct = As<Call>(call->args_[d])) {
+            origin = direct;
+          } else if (auto var = AsVarLike(call->args_[d])) {
+            auto it = defs_.find(var.get());
+            if (it != defs_.end()) origin = it->second;
+          }
+          if (!IsOp(origin, "tile.alloc") || origin->args_.size() != 2) {
+            diags_.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                                "Function '" + func_->name_ +
+                                    "' active initialize_pipe operand must trace to a canonical tile.alloc",
+                                call->span_);
+            continue;
+          }
+          const bool is_remote = origin->GetKwarg<bool>("is_remote", false);
+          if (is_remote == expect_owner) {
+            diags_.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                                "Function '" + func_->name_ +
+                                    "' initialize_pipe tile.alloc has mismatched is_remote ownership",
+                                call->span_);
+          }
+          if (origin->GetKwarg<std::string>("shared_id", "").empty()) {
+            diags_.emplace_back(
+                DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                "Function '" + func_->name_ + "' initialize_pipe tile.alloc requires a non-empty shared_id",
+                call->span_);
+          }
+          if (is_remote && origin->GetKwarg<std::string>("peer_func", "").empty()) {
+            diags_.emplace_back(
+                DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                "Function '" + func_->name_ + "' remote initialize_pipe tile.alloc requires peer_func",
+                call->span_);
+          }
+          const auto direction =
+              d == 0 ? core_affinity::PipeDirection::C2V : core_affinity::PipeDirection::V2C;
+          const auto ring = cross_core_pipe::GetReceiveRing(call, direction);
+          const auto size = cross_core_pipe::TryGetNonNegativeConstInt(origin->args_[1]);
+          if (ring && (!size || *size < ring->StorageBytes())) {
+            diags_.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                                "Function '" + func_->name_ +
+                                    "' initialize_pipe tile.alloc requires at least " +
+                                    std::to_string(ring->StorageBytes()) + " bytes for its local ring",
+                                call->span_);
+          }
+          auto space_c = As<ConstInt>(origin->args_[0]);
+          if (!space_c || static_cast<MemorySpace>(space_c->value_) != expect_space) {
+            diags_.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+                                "Function '" + func_->name_ +
+                                    "' initialize_pipe tile.alloc has wrong MemorySpace for direction",
+                                call->span_);
+          }
+        }
+      }
+      IRVisitor::VisitExpr_(call);
+    }
+
+   private:
+    const FunctionPtr& func_;
+    std::vector<Diagnostic>& diags_;
+    std::map<const Var*, CallPtr> defs_;
+  };
+  PipeAllocChecker checker(func, diagnostics);
+  checker.VisitStmt(func->body_);
 }
 
 class MixedKernelExpandedVerifier : public IRVisitor {
@@ -757,12 +850,37 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
     const auto entry = group_peers.find(kernel);
     return entry == group_peers.end() || (entry->second.size() == 1 && entry->second.count(peer));
   };
+  struct FixpipeBufSummary {
+    bool is_owner = false;
+    bool is_peer = false;
+    std::string key;
+    std::string peer_func;
+    int64_t size = 0;
+  };
+  auto summarize_buf = [](const CallPtr& def) -> std::optional<FixpipeBufSummary> {
+    if (!def) return std::nullopt;
+    if (IsOp(def, "system.reserve_buffer")) {
+      return FixpipeBufSummary{true, false, def->GetKwarg<std::string>("name", ""), "",
+                               def->GetKwarg<int>("size", 0)};
+    }
+    if (IsOp(def, "system.import_peer_buffer")) {
+      return FixpipeBufSummary{false, true, def->GetKwarg<std::string>("name", ""),
+                               def->GetKwarg<std::string>("peer_func", ""), 0};
+    }
+    if (IsOp(def, "tile.alloc") && def->args_.size() == 2) {
+      const bool remote = def->GetKwarg<bool>("is_remote", false);
+      const auto size = cross_core_pipe::TryGetNonNegativeConstInt(def->args_[1]).value_or(0);
+      return FixpipeBufSummary{!remote, remote, def->GetKwarg<std::string>("shared_id", ""),
+                               def->GetKwarg<std::string>("peer_func", ""), size};
+    }
+    return std::nullopt;
+  };
   std::map<std::tuple<std::string, std::string, int>, int> incoming;
   for (const auto& [name, local] : info) {
     for (const auto& [id, init] : local.inits) {
       if (init->args_.empty()) continue;
-      if (auto def = local.FindOrigin(init->args_[0]); IsOp(def, "system.import_peer_buffer")) {
-        ++incoming[{def->GetKwarg<std::string>("peer_func", ""), def->GetKwarg<std::string>("name", ""), id}];
+      if (auto buf = summarize_buf(local.FindOrigin(init->args_[0])); buf && buf->is_peer) {
+        ++incoming[{buf->peer_func, buf->key, id}];
       }
     }
   }
@@ -807,8 +925,9 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
       }
       if (init->args_.empty()) continue;
       const auto def = local.FindOrigin(init->args_[0]);
-      const bool reserve = IsOp(def, "system.reserve_buffer"),
-                 imported = IsOp(def, "system.import_peer_buffer");
+      const auto buf = summarize_buf(def);
+      const bool reserve = buf && buf->is_owner;
+      const bool imported = buf && buf->is_peer;
       if (has_epilogue && !(func->func_type_ == FunctionType::AIV ? reserve : imported)) {
         error(init,
               "Fixpipe c2v_consumer_buf must trace to reserve_buffer/import_peer_buffer on AIV/AIC "
@@ -823,20 +942,17 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
         usage->second |= has_epilogue;
       }
       if (has_epilogue && reserve) {
-        const auto name = def->GetKwarg<std::string>("name", "");
-        if (incoming[{func->name_, name, id}] != 1) {
+        if (incoming[{func->name_, buf->key, id}] != 1) {
           error(init, "Fixpipe consumer requires exactly one peer producer importing its buffer and pipe id");
         }
-        const int slots = init->GetKwarg<int>("slot_num", cross_core_pipe::GetPtoasImplicitSlotNum(1));
-        const int local_slots = cc ? backend::GetAscendC2VConsumerRingSlotCount(*cc, slots, slots) : slots;
-        const int64_t required = static_cast<int64_t>(init->GetKwarg<int>("slot_size", 0)) * local_slots;
-        if (required > def->GetKwarg<int>("size", 0)) {
-          error(init, "Fixpipe reserve_buffer requires at least " + std::to_string(required) +
+        const auto ring = cross_core_pipe::GetReceiveRing(init, core_affinity::PipeDirection::C2V);
+        if (ring && ring->StorageBytes() > buf->size) {
+          error(init, "Fixpipe reserve_buffer requires at least " + std::to_string(ring->StorageBytes()) +
                           " bytes for its local ring");
         }
       }
       if (!imported) continue;
-      const auto peer_name = def->GetKwarg<std::string>("peer_func", "");
+      const auto& peer_name = buf->peer_func;
       if (has_epilogue &&
           (!group_matches(func->name_, peer_name) || !group_matches(peer_name, func->name_))) {
         error(def, "Fixpipe peer_func must belong to every Group dispatching either endpoint");
@@ -860,8 +976,8 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
         continue;
       }
       const auto peer_def = peer_init->args_.empty() ? nullptr : peer->second.FindOrigin(peer_init->args_[0]);
-      if (!IsOp(peer_def, "system.reserve_buffer") ||
-          peer_def->GetKwarg<std::string>("name", "") != def->GetKwarg<std::string>("name", "")) {
+      const auto peer_buf = summarize_buf(peer_def);
+      if (!peer_buf || !peer_buf->is_owner || peer_buf->key != buf->key) {
         error(init, "Fixpipe peer init must use the imported named reserve_buffer");
       }
       auto pushes = local.pushes.find(id);

@@ -1561,52 +1561,36 @@ class DeclaredStorageValidator : public IRVisitor {
 /// must take the extent from the alloc statement rather than reconstruct it
 /// from members.
 std::map<const Var*, uint64_t> CollectPinnedAllocSizes(const StmtPtr& body, const Span& span,
-                                                       const std::string& consumer) {
+                                                       const std::string& consumer,
+                                                       std::set<const Var*>* reserved_mat_bases = nullptr) {
   INTERNAL_CHECK_SPAN(body, span) << consumer << " expected a non-null function body";
 
   std::map<const Var*, uint64_t> pinned_allocations;
-  auto collect = [&](const StmtPtr& stmt) {
-    auto base = GetPinnedAllocBase(stmt);
-    if (!base && GetSharedAllocId(stmt) && !IsRemoteAllocStmt(stmt)) {
-      if (auto [assign, call] = MatchAllocStmt(stmt); assign && assign->var_ && call) {
-        base = assign->var_;
-      }
-    }
-    if (!base) return;
-    auto assign = As<AssignStmt>(stmt);
-    auto call = assign ? As<Call>(assign->value_) : nullptr;
-    auto size = call && call->args_.size() >= 2 ? As<ConstInt>(call->args_[1]) : nullptr;
-    INTERNAL_CHECK_SPAN(size && size->value_ > 0, stmt->span_)
-        << consumer << " expected declared allocation '" << base->name_hint_
+  for (const auto& root : memref_collectors::CollectLiveAllocRoots(body)) {
+    if (root.is_remote) continue;
+    if (!root.pinned && root.shared_id.empty()) continue;
+    INTERNAL_CHECK_SPAN(root.size > 0, root.span)
+        << consumer << " expected declared allocation '" << root.base->name_hint_
         << "' to have a positive constant byte extent after InitMemRef";
-    pinned_allocations.emplace(base.get(), static_cast<uint64_t>(size->value_));
-  };
-
-  if (auto top_level = As<SeqStmts>(body)) {
-    for (const auto& stmt : top_level->stmts_) collect(stmt);
-  } else {
-    collect(body);
+    pinned_allocations.emplace(root.base, root.size);
+    if (reserved_mat_bases && root.used_by_reserved_mat) {
+      reserved_mat_bases->insert(root.base);
+    }
   }
   return pinned_allocations;
 }
 
-/// Collect cross-core proxy allocation bases (`is_remote=True`) hoisted to the
-/// function body's top level. They mirror a peer core's SRAM allocation, so
-/// MemoryReuse excludes them from local packing while ValidateDeclaredAllocs
-/// still checks co-live static same-slot bugs on the remote core.
+/// Collect cross-core proxy allocation bases (`is_remote=True`) across a function
+/// body. They mirror a peer core's SRAM allocation, so MemoryReuse excludes them
+/// from local packing while ValidateDeclaredAllocs still checks co-live static
+/// same-slot bugs on the remote core.
 std::set<const Var*> CollectRemoteAllocBases(const StmtPtr& body, const Span& span,
                                              const std::string& consumer) {
   INTERNAL_CHECK_SPAN(body, span) << consumer << " expected a non-null function body";
 
   std::set<const Var*> remote_bases;
-  auto collect = [&](const StmtPtr& stmt) {
-    if (auto base = GetRemoteAllocBase(stmt)) remote_bases.insert(base.get());
-  };
-
-  if (auto top_level = As<SeqStmts>(body)) {
-    for (const auto& stmt : top_level->stmts_) collect(stmt);
-  } else {
-    collect(body);
+  for (const auto& root : memref_collectors::CollectLiveAllocRoots(body)) {
+    if (root.is_remote) remote_bases.insert(root.base);
   }
   return remote_bases;
 }
@@ -1649,17 +1633,25 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
                                                           const LifetimeAnalysisResult& lifetimes,
                                                           const char* consumer) {
   AllocationConstraintAnalysis result;
-  result.declared_allocation_sizes = CollectPinnedAllocSizes(func->body_, func->span_, consumer);
+  std::set<const Var*> reserved_mat_bases;
+  result.declared_allocation_sizes =
+      CollectPinnedAllocSizes(func->body_, func->span_, consumer, &reserved_mat_bases);
   for (const auto& [base, size] : result.declared_allocation_sizes) {
     static_cast<void>(size);
     result.declared_allocation_bases.insert(base);
   }
   result.remote_allocation_bases = CollectRemoteAllocBases(func->body_, func->span_, consumer);
   if (!result.declared_allocation_sizes.empty()) {
-    const auto* ctx = PassContext::Current();
-    const auto* backend = ctx ? ctx->TryGetBackend()
-                              : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
-    DeclaredStorageValidator(result.declared_allocation_sizes, func->body_, backend).Validate(func->body_);
+    std::map<const Var*, uint64_t> validated_sizes;
+    for (const auto& [base, size] : result.declared_allocation_sizes) {
+      if (reserved_mat_bases.count(base) == 0) validated_sizes.emplace(base, size);
+    }
+    if (!validated_sizes.empty()) {
+      const auto* ctx = PassContext::Current();
+      const auto* backend = ctx ? ctx->TryGetBackend()
+                                : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+      DeclaredStorageValidator(validated_sizes, func->body_, backend).Validate(func->body_);
+    }
   }
   CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.

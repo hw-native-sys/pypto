@@ -114,6 +114,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   if (op_predicates::IsDCacheBypassWrite(call)) return true;
   // Destination-passing MX loads update the underlying tile even if the alias is unused.
   if (op_predicates::IsMxScaleGather(call)) return true;
+  // Normalized peer/fixed tile.alloc roots reserve on-chip SRAM even when unused as scalar operands.
+  if (IsOp(call, "tile.alloc") && (call->HasKwarg("fixed_base") || call->HasKwarg("shared_id"))) return true;
   const auto name = GetStmtOpName(stmt);
   const auto& registry = OpRegistry::GetInstance();
   if (registry.IsRegistered(name)) {

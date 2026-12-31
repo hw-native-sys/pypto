@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -18,12 +17,10 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
@@ -34,7 +31,6 @@
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
-#include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
 #include "src/ir/transforms/utils/allocation_cleanup.h"
 
@@ -98,32 +94,16 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
   const memory_reuse::HazardInputs& hazard = constraint_analysis.target_hazard_inputs;
   const memory_reuse::ForbidAliasMap& forbid_alias = constraint_analysis.forbid_alias;
 
-  // Per-space reserved end (the SpaceFootprint reserved_start for the exact fit check). Only meaningful
-  // with a configured backend; empty otherwise ⇒ reserved_start defaults to 0.
-  std::map<MemorySpace, uint64_t> reserved_end_by_space;
-  if (backend::BackendConfig::IsConfigured()) {
-    auto policy = backend::GetBackend()->CreateMemoryAllocatorPolicy();
-    if (policy) {
-      // Shared with AllocateMemoryAddr — the reserved start is parity-by-construction, not comment-synced.
-      const auto resolution = ResolveReserveBufferBases(func, *policy);
-      for (const auto& [space, end] : resolution.reserved_end_by_space) reserved_end_by_space[space] = end;
-    }
-  }
-  // Bases the author declared via a one-argument `pl.MemRef(...)`, materialized by
-  // InitMemRef as a pinned alloc. Their membership is off-limits to the packer.
-  // InitMemRef hoists every alloc to the body's top-level SeqStmts, so this scans
-  // that list in place rather than flattening a copy of the whole body. Missing
-  // that shape must not fail open: an empty `pinned_bases` silently disables both
-  // the packer isolation and the co-liveness check below, handing the author back
-  // exactly the coalescing the binding was written to prevent.
+  // Bases the author declared via a one-argument `pl.MemRef(...)` or cross-core
+  // FIFO/reserved-Mat `tile.alloc`. Their membership is off-limits to the packer.
   const std::set<const Var*>& pinned_bases = constraint_analysis.declared_allocation_bases;
 
   std::vector<Diagnostic> hints;
   auto reuse_map = memory_reuse::IdentifyReuseOpportunities(
       analysis_result.lifetimes, hazard, forbid_alias, analysis_result.phi_family_ids,
       analysis_result.var_sharing_groups, analysis_result.var_liveness, analysis_result.pipeline_membership,
-      analysis_result.pipeline_load_tiles, analysis_result.subrange_unsafe_groups, reserved_end_by_space,
-      pinned_bases, planned_func, &hints, constraint_analysis.remote_allocation_bases);
+      analysis_result.pipeline_load_tiles, analysis_result.subrange_unsafe_groups, pinned_bases, planned_func,
+      &hints, constraint_analysis.remote_allocation_bases);
   // Surface capacity-forced pipeline-depth reductions (perf hints) and legacy-fallback overflows
   // (warnings) through the unified diagnostic channel → perf_hints.log / stderr.
   if (!hints.empty()) EmitDiagnostics(hints, "MemoryReuse");

@@ -911,12 +911,14 @@ const CallPtr& GetUniqueV2CInitialize(const PipeFunctionIndex& index, int pipe_i
 }
 
 CallPtr ResolveBufferDefinition(const PipeFunctionFacts& facts, const ExprPtr& buffer, const Span& span,
-                                const std::string& expected_op) {
+                                bool expect_remote) {
   auto var = AsVarLike(buffer);
   CHECK_SPAN(var, span) << "MX V2C initialize_pipe requires an SSA v2c buffer";
   auto it = facts.definitions.find(var.get());
-  CHECK_SPAN(it != facts.definitions.end() && IsOp(it->second, expected_op), span)
-      << "MX V2C initialize_pipe v2c buffer must come from " << expected_op;
+  const bool is_valid = it != facts.definitions.end() && IsOp(it->second, "tile.alloc") &&
+                        it->second->GetKwarg<bool>("is_remote", false) == expect_remote;
+  CHECK_SPAN(is_valid, span) << "MX V2C initialize_pipe v2c buffer must come from "
+                             << (expect_remote ? "remote tile.alloc" : "owner tile.alloc");
   return it->second;
 }
 
@@ -969,12 +971,12 @@ MxV2CContracts BuildMxV2CContracts(const std::vector<FunctionPtr>& functions) {
       CHECK_SPAN(producer_slot_size > 0, push->span_)
           << "MX V2C pipe id " << pipe_id << " requires a positive AIV slot_size";
       auto import = ResolveBufferDefinition(producer, producer_init->args_[1], push->span_,
-                                            "system.import_peer_buffer");
-      const std::string buffer_name = import->GetKwarg<std::string>("name");
-      const std::string peer_name = import->GetKwarg<std::string>("peer_func");
+                                            /*expect_remote=*/true);
+      const std::string shared_id = import->GetKwarg<std::string>("shared_id", "");
+      const std::string peer_name = import->GetKwarg<std::string>("peer_func", "");
       auto peer_it = function_index.find(peer_name);
       CHECK_SPAN(peer_it != function_index.end(), push->span_)
-          << "MX V2C pipe id " << pipe_id << " imports buffer '" << buffer_name
+          << "MX V2C pipe id " << pipe_id << " imports buffer '" << shared_id
           << "' from missing peer function '" << peer_name << "'";
       const auto& consumer = all_facts[peer_it->second];
       const auto& consumer_pipe_index = all_indexes[peer_it->second];
@@ -986,11 +988,11 @@ MxV2CContracts BuildMxV2CContracts(const std::vector<FunctionPtr>& functions) {
       CHECK_SPAN(consumer_slot_size == producer_slot_size, push->span_)
           << "MX V2C pipe id " << pipe_id << " has mismatched AIV/AIC slot_size values " << producer_slot_size
           << " and " << consumer_slot_size;
-      auto reserve =
-          ResolveBufferDefinition(consumer, consumer_init->args_[1], push->span_, "system.reserve_buffer");
-      CHECK_SPAN(reserve->GetKwarg<std::string>("name") == buffer_name, push->span_)
-          << "MX V2C pipe id " << pipe_id << " imports buffer '" << buffer_name
-          << "' but the AIC initializer reserves '" << reserve->GetKwarg<std::string>("name") << "'";
+      auto reserve = ResolveBufferDefinition(consumer, consumer_init->args_[1], push->span_,
+                                             /*expect_remote=*/false);
+      CHECK_SPAN(reserve->GetKwarg<std::string>("shared_id", "") == shared_id, push->span_)
+          << "MX V2C pipe id " << pipe_id << " imports buffer '" << shared_id
+          << "' but the AIC initializer reserves '" << reserve->GetKwarg<std::string>("shared_id", "") << "'";
 
       auto pushes_it = producer_pipe_index.v2c_pushes.find(pipe_id);
       INTERNAL_CHECK_SPAN(pushes_it != producer_pipe_index.v2c_pushes.end(), push->span_)
@@ -3323,6 +3325,15 @@ Pass ExpandMixedKernel() {
     auto rewritten_program = std::make_shared<Program>(new_functions, program->name_, program->span_);
     new_functions =
         expand_mixed_kernel::NormalizeHandWrittenGroupAbis(rewritten_program, new_functions).functions;
+
+    // Phase 5: normalize all cross-core FIFO rings (omitted AUTO, legacy reserve/import)
+    // and legacy Mat reservations into canonical tile.alloc ops before MX contract
+    // pairing and post-expansion verification.
+    auto normalized_program = cross_core_pipe::NormalizeCrossCorePipeStorage(
+        std::make_shared<Program>(new_functions, program->name_, program->span_));
+    new_functions.clear();
+    new_functions.reserve(normalized_program->functions_.size());
+    for (const auto& [_, fn] : normalized_program->functions_) new_functions.push_back(fn);
 
     // Phase 6: pair MX V->C endpoints by direction and pipe id, then give every
     // hand-written V->C push its backend boundary layout. Automatic MX pushes

@@ -666,8 +666,8 @@ static std::string GetPipeBufOperandI32SSA(codegen::PTOCodegen& codegen, const i
   if (auto c = As<ir::ConstInt>(expr)) {
     return codegen.GetOrEmitConstant(static_cast<int64_t>(static_cast<int32_t>(c->value_)), DataType::INT32);
   }
-  INTERNAL_CHECK_SPAN(ExprIsI32Scalar(expr), expr->span_)
-      << "Initialize-pipe buffer operand must be INT32 scalar SSA or integral ConstInt placeholder";
+  INTERNAL_CHECK_SPAN(ExprIsI32Scalar(expr) || As<ir::PtrType>(expr->GetType()), expr->span_)
+      << "Initialize-pipe buffer operand must be INT32 scalar SSA, Ptr SSA, or integral ConstInt placeholder";
   return codegen.GetExprAsCode(expr);
 }
 
@@ -864,19 +864,17 @@ static const char* BufferTokenEndpoint(ir::PipeType pipe) {
   }
 }
 
-void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& codegen) {
-  INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
-      << "reserve_buffer takes no arguments, got " << op->args_.size();
-
-  const auto name = op->GetKwarg<std::string>("name");
-  const int size = op->GetKwarg<int>("size", -1);
-  const int base = op->GetKwarg<int>("base", -1);
+void pto_ops_detail::EmitPeerReserve(const std::string& name, int size, int base, const ir::Span& span,
+                                     codegen::PTOCodegen& codegen) {
   // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
   // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
   const bool auto_alloc = !codegen.EmitTileAddr();
-  CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
-  CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
-  INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
+  CHECK_SPAN(!name.empty(), span) << "reserve_buffer requires 'name' attribute";
+  CHECK_SPAN(size > 0, span) << "reserve_buffer requires positive 'size' attribute, got " << size;
+  CHECK_SPAN(!auto_alloc || base < 0, span)
+      << "reserve_buffer '" << name << "' has fixed base=" << base
+      << " which PTOAS PlanMemory cannot honor. Use the PyPTO or DSA_RP memory planner.";
+  INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, span)
       << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
   CheckSafeIdentifier(name, "reserve_buffer 'name'");
 
@@ -905,6 +903,31 @@ void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& cod
     oss << ", base = " << base;
   }
   oss << "} -> i32";
+  codegen.Emit(oss.str());
+}
+
+void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& codegen) {
+  INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
+      << "reserve_buffer takes no arguments, got " << op->args_.size();
+  EmitPeerReserve(op->GetKwarg<std::string>("name"), op->GetKwarg<int>("size", -1),
+                  op->GetKwarg<int>("base", -1), op->span_, codegen);
+}
+
+void pto_ops_detail::EmitPeerImport(const std::string& name, const std::string& peer_func,
+                                    const ir::Span& span, codegen::PTOCodegen& codegen) {
+  CHECK_SPAN(!name.empty(), span) << "import_peer_buffer requires 'name' attribute";
+  CHECK_SPAN(!peer_func.empty(), span) << "import_peer_buffer requires 'peer_func' attribute";
+  CheckSafeIdentifier(name, "import_peer_buffer 'name'");
+  CheckSafeIdentifier(peer_func, "import_peer_buffer 'peer_func'");
+
+  std::string ssa_name = codegen.GetCurrentResultTarget();
+  if (ssa_name.empty()) {
+    ssa_name = codegen.NewNamedTemp(name + "_import");
+  }
+
+  std::ostringstream oss;
+  oss << ssa_name << " = pto.import_reserved_buffer {name = \"" << name << "\", peer_func = @" << peer_func
+      << "} -> i32";
   codegen.Emit(oss.str());
 }
 
@@ -1085,27 +1108,10 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   });
 
   reg("system.import_peer_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
         << "import_peer_buffer takes no arguments, got " << op->args_.size();
-
-    const auto name = op->GetKwarg<std::string>("name");
-    const auto peer_func = op->GetKwarg<std::string>("peer_func");
-    CHECK(!name.empty()) << "import_peer_buffer requires 'name' attribute";
-    CHECK(!peer_func.empty()) << "import_peer_buffer requires 'peer_func' attribute";
-    CheckSafeIdentifier(name, "import_peer_buffer 'name'");
-    CheckSafeIdentifier(peer_func, "import_peer_buffer 'peer_func'");
-
-    std::string ssa_name = codegen.GetCurrentResultTarget();
-    if (ssa_name.empty()) {
-      ssa_name = codegen.NewNamedTemp(name + "_import");
-    }
-
-    std::ostringstream oss;
-    oss << ssa_name << " = pto.import_reserved_buffer {name = \"" << name << "\", peer_func = @" << peer_func
-        << "} -> i32";
-    codegen.Emit(oss.str());
-
+    pto_ops_detail::EmitPeerImport(op->GetKwarg<std::string>("name"), op->GetKwarg<std::string>("peer_func"),
+                                   op->span_, AsPto(codegen_base));
     return std::string("");
   });
 

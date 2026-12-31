@@ -404,8 +404,21 @@ std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metad
 }
 
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction) {
-  return func_name +
-         ((direction == core_affinity::PipeDirection::C2V) ? "_c2v_slot_buffer" : "_v2c_slot_buffer");
+  return func_name + ((direction == core_affinity::PipeDirection::C2V) ? "::pipe_0_c2v" : "::pipe_0_v2c");
+}
+
+CallPtr CreatePipeAlloc(MemorySpace space, int64_t size_bytes, const std::string& shared_id, bool is_remote,
+                        const std::optional<std::string>& peer_func, const std::optional<int>& fixed_base,
+                        const Span& span) {
+  INTERNAL_CHECK_SPAN(size_bytes >= 0, span)
+      << "Cross-core pipe alloc size must be non-negative: " << size_bytes;
+  auto space_expr = std::make_shared<ConstInt>(static_cast<int64_t>(space), DataType::INDEX, span);
+  auto size_expr = std::make_shared<ConstInt>(size_bytes, DataType::INDEX, span);
+  std::vector<std::pair<std::string, std::any>> kwargs = {{"pinned", true}, {"shared_id", shared_id}};
+  if (is_remote) kwargs.emplace_back("is_remote", true);
+  if (peer_func && !peer_func->empty()) kwargs.emplace_back("peer_func", *peer_func);
+  if (fixed_base.has_value()) kwargs.emplace_back("fixed_base", *fixed_base);
+  return OpRegistry::GetInstance().Create("tile.alloc", {space_expr, size_expr}, kwargs, span);
 }
 
 CallPtr CreateSystemOpCall(const std::string& op_name,
@@ -507,6 +520,12 @@ struct PipeMetadataCollector {
       } else if (IsOp(call, "system.import_peer_buffer")) {
         has_explicit_setup = true;
         has_import |= top_level;
+      } else if (IsOp(call, "tile.alloc") && call->HasKwarg("shared_id")) {
+        if (call->GetKwarg<bool>("is_remote", false)) {
+          has_import |= top_level;
+        } else {
+          has_reserve |= top_level;
+        }
       } else if (op_predicates::IsInitializePipe(call)) {
         has_explicit_setup = true;
         auto& pipe = pipes[call->GetKwarg<int>("id", 0)];
@@ -571,6 +590,25 @@ bool IsGMPipeWorkspaceParameter(const Function& function, std::size_t index) {
          type->shape_.size() == 1 && transform_utils::EvalConstInt(type->shape_.front()) == 1;
 }
 
+std::string SanitizePtoIdentifier(const std::string& raw) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const auto c = static_cast<unsigned char>(raw[i]);
+    // Escape a literal "_x" prefix as well, so e.g. ":" and "_x3a" cannot alias.
+    if ((c == '_' && (i + 1 == raw.size() || raw[i + 1] != 'x')) || (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out += "_x";
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 15]);
+    }
+  }
+  return out;
+}
+
 bool IsNativePeerSetup(const CallPtr& call) {
   return IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer") ||
          IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe");
@@ -581,21 +619,37 @@ bool IsBufferPeerOperation(const CallPtr& call) {
          IsOp(call, "buffer.peer_push") || IsOp(call, "buffer.peer_pop") || IsOp(call, "buffer.peer_free");
 }
 
-std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
-  const bool vector = IsOp(initializer, "system.aiv_initialize_pipe");
-  if (!vector && !IsOp(initializer, "system.aic_initialize_pipe")) return std::nullopt;
-  const int mask = initializer->GetKwarg<int>("dir_mask", 0);
-  const int direction = vector ? core_affinity::kDirMaskC2V : core_affinity::kDirMaskV2C;
-  const int supported = core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C;
-  if ((mask & ~supported) != 0 || (mask & direction) == 0 || initializer->args_.size() != 2) {
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer,
+                                          core_affinity::PipeDirection direction) {
+  if (!op_predicates::IsTilePipeInitializer(initializer) || initializer->args_.size() != 2) {
     return std::nullopt;
   }
+  const int mask = initializer->GetKwarg<int>("dir_mask", 0);
+  const int supported = core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C;
+  if ((mask & ~supported) != 0 || (mask & static_cast<int>(direction)) == 0) return std::nullopt;
   const int slots = initializer->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
-  const int depth = initializer->GetKwarg<int>("local_slot_num", slots);
+  const int local_slots = initializer->GetKwarg<int>("local_slot_num", slots);
   const int bytes = initializer->GetKwarg<int>("slot_size", 0);
   const int id = initializer->GetKwarg<int>("id", 0);
-  if (id < 0 || depth <= 0 || depth > slots || bytes <= 0) return std::nullopt;
-  return ReceiveRing{AsVarLike(initializer->args_[vector ? 0 : 1]).get(), id, depth, bytes};
+  if (id < 0 || local_slots <= 0 || local_slots > slots || bytes <= 0) return std::nullopt;
+
+  const bool c2v = direction == core_affinity::PipeDirection::C2V;
+  const auto* context = PassContext::Current();
+  const auto* backend = context ? context->TryGetBackend() : nullptr;
+  const auto* cc = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
+  int depth = local_slots;
+  if (cc && c2v) {
+    depth = backend::GetAscendC2VConsumerRingSlotCount(*cc, slots, local_slots);
+  } else if (cc && !cc->supports_local_pipe_depth) {
+    depth = slots;
+  }
+  return ReceiveRing{AsVarLike(initializer->args_[c2v ? 0 : 1]).get(), id, depth, bytes};
+}
+
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
+  const auto direction = IsOp(initializer, "system.aiv_initialize_pipe") ? core_affinity::PipeDirection::C2V
+                                                                         : core_affinity::PipeDirection::V2C;
+  return GetReceiveRing(initializer, direction);
 }
 
 AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const std::string& aic_name,
@@ -713,23 +767,29 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   };
 
   if (dir_mask & core_affinity::kDirMaskV2C) {
-    const auto v2c_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C);
-    auto v2c_reserve = CreateReserveBuffer(v2c_name, buffer_size, span);
-    aic_v2c_reserve_var = std::make_shared<Var>(v2c_name, v2c_reserve->GetType(), span);
-    setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_v2c_reserve_var, v2c_reserve, span));
-    auto v2c_import = CreateImportPeerBuffer(v2c_name, aic_name, span);
-    aiv_v2c_import_var = std::make_shared<Var>(v2c_name + "_import", v2c_import->GetType(), span);
-    setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_v2c_import_var, v2c_import, span));
+    const auto v2c_shared_id = BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C);
+    const auto v2c_var_name = func_name + "_pipe_0_v2c";
+    auto v2c_alloc = CreatePipeAlloc(MemorySpace::Mat, buffer_size, v2c_shared_id, false, std::nullopt,
+                                     std::nullopt, span);
+    aic_v2c_reserve_var = std::make_shared<Var>(v2c_var_name, v2c_alloc->GetType(), span);
+    setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_v2c_reserve_var, v2c_alloc, span));
+    auto v2c_peer_alloc =
+        CreatePipeAlloc(MemorySpace::Mat, buffer_size, v2c_shared_id, true, aic_name, std::nullopt, span);
+    aiv_v2c_import_var = std::make_shared<Var>(v2c_var_name + "_peer", v2c_peer_alloc->GetType(), span);
+    setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_v2c_import_var, v2c_peer_alloc, span));
   }
 
   if (dir_mask & core_affinity::kDirMaskC2V) {
-    const auto c2v_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V);
-    auto c2v_reserve = CreateReserveBuffer(c2v_name, buffer_size, span);
-    aiv_c2v_reserve_var = std::make_shared<Var>(c2v_name, c2v_reserve->GetType(), span);
-    setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_c2v_reserve_var, c2v_reserve, span));
-    auto c2v_import = CreateImportPeerBuffer(c2v_name, aiv_name, span);
-    aic_c2v_import_var = std::make_shared<Var>(c2v_name + "_import", c2v_import->GetType(), span);
-    setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_c2v_import_var, c2v_import, span));
+    const auto c2v_shared_id = BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V);
+    const auto c2v_var_name = func_name + "_pipe_0_c2v";
+    auto c2v_alloc = CreatePipeAlloc(MemorySpace::Vec, buffer_size, c2v_shared_id, false, std::nullopt,
+                                     std::nullopt, span);
+    aiv_c2v_reserve_var = std::make_shared<Var>(c2v_var_name, c2v_alloc->GetType(), span);
+    setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_c2v_reserve_var, c2v_alloc, span));
+    auto c2v_peer_alloc =
+        CreatePipeAlloc(MemorySpace::Vec, buffer_size, c2v_shared_id, true, aiv_name, std::nullopt, span);
+    aic_c2v_import_var = std::make_shared<Var>(c2v_var_name + "_peer", c2v_peer_alloc->GetType(), span);
+    setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_c2v_import_var, c2v_peer_alloc, span));
   }
 
   // AIC: c2v operand = import on Cube; v2c operand = reserve on Cube (matches PTO codegen order).

@@ -55,6 +55,7 @@
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -93,6 +94,9 @@ class BufferKernelSupport : public IRVisitor {
         views_(function->body_),
         indexed_(function->body_),
         tuples_(function->body_) {
+    for (const auto& root : memref_collectors::CollectLiveAllocRoots(function->body_)) {
+      if (root.used_by_pipe && root.call) pipe_alloc_calls_.insert(root.call);
+    }
     for (size_t i = 0; i < function->params_.size(); ++i) {
       const auto& param = function->params_[i];
       if (As<TensorType>(param->GetType())) {
@@ -260,7 +264,7 @@ class BufferKernelSupport : public IRVisitor {
       return;
     }
     const auto call = transform_utils::GetCallFromStmt(stmt);
-    if (cross_core_pipe::IsNativePeerSetup(call)) {
+    if (cross_core_pipe::IsNativePeerSetup(call) || (call && pipe_alloc_calls_.count(call.get()) != 0)) {
       supported &= !region_ && CheckPeerSetup(stmt, call);
       if (!supported) {
         return;
@@ -361,7 +365,8 @@ class BufferKernelSupport : public IRVisitor {
                      structural_equal(output_valid[1], rhs_valid[1]);
       }
     }
-    if (auto call = As<Call>(assign->value_); IsOp(call, "tile.alloc") && call->args_.size() == 2) {
+    if (auto call = As<Call>(assign->value_);
+        IsOp(call, "tile.alloc") && call->args_.size() == 2 && pipe_alloc_calls_.count(call.get()) == 0) {
       if (auto capacity = As<ConstInt>(call->args_[1]); capacity && capacity->value_ > 0) {
         const auto bytes = static_cast<uint64_t>(capacity->value_);
         allocation_capacities_.emplace(assign->var_.get(), bytes);
@@ -510,7 +515,7 @@ class BufferKernelSupport : public IRVisitor {
       supported = false;
       return;
     }
-    if (cross_core_pipe::IsNativePeerSetup(call)) {
+    if (cross_core_pipe::IsNativePeerSetup(call) || pipe_alloc_calls_.count(call.get()) != 0) {
       has_peer = true;
     } else if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
       has_flag = true;
@@ -742,6 +747,25 @@ class BufferKernelSupport : public IRVisitor {
   // The supported endpoint owns one ordinary C2V ring. Its setup must
   // dominate payload uses and bind the actual reserve/import SSA result.
   bool CheckPeerSetup(const StmtPtr& stmt, const CallPtr& call) {
+    if (IsOp(call, "tile.alloc")) {
+      const auto assign = As<AssignStmt>(stmt);
+      const bool is_remote = call->GetKwarg<bool>("is_remote", false);
+      const bool receive = !is_remote;
+      const auto shared_id = call->GetKwarg<std::string>("shared_id", "");
+      const auto peer_func = call->GetKwarg<std::string>("peer_func", "");
+      const auto space = call->args_.size() == 2 ? As<ConstInt>(call->args_[0]) : nullptr;
+      const auto size = call->args_.size() == 2 ? As<ConstInt>(call->args_[1]) : nullptr;
+      if (!assign || peer_address_ || shared_id.empty() || !space ||
+          static_cast<MemorySpace>(space->value_) != MemorySpace::Vec || !size || size->value_ <= 0 ||
+          receive != (core_ == FunctionType::AIV) || (is_remote && peer_func.empty())) {
+        return false;
+      }
+      peer_address_ = assign->var_.get();
+      if (receive) {
+        peer_reserve_bytes_ = static_cast<int>(size->value_);
+      }
+      return true;
+    }
     if (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer")) {
       const auto assign = As<AssignStmt>(stmt);
       const bool receive = IsOp(call, "system.reserve_buffer");
@@ -1010,6 +1034,7 @@ class BufferKernelSupport : public IRVisitor {
   std::deque<const Var*> outstanding_pops_;
   size_t peer_depth_ = 0;
   int peer_slot_bytes_ = 0;
+  std::unordered_set<const Call*> pipe_alloc_calls_;
   int peer_reserve_bytes_ = 0;
   FunctionType core_;
   std::pair<ReturnStmtPtr, ReturnStmtPtr> lane_returns_;
@@ -1092,6 +1117,12 @@ class DeviceHelperCollector : public IRVisitor {
             op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
     if (IsOp(call, "system.import_peer_buffer")) {
       imports.insert(call->GetKwarg<std::string>("peer_func", ""));
+    } else if (IsOp(call, "tile.alloc") && call->GetKwarg<bool>("is_remote", false)) {
+      const auto peer_func = call->GetKwarg<std::string>("peer_func", "");
+      if (!peer_func.empty()) {
+        peer = true;
+        imports.insert(peer_func);
+      }
     }
     Collect(call);
   }

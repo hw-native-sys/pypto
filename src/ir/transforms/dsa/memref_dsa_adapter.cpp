@@ -23,6 +23,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_allocator_policy.h"
@@ -32,6 +33,7 @@
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
+#include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
@@ -57,37 +59,62 @@ dsa::Interval ConvertLifetime(const LifetimeInterval& lifetime) {
   return {begin, std::max(begin + 1, final_read_end)};
 }
 
+const Var* IntervalBase(const VarPtr& variable) {
+  if (const auto type = As<TileType>(variable->GetType()); type && type->memref_.has_value()) {
+    return GetDefinedMemRef(type)->base_.get();
+  }
+  INTERNAL_CHECK_SPAN(As<PtrType>(variable->GetType()), variable->span_)
+      << "DSA-RP expected a TileType with MemRef or a PtrType allocation base";
+  return variable.get();
+}
+
 }  // namespace
 
 PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& allocation_plan,
-                               const MemoryAllocatorPolicy& policy,
-                               const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-                               const backend::Backend* backend) {
+                               const MemoryAllocatorPolicy& policy, const backend::Backend* backend) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
   const memref_collectors::BaseAlignment base_alignment(func->body_);
+  const auto live_roots = memref_collectors::CollectLiveAllocRoots(func->body_);
+  std::map<MemorySpace, std::vector<memref_collectors::LiveAllocRoot>> fixed_by_space;
+  for (const auto& root : live_roots) {
+    if (!root.is_remote && root.fixed_base.has_value() && root.space != MemorySpace::DDR &&
+        policy.ShouldAllocate(root.space) && root.size > 0) {
+      fixed_by_space[root.space].push_back(root);
+    }
+  }
+
   PreparedProblems problems;
   std::vector<std::optional<dsa::BufferId>> buffer_by_interval(allocation_plan.intervals.size());
   std::map<MemorySpace, std::vector<size_t>> by_space;
+  for (const auto& [space, _] : fixed_by_space) by_space.try_emplace(space);
   for (size_t i = 0; i < allocation_plan.intervals.size(); ++i) {
     const auto space = allocation_plan.intervals[i].memory_space;
     if (space != MemorySpace::DDR && policy.ShouldAllocate(space)) by_space[space].push_back(i);
   }
   for (const auto& [space, indices] : by_space) {
-    const auto reserved = reserved_end_by_space.find(space);
-    const uint64_t prefix = reserved == reserved_end_by_space.end() ? 0 : reserved->second;
     const auto alignment = [&](const LifetimeInterval& lifetime) {
-      const auto type = As<TileType>(lifetime.variable->GetType());
-      INTERNAL_CHECK_SPAN(type && type->memref_.has_value(), lifetime.variable->span_)
-          << "DSA-RP expected a tile with a MemRef";
-      return std::max(base_alignment(GetDefinedMemRef(type)->base_.get()),
+      return std::max(base_alignment(IntervalBase(lifetime.variable)),
                       policy.AlignAddress(1, lifetime.memory_space));
     };
+    uint64_t max_fixed_end = 0;
+    const auto fixed_it = fixed_by_space.find(space);
+    if (fixed_it != fixed_by_space.end()) {
+      for (const auto& root : fixed_it->second) {
+        const uint64_t base = *root.fixed_base;
+        CHECK_SPAN(policy.AlignAddress(base, space) == base, root.span)
+            << "Fixed allocation '" << root.base->name_hint_ << "' in " << MemorySpaceToString(space)
+            << " has misaligned fixed_base=" << base;
+        CHECK_SPAN(root.size <= std::numeric_limits<uint64_t>::max() - base, root.span)
+            << "Fixed allocation '" << root.base->name_hint_ << "' address overflows";
+        const uint64_t aligned_end = policy.AlignAddress(base + root.size, space);
+        max_fixed_end = std::max(max_fixed_end, aligned_end);
+      }
+    }
     uint64_t capacity = backend ? backend->GetMemSize(space) : 0;
     if (!capacity) {
-      // The prefix or a preceding buffer can end between aligned bases.
-      // Allow the largest possible gap before each buffer in any order.
-      capacity = prefix;
+      // Allow the largest possible padding gap before each movable buffer in any order.
+      capacity = max_fixed_end;
       for (size_t index : indices) {
         const auto& lifetime = allocation_plan.intervals[index];
         const auto max_padding = alignment(lifetime) - 1;
@@ -96,8 +123,23 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     }
 
     auto problem = dsa::DsaProblem::Create(capacity);
-    INTERNAL_CHECK_SPAN(problem && (!prefix || problem->Reserve({0, prefix})), func->span_)
-        << "Invalid DSA-RP capacity or reservation in " << MemorySpaceToString(space);
+    INTERNAL_CHECK_SPAN(problem.has_value(), func->span_)
+        << "Invalid DSA-RP capacity in " << MemorySpaceToString(space);
+    if (fixed_it != fixed_by_space.end()) {
+      SpaceFootprint fixed_validator(space, policy);
+      for (const auto& root : fixed_it->second) {
+        const uint64_t base = *root.fixed_base;
+        const uint64_t aligned_end = policy.AlignAddress(base + root.size, space);
+        CHECK_SPAN(aligned_end <= capacity, root.span)
+            << "Function '" << func->name_ << "': " << MemorySpaceToString(space) << " buffer usage ("
+            << aligned_end << " bytes) exceeds platform limit (" << capacity << " bytes)";
+        CHECK_SPAN(fixed_validator.ReserveFixed(base, root.size), root.span)
+            << "Overlapping fixed_base allocations in function '" << func->name_ << "' ("
+            << MemorySpaceToString(space) << "): [" << base << ", " << aligned_end << ")";
+        INTERNAL_CHECK_SPAN(problem->Reserve({base, aligned_end}), root.span)
+            << "DSA-RP rejected validated fixed_base range [" << base << ", " << aligned_end << ")";
+      }
+    }
     PreparedProblem prepared{std::move(*problem), {}, {}, {}, {}};
     for (size_t index : indices) {
       const auto& lifetime = allocation_plan.intervals[index];
@@ -106,15 +148,15 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
           << "Too many allocation identities for DSA-RP";
       const auto id = static_cast<dsa::BufferId>(local);
       const auto align = alignment(lifetime);
-      const auto memref = GetDefinedMemRef(As<TileType>(lifetime.variable->GetType()));
+      const Var* base = IntervalBase(lifetime.variable);
       INTERNAL_CHECK_SPAN(
           prepared.strict_problem.AddBuffer({id, lifetime.size, align, ConvertLifetime(lifetime)}),
           lifetime.variable->span_)
           << "Invalid DSA-RP buffer " << id;
       buffer_by_interval[index] = id;
-      const auto inserted = prepared.buffer_id_by_base.emplace(memref->base_.get(), id);
+      const auto inserted = prepared.buffer_id_by_base.emplace(base, id);
       INTERNAL_CHECK_SPAN(inserted.second, lifetime.variable->span_)
-          << "DSA-RP produced duplicate allocation identity for base '" << memref->base_->name_hint_ << "'";
+          << "DSA-RP produced duplicate allocation identity for base '" << base->name_hint_ << "'";
     }
     problems.emplace(space, std::move(prepared));
   }

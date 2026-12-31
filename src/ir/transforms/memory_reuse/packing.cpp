@@ -238,8 +238,8 @@ ReuseMap IdentifyReuseOpportunities(
     const std::map<const Var*, std::pair<int, int>>& var_liveness,
     const std::map<const Var*, std::vector<std::pair<int32_t, int32_t>>>& pipeline_membership,
     const std::set<const Var*>& pipeline_load_tiles, const std::set<const Var*>& subrange_unsafe_groups,
-    const std::map<MemorySpace, uint64_t>& reserved_end_by_space, const std::set<const Var*>& pinned_bases,
-    const FunctionPtr& func, std::vector<Diagnostic>* out_hints, const std::set<const Var*>& remote_bases) {
+    const std::set<const Var*>& pinned_bases, const FunctionPtr& func, std::vector<Diagnostic>* out_hints,
+    const std::set<const Var*>& remote_bases) {
   ReuseMap reuse_map;
   // Green builds need no provenance walk. A diagnostic constructs this index
   // once for the function and reuses it across spaces/groups: O(N log N).
@@ -253,6 +253,25 @@ ReuseMap IdentifyReuseOpportunities(
   if (buffer_context && buffer_context->GetEnableBufferIR()) {
     BufferRootCompatibility compatibility(func->body_);
     for (size_t i = 0; i < lifetimes.size(); ++i) buffer_roots[i] = compatibility.Get(lifetimes[i].variable);
+  }
+
+  std::set<const Var*> interval_bases;
+  for (const auto& iv : lifetimes) {
+    if (const Var* base = TileMemRefBase(iv.variable)) interval_bases.insert(base);
+  }
+  std::map<MemorySpace, std::vector<memref_collectors::LiveAllocRoot>> fixed_roots_by_space;
+  std::map<MemorySpace, std::vector<memref_collectors::LiveAllocRoot>> standalone_roots_by_space;
+  std::set<const Var*> fixed_bases;
+  if (func && func->body_) {
+    for (const auto& root : memref_collectors::CollectLiveAllocRoots(func->body_)) {
+      if (root.is_remote || root.space == MemorySpace::DDR || root.size == 0) continue;
+      if (root.fixed_base.has_value()) {
+        fixed_bases.insert(root.base);
+        fixed_roots_by_space[root.space].push_back(root);
+      } else if (interval_bases.count(root.base) == 0 && (root.NeedsExplicitAddr() || root.pinned)) {
+        standalone_roots_by_space[root.space].push_back(root);
+      }
+    }
   }
 
   // A declared allocation (`pl.Tile[..., pl.MemRef("name"), ...]`) has exactly the membership
@@ -791,19 +810,43 @@ ReuseMap IdentifyReuseOpportunities(
     // by lowest group id), applied unconditionally.
     if (alloc_policy) {
       const uint64_t cap = pack_be->GetMemSize(space);
-      auto rit = reserved_end_by_space.find(space);
-      const uint64_t reserved_start = rit != reserved_end_by_space.end() ? rit->second : 0;
       auto footprint = [&](const std::vector<PackedBuffer>& bufs) {
-        SpaceFootprint fp(space, *alloc_policy, reserved_start);
-        auto key = [&](const PackedBuffer& buf) {
+        SpaceFootprint fp(space, *alloc_policy);
+        if (const auto fit = fixed_roots_by_space.find(space); fit != fixed_roots_by_space.end()) {
+          for (const auto& root : fit->second) {
+            const uint64_t base = *root.fixed_base;
+            CHECK_SPAN(alloc_policy->AlignAddress(base, space) == base, root.span)
+                << "Fixed allocation '" << root.base->name_hint_ << "' in " << MemorySpaceToString(space)
+                << " has misaligned fixed_base=" << base;
+            CHECK_SPAN(fp.ReserveFixed(base, root.size), root.span)
+                << "Overlapping fixed_base allocations in function '" << (func ? func->name_ : "<unknown>")
+                << "' (" << MemorySpaceToString(space) << "): [" << base << ", "
+                << alloc_policy->AlignAddress(base + root.size, space) << ")";
+          }
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> items;
+        const auto sit = standalone_roots_by_space.find(space);
+        items.reserve((sit != standalone_roots_by_space.end() ? sit->second.size() : 0) + bufs.size());
+        if (sit != standalone_roots_by_space.end()) {
+          for (const auto& root : sit->second) {
+            items.emplace_back(base_alignment(root.base), root.size);
+          }
+        }
+        for (const PackedBuffer& buf : bufs) {
+          bool is_fixed = false;
           uint64_t align = 1;
           for (const PackedMember& member : buf.members) {
-            align =
-                std::max(align, base_alignment(TileMemRefBase(lifetimes[member.interval_index].variable)));
+            const Var* base = TileMemRefBase(lifetimes[member.interval_index].variable);
+            if (fixed_bases.count(base) != 0) {
+              is_fixed = true;
+              break;
+            }
+            align = std::max(align, base_alignment(base));
           }
-          return std::make_pair(align, buf.capacity);
-        };
-        for (const auto& placement : SpaceFootprint::OrderBuffers(bufs, key)) {
+          if (!is_fixed) items.emplace_back(align, buf.capacity);
+        }
+        for (const auto& placement : SpaceFootprint::OrderBuffers(
+                 items, [](const std::pair<uint64_t, uint64_t>& item) { return item; })) {
           (void)fp.OpenBuffer(placement.size, placement.alignment);
         }
         return fp.HighWater();
@@ -957,8 +1000,18 @@ ReuseMap IdentifyReuseOpportunities(
       // stays honest: (a) slot-bound — `slot*requested` overflows even an otherwise-empty free region, so
       // shrink to `free_cap/requested`; (b) space-pressure — it would fit alone, so the fix is to relieve the
       // co-residents, not shrink this tile (which already satisfies the per-slot bound).
-      const uint64_t reserved =
-          reserved_end_by_space.count(key.first) != 0 ? reserved_end_by_space.at(key.first) : 0;
+      uint64_t reserved = 0;
+      if (const auto fit = fixed_roots_by_space.find(key.first); fit != fixed_roots_by_space.end()) {
+        for (const auto& root : fit->second) {
+          reserved += alloc_policy != nullptr ? alloc_policy->AlignAddress(root.size, key.first) : root.size;
+        }
+      }
+      if (const auto sit = standalone_roots_by_space.find(key.first);
+          sit != standalone_roots_by_space.end()) {
+        for (const auto& root : sit->second) {
+          reserved += alloc_policy != nullptr ? alloc_policy->AlignAddress(root.size, key.first) : root.size;
+        }
+      }
       const uint64_t free_cap = cap > reserved ? cap - reserved : 0;
       // Use the *aligned* slot — the same per-buffer increment SpaceFootprint bumps by — so the slot-bound
       // vs space-pressure classification and the byte threshold match the real fit (raw `slot` under-counts

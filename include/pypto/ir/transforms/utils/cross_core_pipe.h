@@ -47,6 +47,8 @@ struct ReceiveRing {
   [[nodiscard]] int64_t StorageBytes() const { return int64_t{local_slots} * slot_bytes; }
 };
 
+/// Resolve either endpoint's ring, or the local consumer ring when no direction is specified.
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer, core_affinity::PipeDirection direction);
 std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer);
 
 std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function);
@@ -137,6 +139,17 @@ int GetPtoasImplicitSlotNum(int dir_mask);
 void ValidateGmFifoContracts(const ProgramPtr& program);
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata);
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
+/// Derive a safe PTO identifier (`[A-Za-z0-9_]`) from a `tile.alloc` `shared_id`.
+/// Escape punctuation and the escape sequence itself so distinct IDs stay distinct.
+std::string SanitizePtoIdentifier(const std::string& raw);
+
+CallPtr CreatePipeAlloc(MemorySpace space, int64_t size_bytes, const std::string& shared_id, bool is_remote,
+                        const std::optional<std::string>& peer_func, const std::optional<int>& fixed_base,
+                        const Span& span);
+
+/// Normalize all cross-core FIFO receive rings (omitted AUTO, legacy reserve/import)
+/// and legacy Mat reservations into canonical `tile.alloc` ops. Idempotent.
+ProgramPtr NormalizeCrossCorePipeStorage(const ProgramPtr& program);
 
 CallPtr CreateSystemOpCall(const std::string& op_name,
                            const std::vector<std::pair<std::string, std::any>>& kwargs, const Span& span);

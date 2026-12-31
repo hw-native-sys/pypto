@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -228,13 +229,23 @@ class LoopResidencyInventory : public IRVisitor {
   }
 
  protected:
+  static bool HasExplicitMatReservation(const CallPtr& call) {
+    if (!call) return false;
+    if (IsOp(call, "system.reserve_buffer")) return true;
+    // Before ExpandMixedKernel normalizes omitted-buffer Tile FIFOs into
+    // tile.alloc, a V2C aic_initialize_pipe reserves L1 Mat storage just like
+    // reserve_buffer and must prevent residency from over-hoisting into L1.
+    return IsOp(call, "system.aic_initialize_pipe") && op_predicates::IsTilePipeInitializer(call) &&
+           (call->GetKwarg<int>("dir_mask", 0) & core_affinity::kDirMaskV2C) != 0;
+  }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (current_loop_ && op->var_) {
       defining_loop_[op->var_.get()] = current_loop_;
     }
     RecordOwnedTileFootprint(op->var_, op->value_);
     RecordDefinition(op);
-    if (auto call = As<Call>(op->value_); call && IsOp(call, "system.reserve_buffer")) {
+    if (HasExplicitMatReservation(As<Call>(op->value_))) {
       has_explicit_reservation_ = true;
     }
     IRVisitor::VisitStmt_(op);
@@ -261,7 +272,7 @@ class LoopResidencyInventory : public IRVisitor {
   }
 
   void VisitStmt_(const EvalStmtPtr& op) override {
-    if (auto call = As<Call>(op->expr_); call && IsOp(call, "system.reserve_buffer")) {
+    if (HasExplicitMatReservation(As<Call>(op->expr_))) {
       has_explicit_reservation_ = true;
     }
     IRVisitor::VisitStmt_(op);

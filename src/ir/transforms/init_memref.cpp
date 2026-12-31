@@ -65,6 +65,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -73,8 +74,6 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/reg_memory_analysis.h"
-#include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
-#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/simplify.h"
@@ -90,11 +89,11 @@ namespace ir {
 
 namespace {
 
-// Each function has its own Ptr for a Group reservation. Repeated imports and
-// direct SSA aliases resolve to the same local allocation, independent of dtype.
+// Each function has its own Ptr for a Group reservation (normalized to tile.alloc).
+// Direct SSA aliases resolve to the same local allocation, independent of dtype.
 class ReservedMatStorage {
  public:
-  void Track(const VarPtr& var, ExprPtr& value, const ProgramPtr& program) {
+  void Track(const VarPtr& var, ExprPtr& value, const ProgramPtr& /*program*/) {
     if (!As<PtrType>(var->GetType())) return;
     if (auto source = AsVarLike(value)) {
       auto it = roots_.find(source.get());
@@ -102,30 +101,12 @@ class ReservedMatStorage {
       return;
     }
     auto call = As<Call>(value);
-    if (IsOp(call, "system.reserve_buffer")) {
-      roots_[var.get()] = MakeRoot(var, call->GetKwarg<int>("size"));
-    } else if (IsOp(call, "system.import_peer_buffer")) {
-      const auto owner = call->GetKwarg<std::string>("peer_func");
-      const auto name = call->GetKwarg<std::string>("name");
-      auto& root = imports_[{owner, name}];
-      if (!root) {
-        auto func = program->GetFunction(owner);
-        CHECK_SPAN(func, call->span_) << "Unknown reservation owner " << owner;
-        ReserveBufferCollector collector;
-        collector.VisitStmt(func->body_);
-        for (const auto& decl : collector.GetReserveBuffers()) {
-          if (decl.call->GetKwarg<std::string>("name") == name &&
-              decl.call->GetKwarg<bool>("as_ptr", false)) {
-            root = MakeRoot(var, decl.size);
-            break;
-          }
-        }
-        CHECK_SPAN(root, call->span_) << "Missing Ptr reservation " << name;
+    if (IsOp(call, "tile.alloc") && call->args_.size() >= 2) {
+      auto space = As<ConstInt>(call->args_[0]);
+      auto size = As<ConstInt>(call->args_[1]);
+      if (space && static_cast<MemorySpace>(space->value_) == MemorySpace::Mat && size && size->value_ > 0) {
+        roots_[var.get()] = MakeRoot(var, size->value_);
       }
-      // PTOAS requires (name, peer_func) to be unique within a function.
-      // Reuse the first import's SSA value as well as its allocation identity.
-      if (root->base_ != var) value = root->base_;
-      roots_[var.get()] = root;
     }
   }
 
@@ -172,7 +153,6 @@ class ReservedMatStorage {
     return std::make_shared<MemRef>(var, int64_t{0}, static_cast<uint64_t>(size), var->span_);
   }
   std::map<const Var*, MemRefPtr> roots_;
-  std::map<std::pair<std::string, std::string>, MemRefPtr> imports_;
   std::map<const Var*, std::map<std::pair<int64_t, uint64_t>, MemRefPtr>> windows_;
 };
 
@@ -191,7 +171,7 @@ class BorrowedTileRoots {
     const auto call = As<Call>(value);
     if (op_predicates::IsTPop(call)) return result.get();
     if (IsOp(call, "tile.bind_reserved_mat") && call->args_.size() == 2) {
-      // The scalar declaration identifies the storage. Each result still keeps
+      // The allocation handle identifies the storage. Each result still keeps
       // its own descriptor, including its dtype and physical NZ extent.
       auto address = AsVarLike(call->args_.front());
       if (auto root = Find(address)) return root;
@@ -201,13 +181,13 @@ class BorrowedTileRoots {
   }
 
   void TrackAddress(const VarPtr& result, const ExprPtr& value) {
-    if (!As<ScalarType>(result->GetType())) return;
+    if (!As<ScalarType>(result->GetType()) && !As<PtrType>(result->GetType())) return;
     const auto call = As<Call>(value);
     if (IsOp(call, "system.import_peer_buffer")) {
       auto key =
           std::make_pair(call->GetKwarg<std::string>("peer_func", ""), call->GetKwarg<std::string>("name"));
       Bind(result, imports_.try_emplace(key, result.get()).first->second);
-    } else if (IsOp(call, "system.reserve_buffer")) {
+    } else if (IsOp(call, "system.reserve_buffer") || IsOp(call, "tile.alloc")) {
       Bind(result, result.get());
     } else if (AsVarLike(value)) {
       BindAlias(result, value);
@@ -2055,8 +2035,8 @@ void FinalizeFunctionAllocs(PreparedFunction& pf) {
   const auto& memrefs = collector.memrefs;
   if (memrefs.empty()) return;
 
-  // Deduplicate by base_ Ptr — one alloc per unique base
-  auto seen_bases = cross_core_pipe::CollectReservedMatBases(pf.func->body_);
+  // Deduplicate by base_ Ptr — skip every already-materialized alloc (FIFO, Mat, printed IR).
+  auto seen_bases = memref_collectors::CollectExistingAllocBases(pf.func->body_);
   std::vector<StmtPtr> alloc_stmts;
   alloc_stmts.reserve(memrefs.size());
   for (const auto& [memref, memory_space] : memrefs) {
@@ -2105,8 +2085,22 @@ namespace pass {
  */
 Pass InitMemRef() {
   return CreateProgramPass(
-      [](const ProgramPtr& program) {
+      [](const ProgramPtr& input_program) {
         return_lineage::ScopedTraceCache lineage_cache;
+        // Idempotent fallback for pipelines/tests that invoke InitMemRef without ExpandMixedKernel.
+        ProgramPtr program = cross_core_pipe::NormalizeCrossCorePipeStorage(input_program);
+        for (const auto& [_, fn] : program->functions_) {
+          if (!fn || !fn->body_ || !IsInCoreType(fn->func_type_)) continue;
+          for (const auto& root : memref_collectors::CollectLiveAllocRoots(fn->body_)) {
+            const int kinds = static_cast<int>(root.used_by_tile_memref) +
+                              static_cast<int>(root.used_by_pipe) +
+                              static_cast<int>(root.used_by_reserved_mat);
+            CHECK_SPAN(kinds <= 1, root.span)
+                << "tile.alloc '" << root.base->name_hint_ << "' in '" << fn->name_
+                << "' cannot be shared across multiple consumer kinds (Tile MemRef, initialize_pipe, "
+                   "tile.bind_reserved_mat)";
+          }
+        }
         const auto* ctx = PassContext::Current();
         const backend::Backend* target = nullptr;
         if (backend::BackendConfig::IsConfigured()) {

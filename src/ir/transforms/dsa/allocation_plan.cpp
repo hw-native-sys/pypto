@@ -28,6 +28,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
+#include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 
@@ -38,14 +39,24 @@ namespace dsa_adapter {
 AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   LifetimeAnalysisResult analysis = AnalyzeAllocationLifetimes(func);
   const AllocationConstraintAnalysis constraints = AnalyzeAllocationConstraints(func, analysis, "DSA-RP");
+  const auto live_roots = memref_collectors::CollectLiveAllocRoots(func->body_);
+
+  std::set<const Var*> fixed_bases;
+  for (const auto& root : live_roots) {
+    if (!root.is_remote && root.fixed_base.has_value()) {
+      fixed_bases.insert(root.base);
+    }
+  }
 
   AllocationPlan plan;
-  plan.intervals.reserve(analysis.lifetimes.size());
+  plan.intervals.reserve(analysis.lifetimes.size() + live_roots.size());
   for (LifetimeInterval& lifetime : analysis.lifetimes) {
     const auto memref = GetTypeMemRef(lifetime.variable->GetType());
-    if (memref.has_value() && memref.value() &&
-        constraints.remote_allocation_bases.count(memref.value()->base_.get()) != 0) {
-      continue;
+    if (memref.has_value() && memref.value()) {
+      const Var* base = memref.value()->base_.get();
+      if (constraints.remote_allocation_bases.count(base) != 0 || fixed_bases.count(base) != 0) {
+        continue;
+      }
     }
     plan.intervals.push_back(std::move(lifetime));
   }
@@ -53,7 +64,9 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   // DSA places a physical allocation identity. Its extent must cover every
   // mandatory alias/view and the full author-declared allocation, not merely
   // the representative tile.
+  int max_point = 0;
   for (LifetimeInterval& interval : plan.intervals) {
+    max_point = std::max(max_point, interval.last_use_point);
     uint64_t allocation_size = interval.size;
     const auto sharing = analysis.var_sharing_groups.find(interval.variable);
     if (sharing != analysis.var_sharing_groups.end()) {
@@ -74,7 +87,6 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
     interval.size = allocation_size;
   }
-  const auto& intervals = plan.intervals;
 
   // Pair-producing analyses are indexed by pipeline group, statement point,
   // or MemRef base. Their cost is O(N log N + E log E), where E counts
@@ -92,14 +104,36 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
 
   std::unordered_map<const Var*, size_t> base_to_index;
   std::vector<size_t> pinned_intervals;
-  for (size_t index = 0; index < intervals.size(); ++index) {
-    const auto memref = GetTypeMemRef(intervals[index].variable->GetType());
+  for (size_t index = 0; index < plan.intervals.size(); ++index) {
+    const auto memref = GetTypeMemRef(plan.intervals[index].variable->GetType());
     if (!memref.has_value() || !memref.value()) continue;
     base_to_index[memref.value()->base_.get()] = index;
     if (constraints.declared_allocation_bases.count(memref.value()->base_.get()) != 0) {
       pinned_intervals.push_back(index);
     }
   }
+
+  // Add full-function-lifetime pinned intervals for movable owner tile.alloc roots
+  // without static TileType members (e.g. pure-FIFO rings). Fixed-base roots are
+  // reserved directly in DsaProblem::Reserve, and remote proxies cost 0 B locally.
+  for (const auto& root : live_roots) {
+    if (root.is_remote || root.fixed_base.has_value() || root.space == MemorySpace::DDR || root.size == 0) {
+      continue;
+    }
+    if (!root.pinned && root.shared_id.empty()) continue;
+    if (base_to_index.count(root.base) != 0) continue;
+    const size_t new_index = plan.intervals.size();
+    LifetimeInterval root_interval;
+    root_interval.variable = root.base_var;
+    root_interval.def_point = 0;
+    root_interval.last_use_point = max_point;
+    root_interval.memory_space = root.space;
+    root_interval.size = root.size;
+    plan.intervals.push_back(std::move(root_interval));
+    base_to_index[root.base] = new_index;
+    pinned_intervals.push_back(new_index);
+  }
+  const auto& intervals = plan.intervals;
 
   // An author-declared allocation is closed: only values explicitly bound to
   // its base may occupy it. This explicit-pair model is output-sensitive.

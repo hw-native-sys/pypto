@@ -1789,26 +1789,49 @@ def _extract_group_member_names(
 def _extract_peer_function_names(
     func: _ir_core.Function,
 ) -> list[str]:
-    """Extract peer function names referenced by import_peer_buffer ops."""
+    """Extract peer function names referenced by remote tile.alloc or import_peer_buffer ops."""
     peer_names: list[str] = []
     seen_names: set[str] = set()
-    stmts = _ir_core.flatten_to_stmts(func.body)
-    for stmt in stmts:
+    import_op = _ir_core.get_op("system.import_peer_buffer").name
+    alloc_op = _ir_core.get_op("tile.alloc").name
+
+    def _walk(stmt: _ir_core.Stmt | None) -> None:
+        if stmt is None:
+            return
+        if isinstance(stmt, _ir_core.SeqStmts):
+            for child in stmt.stmts:
+                _walk(child)
+            return
+        if isinstance(stmt, _ir_core.IfStmt):
+            _walk(stmt.then_body.stmts)
+            if stmt.has_else():
+                _walk(stmt.else_body.stmts)
+            return
+        if isinstance(stmt, (_ir_core.ForStmt, _ir_core.WhileStmt)):
+            _walk(stmt.body.stmts)
+            return
         call = None
         if isinstance(stmt, _ir_core.EvalStmt):
             call = stmt.expr
         elif isinstance(stmt, _ir_core.AssignStmt):
             call = stmt.value
         if not isinstance(call, _ir_core.Call):
-            continue
+            return
         op = getattr(call, "op", None)
-        if not isinstance(op, _ir_core.Op) or op.name != _ir_core.get_op("system.import_peer_buffer").name:
-            continue
+        if not isinstance(op, _ir_core.Op):
+            return
         kwargs = getattr(call, "kwargs", {}) or {}
-        peer_func = kwargs.get("peer_func", "")
+        if op.name == import_op:
+            peer_func = kwargs.get("peer_func", "")
+        elif op.name == alloc_op and kwargs.get("is_remote", False):
+            peer_func = kwargs.get("peer_func", "")
+        else:
+            return
         if peer_func and peer_func not in seen_names:
             peer_names.append(peer_func)
             seen_names.add(peer_func)
+
+    _walk(func.body)
     return peer_names
 
 
