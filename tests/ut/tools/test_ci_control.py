@@ -927,7 +927,7 @@ def test_workflow_wiring_covers_every_full_job(control):
             "pypto-repository": "${{ github.repository }}",
             "pypto-revision": "${{ needs.changes.outputs.checkout_sha }}",
         }
-        assert guard["permissions"] == {"contents": "read"}
+        assert guard["permissions"] == {"contents": "read", "pull-requests": "read"}
         assert "needs.changes.outputs.ptoas_version_changed == 'true'" in guard["if"]
     # The full aggregate itself is not the required context: it is attached to
     # main in dispatch runs. Only trusted control jobs write the PR status.

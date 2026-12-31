@@ -1286,6 +1286,15 @@ class TypeResolver:
     def resolve_decl_offset(self, value: ast.expr, span: "ir.Span") -> int:
         """Declared offsets are constants, unlike the physical offsets in lowered IR."""
         success, offset = self.expr_evaluator.try_eval_expr(value)
+        if success and isinstance(offset, Scalar) and not offset._annotation_only:
+            offset = offset.expr
+        if (
+            success
+            and isinstance(offset, ir.ConstInt)
+            and isinstance(offset.type, ir.ScalarType)
+            and offset.type.dtype.is_int()
+        ):
+            offset = int(offset.value)
         if not success or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ParserTypeError(
                 f"MemRef offset must be a non-negative integer constant, got {ast.unparse(value)}",

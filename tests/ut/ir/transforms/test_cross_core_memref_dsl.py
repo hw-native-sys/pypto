@@ -758,6 +758,21 @@ class TileSugarViews:
         ),
         (
             "buf = pl.MemRef(pl.Mem.Vec)\n"
+            "        _t = buf.tile([16, 16], pl.FP32, offset=pl.const(-32, pl.INT64))",
+            "non-negative integer",
+        ),
+        (
+            "buf = pl.MemRef(pl.Mem.Vec)\n"
+            "        _t = buf.tile([16, 16], pl.FP32, offset=pl.const(True, pl.BOOL))",
+            "non-negative integer",
+        ),
+        (
+            "buf = pl.MemRef(pl.Mem.Vec)\n"
+            "        _t = buf.tile([16, 16], pl.FP32, offset=pl.const(1.5, pl.FP32))",
+            "non-negative integer",
+        ),
+        (
+            "buf = pl.MemRef(pl.Mem.Vec)\n"
             "        _t = buf.tile(\n"
             "            [16, 16], pl.FP32, view=pl.TileView(valid_shape=[8, 8]), valid_shape=[8, 8]\n"
             "        )",
