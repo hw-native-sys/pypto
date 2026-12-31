@@ -58,7 +58,7 @@ class KernelCompiler:
 
     _sanitizers = ""
 
-    def __init__(self, platform: str = "a2a3"):
+    def __init__(self, platform: str = "a2a3", *, inline_vf: bool | None = None):
         """Load SDK metadata and the per-process compiler timeout in seconds.
 
         ``PYPTO_COMPILER_TIMEOUT`` defaults to 900 seconds and must be positive
@@ -74,7 +74,7 @@ class KernelCompiler:
         if not math.isfinite(self._timeout_s) or self._timeout_s <= 0:
             raise ValueError(f"PYPTO_COMPILER_TIMEOUT must be positive finite seconds, got {timeout!r}")
         self.platform = platform
-        self._inline_vf = inline_vf_enabled(platform)
+        self._inline_vf = inline_vf_enabled(platform) if inline_vf is None else platform == "a5" and inline_vf
         self.sdk = _SimplerCompilerSDK(platform)
         self._sanitizers = self._sanitizers or getattr(self.sdk, "_sanitizers", "")
         if self._sanitizers:

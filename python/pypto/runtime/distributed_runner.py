@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast
 import numpy as np
 import torch
 
+from pypto._environment import inline_vf_scope
 from pypto.ir.param_info import ParamInfo
 
 from . import _ring_config, tensor_arg
@@ -568,9 +569,10 @@ def _assemble_chip_callables(
             # heavy device_runner → simpler toolchain import.
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-            chip_callable, chip_runtime, chip_runtime_config = _compile_and_assemble(
-                chip_dir, compiled.platform, spmd_variants=chip_callables
-            )
+            with inline_vf_scope(vars(compiled).get("_inline_vf")):
+                chip_callable, chip_runtime, chip_runtime_config = _compile_and_assemble(
+                    chip_dir, compiled.platform, spmd_variants=chip_callables
+                )
             chip_callables[chip_dir.name] = chip_callable
             enable_sdma = enable_sdma or bool(chip_runtime_config.get("enable_sdma", False))
             if runtime_name is None:

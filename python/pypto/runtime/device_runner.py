@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from pypto._environment import inline_vf_enabled
 from pypto._external_source import external_source_digest, kernel_binary_cache_path
 from pypto._target import _normalize_device_id
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
@@ -656,7 +657,8 @@ def _compile_and_assemble_locked(
     pto_isa_root = ensure_pto_isa_root()
 
     # Create compiler
-    compiler = KernelCompiler(platform=platform)
+    # Resolve the request policy before the compiler is shared with worker threads.
+    compiler = KernelCompiler(platform=platform, inline_vf=inline_vf_enabled(platform))
 
     # Generated binaries include runtime and PTO-ISA headers. A runtime bump can
     # therefore make both cache/*.bin and source-adjacent .so/.o files ABI

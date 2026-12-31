@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
 import torch
 
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
+from pypto._environment import inline_vf_enabled, inline_vf_scope
 from pypto._target import (
     ExecutionMode,
     _normalize_device_id,
@@ -361,6 +362,7 @@ class DistributedCompiledProgram:
             if execution_mode is None
             else _platform_string(*_resolve_target(backend_type, execution_mode, platform))
         )
+        self._inline_vf = inline_vf_enabled(self._platform)
         # Fresh compiles can receive the caller's mutable device list. The
         # reload path already owns its configuration.
         dc = distributed_config if distributed_config is not None else DistributedConfig()
@@ -612,7 +614,8 @@ class DistributedCompiledProgram:
         else:
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
+            with inline_vf_scope(self._inline_vf):
+                chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
         return SimplerCallable(chip, runtime)
 
     @property

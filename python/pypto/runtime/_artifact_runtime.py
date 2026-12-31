@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._artifact_contract import ArtifactExecutionMode
+from pypto._environment import inline_vf_enabled, inline_vf_scope
 from pypto.jit._artifact_manifest import ArtifactState, BuildKind, read_manifest
 from pypto.jit.artifact_cache import ArtifactHandle, ArtifactStore
 
@@ -37,6 +38,7 @@ class ArtifactRuntime:
         self.store = store
         self.handle = handle
         self.platform = platform
+        self._inline_vf = inline_vf_enabled(platform)
         self.run_directory = run_directory
         self.directory = handle.directory
         self._lock = threading.Lock()
@@ -72,7 +74,8 @@ class ArtifactRuntime:
                     from ._artifact_sources import validate_generated_sources  # noqa: PLC0415
 
                     validate_generated_sources(directory, handle.spec.build_kind)
-                    prepare_prebuilt(directory, self.platform, handle.spec.build_kind)
+                    with inline_vf_scope(self._inline_vf):
+                        prepare_prebuilt(directory, self.platform, handle.spec.build_kind)
 
                 result = self.store.get_or_build(handle.key, spec, build)
                 if result.handle is not None:

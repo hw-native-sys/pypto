@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pypto._artifact_contract import ExecutionCapabilities
+from pypto._environment import inline_vf_enabled, inline_vf_scope
 
 from ._artifact_metadata import ArtifactMetadata
 
@@ -34,6 +35,7 @@ class CompiledArtifact:
     ) -> None:
         self.output_dir = Path(output_dir).resolve()
         self.platform = platform
+        self._inline_vf = inline_vf_enabled(platform)
         self.metadata = metadata
         self._artifact_runtime: ArtifactRuntime | None = None
         self._chip_callable: Any = None
@@ -59,7 +61,8 @@ class CompiledArtifact:
             if self._artifact_runtime is None:
                 from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
-                cc, rn, rc = _compile_and_assemble(self.output_dir, self.platform)
+                with inline_vf_scope(self._inline_vf):
+                    cc, rn, rc = _compile_and_assemble(self.output_dir, self.platform)
             else:
                 cc, rn, rc = self._artifact_runtime.load()["."]
             self._runtime_name, self._runtime_config = rn, rc

@@ -10,6 +10,9 @@
 """Environment policies shared by cache discovery and compilation consumers."""
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 # Supported deployments use injection for allocation/observation, without
@@ -26,11 +29,25 @@ _PROBE_IGNORED_ENV = (
     "LD_PROFILE_OUTPUT",
 )
 _DISABLED_VALUES = frozenset(("0", "false", "no"))
+_INLINE_VF: ContextVar[bool | None] = ContextVar("pypto_inline_vf", default=None)
 
 
 def inline_vf_enabled(platform: str) -> bool:
     """Keep the experimental VF link policy identical for JIT discovery and device compilation."""
-    return platform == "a5" and os.environ.get("PYPTO_INLINE_VF") == "1"
+    if platform != "a5":
+        return False
+    captured = _INLINE_VF.get()
+    return os.environ.get("PYPTO_INLINE_VF") == "1" if captured is None else captured
+
+
+@contextmanager
+def inline_vf_scope(enabled: bool | None = None) -> Iterator[None]:
+    """Snapshot a request's policy or restore it for a deferred build, without changing process state."""
+    token = _INLINE_VF.set(inline_vf_enabled("a5") if enabled is None else enabled)
+    try:
+        yield
+    finally:
+        _INLINE_VF.reset(token)
 
 
 def toolchain_probe_env(*, c_locale: bool = False) -> dict[str, str]:
