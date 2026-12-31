@@ -43,6 +43,15 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
   表示 Acc 写入 NZ 格式 GM 的最大列数，910 和 950 均为 4095。
   `AscendFixpipeSpec` 描述写回转换模式，包括 950 上带系数的 FP32 到 FP32 TSTORE
   （不适用于 TMOV、TINSERT 或 TEXTRACT）。
+- `OpCostModel` 让 `EstimateOpCost(call, backend)` 复用同一套标定参数。
+  返回值中的管线和周期数可以分别缺省。视图的本地工作量可以为零。
+  耗时未知的指令仍可能有已知管线，调用方需保留它的访存和顺序约束。
+  调度与等待时间由调用方处理。
+  `EstimateInPlaceCopySavings` 返回同一份估价中的拷贝耗时。
+  `tile.fillpad` 只拷贝有效矩形，两种执行方式都要写入填充区。
+  原地复用是否合法由调用方判断。
+  `EstimateFunctionCallCost` 按不同的 UB 实参近似估计 950 上独立 VF 函数的搬运量，
+  不推断函数体中的指令条数。
 - `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
   传输视图与消费者环槽位规划函数显式接收该规格。
 - `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`

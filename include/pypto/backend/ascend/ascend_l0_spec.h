@@ -20,9 +20,8 @@
 
 namespace pypto::backend {
 
-/// One device calibration for instruction work, in core cycles. The L0
-/// chooser counts issued instructions. Scheduling accounts for dependencies
-/// and overlap separately. The defaults are the A2/A3 device calibration.
+/// Device calibration for instruction work and tiled matmul estimates in
+/// core cycles. The defaults are the A2/A3 device calibration.
 struct AscendL0CostModel {
   enum class Profile { A2A3, A5 };
   enum class DrainTarget { Nd, Nz, Mat };
@@ -40,20 +39,54 @@ struct AscendL0CostModel {
   int drain_c0_bytes = 32;
 
   int mad_head_cycles = 21;
+  /// Optional initial-product startup cost when distinct from accumulation.
+  /// Unset reuses `mad_head_cycles` for both plain matmul and matmul_acc.
+  std::optional<int> mad_init_head_cycles = std::nullopt;
   int mad_k_fractal_bytes = 32;
   int mad_fp32_passes = 2;
   int mad_min_long_side = 1;
 
-  /// Dense GM transfers. Rows distinguish narrow repeated loads from a
-  /// contiguous row with the same payload. Accumulator stores use DrainCycles.
-  /// Unsupported routes return nullopt even for an empty transfer.
+  /// Logical work for one candidate. The chooser supplies legal tile dimensions
+  /// and loop constraints. This model never queries device capacity or ranks plans.
+  struct MatmulShape {
+    int64_t m, n, k;
+  };
+  enum class PanelReuse { ChooseCheaper, HoldLeft, HoldRight, StreamBoth };
+  struct MatmulPlan {
+    MatmulShape problem;
+    MatmulShape tile;
+    int64_t bytes_a, bytes_b, bytes_c;
+    int64_t repetitions;  ///< Zero denotes an unknown trip count. Price one reduction block.
+    PanelReuse reuse;
+    DrainTarget target;
+    bool read_c;
+    bool double_buffer_c;
+    bool price_store_edges;
+  };
+  struct MatmulCost {
+    int64_t cycles;
+    double load_cycles;
+    int64_t traffic_bytes;
+    int64_t padded_compute;
+  };
+
+  /// Traversal also determines which operand is subject to nested buffering limits.
+  [[nodiscard]] bool PreferRowsOuter(const MatmulPlan& plan) const;
+  [[nodiscard]] MatmulCost EstimateMatmul(const MatmulPlan& plan) const;
+
+  /// GM transfers. Pass the physical distance between consecutive GM row
+  /// starts in bytes when known. Zero retains the dense estimate. Accumulator
+  /// stores use DrainCycles. Unsupported routes return nullopt.
   [[nodiscard]] std::optional<double> GmTransferCycles(ir::MemorySpace source, ir::MemorySpace destination,
-                                                       uint64_t bytes, int64_t rows) const;
+                                                       uint64_t bytes, int64_t rows,
+                                                       uint64_t gm_row_stride = 0) const;
   /// Total payload over count Mat-to-L0 instructions, including issue costs.
   [[nodiscard]] double MoveCycles(ir::MemorySpace destination, double bytes, int64_t count = 1) const;
-  [[nodiscard]] int64_t MadCycles(int64_t m, int64_t k, int64_t n, int64_t input_bits) const;
+  [[nodiscard]] int64_t MadCycles(int64_t m, int64_t k, int64_t n, int64_t input_bits,
+                                  bool init_product = false) const;
   [[nodiscard]] double DrainCycles(int64_t m, int64_t n, int64_t accumulator_bytes, DrainTarget target) const;
-  /// Dense vector tile. Calibrated for 16- and 32-bit lanes only.
+  /// Dense vector tile. Elementwise operations extrapolate by storage bytes.
+  /// Special operations and reductions require calibrated 16- or 32-bit lanes.
   [[nodiscard]] std::optional<double> VectorCycles(VectorOp op, int64_t rows, int64_t cols,
                                                    DataType dtype) const;
 };

@@ -51,6 +51,16 @@ Both targets register the following contracts in `backend/ascend/`.
   store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on both 910 and 950.
   `AscendFixpipeSpec` describes the writeback conversion modes, including
   scaled FP32-to-FP32 TSTORE on 950 (not TMOV, TINSERT or TEXTRACT).
+- `OpCostModel` exposes the same calibration through `EstimateOpCost(call, backend)`.
+  The result carries an optional pipe and an optional cycle count. A view
+  can have zero local work. An unpriced instruction can still have a known
+  pipe. Preserve its access and ordering constraints. Scheduling and waits
+  are outside the estimate.
+  `EstimateInPlaceCopySavings` returns the copy component of this estimate.
+  For `tile.fillpad` only the valid rectangle is copied. The padding writes
+  remain in both forms. Callers decide whether aliasing is legal.
+  `EstimateFunctionCallCost` uses distinct UB arguments to approximate traffic
+  for an outlined 950 VF. It does not infer the VF instruction count.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.
