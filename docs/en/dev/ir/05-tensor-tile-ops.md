@@ -266,15 +266,15 @@ The deduced result `TileView` splits by field:
 
 | Field | Source of the result value |
 | ----- | -------------------------- |
-| `blayout` / `slayout` | The **destination** space's implicit layout wherever it has one of its own (`Mat`, `Acc`, `Left`, `Right`, `LeftScale`, `RightScale`); for the flat spaces (`Vec`, `Bias`, …) the source tile's effective layout carries over. A `blayout` / `slayout` kwarg overrides either |
+| `blayout` / `slayout` | `Vec`, `Bias`, `DDR` and `ScalarLocal` inherit both orders from the source. Other destinations use their transfer layout. Explicit arguments override each order independently, subject to the destination's restrictions |
 | `fractal` | The **destination** space's boxing granularity: `Acc` (L0C, NZ-boxed) is 1024, MX scale tiles are 32, everything else 512. A byte-valued MX-scale Vec-to-Vec reorder or Vec-to-Mat cross-core staging move is the narrow exception: it preserves the source's 32-byte scale boxes |
 | `valid_shape` / `pad` | Carried over from the source |
 | `stride` / `start_offset` | Dropped — the destination is a dense buffer |
 
-The layout comes from the destination because it describes how that buffer is
-boxed; `tile_view_semantics::GetImplicitTileLayout` supplies it. `Right` needs a
-local override — L0B requires `blayout=row_major` even for an `[N, 1]` shape,
-whose implicit `blayout` is `col_major`.
+The destination space determines whether to inherit the source order, even
+for a column vector. For example, moving a ZN `[N, 1]` tile to `Vec` preserves
+ZN despite the DN shape default. For `Right`, L0B requires ZN even for
+`[N, 1]`. The `Scaling` control row requires ND.
 
 `tile.move` stamps the destination `memory_space` itself (see the `TileType`
 contract in [Types](02-types.md#tiletype)), so a result view matching the
@@ -355,13 +355,13 @@ free axis, the free axis itself on the symbolic path (its dimension must be
 provably wide enough), and — once the region cuts into more than one run — each
 run's volume. Anything less is rejected rather than guessed.
 
-An **identity** `tile.reshape` — one whose target shape equals the source's —
-additionally keeps the source's layout triple (`blayout` / `slayout` / `fractal`) and its
-resolved memory space, instead of re-deriving the layout from the shape. Re-deriving
-yields the space-agnostic flat layout, which `NormalizeImplicitTileView` rescues only for
-a view that collapses; an Acc box that is narrowed, padded, or declared `compact` never
-collapses, so the flat layout would stick and its reader would walk L0C as a plain
-row-major buffer (issue #2470).
+An **identity** `tile.reshape` (same source and target shape) preserves the
+memory space, layout (`blayout`, `slayout`, `fractal`), padding, compact mode,
+stride and start offset. It still recomputes `valid_shape` using the rules
+above. For example, an empty region with `valid_shape=[0, 5]` becomes
+`[0, 0]` even when the tile shape is unchanged. Inferring layout from shape
+alone can make a reader treat a narrowed, padded or compact Acc tile as a
+flat row-major buffer (issue #2470).
 
 **Data Flow:** `TensorType (DDR) → tile.load → TileType (Unified Buffer) → tile.{ops} → TileType → tile.store → TensorType (DDR)`
 

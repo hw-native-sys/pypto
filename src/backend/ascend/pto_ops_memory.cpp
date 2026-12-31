@@ -167,9 +167,15 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
     if (!length || length->value_ <= 1 || !ir::IsConstValue(tile->shape_[1 - axis], 1)) return;
     pitch = length->value_;
   }
-  const auto transfer_type = codegen::FormatTileBufTypeString(
-      "vec", codegen.GetTypeString(tile->dtype_), column ? *pitch : 1, column ? 1 : *pitch, layout,
-      view.slayout, view.fractal, view.pad, view.compact, 1, 1);
+  const codegen::TileTypeComponents transfer{codegen.GetTypeString(tile->dtype_),
+                                             column ? *pitch : 1,
+                                             column ? 1 : *pitch,
+                                             {layout, view.slayout, view.fractal},
+                                             view.pad,
+                                             view.compact,
+                                             1,
+                                             1};
+  const auto transfer_type = codegen::FormatTileBufTypeString("vec", transfer);
   const auto alias = codegen.NewNamedTemp("singleton_transfer");
   codegen.RegisterTileViewName(alias, value);
   codegen.Emit(alias + " = pto.treshape " + value + " : " + type + " -> " + transfer_type);

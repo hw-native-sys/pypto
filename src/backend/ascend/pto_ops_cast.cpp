@@ -109,10 +109,7 @@ std::string EnsureDirectFp4CastView(const ir::ExprPtr& expr, codegen::PTOCodegen
     components.v_row = rows->value_;
     components.v_row_dynamic = false;
   }
-  const auto type = codegen::FormatTileBufTypeString(
-      "vec", components.dtype_str, components.rows, components.cols, components.blayout, components.slayout,
-      components.fractal, components.pad, components.compact, components.v_row, components.v_col,
-      components.v_row_dynamic, components.v_col_dynamic);
+  const auto type = codegen::FormatTileBufTypeString("vec", components);
   const auto view = codegen.NewNamedTemp(name_hint);
   const auto operand = codegen.GetExprAsCode(expr);
   if (const auto* subview = codegen.GetSubviewMaterialization(operand)) {

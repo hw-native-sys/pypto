@@ -632,7 +632,7 @@ class TestHashTypeLadderParity:
 
         ``start_offset`` carries no non-null invariant: the C++ default ctor
         leaves it unset, ``pl.TileView(...)`` defaults it to ``None``, and
-        ``IsImplicitPrintedTileView`` reads non-null as "explicit offset".
+        ``IsImplicitTileView`` reads non-null as "explicit offset".
         ``EqualType`` compares it through the null-tolerant ``Equal(...)``, so
         ``HashType``'s ``INTERNAL_CHECK`` used to abort on a ``TileType`` that
         ``structural_equal`` reported equal to itself.

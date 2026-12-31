@@ -669,29 +669,30 @@ def _has_printable_tile_view(
     """Return whether a TileView carries non-default metadata in Python text form."""
     if tile_view is None:
         return False
-    if tile_view.valid_shape and not _shape_exprs_match(tile_view.valid_shape, shape):
+    valid_shape = tile_view.valid_shape
+    if valid_shape and not _shape_exprs_match(valid_shape, shape):
         return True
-    if tile_view.stride:
-        return True
-    if tile_view.start_offset is not None:
-        return True
-    if tile_view.pad != _ir.PadValue.null or tile_view.compact != _ir.CompactMode.null:
-        return True
-    layout = (tile_view.blayout, tile_view.slayout, tile_view.fractal)
-    return layout != implicit_tile_view_defaults(shape, memory_space)
+    # Keep the original expressions after syntax matching (including negated
+    # literals). Native TileView equality checks all remaining metadata.
+    block, scatter, fractal = implicit_tile_view_defaults(shape, memory_space)
+    return tile_view != _ir.TileView(valid_shape=valid_shape, blayout=block, slayout=scatter, fractal=fractal)
 
 
 def _normalize_type_for_syntax_match(type_: _ir.Type | None) -> _ir.Type | None:
-    """Normalize omitted default TileView metadata before syntax-level comparison."""
-    if isinstance(type_, _ir.TileType):
-        tile_view = type_.tile_view
-        if tile_view is not None and not _has_printable_tile_view(tile_view, type_.shape, type_.memory_space):
-            tile_view = None
-        if tile_view is type_.tile_view:
-            return type_
-        return _ir.TileType(type_.shape, type_.dtype, type_.memref, tile_view, type_.memory_space)
-
-    return type_
+    """Account for negated integer literals that only Python syntax folds."""
+    if not isinstance(type_, _ir.TileType):
+        return type_
+    view = type_.tile_view
+    if view is None:
+        return type_
+    # TileType already elides implicit views. Only Neg(ConstInt) can make
+    # syntax matching recognize a default the native constructor retained.
+    shape = type_.shape
+    if not any(isinstance(dim, _ir.Neg) for dim in (*shape, *view.valid_shape)):
+        return type_
+    if _has_printable_tile_view(view, shape, type_.memory_space):
+        return type_
+    return _ir.TileType(shape, type_.dtype, type_.memref, None, type_.memory_space)
 
 
 def _shape_has_symbolic_dim(type_: _ir.Type) -> bool:

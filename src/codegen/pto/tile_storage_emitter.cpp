@@ -621,8 +621,7 @@ PTOCodegen::TupleOutput TileStorageEmitter::PrepareTileDestination(const ir::Var
   // dimensions. Padding is produced by fillpad itself. Neither difference means
   // that a correctly shaped destination needs another reinterpretation.
   if (same_space && src.dtype_str == dst.dtype_str && src.rows == dst.rows && src.cols == dst.cols &&
-      src.blayout == dst.blayout && src.slayout == dst.slayout && src.fractal == dst.fractal &&
-      src.compact == dst.compact) {
+      src.layout == dst.layout && src.compact == dst.compact) {
     return output;
   }
 
@@ -635,8 +634,8 @@ PTOCodegen::TupleOutput TileStorageEmitter::PrepareTileDestination(const ir::Var
   // Mirror the storage constraints of PTOAS treshape.
   const __int128 src_bits = static_cast<__int128>(src.rows) * src.cols * actual->second->dtype_.GetBit();
   const __int128 dst_bits = static_cast<__int128>(dst.rows) * dst.cols * tile_type->dtype_.GetBit();
-  const bool src_boxed = src.slayout != ir::TileLayout::none_box;
-  const bool dst_boxed = dst.slayout != ir::TileLayout::none_box;
+  const bool src_boxed = src.layout.IsBoxed();
+  const bool dst_boxed = dst.layout.IsBoxed();
   CHECK_SPAN(same_space && src_bits == dst_bits && src_boxed == dst_boxed, var->span_)
       << op_name << " in PTOAS codegen cannot reinterpret shared destination storage from " << output.type_str
       << " to " << GetTileBufTypeStringFromTileType(tile_type);
@@ -786,8 +785,7 @@ std::string TileStorageEmitter::GetTileBufTypeString(const ir::Var* base_ptr) co
 
   std::string loc = MemorySpaceToMLIR(*memory_space);
   auto c = ExtractTileTypeInfo(*tile_it->second, cg_.GetTypeString(tile_it->second->dtype_));
-  return FormatTileBufTypeString(loc, c.dtype_str, c.rows, c.cols, c.blayout, c.slayout, c.fractal, c.pad,
-                                 c.compact, c.v_row, c.v_col, c.v_row_dynamic, c.v_col_dynamic);
+  return FormatTileBufTypeString(loc, c);
 }
 
 bool TileStorageEmitter::UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const {
@@ -809,8 +807,7 @@ std::string TileStorageEmitter::GetTileBufTypeStringFromTileType(
 
   std::string loc = MemorySpaceToMLIR(*memory_space);
   auto c = ExtractTileTypeInfo(*tile_type, cg_.GetTypeString(tile_type->dtype_));
-  return FormatTileBufTypeString(loc, c.dtype_str, c.rows, c.cols, c.blayout, c.slayout, c.fractal, c.pad,
-                                 c.compact, c.v_row, c.v_col, c.v_row_dynamic, c.v_col_dynamic);
+  return FormatTileBufTypeString(loc, c);
 }
 
 std::string TileStorageEmitter::GetViewTileBufTypeStringFromTileType(
@@ -820,9 +817,7 @@ std::string TileStorageEmitter::GetViewTileBufTypeStringFromTileType(
   INTERNAL_CHECK(memory_space.has_value()) << "Internal error: tile_type must have memory_space";
 
   auto c = SlotTileComponents(tile_type, cg_.GetTypeString(tile_type->dtype_), true);
-  return FormatTileBufTypeString(MemorySpaceToMLIR(*memory_space), c.dtype_str, c.rows, c.cols, c.blayout,
-                                 c.slayout, c.fractal, c.pad, c.compact, c.v_row, c.v_col, c.v_row_dynamic,
-                                 c.v_col_dynamic);
+  return FormatTileBufTypeString(MemorySpaceToMLIR(*memory_space), c);
 }
 
 std::string TileStorageEmitter::GetCurrentResultTileBufTypeString() const {

@@ -232,14 +232,14 @@ Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在
 
 | 字段 | 结果值的来源 |
 | ---- | ------------ |
-| `blayout` / `slayout` | 凡目标 space 自带 layout（`Mat`、`Acc`、`Left`、`Right`、`LeftScale`、`RightScale`），取**目标**的 implicit layout；扁平 space（`Vec`、`Bias` 等）则沿用源 tile 的 effective layout。两者都可由 `blayout` / `slayout` kwarg 覆盖 |
+| `blayout` / `slayout` | `Vec`、`Bias`、`DDR` 和 `ScalarLocal` 沿用源 tile 的两个顺序字段。其他目标使用各自的传输布局。显式参数可以分别覆盖这两个字段，仍需满足目标空间的约束 |
 | `fractal` | **目标** space 的分块（boxing）粒度：`Acc`（L0C，NZ 分形）为 1024，MX scale tile 为 32，其余为 512。窄化例外是承载字节型 MX scale 的 Vec→Vec 重排或 Vec→Mat 跨核暂存 move，此时保留源的 32-byte scale box |
 | `valid_shape` / `pad` | 从源带过来 |
 | `stride` / `start_offset` | 丢弃 —— 目标是稠密缓冲区 |
 
-layout 来自目标，因为它描述的是目标缓冲区如何分块，由
-`tile_view_semantics::GetImplicitTileLayout` 提供。`Right` 仍需就地覆盖：L0B 要求
-`blayout=row_major`，而 `[N, 1]` 形状的 implicit `blayout` 是 `col_major`。
+是否沿用源 tile 的顺序由目标空间决定，列向量也遵循这条规则。例如，形状为
+`[N, 1]` 的 ZN tile 移入 `Vec` 后仍为 ZN，尽管该形状的默认布局为 DN。
+移入 `Right` 时，L0B 即使对 `[N, 1]` 也要求使用 ZN。`Scaling` 控制行要求使用 ND。
 
 `tile.move` 自己把目标 `memory_space` 打到推导出的类型上（参见
 [类型](02-types.md#tiletype) 中的 `TileType` 契约），因此当结果 view 与目标 space 的
@@ -307,11 +307,12 @@ volume。因此 `[4, 2, 8]` valid `[v, 1, 8]` 即便切分为 `4 | 16` 两段，
 每段自由轴以下的各维 extent、符号化路径上自由轴本身（其维度必须可证明足够宽），
 以及区域切分为多段时每一段的容量。达不到这些条件时一律拒绝而不做猜测。
 
-**恒等** `tile.reshape`（目标形状与源形状相同）还会保留源的 layout 三元组
-（`blayout` / `slayout` / `fractal`）及其已解析的内存空间，而不是按形状重新推导 layout。
-重新推导得到的是与空间无关的扁平 layout；`NormalizeImplicitTileView` 只会为可折叠的
-view 兜底，而被收窄、带 pad 或声明了 `compact` 的 Acc 盒永远不可折叠——扁平 layout 于是
-被固化下来，其读者会把 L0C 当作普通 row-major 缓冲区来遍历（issue #2470）。
+**恒等** `tile.reshape`（目标形状与源形状相同）保留内存空间、布局三元组
+（`blayout`、`slayout`、`fractal`）、填充方式、紧凑模式、步长和起始偏移，
+仍按上述规则重新计算 `valid_shape`。例如，即使 tile 形状不变，空区域的
+`valid_shape` 也会从 `[0, 5]` 变为 `[0, 0]`。仅按形状推导布局
+可能导致读取方将有效范围缩小、带填充或启用 `compact` 的 Acc tile 当作普通的
+行优先缓冲区（issue #2470）。
 
 **数据流：** `TensorType (DDR) → tile.load → TileType (Unified Buffer) → tile.{ops} → TileType → tile.store → TensorType (DDR)`
 

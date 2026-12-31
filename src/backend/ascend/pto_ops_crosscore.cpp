@@ -577,9 +577,7 @@ static std::string MakeTpopCodegenPTO(
       codegen.IsC2VByteQuantPipe(c2v_pipe) && result_tile_type && result_tile_type->dtype_ == DataType::INT8;
   if (signed_transport) {
     const auto c = codegen::ExtractTileTypeInfo(*result_tile_type, "si8");
-    result_type = codegen::FormatTileBufTypeString("vec", c.dtype_str, c.rows, c.cols, c.blayout, c.slayout,
-                                                   c.fractal, c.pad, c.compact, c.v_row, c.v_col,
-                                                   c.v_row_dynamic, c.v_col_dynamic);
+    result_type = codegen::FormatTileBufTypeString("vec", c);
   }
   std::string transport_buf =
       use_static_transport || signed_transport ? codegen.NewNamedTemp("tpop_transport") : result_buf;

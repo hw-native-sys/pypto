@@ -605,6 +605,11 @@ that `SetTileLayout(view, layout)` writes. `SameOrder()` and predicates such as
 1024-byte box. `Transpose()` interchanges ND/DN, NZ/ZN and ZZ/NN while
 preserving `fractal`.
 
+PTO codegen carries the same spec in `TileTypeComponents::layout`.
+The IR and the PTO allocation checks share `GetBoxedTileAlignment(layout, dtype)`.
+MX scale boxes follow a separate PTOAS validation rule. The formatter expands
+packed FP4 dimensions for Cube while keeping the descriptor in IR units.
+
 Operator-specific rules live in `src/ir/op/tile_layout_inference.h`. For
 example, both `tile.move` and `tile.extract` default to ZN for a Right column
 vector. For Left, a move defaults to NZ and an extract uses ZZ unless the

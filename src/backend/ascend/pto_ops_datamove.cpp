@@ -546,11 +546,8 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     view_type_info.v_col = valid_col_const->value_;
     view_type_info.v_col_dynamic = false;
   }
-  std::string view_type = codegen::FormatTileBufTypeString(
-      codegen::MemorySpaceToMLIR(view_memory_space), view_type_info.dtype_str, view_type_info.rows,
-      view_type_info.cols, view_type_info.blayout, view_type_info.slayout, view_type_info.fractal,
-      view_type_info.pad, view_type_info.compact, view_type_info.v_row, view_type_info.v_col,
-      view_type_info.v_row_dynamic, view_type_info.v_col_dynamic);
+  std::string view_type =
+      codegen::FormatTileBufTypeString(codegen::MemorySpaceToMLIR(view_memory_space), view_type_info);
 
   std::string dst_view = codegen.NewNamedTemp("assemble_view");
   std::ostringstream sv;
@@ -699,8 +696,9 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // Alignment is computed from the *static* window (sv_rows/sv_cols), never from
   // valid_shape, so a dynamic transfer extent leaves the physical carve-out — and
   // hence this box-multiple invariant — untouched.
-  const bool boxed = view_info.slayout != ir::TileLayout::none_box;
-  const auto box_alignment = ir::tile_view_semantics::GetBoxedTileAlignment(*dst_tile_type);
+  const bool boxed = view_info.layout.IsBoxed();
+  const auto box_alignment =
+      ir::tile_view_semantics::GetBoxedTileAlignment(view_info.layout, dst_tile_type->dtype_);
   INTERNAL_CHECK_SPAN(!boxed || box_alignment.has_value(), op->span_)
       << "Internal error: tile.gather_row destination uses an unsupported boxed layout";
   auto round_up = [](int64_t n, int64_t mult) { return ((n + mult - 1) / mult) * mult; };
@@ -715,10 +713,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   view_info.v_col_dynamic = vc_const == nullptr;
   if (vr_const) view_info.v_row = vr_const->value_;
   if (vc_const) view_info.v_col = vc_const->value_;
-  std::string view_type = codegen::FormatTileBufTypeString(
-      codegen::MemorySpaceToMLIR(dst_space), view_info.dtype_str, view_info.rows, view_info.cols,
-      view_info.blayout, view_info.slayout, view_info.fractal, view_info.pad, view_info.compact,
-      view_info.v_row, view_info.v_col, view_info.v_row_dynamic, view_info.v_col_dynamic);
+  std::string view_type = codegen::FormatTileBufTypeString(codegen::MemorySpaceToMLIR(dst_space), view_info);
 
   // Coerce the extent to `index` once, then feed both consumers from it:
   // pto.subview's valid_row/valid_col are Optional<Index> and partition_view sizes
@@ -994,9 +989,7 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op, codegen::Codeg
         << "gather_compare workspace must reserve mask, indices and thresholds: requires at least "
         << plan->bytes << " bytes, aligned to " << plan->mask_cols << " bytes";
     auto type_string = [&](int64_t r, int64_t c) {
-      return codegen::FormatTileBufTypeString("vec", "ui8", r, c, ir::TileLayout::row_major,
-                                              ir::TileLayout::none_box, 512, ir::PadValue::null,
-                                              ir::CompactMode::null, r, c);
+      return codegen::FormatTileBufTypeString("vec", {"ui8", r, c});
     };
     // These are descriptor-only views of the already planned workspace. Passing
     // the full backing descriptor to TGATHER would place its private tables
@@ -1473,10 +1466,10 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   const auto target_type = descriptor(elements / pitch, pitch, view);
   auto value = codegen.GetExprAsCode(operand);
   auto type = GetViewSourceType(codegen, operand);
-  const bool unboxed = physical.slayout == ir::TileLayout::none_box;
+  const bool unboxed = !physical.layout.IsBoxed();
   // Flattening can hide an illegal row width in a multi-row allocation.
   if (unboxed && codegen.IsMutableTileName(value) && !codegen.IsTileViewName(value)) {
-    const auto width = physical.blayout == ir::TileLayout::col_major ? physical.rows : physical.cols;
+    const auto width = physical.layout.blayout == ir::TileLayout::col_major ? physical.rows : physical.cols;
     CHECK_SPAN(width % block == 0, operand->span_)
         << "TQUANT scratch requires a 32-byte aligned contiguous extent in its allocation";
   }
@@ -1802,7 +1795,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     if (padded_prefix) {
       // The backed prefix and its descriptor cover a full physical block. The
       // logical window still bounds the validity of every consumer, including TSTORE.
-      const bool column = view_type_info.blayout == ir::TileLayout::col_major;
+      const bool column = view_type_info.layout.blayout == ir::TileLayout::col_major;
       pto_shape[column ? 0 : 1] = std::make_shared<ir::ConstInt>(*pitch, DataType::INDEX, op->span_);
       (column ? view_type_info.rows : view_type_info.cols) = *pitch;
     }
@@ -1864,10 +1857,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     INTERNAL_CHECK_SPAN(source_tile_type->memory_space_.has_value(), op->span_)
         << "tile.slice source must carry a memory space for pto.subview result typing";
     std::string view_type = codegen::FormatTileBufTypeString(
-        codegen::MemorySpaceToMLIR(*source_tile_type->memory_space_), view_type_info.dtype_str,
-        view_type_info.rows, view_type_info.cols, view_type_info.blayout, view_type_info.slayout,
-        view_type_info.fractal, view_type_info.pad, view_type_info.compact, view_type_info.v_row,
-        view_type_info.v_col, view_type_info.v_row_dynamic, view_type_info.v_col_dynamic);
+        codegen::MemorySpaceToMLIR(*source_tile_type->memory_space_), view_type_info);
 
     std::string view_ssa = codegen.NewNamedTemp("slice_view");
     std::ostringstream oss;
@@ -1985,9 +1975,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         // A nested view can hide an offset in its inherited MemRef. Require a
         // direct local source rather than treating that MemRef as address proof.
         CHECK_SPAN(mat_info.const_offset && !codegen.IsTileViewName(src) &&
-                       slice_type->memory_space_ == ir::MemorySpace::Vec &&
-                       view_type_info.blayout == ir::TileLayout::row_major &&
-                       view_type_info.slayout == ir::TileLayout::none_box &&
+                       slice_type->memory_space_ == ir::MemorySpace::Vec && view_type_info.layout.IsND() &&
                        (mat_info.view_rows == 1 || mat_info.view_cols == mat_info.source_cols) &&
                        memref->size_ == static_cast<uint64_t>(mat_info.view_rows * mat_info.view_cols),
                    op->span_)

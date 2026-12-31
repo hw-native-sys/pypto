@@ -24,7 +24,6 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/span.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/type.h"
 
@@ -111,43 +110,33 @@ struct BoxedTileAlignment {
   int64_t cols = 1;
 };
 
-/// Return the physical shape granularity imposed by a boxed TileView.
-///
-/// The result mirrors PTO's boxed ``tile_buf`` contract. Fractal-512 tiles
-/// orient their 32-byte axis according to ``slayout``; accumulator
-/// fractal-1024 tiles are 16x16, and MX-scale fractal-32 tiles are 16x2 or
-/// 2x16 according to ``slayout``. Non-boxed or unsupported layouts return
-/// ``nullopt`` so callers cannot silently apply a guessed alignment.
-inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileView& view, const DataType& dtype) {
-  if (!TileLayoutSpec::From(view).IsBoxed()) return std::nullopt;
+/// Physical granularity of one storage box. The scatter order picks the
+/// packed axis for both ordinary 512-byte boxes and 32-byte MX scales.
+/// An Acc box is always 16x16. Leave unsupported formats unspecified.
+inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileLayoutSpec& layout,
+                                                               const DataType& dtype) {
+  if (!layout.IsBoxed()) return std::nullopt;
+  if (layout.fractal == kAccFractal) return BoxedTileAlignment{16, 16};
 
-  switch (view.fractal) {
-    case kAccFractal:
-      return BoxedTileAlignment{/*rows=*/16, /*cols=*/16};
-    case kMXScaleFractal:
-      if (view.slayout == TileLayout::row_major) {
-        return BoxedTileAlignment{/*rows=*/16, /*cols=*/2};
-      }
-      if (view.slayout == TileLayout::col_major) {
-        return BoxedTileAlignment{/*rows=*/2, /*cols=*/16};
-      }
-      return std::nullopt;
-    case TileLayoutSpec::kDefaultFractal: {
-      constexpr int64_t kAlignedBits = int64_t{32} * 8;
-      const int64_t storage_bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(dtype));
-      if (storage_bits <= 0 || kAlignedBits % storage_bits != 0) return std::nullopt;
-      const int64_t packed_extent = kAlignedBits / storage_bits;
-      if (view.slayout == TileLayout::row_major) {
-        return BoxedTileAlignment{/*rows=*/16, /*cols=*/packed_extent};
-      }
-      if (view.slayout == TileLayout::col_major) {
-        return BoxedTileAlignment{/*rows=*/packed_extent, /*cols=*/16};
-      }
-      return std::nullopt;
-    }
-    default:
-      return std::nullopt;
+  int64_t packed;
+  if (layout.fractal == kMXScaleFractal) {
+    packed = kMXSFractalCols;
+  } else if (layout.fractal == TileLayoutSpec::kDefaultFractal) {
+    constexpr int64_t kAlignedBits = int64_t{32} * 8;
+    const auto bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(dtype));
+    if (bits <= 0 || kAlignedBits % bits != 0) return std::nullopt;
+    packed = kAlignedBits / bits;
+  } else {
+    return std::nullopt;
   }
+
+  if (layout.slayout == TileLayout::row_major) return BoxedTileAlignment{16, packed};
+  if (layout.slayout == TileLayout::col_major) return BoxedTileAlignment{packed, 16};
+  return std::nullopt;
+}
+
+inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileView& view, const DataType& dtype) {
+  return GetBoxedTileAlignment(TileLayoutSpec::From(view), dtype);
 }
 
 /// Physical geometry of an NZ-boxed accumulator (L0C) tile.
@@ -331,11 +320,6 @@ inline TileLayoutSpec GetImplicitTileLayout(const std::vector<ExprPtr>& shape,
                                                                           : TileLayoutSpec::ND();
 }
 
-/// Box size depends only on the memory space, regardless of shape.
-inline uint64_t GetImplicitFractal(const std::optional<MemorySpace>& memory_space) {
-  return GetImplicitTileLayout({}, memory_space).fractal;
-}
-
 /// Overwrite only @p view's layout fields, leaving valid_shape / stride /
 /// start_offset / pad (which describe the data, not the memory) untouched.
 inline void SetTileLayout(TileView& view, const TileLayoutSpec& layout) {
@@ -370,71 +354,14 @@ inline const char* ValidateFixpipeControlRow(const std::vector<ExprPtr>& shape, 
   return "requires packed row-major stride [N, 1]";
 }
 
-/// Return whether TileView matches the printer's raw TileView() defaults.
-inline bool IsDefaultPrintedTileView(const TileView& tile_view, const std::vector<ExprPtr>& shape) {
-  if (!tile_view.stride.empty() || tile_view.start_offset || tile_view.pad != PadValue::null ||
-      tile_view.compact != CompactMode::null) {
-    return false;
-  }
-
-  const std::vector<ExprPtr>& normalized_valid_shape =
-      tile_view.valid_shape.empty() ? shape : tile_view.valid_shape;
-  if (!ShapeExprListsEquivalent(normalized_valid_shape, shape)) {
-    return false;
-  }
-
-  return TileLayoutSpec::From(tile_view) == TileLayoutSpec::ND();
-}
-
-/// Return whether TileView matches the semantics of omitted Python syntax.
-inline bool IsImplicitPrintedTileView(const TileView& tile_view, const std::vector<ExprPtr>& shape,
-                                      const std::optional<MemorySpace>& memory_space = std::nullopt) {
-  // Empty valid_shape is semantically equivalent to shape (per the convention
-  // in NormalizeImplicitTileView). Treat both forms as the same encoding so a
-  // default-constructed TileView also collapses to nullopt and the canonical
-  // encoding is unique.
-  if (!tile_view.valid_shape.empty() && !ShapeExprListsEquivalent(tile_view.valid_shape, shape)) {
-    return false;
-  }
-  if (!tile_view.stride.empty() || tile_view.start_offset || tile_view.pad != PadValue::null ||
-      tile_view.compact != CompactMode::null) {
-    return false;
-  }
-
-  return TileLayoutSpec::From(tile_view) == GetImplicitTileLayout(shape, memory_space);
-}
-
-/// Normalize sparse/default TileView syntax to a comparable semantic form.
-inline TileView NormalizeImplicitTileView(const std::optional<TileView>& tile_view,
-                                          const std::vector<ExprPtr>& shape,
-                                          const std::optional<MemorySpace>& memory_space = std::nullopt,
-                                          bool fill_start_offset = false) {
-  TileView normalized = tile_view.value_or(TileView{});
-  if (normalized.valid_shape.empty()) {
-    normalized.valid_shape = shape;
-  }
-  if (!tile_view.has_value() || IsDefaultPrintedTileView(normalized, shape)) {
-    SetTileLayout(normalized, GetImplicitTileLayout(shape, memory_space));
-  }
-  if (fill_start_offset && !normalized.start_offset) {
-    normalized.start_offset = std::make_shared<ConstInt>(0, DataType::INDEX, Span::unknown());
-  }
-  return normalized;
-}
-
-/// Return whether explicit TileView() can be safely omitted in printed syntax.
-inline bool CanOmitExplicitEmptyTileView(const std::vector<ExprPtr>& shape,
-                                         const std::optional<MemorySpace>& memory_space = std::nullopt) {
-  return GetImplicitTileLayout(shape, memory_space) == TileLayoutSpec::ND();
-}
-
-/// Return the valid_shape the printer should materialize for tile operations.
-inline std::vector<ExprPtr> GetPrintedValidShape(const std::optional<TileView>& tile_view,
-                                                 const std::vector<ExprPtr>& shape) {
-  if (tile_view.has_value() && !tile_view->valid_shape.empty()) {
-    return tile_view->valid_shape;
-  }
-  return shape;
+/// A view can be stored as nullopt only when the enclosing tile recovers
+/// every field. Both empty and full valid_shape describe the entire tile.
+inline bool IsImplicitTileView(const TileView& view, const std::vector<ExprPtr>& shape,
+                               const std::optional<MemorySpace>& memory_space = std::nullopt) {
+  return view.stride.empty() && !view.start_offset && view.pad == PadValue::null &&
+         view.compact == CompactMode::null &&
+         (view.valid_shape.empty() || ShapeExprListsEquivalent(view.valid_shape, shape)) &&
+         TileLayoutSpec::From(view) == GetImplicitTileLayout(shape, memory_space);
 }
 
 /// Read just the layout without copying expression vectors from the view.
@@ -465,7 +392,7 @@ inline bool IsMxScaleView(const TileType& tile_type) {
 
 /// TileType overload that first resolves implicit memory-space layout.
 inline std::optional<BoxedTileAlignment> GetBoxedTileAlignment(const TileType& tile_type) {
-  return GetBoxedTileAlignment(GetEffectiveTileView(tile_type), tile_type.dtype_);
+  return GetBoxedTileAlignment(GetEffectiveTileLayout(tile_type), tile_type.dtype_);
 }
 
 /// TileType overload that first resolves implicit memory-space layout.

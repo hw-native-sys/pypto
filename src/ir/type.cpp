@@ -137,7 +137,7 @@ void CanonicalizeTileViewInPlace(std::optional<TileView>& tile_view, const std::
 
   ValidateTileViewValues(*tile_view);
   ClearRedundantFullValidShape(tile_view->valid_shape, shape);
-  if (tile_view_semantics::IsImplicitPrintedTileView(*tile_view, shape, memory_space)) {
+  if (tile_view_semantics::IsImplicitTileView(*tile_view, shape, memory_space)) {
     tile_view.reset();
   }
 }
