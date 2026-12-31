@@ -12,7 +12,7 @@
 Selective dump has three front-ends, all backed by the same per-call
 ``dump_vars`` attr → ``Arg::dump(...)`` runtime path (the runtime latches the
 dump level host-side; no orch-body toggle since simpler#953). This file
-exercises two of them on-board through the unified ``@st.cases`` +
+exercises three of them on-board through the unified ``@st.cases`` +
 ``@pytest.mark.dfx(dump_args=True)`` harness contract:
 
 1. ``pl.dump_tag`` via a ``@pl.jit`` entry — ``TestDumpTag*`` below.
@@ -33,6 +33,15 @@ exercises two of them on-board through the unified ``@st.cases`` +
    surface (symmetric with ``deps=``); ``pl.dump_tag`` / ``pl.dump`` cannot be
    used here because ``@pl.jit`` has no ``pl.submit`` / ``pl.manual_scope``.
    A 2-stage submit pipeline tags only stage1, so stage2 must be filtered out.
+
+3. ``pl.spmd(..., dumps=[...])`` via the same harness — ``TestSpmdDumps*``
+   below. The grid-scope spelling keeps the marks on the scope rather than a
+   Submit carrier; a two-dispatch pipeline dumps only the first, so the same
+   selective filter must hold.
+
+In every scenario, with ``--dump-args`` the runtime's selective-dump filter
+retains only the tagged bindings in the manifest, so each test asserts both the
+positive (tagged present) and negative (untagged filtered) paths in one pass.
 
 Correctness classes run without DFX. Manifest classes carry
 ``@pytest.mark.dfx(dump_args=True)`` (inheriting an explicit ``--dump-args``
@@ -332,6 +341,119 @@ class TestSubmitDumpsManifest:
         _check_two_stage_dump(entries, test_config.enable_dump_args)
 
     @st.cases(_SUBMIT_DUMPS_CASE)
+    def test_dumped_roles_cover_input_and_inout(self, case_run):
+        """``dumps=[x, scratch]`` dumps one input (x) and one inout (scratch) slot."""
+        entries, _, _ = _load_dump_manifest(case_run)
+        roles = {e["role"] for e in entries}
+        assert "input" in roles, f"missing role=input entries; have {sorted(roles)}"
+        assert "inout" in roles, f"missing role=inout entries; have {sorted(roles)}"
+
+
+# ===========================================================================
+# pl.spmd(..., dumps=[...]) — grid-dispatch selective dump (PTOTestCase harness)
+# ===========================================================================
+#
+# The third ``dumps=`` front-end. On an SPMD grid dispatch the marks ride the
+# scope itself rather than a Submit carrier, so the same runtime filter must
+# retain them — and must still drop the second, undumped dispatch.
+
+_SPMD_DUMPS_ROWS = 512
+_SPMD_DUMPS_COLS = 128
+_SPMD_DUMPS_BLOCKS = 4
+_SPMD_DUMPS_BLOCK_ROWS = _SPMD_DUMPS_ROWS // _SPMD_DUMPS_BLOCKS
+
+
+@pl.jit.incore
+def _spmd_add_one(
+    x: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    scratch: pl.InOut[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+) -> pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]:
+    row = pl.tile.get_block_idx() * _SPMD_DUMPS_BLOCK_ROWS
+    tile = pl.load(x, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    # Read the zero-initialized scratch so the manifest records a genuine inout slot.
+    previous = pl.load(scratch, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    result = pl.add(pl.add(tile, 1.0), previous)
+    scratch = pl.store(result, [row, 0], scratch)
+    return scratch
+
+
+@pl.jit.incore
+def _spmd_scale(
+    scratch: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    out: pl.Out[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+) -> pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]:
+    row = pl.tile.get_block_idx() * _SPMD_DUMPS_BLOCK_ROWS
+    tile = pl.load(scratch, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    out = pl.store(pl.mul(tile, 2.0), [row, 0], out)
+    return out
+
+
+@pl.jit
+def _spmd_dumps_pipeline(
+    x: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    scratch: pl.InOut[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+    out: pl.Out[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+):
+    """Dump the first grid's input and inout slots and leave the second grid untagged."""
+    with pl.spmd(_SPMD_DUMPS_BLOCKS, dumps=[x, scratch]):
+        scratch = _spmd_add_one(x, scratch)
+    with pl.spmd(_SPMD_DUMPS_BLOCKS):
+        out = _spmd_scale(scratch, out)
+
+
+class _SpmdDumpsPipelinePTO(PTOTestCase):
+    """``out = (x + 1) * 2`` via two SPMD dispatches; the first carries dumps=."""
+
+    __test__ = False
+
+    def __init__(self, *, platform: str | None = None, config=None):
+        super().__init__(config, platform=platform)
+
+    def get_name(self) -> str:
+        return f"spmd_dumps_pipeline_{_SPMD_DUMPS_ROWS}x{_SPMD_DUMPS_COLS}"
+
+    def get_strategy(self) -> OptimizationStrategy:
+        return OptimizationStrategy.Default
+
+    def define_tensors(self) -> list[TensorSpec]:
+        return [
+            TensorSpec("x", [_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], DataType.FP32, init_value=torch.randn),
+            TensorSpec("scratch", [_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], DataType.FP32, init_value=0.0),
+            TensorSpec(
+                "out", [_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], DataType.FP32, init_value=0.0, is_output=True
+            ),
+        ]
+
+    def get_program(self) -> Any:
+        return _spmd_dumps_pipeline.specialize()
+
+    def compute_expected(self, tensors, params=None):
+        # out = (x + 1) * 2 element-wise.
+        tensors["out"][:] = (tensors["x"] + 1.0) * 2.0
+
+
+_SPMD_DUMPS_CASE = st.from_legacy(_SpmdDumpsPipelinePTO())
+
+
+class TestSpmdDumpsCorrectness:
+    """Numerical correctness — guards that grid ``dumps=`` is inert to the result."""
+
+    @st.cases(_SPMD_DUMPS_CASE)
+    def test_pipeline_correctness(self, case_run):
+        case_run.assert_passed()
+
+
+@pytest.mark.dfx(dump_args=True)
+class TestSpmdDumpsManifest:
+    """Manifest validation for grid ``dumps=``."""
+
+    @st.cases(_SPMD_DUMPS_CASE)
+    def test_spmd_dump_selection(self, case_run, test_config):
+        """Only partial mode should omit the second, untagged dispatch."""
+        entries, _, _ = _load_dump_manifest(case_run)
+        _check_two_stage_dump(entries, test_config.enable_dump_args)
+
+    @st.cases(_SPMD_DUMPS_CASE)
     def test_dumped_roles_cover_input_and_inout(self, case_run):
         """``dumps=[x, scratch]`` dumps one input (x) and one inout (scratch) slot."""
         entries, _, _ = _load_dump_manifest(case_run)
