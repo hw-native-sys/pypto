@@ -61,6 +61,7 @@ Run on hardware via ``task-submit``::
 """
 
 import functools
+import re
 import sys
 
 import pypto.language as pl
@@ -525,6 +526,57 @@ def test_l2_all_to_all_v_staging_chunks(case_run, test_config):
                 f"Payload or untouched tail differs at iteration {iteration}"
             )
             assert torch.equal(recv, counts.transpose(0, 1)), f"Counts differ at iteration {iteration}"
+
+
+_DOMAIN_MISMATCH_CASE = pytest.param(
+    st.case(
+        functools.partial(_build_l2_all_to_all_v_program, 4, MAX_RECV, 1),
+        inputs={
+            "inputs": st.tensor((4, 4 * MAX_RECV, SIZE), pl.FP32),
+            "send_counts": st.tensor((4, 4, 1), pl.INT32),
+            ("inputs", "send_counts"): functools.partial(_golden_inputs, 4, MAX_RECV),
+            "outputs": st.zeros((4, 4 * MAX_RECV, SIZE), pl.FP32),
+            "recv_outputs": st.zeros((4, 4, 1), pl.INT32),
+        },
+        golden=lambda tensors: _compute_all_to_all_v_golden(
+            tensors["inputs"], tensors["send_counts"], MAX_RECV
+        ),
+        compare=_make_uniform_compare(4, MAX_RECV),
+        name="l2_all_to_all_v_domain_smaller_than_program",
+    ),
+    marks=pytest.mark.multi_card(2),
+)
+
+
+class TestL2TensorAllToAllVSignalDomain:
+    """The kernel's rejection of a signal that disagrees with its runtime domain."""
+
+    @pytest.mark.compile(runtime="tensormap_and_ringbuffer")
+    @st.cases(_DOMAIN_MISMATCH_CASE)
+    def test_domain_smaller_than_program_is_rejected(self, capfd, case_run, test_config):
+        """A valid four-rank program must report INVALID_ARGS on a two-rank domain.
+
+        Offsets 0 and 1 fit the [4, 1] signal, but the kernel would divide the
+        target into two partitions while the program expects four.
+        """
+        if test_config.codegen_only:
+            case_run.assert_passed()
+            return
+
+        assert not case_run.passed, "the mismatched signal domain was admitted"
+        # Simpler uses classified errors on A2/A3 and short codes on A5.
+        invalid_args = 100801 if test_config.platform in {"a2a3", "a2a3sim"} else 5
+        failure = re.search(
+            rf"\bfinalize_native_run failed with code (-{invalid_args}|507018)\b", str(case_run.error)
+        )
+        assert failure, f"expected a device rejection, got {case_run.error}"
+        if failure[1] == "507018":
+            # A generic AICPU exception only proves rejection when the rank
+            # diagnostic identifies INVALID_ARGS as the underlying error.
+            stderr = capfd.readouterr().err
+            assert re.search(
+                rf"\bsched_error_code={invalid_args} runtime_status=-{invalid_args}\b", stderr
+            ), stderr
 
 
 if __name__ == "__main__":

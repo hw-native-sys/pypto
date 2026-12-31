@@ -30,6 +30,10 @@
 // Keep this after the qualifier fallbacks so hardware builds retain the
 // [aicore] entry annotation while using simpler's logical SPMD context.
 #include "intrinsic.h"
+// get_async_ctx / defer_error for the domain-mismatch rejection below.
+// It reaches intrinsic.h transitively, but this kernel calls
+// get_block_idx directly, so that include stays explicit.
+#include "async_kernel_api.h"
 
 namespace {
 
@@ -126,6 +130,19 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   int32_t block_idx = get_block_idx(args);
   int32_t block_num = get_block_num(args);
 
+  // ExchangeBarrier uses data ranks to address peers through signal_ctx.
+  // Too few peers can make a rank invalid, and too few signal rows can put
+  // TNOTIFY outside the peer's window. Extra rows fit the barrier writes but
+  // change the payload layout. The program partitions the target by the
+  // signal row count, while max_recv below divides it by runtime nranks.
+  if (signal_ctx->rankNum != comm_ctx->rankNum || signal_tensor->ndims != 2 ||
+      static_cast<int>(signal_tensor->shapes[0]) != nranks) {
+    AsyncCtx err_ctx = get_async_ctx(args);
+    pto2::detail::defer_error(err_ctx, SIMPLER_ERROR_INVALID_ARGS);
+    pto2::detail::defer_flush(err_ctx);
+    return;
+  }
+
   // Early returns below must agree on every rank: an asymmetric return leaves
   // peers blocked in ExchangeBarrier (hang, not corruption).
   if (nranks <= 0 || block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
@@ -144,7 +161,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   // returns immediately rather than calling ExchangeBarrier. Every rank
   // computes the same `active_blocks`: both `signal_stride` (a tensor shape)
   // and the launch's `block_num` are uniform.
-  int64_t signal_stride = signal_tensor->ndims == 1 ? 1 : static_cast<int64_t>(signal_tensor->shapes[1]);
+  // Rank 2 is guaranteed: the deducer requires a 2D [NR, S] signal and the
+  // domain check above rejects any other rank before this point.
+  int64_t signal_stride = static_cast<int64_t>(signal_tensor->shapes[1]);
   int32_t active_blocks =
       block_num < static_cast<int32_t>(signal_stride) ? block_num : static_cast<int32_t>(signal_stride);
   if (block_idx >= active_blocks) {
