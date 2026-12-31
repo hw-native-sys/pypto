@@ -1,0 +1,4 @@
+interface:
+  display_name: "Run and validate a PyPTO operator"
+  short_description: "Check the PyPTO environment and validate operator outputs"
+  default_prompt: "Use $pypto-run-op to run the selected operator and check its numerical results. Ask me to choose if the platform, runtime or SDK is ambiguous."

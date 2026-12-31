@@ -30,6 +30,7 @@ site_dir: site
 exclude_docs: |
   requirements.txt
   theme-revision.txt
+  /skills/
   /superpowers/
 
 # Broken internal links must fail the build, not warn. `mkdocs build --strict`
