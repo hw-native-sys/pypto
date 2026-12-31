@@ -49,7 +49,6 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
     plan.intervals.push_back(std::move(lifetime));
   }
-  plan.declared_allocation_sizes = constraints.declared_allocation_sizes;
 
   // DSA places a physical allocation identity. Its extent must cover every
   // mandatory alias/view and the full author-declared allocation, not merely
@@ -78,14 +77,17 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   const auto& intervals = plan.intervals;
 
   // Pair-producing analyses are indexed by pipeline group, statement point,
-  // or MemRef base. Their cost is O(N log N + E log E), where E is the number
-  // of hard relations materialized in the DSA problem.
-  std::map<std::pair<size_t, size_t>, std::set<AllocationSeparationReason>> separation_reasons;
-  auto add_separation = [&separation_reasons](size_t first, size_t second,
-                                              AllocationSeparationReason reason) {
+  // or MemRef base. Their cost is O(N log N + E log E), where E counts
+  // candidate relation occurrences, including the products of stage buckets
+  // for every owner of a nested pipeline pair.
+  struct SeparationFacts {
+    std::set<AllocationSeparationReason> reasons;
+    std::set<int32_t> owners;
+  };
+  std::map<std::pair<size_t, size_t>, SeparationFacts> separations;
+  auto add_separation = [&separations](size_t first, size_t second, AllocationSeparationReason reason) {
     if (first == second) return;
-    if (second < first) std::swap(first, second);
-    separation_reasons[{first, second}].insert(reason);
+    separations[std::minmax(first, second)].reasons.insert(reason);
   };
 
   std::unordered_map<const Var*, size_t> base_to_index;
@@ -109,8 +111,8 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
 
-  // Preserve requested software-pipeline depth as hard separations first. The
-  // DSA-RP driver alone may later relax this typed policy under capacity pressure.
+  // Separate distinct stages of each group within one space. Nested groups
+  // can claim the same pair, so record each group once for diagnostics.
   using GroupKey = std::pair<MemorySpace, int32_t>;
   std::map<GroupKey, std::map<int32_t, std::vector<size_t>>> group_members;
   for (size_t index = 0; index < intervals.size(); ++index) {
@@ -121,15 +123,17 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
       group_members[{interval.memory_space, group}][stage].push_back(index);
     }
   }
-  for (const auto& [group, members_by_stage] : group_members) {
-    static_cast<void>(group);
+  for (const auto& [key, members_by_stage] : group_members) {
     for (auto first_bucket = members_by_stage.begin(); first_bucket != members_by_stage.end();
          ++first_bucket) {
       for (auto second_bucket = std::next(first_bucket); second_bucket != members_by_stage.end();
            ++second_bucket) {
         for (size_t first : first_bucket->second) {
           for (size_t second : second_bucket->second) {
-            add_separation(first, second, AllocationSeparationReason::PipelineStage);
+            if (first == second) continue;
+            auto& separation = separations[std::minmax(first, second)];
+            separation.reasons.insert(AllocationSeparationReason::PipelineStage);
+            separation.owners.insert(key.second);
           }
         }
       }
@@ -229,10 +233,12 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
 
-  plan.separations.reserve(separation_reasons.size());
-  for (const auto& [indices, reasons] : separation_reasons) {
-    plan.separations.push_back({indices.first, indices.second,
-                                std::vector<AllocationSeparationReason>(reasons.begin(), reasons.end())});
+  plan.separations.reserve(separations.size());
+  for (const auto& [indices, facts] : separations) {
+    plan.separations.push_back({indices.first,
+                                indices.second,
+                                {facts.reasons.begin(), facts.reasons.end()},
+                                {facts.owners.begin(), facts.owners.end()}});
   }
   return plan;
 }

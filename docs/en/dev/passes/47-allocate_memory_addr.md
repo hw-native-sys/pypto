@@ -143,32 +143,44 @@ geometry, unknown endpoints, invalid byte windows or total weight overflow
 without changing the problem. A well-formed problem may still be infeasible.
 The solver consumes the completed instance directly.
 
-The only objective is the sum of active reuse penalties. The solver tries
-size-ordered first fit first. Canonical greedy then considers aligned boundaries
+Before placing buffers, each solve grows one set of pairwise hard conflicts,
+preferring larger buffers and breaking size ties by higher conflict count,
+then buffer ID. These buffers need disjoint bytes. If their total size exceeds
+capacity after subtracting the union of reserved ranges, the solver returns
+`kNoFit` and the buffer IDs in the conflicting set, including the buffer that
+exceeded the bound. Otherwise it continues normally. This bound can
+miss conflicts, alignment costs and fragmentation. A relaxed solve recomputes
+the bound with its own hard constraints.
+
+Within each solve, the only objective is the sum of active reuse penalties.
+The solver tries size-ordered first fit first. Canonical greedy then considers aligned boundaries
 of legal base ranges and penalty windows. Within each order it minimizes
 incremental penalty and chooses the lowest address on a tie. Across complete
 placements, only a strictly lower cost replaces the incumbent. Peak usage is
-diagnostic only. If all attempts fail, the solver retries without penalties,
-including orders generated independently of the weights. Every feasible
-retry competes under the original penalties and the same tie rule.
+diagnostic only.
 
-If no constructive order fits, a backtracking search tries aligned addresses
-until it finds a feasible placement, rules out every placement in a pool
-(`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
-limit is 100,000 candidates per space per solve. This fallback seeks
-feasibility only. The allocator validates every selected placement before
-writeback.
+Each space solves for pipeline intent independently.
 
-Pipeline intent uses a strict-then-soft policy independently in each space.
-
-1. Run the solver with all requested pipeline separations hard.
-2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
-   sole reason is pipeline intent, add unit reuse penalties and solve again
-   in that space. Other spaces keep their own strict constraints and results.
-3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
-   overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
-   If the relaxed search also fails, the diagnostic distinguishes proven
-   infeasibility of that allocation problem from budget exhaustion.
+1. With eligible pipeline pairs, `SolveWithPipelineIntent` calls `SolveHeuristics`
+   on the strict problem. A feasible placement ends the solve. A capacity proof
+   (`kNoFit`) or a miss by all greedy orders (`kHeuristicMiss`) triggers one retry.
+2. The retry converts **all** eligible pairs in that space into whole-buffer
+   penalties. Each pair adds `relaxed_pipeline_weight` once on overlap, regardless
+   of its number of owners. The C++ argument defaults to 10. Existing penalties
+   and their byte windows remain in effect. Co-live buffers and separations
+   required by semantics, declared storage or target correctness stay hard.
+3. The retry uses `Solve` on the relaxed problem. With no eligible pairs, the
+   adapter calls `Solve` directly on the strict problem. After a heuristic miss,
+   `Solve` tries greedy orders without penalty guidance if soft weights exist.
+   It ranks those placements under the original objective. If needed, backtracking
+   tries aligned addresses until it finds a placement, proves infeasibility
+   (`kNoFit`), or exhausts the default 100,000 candidate budget (`kSearchExhausted`).
+4. The allocator validates the placement against the selected problem and writes
+   addresses only after all spaces succeed. A failed validation raises an internal
+   error immediately. When released pairs actually overlap, `PH-DSA-001` reports
+   the strict capacity proof or heuristic miss, the overlapping, released and
+   eligible counts, all owning group IDs, and the number of overlaps with
+   independent reuse-hazard evidence.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
@@ -269,8 +281,10 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 
 **Tests**:
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`,
-`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`, and
-`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`
+`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`,
+`tests/ut/ir/transforms/test_memory_reuse.py`,
+`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`, and
+`tests/ut/cpp/dsa_pipeline_adapter_test.cpp`
 
 - Tests address allocation with 32-byte alignment
 - Tests multiple MemRef allocations
@@ -282,8 +296,9 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - Tests DSA-RP geometry, capacity, hard constraints, penalty activation,
   deterministic canonical-greedy placement, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
+- Checks per-space pipeline relaxation, group ownership, overlap counts and mandatory separations
 - Checks paired byte costs, equal-base legality, geometry retries and the distinction between
-  a proved no-fit and an exhausted search budget
+  a capacity proof, a heuristic miss and an exhausted search budget
 
 ## Allocation Policy
 
@@ -326,12 +341,17 @@ class MyBackend : public Backend {
 
 ## Capacity verification
 
-Before writeback, `PlanWithPyPTO` checks the full footprint against the
-backend limit, including unbound slots and buffers with symbolic offsets.
-`DSA_RP` enforces capacity in each space's problem and checks the solution.
-After writeback, the `AllocatedMemoryAddr` property verifier checks the
-high-water mark (`addr + size`) of statically addressed tiles. The verifier
-and `PlanWithPyPTO` share the reservation diagnostic below via `ReservedBytesNote`.
+Both planners count the aligned maximum reservation end even when a space
+has no tiles. A reservation ending exactly at the limit fits. `PlanWithPyPTO`
+checks the full footprint, including private tiles, unbound slots and symbolic
+offsets. `AllocateMemoryAddr` rejects oversized reservations before building
+`DSA_RP` problems. The solver enforces capacity in each space and the allocator
+checks the solution.
+
+The standalone `AllocatedMemoryAddr` verifier checks the larger of the reservation
+end and the highest static tile end (`addr + size`). It reports one capacity
+diagnostic per overflowing space. Tile addresses already include the reserved
+prefix. An unknown limit skips the capacity check.
 
 Because `system.reserve_buffer` reserves a leading window that every tile is then allocated *above*, its bytes are counted in the high-water mark but are **not** a MemRef — they are invisible in the per-tile accounting an author can inspect. When the overflowing space is the one that pays for a reserve buffer, the diagnostic therefore names that window explicitly. It is stated as the allocation **floor** (`reserved_end_by_space`, the aligned max-END tiles are placed above) rather than as "bytes the buffers occupy": an explicitly based buffer or an alignment gap makes the floor exceed the summed buffer sizes, and the floor is what the overflow was charged.
 
@@ -343,6 +363,13 @@ optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or s
 tile that crosses the cube/vector boundary
 ```
 
-The ring is `slot_size x slot_num` bytes, built by `BuildAutomaticPipeSetup` (`src/ir/transforms/utils/cross_core_pipe.cpp`) — `slot_size` is the FULL tile the consuming core pops, and `slot_num` defaults to `kDefaultAutoPipeSlotNum` (2, in every direction). That policy number is deliberately kept out of the message so it cannot go stale; the byte count it reports is read from the same `ResolveReserveBufferBases` result the allocator used as its floor. The ring lives in the **consuming** core's memory — Mat/L1 for V2C (`pl.aic_gather`), Vec/UB for C2V (`pl.aiv_shard`) — so the note is emitted only for the space that `GetReserveBufferMemorySpace` maps the function to. Two things are scoped deliberately: a Vec overflow in a function whose reserve buffer is in Mat gets the bare message, and the `pl.cross_core_slot` remediation is appended only when a buffer is actually one of the pipe rings. That is an **exact** name match, not a suffix test: `BuildPipeBufferName` is re-applied to this function's own kernel name (`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`), because `pl.reserve_buffer` takes an arbitrary name and a hand-authored `scratch_v2c_slot_buffer` must not be pointed at a knob that cannot resize it. A hand-authored `pl.reserve_buffer` still gets its bytes attributed, but is not pointed at a knob that cannot shrink it.
+The ring built by `BuildAutomaticPipeSetup` reserves `slot_size × local_depth`
+bytes for full popped tiles. The local depth defaults to `slot_num` (default 2).
+An explicit `local_slot_num` overrides it, so the diagnostic suggests reducing
+`local_slot_num` while keeping the transport depth. The consumer pays for the
+ring in Mat/L1 for V2C (`pl.aic_gather`) or Vec/UB for C2V (`pl.aiv_shard`).
+Only the affected space gets the reservation note. The depth hint requires
+an exact match with `BuildPipeBufferName` for the kernel, so a hand-authored
+`scratch_v2c_slot_buffer` gets byte attribution without a depth hint.
 
 The ring depth is deliberately **not** auto-capped to fit: depth is the cross-core pipelining depth, so silently shrinking it would turn a loud compile error into a quiet throughput regression.

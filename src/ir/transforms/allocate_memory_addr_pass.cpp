@@ -46,7 +46,6 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
-#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
@@ -62,6 +61,7 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/allocation_cleanup.h"
 
 namespace pypto {
 namespace ir {
@@ -123,69 +123,30 @@ bool HasCrossCorePipeRing(const ReserveBufferResolution& resolution, const std::
 /// (`base=0x1000, size=4096`) or an alignment gap makes the floor exceed the summed
 /// buffer sizes, so the wording states the floor.
 ///
-/// Shared by the in-pass capacity CHECK and the AllocatedMemoryAddr verifier so the two
-/// explain the same overflow identically. Which of them a given compile hits depends on
-/// configuration (the pass CHECK is skipped under memory_planner=PTOAS, which skips the
-/// pass), so the wording must not live in only one of them.
+/// The pass and the standalone property verifier explain the same overflow identically.
 std::string ReservedBytesNote(const ReserveBufferResolution& resolution, MemorySpace space,
-                              const std::string& func_name) {
+                              const FunctionPtr& func) {
   const auto& ends = resolution.reserved_end_by_space;
   auto it = ends.find(space);
   if (it == ends.end() || it->second == 0) return "";
   std::string note = ". The first " + std::to_string(it->second) +
                      " bytes of that space are reserved by system.reserve_buffer, so tiles are "
                      "allocated above them";
-  if (HasCrossCorePipeRing(resolution, func_name)) {
-    note +=
-        " — this is the cross-core pipe ring. Lower its depth with "
-        "optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or shrink the "
-        "tile that crosses the cube/vector boundary";
+  if (HasCrossCorePipeRing(resolution, func->name_)) {
+    // An explicit local depth overrides transport depth for the consumer's reservation.
+    note += " — this is the cross-core pipe ring. Lower its depth with optimizations=[";
+    note += func->HasAttr("local_slot_num") ? "pl.cross_core_slot(slot_num=M, local_slot_num=N)"
+                                            : "pl.cross_core_slot(slot_num=N)";
+    note += "] on the enclosing pl.at(...), or shrink the tile that crosses the cube/vector boundary";
   }
   return note;
 }
 
-void CheckSpaceCapacity(const FunctionPtr& func, const ReserveBufferResolution& resolution, MemorySpace space,
-                        uint64_t used) {
-  if (!backend::BackendConfig::IsConfigured()) return;
-  const auto limit = backend::GetBackend()->GetMemSize(space);
-  CHECK_SPAN(limit == 0 || used <= limit, func->span_)
-      << MemorySpaceToString(space) << " buffer usage (" << used << " bytes) exceeds platform limit ("
-      << limit << " bytes)" << ReservedBytesNote(resolution, space, func->name_);
-}
-
-class StripPipelineMembershipMutator : public IRMutator {
- public:
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto visited = IRMutator::VisitExpr_(op);
-    auto call = As<Call>(visited);
-    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
-      return visited;
-    }
-    auto attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
-    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
-                                  call->span_);
-  }
-};
-
-bool IsUnusedAllocStmt(const StmtPtr& stmt, const std::set<const Var*>& used_bases) {
-  const auto assign = As<AssignStmt>(stmt);
-  const auto call = assign ? As<Call>(assign->value_) : nullptr;
-  return call && (IsOp(call, "tile.alloc") || IsOp(call, "tensor.alloc")) &&
-         used_bases.count(assign->var_.get()) == 0;
-}
-
-StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body) {
-  const auto used_bases = memref_collectors::CollectUsedBasePtrs(body);
-  const auto sequence = As<SeqStmts>(body);
-  if (!sequence) return body;
-
-  std::vector<StmtPtr> retained;
-  retained.reserve(sequence->stmts_.size());
-  for (const StmtPtr& statement : sequence->stmts_) {
-    if (!IsUnusedAllocStmt(statement, used_bases)) retained.push_back(statement);
-  }
-  return retained.size() == sequence->stmts_.size() ? body
-                                                    : SeqStmts::Flatten(std::move(retained), body->span_);
+std::string CapacityMessage(const FunctionPtr& func, MemorySpace space, uint64_t used, uint64_t limit,
+                            const ReserveBufferResolution& resolution) {
+  return "Function '" + func->name_ + "': " + MemorySpaceToString(space) + " buffer usage (" +
+         std::to_string(used) + " bytes) exceeds platform limit (" + std::to_string(limit) + " bytes)" +
+         ReservedBytesNote(resolution, space, func);
 }
 
 // Rewrite IR references to addressed MemRefs and resolve reserve_buffer bases.
@@ -400,7 +361,12 @@ AllocationAddresses PlanWithPyPTO(const FunctionPtr& func, const std::vector<Mem
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
     // index leaves no constant to add up.
-    CheckSpaceCapacity(func, reserve_resolution, space, footprint.HighWater());
+    if (backend::BackendConfig::IsConfigured()) {
+      const uint64_t limit = backend::GetBackend()->GetMemSize(space);
+      const uint64_t used = footprint.HighWater();
+      CHECK_SPAN(limit == 0 || used <= limit, func->span_)
+          << CapacityMessage(func, space, used, limit, reserve_resolution);
+    }
   }
 
   return addresses;
@@ -410,18 +376,8 @@ AllocationAddresses PlanWithPyPTO(const FunctionPtr& func, const std::vector<Mem
 // A tight Right allocation must never relax affordable Left stage pairs.
 dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
                                const dsa_adapter::PreparedProblem& prepared) {
-  const dsa::CanonicalGreedySolver solver;
-  std::optional<dsa::DsaProblem> relaxed;
-  dsa::DsaResult result = solver.Solve(prepared.strict_problem);
-  if ((result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted) &&
-      !prepared.pipeline_pairs.empty()) {
-    relaxed = dsa_adapter::RelaxPipelineIntent(prepared);
-    result = solver.Solve(*relaxed);
-  }
+  auto [result, relaxed, strict_status] = dsa_adapter::SolveWithPipelineIntent(prepared);
 
-  INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidSolution, func->span_)
-      << "DSA-RP produced an invalid solution for '" << func->name_ << "' in " << MemorySpaceToString(space)
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
   CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
       << "DSA-RP could not find a placement for '" << func->name_ << "' within the "
       << MemorySpaceToString(space) << " capacity"
@@ -440,14 +396,25 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
       << "': " << validation.front();
 
   const size_t active_pipeline_pairs =
-      dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
+      relaxed ? dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_pairs) : 0;
   if (active_pipeline_pairs != 0) {
+    const size_t active_hazards =
+        dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_hazard_pairs);
     std::ostringstream message;
-    message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
-               "separations for '"
+    message << (strict_status == dsa::SolveStatus::kNoFit
+                    ? "DSA-RP proved that the requested pipeline separations cannot fit for '"
+                    : "DSA-RP strict heuristics found no placement for '")
             << func->name_ << "' in " << MemorySpaceToString(space) << ". " << active_pipeline_pairs << " of "
-            << prepared.pipeline_pairs.size()
-            << " relaxed pair(s) reuse physical storage. Pipeline overlap may be reduced.";
+            << prepared.pipeline_pairs.size() << " relaxed pair(s) reuse physical storage ("
+            << prepared.pipeline_pairs.size() << " eligible, " << active_hazards
+            << " overlaps with independent reuse-hazard evidence";
+    message << ", relaxed pipeline groups ";
+    const char* delimiter = "";
+    for (int32_t group : prepared.pipeline_groups) {
+      message << delimiter << group;
+      delimiter = ", ";
+    }
+    message << "). Pipeline overlap may be reduced.";
     EmitDiagnostics({Diagnostic(DiagnosticSeverity::PerfHint, "AllocateMemoryAddr", 0, "PH-DSA-001",
                                 message.str(), func->span_)},
                     "AllocateMemoryAddr");
@@ -457,13 +424,7 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
 }
 
 AllocationAddresses PlanWithDsaRP(const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
-                                  const ReserveBufferResolution& reserve_resolution) {
-  // DSA-RP requires valid reserved ranges as input and only builds pools for
-  // live intervals. Validate every reservation before the empty-plan return.
-  const auto& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
-  for (const auto& [space, end] : reserved_end_by_space) {
-    CheckSpaceCapacity(func, reserve_resolution, space, end);
-  }
+                                  const ReservedEndBySpace& reserved_end_by_space) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
@@ -627,8 +588,9 @@ FunctionPtr WriteBackPlacement(FunctionPlacement& placement,
   // DSA-RP consumed this provenance while constructing strict pipeline
   // separations. It also skips MemoryReuse, which normally removes original
   // allocations that MaterializeSemanticAliases made unreachable.
-  auto new_body = StripPipelineMembershipMutator().VisitStmt(updated->body_);
-  new_body = RemoveUnusedAllocStatements(new_body);
+  auto new_body = allocation_cleanup::StripPipelineMembership(updated->body_);
+  new_body = allocation_cleanup::RemoveUnusedAllocStatements(
+      new_body, memref_collectors::CollectUsedBasePtrs(new_body));
   if (new_body == updated->body_) return updated;
   auto result = MutableCopy(updated);
   result->body_ = std::move(new_body);
@@ -646,12 +608,20 @@ ProgramPtr TransformAllocateMemoryAddrProgram(const ProgramPtr& program) {
     const auto planner = GetFunctionMemoryPlanner(func);
     if (planner == MemoryPlanner::PtoAS) continue;
 
-    auto policy = backend::BackendConfig::IsConfigured()
-                      ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
-                      : std::make_unique<DefaultMemoryAllocatorPolicy>();
+    const auto* be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
+    auto policy = be ? be->CreateMemoryAllocatorPolicy() : std::make_unique<DefaultMemoryAllocatorPolicy>();
     INTERNAL_CHECK_SPAN(policy, func->span_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
 
     auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
+    // DSA-RP needs valid reserved ranges even when no tile intervals follow.
+    // PyPTO checks the combined footprint so its diagnostic includes private tiles.
+    if (planner == MemoryPlanner::DsaRP && be) {
+      for (const auto& [space, end] : reserve_resolution.reserved_end_by_space) {
+        const uint64_t limit = be->GetMemSize(space);
+        CHECK_SPAN(limit == 0 || end <= limit, func->span_)
+            << CapacityMessage(func, space, end, limit, reserve_resolution);
+      }
+    }
     AllocMetadataCollector collector;
     collector.VisitStmt(func->body_);
     auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
@@ -664,7 +634,7 @@ ProgramPtr TransformAllocateMemoryAddrProgram(const ProgramPtr& program) {
     memrefs.erase(skipped, memrefs.end());
 
     auto addresses = planner == MemoryPlanner::DsaRP
-                         ? PlanWithDsaRP(func, *policy, reserve_resolution)
+                         ? PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space)
                          : PlanWithPyPTO(func, memrefs, reserve_resolution, *policy, collector.metadata);
     placements.push_back({gv,
                           func,
@@ -730,14 +700,36 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
     }
   }
 
-  [[nodiscard]] const std::unordered_map<MemorySpace, uint64_t>& GetHighWaterMarks() const {
-    return high_water_;
+  void VisitExpr_(const CallPtr& op) override {
+    has_reservation_ |= IsOp(op, "system.reserve_buffer");
+    IRVisitor::VisitExpr_(op);
+  }
+
+  void CheckCapacity(const FunctionPtr& func, const backend::Backend& be) {
+    ReserveBufferResolution reserved;
+    if (has_reservation_ && IsInCoreType(func->func_type_)) {
+      auto policy = be.CreateMemoryAllocatorPolicy();
+      INTERNAL_CHECK_SPAN(policy, func->span_)
+          << "Internal error: Backend::CreateMemoryAllocatorPolicy() returned null";
+      reserved = ResolveReserveBufferBases(func, *policy);
+      // Tile addresses already include the prefix. Merge ends rather than charging it twice.
+      for (const auto& [space, end] : reserved.reserved_end_by_space) {
+        high_water_[space] = std::max(high_water_[space], end);
+      }
+    }
+    for (const auto& [space, used] : high_water_) {
+      const uint64_t limit = be.GetMemSize(space);
+      if (limit == 0 || used <= limit) continue;
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 1,
+                                CapacityMessage(func, space, used, limit, reserved), func->span_);
+    }
   }
 
  private:
   std::vector<Diagnostic>& diagnostics_;
   std::set<const Var*> reserved_;
   const std::set<const Var*>& remote_bases_;
+  bool has_reservation_ = false;
   std::set<const MemRef*> seen_;
   std::unordered_map<MemorySpace, uint64_t> high_water_;
 
@@ -1226,35 +1218,7 @@ class AllocatedMemoryAddrPropertyVerifierImpl : public PropertyVerifier {
       verifier.VisitStmt(func->body_);
       func_alloc_meta.emplace(func.get(), std::move(meta_collector.metadata));
 
-      if (!be) continue;
-
-      // Resolved lazily and reused across spaces: only an overflow reads it, and that
-      // path aborts the compile — so on every green build this costs nothing. Shares
-      // ResolveReserveBufferBases with the transform half of this pass (see
-      // reserve_buffer_utils.h, "the SINGLE source of truth"), so the attributed
-      // bytes ARE the floor tiles were placed above, not an independent re-sum.
-      std::optional<ReserveBufferResolution> reserved;
-
-      for (const auto& [space, used] : verifier.GetHighWaterMarks()) {
-        uint64_t limit = be->GetMemSize(space);
-        if (limit == 0 || used <= limit) continue;
-        std::string message = "Function '" + func->name_ + "': " + MemorySpaceToString(space) +
-                              " buffer usage (" + std::to_string(used) + " bytes) exceeds platform limit (" +
-                              std::to_string(limit) + " bytes)";
-        if (!reserved.has_value()) {
-          reserved.emplace();
-          // Only InCore-variant functions carry reserve_buffer; the space resolution
-          // inside is unreachable for the others (Group / Orchestration / Opaque).
-          if (IsInCoreType(func->func_type_)) {
-            auto policy = be->CreateMemoryAllocatorPolicy();
-            INTERNAL_CHECK_SPAN(policy, func->span_)
-                << "Internal error: Backend::CreateMemoryAllocatorPolicy() returned null";
-            *reserved = ResolveReserveBufferBases(func, *policy);
-          }
-        }
-        message += ReservedBytesNote(*reserved, space, func->name_);
-        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 1, message, func->span_);
-      }
+      if (be) verifier.CheckCapacity(func, *be);
     }
 
     if (has_cross_core_alloc) {

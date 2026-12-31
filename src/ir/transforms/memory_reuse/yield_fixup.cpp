@@ -38,7 +38,6 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -48,6 +47,7 @@
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
 #include "src/ir/transforms/memory_reuse/storage.h"
+#include "src/ir/transforms/utils/allocation_cleanup.h"
 
 namespace pypto {
 namespace ir {
@@ -1863,34 +1863,6 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   }
 };
 
-// Check if a statement is a tile.alloc AssignStmt for an unused MemRef
-bool IsUnusedAllocStmt(const StmtPtr& stmt, const std::set<const Var*>& used_bases) {
-  auto assign = As<AssignStmt>(stmt);
-  if (!assign) return false;
-  auto call = As<Call>(assign->value_);
-  if (!call) return false;
-  if (!IsOp(call, "tile.alloc") && !IsOp(call, "tensor.alloc")) return false;
-  // Alloc LHS is a Ptr Var — check if any MemRef's base_ still references it
-  return used_bases.find(assign->var_.get()) == used_bases.end();
-}
-
-/// Strip transient pipeline membership and diagnostic origins once MemoryReuse
-/// has consumed them. Neither affects downstream passes or codegen; the origin
-/// also appears on software-pipeline calls that carry no membership.
-class StripPipelineMembershipMutator : public IRMutator {
- public:
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto visited = IRMutator::VisitExpr_(op);
-    auto call = As<Call>(visited);
-    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
-      return visited;
-    }
-    auto new_attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
-    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
-                                  call->GetType(), call->span_);
-  }
-};
-
 /// Reconcile required storage aliases after producer/control-flow retyping.
 ///
 /// An AssignStmt whose value is a bare Var (`x = y`, not a Call) is a pure SSA
@@ -2085,26 +2057,6 @@ class IfPhiReturnVarCollector : public IRVisitor {
 
 }  // namespace
 
-// Remove unused alloc statements from a SeqStmts body
-StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body, const std::set<const Var*>& used_bases) {
-  auto seq = As<SeqStmts>(body);
-  if (!seq) return body;
-
-  std::vector<StmtPtr> new_seq_stmts;
-  bool changed = false;
-
-  for (const auto& child : seq->stmts_) {
-    if (IsUnusedAllocStmt(child, used_bases)) {
-      changed = true;
-      continue;
-    }
-    new_seq_stmts.push_back(child);
-  }
-
-  if (!changed) return body;
-  return SeqStmts::Flatten(std::move(new_seq_stmts), body->span_);
-}
-
 /// The pre-YieldFixup half of the identity-copy normalization bracket: identical
 /// to the plain run except that an in-place producer is never anchored onto a phi
 /// whose buffer YieldFixup has yet to choose (`ReanchorAliasingOutput`).
@@ -2135,11 +2087,8 @@ StmtPtr MaterializeStorageSelections(const StmtPtr& body, const std::vector<VarP
   auto allocations = std::move(selections.allocations);
   auto rewritten = YieldFixupMutator(std::move(selections)).Run(body, parameters);
   rewritten = InsertAllocsIntoBody(rewritten, allocations);
-  return RemoveUnusedAllocStatements(rewritten, memref_collectors::CollectUsedBasePtrs(rewritten));
-}
-
-StmtPtr StripPipelineMembership(const StmtPtr& body) {
-  return StripPipelineMembershipMutator().VisitStmt(body);
+  return allocation_cleanup::RemoveUnusedAllocStatements(rewritten,
+                                                         memref_collectors::CollectUsedBasePtrs(rewritten));
 }
 
 }  // namespace memory_reuse

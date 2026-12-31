@@ -14,6 +14,8 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +46,8 @@ struct PreparedProblem {
   dsa::DsaProblem strict_problem;
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
   std::vector<dsa::Separation> pipeline_pairs;
+  std::vector<dsa::Separation> pipeline_hazard_pairs;  // Eligible pairs with independent reuse hazards.
+  std::set<int32_t> pipeline_groups;  // Owners of all eligible pairs, including disjoint placements.
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
@@ -53,10 +57,18 @@ using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
     const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend);
 
-/**
- * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
- */
-[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared);
+struct PipelineSolveResult {
+  dsa::DsaResult result;
+  std::optional<dsa::DsaProblem> relaxed_problem;  // Present exactly when all eligible pairs were relaxed.
+  dsa::SolveStatus strict_status;
+};
+
+/// Prefer strict placement. On a capacity proof or heuristic miss, relax all
+/// eligible pipeline pairs together before allowing recovery on the final problem.
+/// Each overlapping released pair adds relaxed_pipeline_weight once, regardless
+/// of how many groups own it, in addition to any ordinary reuse penalties.
+[[nodiscard]] PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
+                                                          uint64_t relaxed_pipeline_weight = 10);
 
 }  // namespace dsa_adapter
 }  // namespace ir

@@ -21,6 +21,8 @@ from pypto.backend import (
     reset_for_testing,
     set_backend_type,
 )
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.parser.text_parser import parse_program
 
 from .storage_test_utils import without_call_memrefs
 
@@ -591,6 +593,121 @@ def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
         reset_for_testing()
         if prior_type is not None:
             set_backend_type(prior_type)
+
+
+def _ring_program(depth: int, with_exp: bool) -> ir.Program:
+    # One full C2V slot and the optional exp result each occupy 128 * 128 * 4 bytes.
+    result = "pl.exp(z_vec)" if with_exp else "z_vec"
+    return parse_program(
+        "@pl.program\nclass Ring:\n"
+        "    @pl.function(type=pl.FunctionType.InCore)\n"
+        "    def main(self, a: pl.Tensor[[128, 128], pl.BF16], b: pl.Tensor[[128, 128], pl.BF16], "
+        "out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
+        f"        pl.func_attr({{'slot_num': 16, 'local_slot_num': {depth}}})\n"
+        "        a_mat = pl.load(a, [0, 0], [128, 128], target_memory=pl.Mem.Mat)\n"
+        "        b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.Mem.Mat)\n"
+        "        lhs = pl.move(a_mat, target_memory=pl.Mem.Left)\n"
+        "        rhs = pl.move(b_mat, target_memory=pl.Mem.Right)\n"
+        "        z = pl.matmul(lhs, rhs)\n"
+        "        z_vec = pl.move(z, target_memory=pl.Mem.Vec, "
+        "blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)\n"
+        f"        result = {result}\n"
+        "        out = pl.store(result, [0, 0], out)\n"
+        "        return out\n"
+    )
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("buffer_ir", [False, True])
+@pytest.mark.parametrize(("depth", "with_exp"), [(1, True), (2, False), (2, True), (4, False), (4, True)])
+def test_ring_capacity_default_pipeline(ascend_backend, planner, buffer_ir, depth, with_exp):
+    """Reserve-only and reserve-plus-tile paths must agree on the local depth."""
+    program = _ring_program(depth, with_exp)
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+        manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        if depth + with_exp <= 2:
+            assert manager.run_passes(program) is not None
+            return
+        if depth == 2 and planner == passes.MemoryPlanner.DSA_RP:
+            # The reservation fits. Only the solver can reject the combined placement.
+            with pytest.raises(ValueError, match="within the Vec capacity"):
+                manager.run_passes(program)
+            return
+        # PyPTO reports the entire footprint. DSA-RP rejects the prefix before solving.
+        private_tiles = int(with_exp) if planner == passes.MemoryPlanner.PYPTO else 0
+        used = (depth + private_tiles) * 65536
+        with pytest.raises(ValueError, match=rf"Vec buffer usage \({used} bytes\).*188416 bytes") as exc:
+            manager.run_passes(program)
+        assert f"The first {depth * 65536} bytes" in str(exc.value)
+        assert "local_slot_num" in str(exc.value)
+
+
+def _reserve_only(core: str, base: int, size: int) -> ir.Program:
+    return parse_program(
+        "@pl.program\nclass Scratch:\n"
+        f"    @pl.function(type=pl.FunctionType.{core})\n"
+        "    def main(self):\n"
+        "        first = pl.reserve_buffer(name='first', size=1, base=0)\n"
+        f"        last = pl.reserve_buffer(name='last', size={size}, base={base})\n"
+    )
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(("core", "space", "limit"), [("AIC", "Mat", 524288), ("AIV", "Vec", 188416)])
+def test_reserve_only_capacity(ascend_backend, planner, core, space, limit):
+    """The aligned maximum end includes the gap and can equal the space limit."""
+    fits = _reserve_only(core, limit - 32, 1)
+    overflow = _reserve_only(core, limit, 1)
+    with passes.PassContext([], memory_planner=planner):
+        assert passes.allocate_memory_addr()(fits) is not None
+        with pytest.raises(ValueError, match=rf"{space} buffer usage \({limit + 32} bytes\)") as exc:
+            passes.allocate_memory_addr()(overflow)
+        assert "cross_core_slot" not in str(exc.value)
+
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.AllocatedMemoryAddr)
+    assert not passes.PropertyVerifierRegistry.verify(properties, fits)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, overflow)
+    assert len(diagnostics) == 1
+    assert f"{space} buffer usage ({limit + 32} bytes)" in diagnostics[0].message
+    assert f"The first {limit + 32} bytes" in diagnostics[0].message
+
+
+def test_reserve_only_capacity_without_backend():
+    """An unknown capacity must not impose the Ascend910 limit."""
+    prior = get_backend_type() if is_backend_configured() else None
+    reset_for_testing()
+    try:
+        program = _reserve_only("AIV", 262144, 32)
+        assert passes.allocate_memory_addr()(program) is not None
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.AllocatedMemoryAddr)
+        assert not passes.PropertyVerifierRegistry.verify(properties, program)
+    finally:
+        if prior is not None:
+            set_backend_type(prior)
+
+
+@pytest.mark.parametrize(("reserved", "used"), [(188416, 192512), (262144, 262144)])
+def test_verifier_combines_reserved_and_addressed_high_water(ascend_backend, reserved, used):
+    """The verifier reports the larger end once, even if both ends overflow."""
+
+    @pl.program
+    class Addressed:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, a: pl.Tensor[[32, 32], pl.FP32]):
+            _prefix = pl.reserve_buffer(name="scratch", size=reserved, base=0)
+            buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4096)
+            _tile: pl.Tile[[32, 32], pl.FP32, pl.MemRef(buf, 188416, 4096), pl.Mem.Vec] = pl.tile.load(
+                a, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Vec
+            )
+
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.AllocatedMemoryAddr)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, Addressed)
+    assert len(diagnostics) == 1
+    assert f"Vec buffer usage ({used} bytes)" in diagnostics[0].message
+    assert f"The first {reserved} bytes" in diagnostics[0].message
 
 
 def _overflowing_mat_program(buffer_name, size=524288):

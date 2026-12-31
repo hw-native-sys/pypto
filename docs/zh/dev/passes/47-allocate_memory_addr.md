@@ -116,23 +116,35 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 几何信息无效、端点未知、字节窗口无效或总权重溢出时，插入操作失败且问题保持不变。
 合法的问题仍可能无可行解。求解器直接使用构造完成的实例。
 
-唯一的优化目标是所有已触发的复用惩罚之和。求解器先按大小顺序尝试 first-fit。
+每次求解在放置前先贪心选取一组两两具有硬冲突的 buffer，优先选择较大的 buffer，
+大小相同时优先选择硬冲突较多者，再按 buffer ID 排序。这些 buffer 必须占用互不重叠的字节。
+若其总大小超过扣除预留区间并集后的容量，求解器直接返回 `kNoFit` 和冲突缓冲区的 ID，
+其中包含使总大小超过容量的缓冲区，跳过搜索。
+否则继续正常求解。这个下界可能遗漏其他冲突、对齐开销和碎片。放宽约束后再次求解时，
+使用放宽后的硬约束重新计算下界。
+
+在每次求解中，唯一的优化目标是所有已触发的复用惩罚之和。求解器先按大小顺序尝试 first-fit。
 随后 canonical greedy 尝试合法基址区间和惩罚窗口的对齐边界。在每种顺序内先最小化增量
 惩罚，代价相同时选最低地址。比较完整放置时，只有代价严格更低的方案才会替换当前方案。
-峰值用量仅用于诊断。若所有尝试均失败，求解器会忽略惩罚重试，并加入独立于权重生成的顺序。
-重试得到的可行放置仍按原始惩罚及相同的平局规则比较。
+峰值用量仅用于诊断。
 
-若所有构造顺序均失败，回溯搜索会枚举对齐地址，直到找到可行放置、证明某个池的所有放置
-都不可行（`kNoFit`），或达到候选预算（`kSearchExhausted`）。每个空间每次求解默认
-拥有 100,000 个候选的预算。回溯仅检查可行性。分配器在写回前独立验证所选放置。
+各内存空间独立处理流水线意图。
 
-各内存空间独立采用先硬后软的流水线策略。
-
-1. 将所有请求的流水线分离作为硬约束运行求解器。
-2. 若返回 `kNoFit` 或 `kSearchExhausted`，则仅放宽唯一理由为流水线意图的分离，
-   改为单位复用惩罚后仅在该空间内再次求解。其他空间保留各自的严格约束和放置结果。
-3. 若最终放置重叠了放宽的 pair，发出 `PH-DSA-001` 性能诊断。语义和目标 hazard 分离
-   始终是硬约束。若放宽后的搜索也失败，诊断会区分已证明该分配问题不可行和搜索预算耗尽。
+1. 存在可放宽的流水线缓冲区对时，`SolveWithPipelineIntent` 调用 `SolveHeuristics`
+   求解严格问题。找到可行放置后即结束求解。若容量下界证明不可行（`kNoFit`），
+   或所有贪心顺序均未找到放置（`kHeuristicMiss`），则重试一次。
+2. 重试时将该空间内**所有**可放宽的缓冲区对转换为整缓冲区惩罚边。每对实际重叠时
+   计入一次 `relaxed_pipeline_weight`，与所属组数无关。该 C++ 参数默认为 10。
+   已有惩罚及其字节窗口继续生效。生命周期重叠以及语义、声明存储或目标硬件正确性
+   要求的分离仍是硬约束。
+3. 重试使用 `Solve` 求解放宽后的问题。没有可放宽的对时，适配器直接对严格问题调用
+   `Solve`。启发式算法未找到放置且存在软权重时，`Solve` 忽略惩罚引导，重新尝试
+   贪心顺序，并按原始目标函数比较所得方案。必要时回溯枚举对齐地址，直至找到放置、
+   证明不可行（`kNoFit`）或耗尽默认的 100,000 个候选预算（`kSearchExhausted`）。
+4. 分配器根据所选问题验证放置，所有空间均成功后才回写地址。验证失败时立即报告
+   内部错误。若已放宽的对实际重叠，`PH-DSA-001` 报告严格求解的容量证明或启发式
+   未命中、重叠对数、已放宽对数、可放宽对数、所有所属组 ID，以及有独立复用风险
+   证据的重叠对数。
 
 > **工具链要求：** `DSA_RP` 依赖 ptoas InsertSync 识别不同分配根之间的物理范围
 > 重叠。应使用包含 tile-native 内存规划器及其跨根本地范围重叠分析的现代 ptoas
@@ -227,8 +239,10 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 
 **测试**：
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`、
-`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py` 和
-`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`
+`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`、
+`tests/ut/ir/transforms/test_memory_reuse.py`、
+`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp` 和
+`tests/ut/cpp/dsa_pipeline_adapter_test.cpp`
 
 - 测试 32 字节对齐的地址分配
 - 测试多 MemRef 分配
@@ -240,7 +254,8 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - 测试 DSA-RP 几何、容量、硬约束、惩罚激活、确定性 canonical-greedy 放置、
   以及独立验证
 - 直接测试 solver 之前的精确 recognizer edge 集合，并测试最终放置几何
-- 检查成对字节代价、同基址合法性、忽略惩罚的重试，以及已证明不可行与预算耗尽的区别
+- 检查各空间的流水线放宽、所属组、重叠对数和强制分离
+- 检查成对字节代价、同基址合法性、忽略惩罚的重试，以及容量证明、启发式未命中与预算耗尽的区别
 
 ## 分配策略
 
@@ -283,10 +298,14 @@ class MyBackend : public Backend {
 
 ## 容量校验
 
-写回前，`PlanWithPyPTO` 将完整占用量与后端容量上限比较，计入未绑定的槽位
-和含符号偏移量的缓冲区。`DSA_RP` 在各空间的问题中施加容量约束并验证求解结果。
-写回后，`AllocatedMemoryAddr` 属性校验器检查静态地址 Tile 的高水位
-（`addr + size`）。校验器和 `PlanWithPyPTO` 通过 `ReservedBytesNote` 共用下述预留区诊断。
+即使某个空间没有 Tile，两种规划器也会计入对齐后的最大预留末地址。预留末地址
+恰好等于上限时允许分配。`PlanWithPyPTO` 检查完整占用量，计入私有 Tile、未绑定的
+槽位和符号偏移量。`AllocateMemoryAddr` 在构建 `DSA_RP` 问题之前拒绝超出容量的
+预留区。求解器在各空间中施加容量约束，分配器验证求解结果。
+
+独立运行的 `AllocatedMemoryAddr` 属性校验器检查预留末地址与静态 Tile 最大末地址
+（`addr + size`）中的较大值，每个溢出空间只报告一次容量诊断。Tile 地址已包含
+前导预留区。容量上限未知时跳过容量检查。
 
 由于 `system.reserve_buffer` 预留的是一段前导窗口、其后所有 tile 才依次分配，这些字节会计入高水位，但它们**不是** MemRef——在作者能查看的逐 tile 账目中完全不可见。因此当溢出的空间正是为某个 reserve buffer 付费的那个空间时，诊断会显式指出这段窗口。它表述为分配**下界**（`reserved_end_by_space`，即 tile 被放置于其上的对齐后最大末地址），而非“这些 buffer 占用的字节数”：显式指定 base 的 buffer 或对齐空隙都会让下界超过各 buffer 大小之和，而计入本次溢出的正是这个下界。
 
@@ -298,6 +317,12 @@ optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or s
 tile that crosses the cube/vector boundary
 ```
 
-该 ring 大小为 `slot_size x slot_num` 字节，由 `BuildAutomaticPipeSetup`（`src/ir/transforms/utils/cross_core_pipe.cpp`）构建——`slot_size` 是消费方弹出的**完整** tile，`slot_num` 默认取 `kDefaultAutoPipeSlotNum`（每个方向均为 2）。该策略数值刻意不写入诊断信息以免过期；信息中报告的字节数直接取自分配器用作下界的同一个 `ResolveReserveBufferBases` 结果。该 ring 位于**消费侧**核的内存中——V2C（`pl.aic_gather`）为 Mat/L1，C2V（`pl.aiv_shard`）为 Vec/UB——因此该提示只会针对 `GetReserveBufferMemorySpace` 为该函数映射到的空间发出。有两处刻意做了限定：若某函数的 reserve buffer 在 Mat 而溢出发生在 Vec，则只给出基础信息；而 `pl.cross_core_slot` 这条修复建议仅在该 buffer 确实是流水 ring 时才追加。这是**精确**名称匹配而非后缀判断：会用本函数自身的 kernel 名重新调用 `BuildPipeBufferName`（`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`），因为 `pl.reserve_buffer` 接受任意名称，手写的 `scratch_v2c_slot_buffer` 不应被指向一个无法调整它的旋钮。手写的 `pl.reserve_buffer` 仍会得到字节归因，但不会被指向一个无法缩小它的旋钮。
+由 `BuildAutomaticPipeSetup` 构建的环形缓冲区（ring）为完整弹出 Tile 预留
+`slot_size × local_depth` 字节。本地深度默认取 `slot_num`（默认 2）。显式指定
+`local_slot_num` 时，该值覆盖默认本地深度，因此诊断建议保留传输深度并降低
+`local_slot_num`。预留区位于消费侧内存中，V2C（`pl.aic_gather`）使用 Mat/L1，
+C2V（`pl.aiv_shard`）使用 Vec/UB。只有受影响的空间会收到预留区说明。深度提示
+要求名称与该内核的 `BuildPipeBufferName` 结果精确匹配，因此手写的
+`scratch_v2c_slot_buffer` 只会得到字节归因。
 
 ring 深度刻意**不**自动收缩以适配容量：深度就是跨核流水的深度，静默调小会把一个显式的编译错误变成一次无声的吞吐回退。

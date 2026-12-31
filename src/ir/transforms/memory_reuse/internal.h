@@ -127,8 +127,6 @@ struct BranchPlan {
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
                     bool canonical_branch_storage = false, BranchPlan* branch_plan = nullptr);
-StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body, const std::set<const Var*>& used_bases);
-StmtPtr StripPipelineMembership(const StmtPtr& body);
 
 }  // namespace memory_reuse
 }  // namespace ir

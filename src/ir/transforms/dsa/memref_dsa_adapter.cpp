@@ -17,7 +17,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -99,7 +98,7 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     auto problem = dsa::DsaProblem::Create(capacity);
     INTERNAL_CHECK_SPAN(problem && (!prefix || problem->Reserve({0, prefix})), func->span_)
         << "Invalid DSA-RP capacity or reservation in " << MemorySpaceToString(space);
-    PreparedProblem prepared{std::move(*problem), {}, {}};
+    PreparedProblem prepared{std::move(*problem), {}, {}, {}, {}};
     for (size_t index : indices) {
       const auto& lifetime = allocation_plan.intervals[index];
       const size_t local = prepared.strict_problem.Buffers().size();
@@ -135,34 +134,39 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     return SpacePair{space, std::minmax(*buffer_by_interval[i], *buffer_by_interval[j])};
   };
 
-  std::map<SpacePair, std::set<AllocationSeparationReason>> hard_reasons;
+  std::vector<std::pair<size_t, size_t>> pipeline_hazards;
+  const std::vector<RecognizedReusePenalty> recognized =
+      backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend, &pipeline_hazards)
+                         : std::vector<RecognizedReusePenalty>{};
+  std::sort(pipeline_hazards.begin(), pipeline_hazards.end());
+
+  // The plan lists each interval pair once in canonical order, and local
+  // numbering preserves interval order within each memory space.
   for (const AllocationSeparation& separation : allocation_plan.separations) {
-    const auto pair = local_pair(separation.first, separation.second);
-    if (!pair) continue;
-    INTERNAL_CHECK(!separation.reasons.empty()) << "DSA-RP separation must carry at least one typed reason";
-    auto& reasons = hard_reasons[*pair];
-    reasons.insert(separation.reasons.begin(), separation.reasons.end());
-  }
-  for (const auto& [key, reasons] : hard_reasons) {
-    const auto& [space, pair] = key;
+    const auto local = local_pair(separation.first, separation.second);
+    if (!local) continue;
+    const auto& [space, pair] = *local;
     auto& prepared = problems.at(space);
+    INTERNAL_CHECK(!separation.reasons.empty()) << "DSA-RP separation must carry at least one typed reason";
     INTERNAL_CHECK_SPAN(prepared.strict_problem.AddSeparation({pair.first, pair.second}), func->span_)
         << "Invalid DSA-RP separation in " << MemorySpaceToString(space);
     const dsa::Buffer& first = prepared.strict_problem.Buffers()[pair.first];
     const dsa::Buffer& second = prepared.strict_problem.Buffers()[pair.second];
     // A pipeline relation between co-live buffers is redundant with ordinary
     // DSA interference. It can never become legal physical reuse, so do not
-    // turn it into a soft edge during the bounded fallback.
-    if (reasons.size() == 1 && reasons.count(AllocationSeparationReason::PipelineStage) != 0 &&
-        !first.lifetime.Overlaps(second.lifetime)) {
-      prepared.pipeline_pairs.push_back({pair.first, pair.second});
+    // turn it into a soft edge during relaxation.
+    if (separation.IsPipelineOnly() && !first.lifetime.Overlaps(second.lifetime)) {
+      INTERNAL_CHECK(!separation.pipeline_owners.empty()) << "DSA-RP pipeline separation has no stage owner";
+      const bool has_hazard = std::binary_search(pipeline_hazards.begin(), pipeline_hazards.end(),
+                                                 std::pair{separation.first, separation.second});
+      const dsa::Separation eligible{pair.first, pair.second};
+      prepared.pipeline_pairs.push_back(eligible);
+      if (has_hazard) prepared.pipeline_hazard_pairs.push_back(eligible);
+      prepared.pipeline_groups.insert(separation.pipeline_owners.begin(), separation.pipeline_owners.end());
     }
   }
 
   std::map<SpacePair, uint64_t> penalty_weights;
-  const std::vector<RecognizedReusePenalty> recognized =
-      backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend)
-                         : std::vector<RecognizedReusePenalty>{};
   for (const RecognizedReusePenalty& penalty : recognized) {
     const auto pair = local_pair(penalty.first_interval, penalty.second_interval);
     if (!pair) continue;
@@ -182,10 +186,26 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
   return problems;
 }
 
-dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared) {
-  auto relaxed = prepared.strict_problem.RelaxSeparationsToPenalties(prepared.pipeline_pairs, 1);
-  INTERNAL_CHECK(relaxed) << "Invalid DSA-RP pipeline relaxation";
-  return std::move(*relaxed);
+PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
+                                            uint64_t relaxed_pipeline_weight) {
+  const dsa::CanonicalGreedySolver solver;
+  // Only the final problem gets penalty-free retries and bounded backtracking.
+  auto strict = prepared.pipeline_pairs.empty() ? solver.Solve(prepared.strict_problem)
+                                                : solver.SolveHeuristics(prepared.strict_problem);
+  const auto strict_status = strict.status;
+  if (prepared.pipeline_pairs.empty() ||
+      (strict_status != dsa::SolveStatus::kNoFit && strict_status != dsa::SolveStatus::kHeuristicMiss)) {
+    return {std::move(strict), std::nullopt, strict_status};
+  }
+
+  // Each eligible pair appears once, even when several pipeline groups own it.
+  auto relaxed =
+      prepared.strict_problem.RelaxSeparationsToPenalties(prepared.pipeline_pairs, relaxed_pipeline_weight);
+  INTERNAL_CHECK(relaxed) << "DSA-RP pipeline relaxation failed for " << prepared.pipeline_pairs.size()
+                          << " pairs at weight " << relaxed_pipeline_weight
+                          << ": invalid separation or total penalty weight overflow";
+  auto result = solver.Solve(*relaxed);
+  return {std::move(result), std::move(relaxed), strict_status};
 }
 
 }  // namespace dsa_adapter
