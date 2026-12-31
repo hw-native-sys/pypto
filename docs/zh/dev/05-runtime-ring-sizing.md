@@ -68,14 +68,17 @@ HOST 的 `pl.create_tensor` 分配共用本次 Run 的隐式作用域。估算�
 实际执行的迭代。例如，连续分配五次 256 MiB，所在环至少需要 1.25 GiB。还需为
 其他存活的分配和可能重叠的 Run 预留空间。
 
+如果程序将结果写入 `out`，请在启动 Worker 前在 CPU 共享内存中分配
+`x`、`y` 和 `out`。两种调用方式都传入这三个张量。
+
 ```python
 from pypto.runtime import RunConfig
 
 cfg = RunConfig(l3_heap_ring_size=2 << 30)
-compiled(*args, config=cfg)
+compiled(x, y, out, config=cfg)
 
 with compiled.prepare(config=cfg) as worker:
-    worker.run(compiled, *args)
+    worker.run(compiled, x, y, out)
 ```
 
 ## 共享 L3 Worker

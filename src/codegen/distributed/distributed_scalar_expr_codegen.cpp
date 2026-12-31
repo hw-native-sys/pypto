@@ -47,7 +47,7 @@ void DistributedCodegen::EmitCallStyleBinaryOp(const ir::BinaryExprPtr& op, cons
   current_expr_value_ = "";
   VisitExpr(op->right_);
   std::string right = current_expr_value_;
-  current_expr_value_ = std::string(func_name) + "(" + left + ", " + right + ")";
+  current_expr_value_ = PythonBuiltin(func_name) + "(" + left + ", " + right + ")";
 }
 
 void DistributedCodegen::EmitUnaryPrefixOp(const ir::UnaryExprPtr& op, const char* prefix) {
@@ -59,7 +59,7 @@ void DistributedCodegen::EmitUnaryPrefixOp(const ir::UnaryExprPtr& op, const cha
 void DistributedCodegen::EmitUnaryCallOp(const ir::UnaryExprPtr& op, const char* func_name) {
   VisitExpr(op->operand_);
   std::string operand = current_expr_value_;
-  current_expr_value_ = std::string(func_name) + "(" + operand + ")";
+  current_expr_value_ = PythonBuiltin(func_name) + "(" + operand + ")";
 }
 
 // ========================================================================

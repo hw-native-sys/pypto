@@ -384,7 +384,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   const auto workers = args + "_workers";
   const auto chip_name =
       QuotePythonString(plan.collective ? ResolveBuiltinCollective(plan.dispatch) : plan.chip->name_);
-  emitter_.EmitLine(workers + " = " + (ids.empty() ? "[*range(" + world_size_var_ + ")]" : WorkerList(ids)));
+  emitter_.EmitLine(workers + " = " +
+                    (ids.empty() ? "[*" + PythonBuiltin("range") + "(world_size)]" : WorkerList(ids)));
   const auto helper = args + "_spmd";
   auto& body = spmd_helpers_;
   std::string parameters = workers;
@@ -501,8 +502,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       INTERNAL_CHECK_SPAN(type, arg->span_) << "Expected a tensor argument";
       if (binding.rank_row && !binding.sequence) {
         const auto rows = std::to_string(ids.size());
-        body.EmitLine("if len(" + tensor + ".shapes) < 2 or " + tensor + ".shapes[0] < " + rows + ":");
-        body.EmitLine("    raise ValueError(" +
+        body.EmitLine("if " + PythonBuiltin("len") + "(" + tensor + ".shapes) < 2 or " + tensor +
+                      ".shapes[0] < " + rows + ":");
+        body.EmitLine("    raise " + PythonBuiltin("ValueError") + "(" +
                       QuotePythonString("SPMD slice of " + name + " requires " + rows + " rows") + ")");
         fields = ", shape=" + tensor + ".shapes[1:], strides=" + tensor +
                  ".strides[1:], rank_stride_bytes=" + tensor + ".strides[0] * " +

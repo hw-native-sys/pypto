@@ -327,7 +327,7 @@ def test_host_slice_rejects_distributed_window():
 
 
 @pytest.mark.parametrize(
-    "dim_name", ["rows", "min", "builtins", "ValueError", "enumerate", "__comm_d0_ranks"]
+    "dim_name", ["rows", "min", "builtins", "ValueError", "enumerate", "__comm_d0", "__comm_d0_ranks"]
 )
 def test_symbolic_window_slot_emits_capacity_guard(dim_name):
     """A symbolic slot size is checked at the window declaration, before the loop."""
@@ -367,19 +367,28 @@ def test_symbolic_window_slot_emits_capacity_guard(dim_name):
         if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__view_shape"
     )
     imports = [stmt for stmt in tree.body if isinstance(stmt, ast.Import)]
+    handle_name = next(
+        ast.unparse(n.targets[0])
+        for n in host.body
+        if isinstance(n, ast.Assign)
+        and isinstance(n.value, ast.Call)
+        and ast.unparse(n.value.func) == "orch.get_or_allocate_domain"
+    )
     rank_map = next(
         n
         for n in host.body
         if isinstance(n, ast.Assign) and any(isinstance(e, ast.DictComp) for e in ast.walk(n.value))
     )
+    rank_name = ast.unparse(rank_map.targets[0])
+    assert f"{handle_name}.member({rank_name}[" in code
     lookup = compile(ast.Module([*imports, rank_map], []), "<rank-map>", "exec")
     owned = SimpleNamespace(workers=(2, 0))
     borrowed = SimpleNamespace(workers=(), contexts={2: SimpleNamespace(domain_rank=3)})
     for domain, expected in [(owned, {2: 0, 0: 1}), (borrowed, {2: 3})]:
-        namespace = {dim_name: 2, "__comm_d0": domain}
+        namespace = {dim_name: 2, handle_name: domain}
         exec(lookup, namespace)
         assert namespace[dim_name] == 2
-        assert namespace[ast.unparse(rank_map.targets[0])] == expected
+        assert namespace[rank_name] == expected
     guard = imports + host.body[start : start + 4]
     loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
     assert guard[-1].lineno < loop.lineno
@@ -3796,6 +3805,39 @@ def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
     assert shared.args == (8,)
 
 
+def test_host_spmd_captured_extent_preserves_worker_count(monkeypatch):
+    from unittest.mock import MagicMock, Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+    rows = pl.dynamic("world_size")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, extent: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[rows, 4], pl.FP32]):
+            with pld.spmd(2):
+                self.chip(rows, pld.num_workers())
+
+    plan = Mock()
+    namespace = {}
+    monkeypatch.setattr(interface, "GroupTaskArgs", lambda: plan)
+    exec(_host_spmd_source(Program), namespace)
+    namespace["host"](
+        MagicMock(),
+        Mock(tensor=Mock(return_value=SimpleNamespace(shapes=(7, 4)))),
+        None,
+        callables={"chip": object()},
+        sub_ids={},
+        _keep=[],
+        world_size=2,
+    )
+    assert [call.args[0] for call in plan.add_scalar.call_args_list] == [7, 2]
+
+
 def test_host_spmd_rejects_writable_control_input():
     @pl.program
     class Program:
@@ -3926,7 +3968,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     def invoke():
         namespace["host"](
             MagicMock(),
-            Mock(tensor=Mock(side_effect=[dense, *weights])),
+            Mock(tensor=Mock(side_effect=(dense, *weights).__getitem__)),
             None,
             callables={"chip": object()},
             sub_ids={},
@@ -3941,7 +3983,8 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     assert row.kwargs["shape"] == (8,)
     assert row.kwargs["strides"] == (1,)
     assert row.kwargs["rank_stride_bytes"] == 32
-    assert array.args[0] == tuple(weights)
+    assert isinstance(array.args[0], tuple)
+    assert all(actual is expected for actual, expected in zip(array.args[0], weights, strict=True))
     assert array.kwargs == {"name": "w__ssa_v0"}
     dense.shapes = (1, 8)
     with pytest.raises(ValueError, match="requires 2 rows"):

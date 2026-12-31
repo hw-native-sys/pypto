@@ -182,9 +182,11 @@ with compiled.prepare() as rt:
 
 The two CPU tensors have shape `[2, *local_shape]`. The prepared worker
 checks each shard's owner and preserves its buffer identity and view offset.
-Both the prepared worker and `exported.bind(...)` accept a list or tuple of
-registered Simpler tensors. An ordinary stacked CPU tensor and a bare device
-pointer lack the separate element bindings an array requires.
+Pass a list or tuple of registered Simpler tensors to the prepared worker.
+For an exported HOST entry, pass the sequence to `exported.pack_args(worker, ...)`
+and supply the returned `TaskArgs` to `worker.run` or `worker.submit`.
+An ordinary stacked CPU tensor and a bare device pointer lack the separate
+element bindings an array requires.
 
 For `pl.Array[2, pl.Tensor[[32, 64], pl.FP16, pl.NZ]]`, pack each matrix in
 [NZ order](passes/17-block_nz_tensor_views.md) before upload. Each descriptor can

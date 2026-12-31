@@ -77,14 +77,17 @@ all executed iterations when sizing the heap. For example, five allocations
 of 256 MiB require at least 1.25 GiB in that ring. Leave room for other live
 allocations and any overlapping Runs.
 
+For a program that writes to `out`, allocate `x`, `y`, and `out` in shared CPU
+memory before starting the Worker. Pass all three tensors to both calls.
+
 ```python
 from pypto.runtime import RunConfig
 
 cfg = RunConfig(l3_heap_ring_size=2 << 30)
-compiled(*args, config=cfg)
+compiled(x, y, out, config=cfg)
 
 with compiled.prepare(config=cfg) as worker:
-    worker.run(compiled, *args)
+    worker.run(compiled, x, y, out)
 ```
 
 ## Sharing an L3 worker

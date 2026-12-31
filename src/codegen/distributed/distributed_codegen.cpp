@@ -43,6 +43,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
@@ -56,18 +57,7 @@
 namespace pypto {
 namespace codegen {
 
-// Handle naming for generated communication domains. The
-// MaterializeCommDomainScopes pass sets each scope's name_hint_ to
-// "comm_d<n>" (n = declaration order); codegen prepends "__" to derive the
-// Python handle var (`__comm_d<n>`). The handle var and the simpler-side
-// ``name=`` argument differ by the leading "__" so the Python identifier
-// is name-mangling-friendly while ``name=`` stays a stable runtime tag.
 namespace {
-constexpr const char kCommDomainHandlePrefix[] = "__";
-
-std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
-  return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
-}
 
 std::string BuiltinEntrySymbol(const std::string& variant) {
   std::string result = variant;
@@ -133,7 +123,6 @@ std::string DistributedCodegen::Generate(
 
   program_ = program;
   host_tensor_indices_ = host_tensor_indices;
-  world_size_var_ = "world_size";
   emitter_.Clear();
   module_imports_.clear();
   module_constants_.clear();
@@ -242,6 +231,11 @@ void DistributedCodegen::RecordBuiltinNextLevel(const ir::CallPtr& call, const s
   spec.template_dir = template_dir.value();  // NOLINT(bugprone-unchecked-optional-access)
   spec.template_vars = std::move(template_vars);
   builtin_next_level_specs_.push_back(std::move(spec));
+}
+
+std::string DistributedCodegen::HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) const {
+  // Only the Python handle needs an alias. Simpler keeps the stable comm_d<n> tag.
+  return LocalImportName("__" + scope->name_hint_);
 }
 
 std::string DistributedCodegen::GetCommDomainHandleVar(const ir::WindowBufferPtr& wb) const {
@@ -364,6 +358,13 @@ std::string DistributedCodegen::ImportAs(const std::string& name) const {
   return name == local ? name : name + " as " + local;
 }
 
+std::string DistributedCodegen::PythonBuiltin(const std::string& name) {
+  // Symbolic dimensions keep their original spelling through SSA.
+  if (!local_names_.count(name)) return name;
+  RequireImport("builtins");
+  return LocalImportName("builtins") + "." + name;
+}
+
 void DistributedCodegen::CheckHostRead(const ir::ExprPtr& tensor) const {
   const auto& params = current_func_->params_;
   const auto it = std::find(params.begin(), params.end(), tensor);
@@ -421,7 +422,7 @@ void DistributedCodegen::EmitExternalDomainResolver() {
 std::string DistributedCodegen::UnpackScalar(const DataType& dtype, size_t index) {
   // TaskArgs exposes zero-extended bits. Match _typed_scalar's wire widths,
   // including promotion of FP16 and BF16 to FP32.
-  const auto bits = "_args.scalar(" + std::to_string(index) + ")";
+  auto bits = "_args.scalar(" + std::to_string(index) + ")";
   if (dtype == DataType::BOOL) return "(" + bits + " != 0)";
   if (dtype.IsUnsignedInt()) return bits;
   if ((dtype.IsSignedInt() && dtype.GetBit() >= 8) || dtype == DataType::INDEX) {
@@ -574,20 +575,6 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   emitter_.EmitLine(sig.str());
   emitter_.IncreaseIndent();
 
-  if (is_host) {
-    // Scalar and shape bindings may shadow runtime arguments. In particular,
-    // a dimension named world_size must not change the number of workers.
-    auto preserve_option = [this](const std::string& name) {
-      auto local = name;
-      while (!local_names_.insert(local).second) local += "_";
-      if (local != name) emitter_.EmitLine(local + " = " + name);
-      return local;
-    };
-    world_size_var_ = preserve_option("world_size");
-    domain_prefix_var_ = preserve_option("domain_prefix");
-    persistent_var_ = preserve_option("persistent");
-    rdma_config_var_ = preserve_option("_rdma_config");
-  }
   EmitParameterBindings(func);
 
   // For HOST orchestrators, pre-collect AssignStmt defs so the upcoming
@@ -717,8 +704,8 @@ bool DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
         last_order = it->second.order;
       }
     }
-    std::string name = "__ccu_bindings_" + std::to_string(ccu_binding_tables_.size());
-    while (!local_names_.insert(name).second) name += "_";
+    const auto name = ir::auto_name::ReserveUniqueName(
+        "__ccu_bindings_" + std::to_string(ccu_binding_tables_.size()), local_names_);
     ccu_binding_tables_.emplace(bindings, name);
     auto& lines = ccu_tables_after_registration_[last];
     lines.push_back(name + " = {");
@@ -918,7 +905,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   std::ostringstream workers;
   workers << "[";
   if (op->devices_.empty()) {
-    workers << "*range(" << world_size_var_ << ")";
+    workers << "*" << PythonBuiltin("range") << "(world_size)";
   } else {
     for (size_t i = 0; i < op->devices_.size(); ++i) {
       if (i > 0) workers << ", ";
@@ -988,7 +975,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   // Acquire on every Run so Simpler records the completion fence even on reuse.
   emitter_.EmitLine(handle_var + " = orch.get_or_allocate_domain(");
   emitter_.IncreaseIndent();
-  emitter_.EmitLine("name=" + domain_prefix_var_ + " + " + QuotePythonString(domain_name) + ",");
+  emitter_.EmitLine("name=domain_prefix + " + QuotePythonString(domain_name) + ",");
   emitter_.EmitLine("members=" + workers.str() + ",");
   const auto& memory_source = op->slots_.front()->memory_source_;
   for (const auto& slot : op->slots_) {
@@ -1007,9 +994,11 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     engines << "workspace_engines=";
     // Keep Simpler's default tuple unless this RDMA-only domain has an explicit configuration.
     if (op->engines_.size() == 1 && op->engines_.front() == "rdma") {
-      engines << "{'rdma': " << rdma_config_var_ << "} if " << rdma_config_var_ << " is not None else ";
+      engines << "{'rdma': _rdma_config} if _rdma_config is not None else ";
     }
-    if (has_ccu) engines << "dict(" << LocalImportName("normalize_workspace_configs") << "(";
+    if (has_ccu) {
+      engines << PythonBuiltin("dict") << "(" << LocalImportName("normalize_workspace_configs") << "(";
+    }
     engines << "(";
     for (const auto& engine : op->engines_) {
       // The worker starts before this entry can allocate its Host domains.
@@ -1038,7 +1027,7 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   }
   emitter_.DecreaseIndent();
   emitter_.EmitLine("],");
-  emitter_.EmitLine("retain_after_run=" + persistent_var_ + ",");
+  emitter_.EmitLine("retain_after_run=persistent,");
   emitter_.DecreaseIndent();
   emitter_.EmitLine(")");
 
@@ -1088,21 +1077,21 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
 }
 
 void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
-  local_names_.clear();
   var_names_.clear();
-  local_names_ = {func->name_,       "orch",  "_args", "config",    "callables", "sub_ids", "_keep",
-                  "_window_sources", "range", "len",   "ValueError"};
+  local_names_ = {func->name_,       "orch",          "_args",      "config",
+                  "callables",       "sub_ids",       "_keep",      "world_size",
+                  "_window_sources", "domain_prefix", "persistent", "_rdma_config"};
   // Assign in definition order so distinct Vars with the same Python spelling
   // (including names that differ only by dots) get stable, distinct locals.
-  auto reserve = [this](const ir::Var* var) {
+  ir::auto_name::NameSuffixCursors suffixes;
+  auto reserve = [this, &suffixes](const ir::Var* var) {
     if (var_names_.count(var)) return;
     auto name = SanitizeName(var->name_hint_);
     if (name.rfind("_ta_", 0) == 0 || name.rfind("__domain_", 0) == 0 || name.rfind("__index_", 0) == 0 ||
         name.rfind("__slot_", 0) == 0 || name == "__view_shape" || name == "__slot_bytes") {
       name = "v" + name;
     }
-    while (!local_names_.insert(name).second) name += "_";
-    var_names_.emplace(var, name);
+    var_names_.emplace(var, ir::auto_name::ReserveUniqueName(name, local_names_, &suffixes));
   };
   for (const auto& param : func->params_) {
     reserve(param.get());
@@ -1119,6 +1108,14 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
     collector.VisitStmt(func->body_);
     for (const auto* var : collector.var_defs_ordered) reserve(var);
     for (const auto* var : collector.var_uses_ordered) reserve(var);
+  }
+  // Outlining gives captured scalars fresh Vars. Their Python helpers close
+  // over HOST runtime arguments such as world_size, so reserve both together.
+  for (const auto& [_, wrapper] : all_funcs_) {
+    if (!ir::IsHostSpmd(wrapper)) continue;
+    for (const auto& param : wrapper->params_) {
+      if (ir::IsA<ir::ScalarType>(param->GetType())) reserve(param.get());
+    }
   }
 }
 
@@ -1294,8 +1291,9 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   std::string step = current_expr_value_;
   current_expr_value_ = "";
 
-  EmitLoop("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):", op->iter_args_,
-           op->body_, op->return_vars_);
+  EmitLoop(
+      "for " + loop_var + " in " + PythonBuiltin("range") + "(" + start + ", " + stop + ", " + step + "):",
+      op->iter_args_, op->body_, op->return_vars_);
 }
 
 void DistributedCodegen::VisitStmt_(const ir::WhileStmtPtr& op) {
@@ -1326,8 +1324,9 @@ bool DistributedCodegen::EmitBindings(const std::vector<ir::VarPtr>& targets,
   std::ostringstream lhs, rhs;
   for (size_t i = 0; i < targets.size(); ++i) {
     if (ir::IsA<ir::DistributedTensorType>(targets[i]->GetType()) ||
-        external_windows_.count(targets[i].get()))
+        external_windows_.count(targets[i].get())) {
       continue;
+    }
     if (lhs.tellp() > 0) {
       lhs << ", ";
       rhs << ", ";
@@ -1391,14 +1390,13 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
         current_expr_value_ = callee->name_ +
                               "(orch, _args, config, "
                               "callables=callables, sub_ids=sub_ids, _keep=_keep, "
-                              "world_size=" +
-                              world_size_var_;
+                              "world_size=world_size";
         const bool caller_is_host =
             ir::LevelToLinquLevel(current_func_->level_.value_or(ir::Level::AIV)) >= 3;
         const bool callee_is_host = ir::LevelToLinquLevel(callee->level_.value_or(ir::Level::AIV)) >= 3;
         if (caller_is_host && callee_is_host) {
-          current_expr_value_ += ", persistent=" + persistent_var_ + ", domain_prefix=" + domain_prefix_var_ +
-                                 ", _window_sources=_window_sources";
+          current_expr_value_ +=
+              ", persistent=persistent, domain_prefix=domain_prefix, _window_sources=_window_sources";
         }
         current_expr_value_ += ")";
         return;
@@ -1439,7 +1437,7 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   // The runner fills it with len(DistributedConfig.device_ids) — present for
   // comm-less programs too, so this lowering is uniform.
   if (ir::IsOp(op, "pld.system.world_size") || ir::IsOp(op, "pld.system.num_workers")) {
-    current_expr_value_ = world_size_var_;
+    current_expr_value_ = "world_size";
     return;
   }
 
@@ -1634,7 +1632,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
         // NONE is also valid for device storage. A host-control slot specifically requires HOST.
         emitter_.EmitLine("if " + arg + ".buffer.address_space != " + LocalImportName("AddressSpace") +
                           ".HOST:");
-        emitter_.EmitLine("    raise ValueError(" +
+        emitter_.EmitLine("    raise " + PythonBuiltin("ValueError") + "(" +
                           QuotePythonString("Chip '" + callee->name_ + "' host control tensor slot " +
                                             std::to_string(tensor_index) + " requires a HOST Tensor") +
                           ")");

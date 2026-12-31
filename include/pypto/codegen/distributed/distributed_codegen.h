@@ -297,6 +297,7 @@ class DistributedCodegen : public CodegenBase {
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ImportAs(const std::string& name) const;
+  [[nodiscard]] std::string PythonBuiltin(const std::string& name);
   void EmitParameterBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string DispatchTensorTag(ir::ParamDirection dir, bool no_dep, bool needs_inout,
                                               size_t tensor_index, std::vector<size_t>& promoted);
@@ -314,6 +315,7 @@ class DistributedCodegen : public CodegenBase {
   /// that indicates either the pass did not run or codegen visited a
   /// dispatch outside its enclosing comm-domain scope.
   [[nodiscard]] ir::CommDomainScopeStmtPtr ScopeForWindowBuffer(const ir::WindowBufferPtr& wb) const;
+  [[nodiscard]] std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) const;
 
   std::map<std::pair<std::string, std::string>, int> ccu_definitions_;
   // Worker-indexed dispatch requirements share a Python table for identical registration lists.
@@ -350,7 +352,7 @@ class DistributedCodegen : public CodegenBase {
   ir::FunctionPtr current_func_;
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
   bool has_capacity_guard_ = false;
-  std::unordered_set<std::string> local_names_;
+  std::set<std::string> local_names_;
   std::unordered_map<const ir::Var*, std::string> var_names_;
   std::string current_target_var_;
   std::string current_expr_value_;
@@ -359,10 +361,6 @@ class DistributedCodegen : public CodegenBase {
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
   bool has_internal_domains_ = false;
-  std::string world_size_var_;
-  std::string domain_prefix_var_;
-  std::string persistent_var_;
-  std::string rdma_config_var_;
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 

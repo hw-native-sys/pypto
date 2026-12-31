@@ -151,9 +151,10 @@ with compiled.prepare() as rt:
 ```
 
 两个 CPU Tensor 的形状均为 `[2, *local_shape]`。已准备的 Worker 校验每个分片的
-归属，并保留对应的 Buffer 身份和视图偏移。已准备的 Worker 和 `exported.bind(...)`
-都接受由已注册的 Simpler Tensor 组成的列表或元组。单个堆叠 CPU Tensor 或裸设备指针
-缺少数组所需的元素绑定。
+归属，并保留对应的 Buffer 身份和视图偏移。可向已准备的 Worker 传入由已注册的
+Simpler Tensor 组成的列表或元组。对于导出的 HOST 入口，将该序列传给
+`exported.pack_args(worker, ...)`，再将返回的 `TaskArgs` 传给 `worker.run` 或
+`worker.submit`。单个堆叠 CPU Tensor 或裸设备指针缺少数组所需的元素绑定。
 
 对于 `pl.Array[2, pl.Tensor[[32, 64], pl.FP16, pl.NZ]]`，上传前需分别把每个矩阵按
 [NZ 顺序](passes/17-block_nz_tensor_views.md) 排列。每个描述符可以使用逻辑形状

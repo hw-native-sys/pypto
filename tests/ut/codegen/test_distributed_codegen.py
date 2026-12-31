@@ -103,6 +103,31 @@ class TestDistributedCodegen:
         orch.submit_next_level.assert_called_once()
         assert orch.submit_next_level.call_args.kwargs["worker"] == 0
 
+    def test_symbolic_dimensions_can_shadow_python_builtins(self, monkeypatch):
+        rows = pl.dynamic("min")
+        cols = pl.dynamic("builtins")
+
+        @pl.program
+        class Input:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(self, x: pl.Tensor[[rows, cols], pl.FP32]):
+                pass
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(self, x: pl.Tensor[[rows, cols], pl.FP32], n: pl.Scalar[pl.INDEX]):
+                for r in pl.range(pl.min(n, 2)):
+                    self.chip(x, worker=r)
+
+        program = passes.convert_to_ssa()(Input)
+        monkeypatch.setitem(sys.modules, "simpler.task_interface", Mock())
+        namespace = {}
+        exec(codegen.DistributedCodegen().generate(program), namespace)
+        orch = Mock()
+        orch.scope.side_effect = nullcontext
+        args = Mock(tensor=Mock(return_value=SimpleNamespace(shapes=(3, 4))), scalar=Mock(return_value=3))
+        namespace["host"](orch, args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=2)
+        assert [call.kwargs["worker"] for call in orch.submit_next_level.call_args_list] == [0, 1]
+
     def test_external_window_preserves_rank_column_loop_variable(self):
         @pl.program
         class Input:
