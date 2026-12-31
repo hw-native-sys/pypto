@@ -28,11 +28,10 @@ trace interpreter through the Frame.
 """
 
 from contextvars import ContextVar, Token
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING
 
-# Staged as an Any alias until the trace-semantics commit provides the
-# real Frame type; this module's runtime surface is unchanged either way.
-PtoFrame: TypeAlias = Any
+if TYPE_CHECKING:
+    from pypto.language.tracing.semantics import PtoFrame
 
 __all__ = [
     "active_frame",
@@ -43,10 +42,10 @@ __all__ = [
 
 # The funnel's backing store. Carries the active ``PtoFrame``, or None
 # outside a trace (the no-trace guard).
-_ACTIVE_FRAME: ContextVar[PtoFrame | None] = ContextVar("pto_active_frame", default=None)
+_ACTIVE_FRAME: ContextVar["PtoFrame | None"] = ContextVar("pto_active_frame", default=None)
 
 
-def active_frame() -> PtoFrame | None:
+def active_frame() -> "PtoFrame | None":
     """The funnel: the active Frame, or ``None`` outside a trace.
 
     Every unsafe site calls this; the ``None`` return is the no-trace
@@ -60,12 +59,12 @@ def active_frame() -> PtoFrame | None:
 
 
 # —— the trace-driver publisher (internal; sets/resets the funnel) ——
-def set_active_frame(frame: PtoFrame) -> Token[PtoFrame | None]:
+def set_active_frame(frame: "PtoFrame") -> Token["PtoFrame | None"]:
     """Install the current Frame for one function execution. Returns the
     token the driver resets in its unconditional ``finally``."""
     return _ACTIVE_FRAME.set(frame)
 
 
-def reset_active_frame(token: Token[PtoFrame | None]) -> None:
+def reset_active_frame(token: Token["PtoFrame | None"]) -> None:
     """Reset the funnel after the function execution."""
     _ACTIVE_FRAME.reset(token)
