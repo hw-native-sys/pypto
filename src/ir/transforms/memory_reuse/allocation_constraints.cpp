@@ -32,6 +32,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
+#include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/analyzer.h"
@@ -287,7 +288,131 @@ class HazardInputCollector : public IRVisitor {
 // the output from sharing a buffer with.  Enforcement resolves each operand to
 // the *physical buffer* it ends up on (following both reuse-map reassignment and
 // VIEW inheritance) and blocks the output from landing there — see the use site.
+enum class AliasContract { kPackingOnly, kDisjoint, kExactOrDisjoint };
+enum class WindowRelation { kUnknown, kExact, kPartial, kDisjoint, kOverlap };
+
+// A declared MemRef carries the slot stride even for a smaller tile. Recover
+// the accessed physical extent from the value, retaining inherited row pitch
+// for slices. Dense windows have width == pitch.
+struct AccessWindow {
+  uint64_t bytes;
+  uint64_t width;
+  uint64_t pitch;
+};
+
+std::optional<AccessWindow> GetAccessWindow(const VarPtr& value, const BufferViewAnalysis& views,
+                                            const backend::Backend* target) {
+  const auto tile = GetTileTypeWithMemRef(value->GetType());
+  if (!tile) return std::nullopt;
+  const auto space = tile->GetMemorySpace();
+  if (!space) return std::nullopt;
+  const auto bytes = utils::StaticPhysicalAllocationBytes(tile, *space, target);
+  if (!bytes || *bytes == 0) return std::nullopt;
+  const auto view = views.Get(value);
+  if (*space != MemorySpace::Vec || tile->shape_.size() != 2) {
+    // A direct one-dimensional Vec slice has no gaps between rows. A
+    // flattened strided slice has lost its root and lacks that guarantee.
+    const bool vector_slice = *space == MemorySpace::Vec && tile->shape_.size() == 1 && view.root;
+    if (view.window && !vector_slice) return std::nullopt;
+    return AccessWindow{*bytes, *bytes, *bytes};
+  }
+  const auto rows = As<ConstInt>(tile->shape_[0]);
+  if (!rows || rows->value_ <= 0 || !view.row_bytes) return std::nullopt;
+  const uint64_t pitch = *view.row_bytes;
+  // The pitch belongs to the source, not the result's logical column count.
+  const uint64_t width = *bytes / static_cast<uint64_t>(rows->value_);
+  if (!view.window) return AccessWindow{*bytes, width, width};
+  if (width == 0 || width > pitch || *bytes % rows->value_ != 0) return std::nullopt;
+  const __int128 extent = static_cast<__int128>(rows->value_ - 1) * pitch + width;
+  if (extent > UINT64_MAX) return std::nullopt;
+  return AccessWindow{static_cast<uint64_t>(extent), width, pitch};
+}
+
+// Compare offsets in the same allocation. A symbolic slot is already part of
+// byte_offset_: strip only constant view displacements, never add the slot again.
+struct RelativeOrigin {
+  ExprPtr symbolic;
+  __int128 displacement = 0;
+};
+
+RelativeOrigin SplitOrigin(ExprPtr offset) {
+  RelativeOrigin result;
+  while (const auto add = As<Add>(offset)) {
+    const auto delta = As<ConstInt>(add->right_);
+    if (!delta) break;
+    result.displacement += delta->value_;
+    offset = add->left_;
+  }
+  if (auto constant = As<ConstInt>(offset)) {
+    result.displacement += constant->value_;
+  } else {
+    result.symbolic = offset;
+  }
+  return result;
+}
+
+// The earlier window starts at zero and the later one at delta. For equal
+// pitches the same row phase repeats; for a dense interval only the first
+// intersecting row matters. Avoid a traversal proportional to the tile shape.
+WindowRelation CompareWindows(const AccessWindow& earlier, const AccessWindow& later, __int128 delta) {
+  if (delta >= earlier.bytes) return WindowRelation::kDisjoint;
+  if (delta == 0 && earlier.bytes == later.bytes && earlier.pitch == later.pitch &&
+      earlier.width == later.width) {
+    return WindowRelation::kExact;
+  }
+  if (earlier.width == earlier.bytes || earlier.width == earlier.pitch) return WindowRelation::kPartial;
+  const auto phase = static_cast<uint64_t>(delta % earlier.pitch);
+  const bool dense = later.width == later.pitch || later.width == later.bytes;
+  if (phase < earlier.width || earlier.pitch - phase < (dense ? later.bytes : later.width)) {
+    return WindowRelation::kPartial;
+  }
+  if (dense || earlier.pitch == later.pitch) return WindowRelation::kDisjoint;
+  return WindowRelation::kUnknown;
+}
+
+WindowRelation DeclaredRelation(const VarPtr& input, const VarPtr& output, const BufferViewAnalysis& views,
+                                const backend::Backend* target) {
+  const auto src = GetTileTypeWithMemRef(input->GetType());
+  const auto dst = GetTileTypeWithMemRef(output->GetType());
+  if (!src || !dst || !memory_reuse::SameKnownTileMemorySpace(src, dst)) return WindowRelation::kUnknown;
+  const auto a = GetDefinedMemRef(src);
+  const auto b = GetDefinedMemRef(dst);
+  if (a->base_ != b->base_) return WindowRelation::kDisjoint;
+  if (!a->byte_offset_ || !b->byte_offset_) return WindowRelation::kUnknown;
+  const auto first = SplitOrigin(a->byte_offset_);
+  const auto second = SplitOrigin(b->byte_offset_);
+  if (first.symbolic != second.symbolic &&
+      (!first.symbolic || !second.symbolic || !AreExprsEqual(first.symbolic, second.symbolic))) {
+    return WindowRelation::kUnknown;
+  }
+  const auto x = GetAccessWindow(input, views, target);
+  const auto y = GetAccessWindow(output, views, target);
+  const auto delta = second.displacement - first.displacement;
+  if (!x || !y) {
+    // Even when a boxed or dynamic view has no rectangular pitch proof, the
+    // first byte of a nonempty window is shared at the same origin. A matching
+    // size alone cannot prove an exact alias for such windows.
+    if (delta == 0 && a->size_ && b->size_ && !tile_view_semantics::HasZeroValidExtent(src->shape_) &&
+        !tile_view_semantics::HasZeroValidExtent(dst->shape_)) {
+      return WindowRelation::kOverlap;
+    }
+    return WindowRelation::kUnknown;
+  }
+  return delta >= 0 ? CompareWindows(*x, *y, delta) : CompareWindows(*y, *x, -delta);
+}
+
 class ForbidAliasCollector : public IRVisitor {
+  struct Constraint {
+    VarPtr input;
+    AliasContract contract;
+    bool pack;
+  };
+
+  struct Constraints {
+    CallPtr call;
+    std::vector<Constraint> inputs;
+  };
+
  public:
   // `sharing_groups` (from AnalyzeAllocationLifetimes) maps every var that shares a MemRef
   // to its group. IdentifyReuseOpportunities keys lifetimes on each group's
@@ -298,8 +423,13 @@ class ForbidAliasCollector : public IRVisitor {
   // *values* need no such mapping: enforcement compares physical MemRef bases,
   // which every group member already shares.
   ForbidAliasCollector(const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                       const BufferViewAnalysis* views, const StmtPtr& body)
-      : views_(views), tuples_(body) {
+                       const BufferViewAnalysis* views, const BufferViewAnalysis* declared_views,
+                       bool buffer_selected, const StmtPtr& body, const std::set<const Var*>& declared_bases)
+      : views_(views),
+        declared_views_(declared_views),
+        buffer_selected_(buffer_selected),
+        tuples_(body),
+        declared_bases_(declared_bases) {
     for (const auto& [var, group] : sharing_groups) {
       if (!group.empty()) member_to_rep_[var.get()] = group[0].get();
     }
@@ -321,10 +451,10 @@ class ForbidAliasCollector : public IRVisitor {
       const auto& reg = OpRegistry::GetInstance();
       if (reg.IsRegistered(call->op_->name_)) {
         const auto& entry = reg.GetEntry(call->op_->name_);
-        std::vector<VarPtr> forbidden_inputs;
-        auto forbid_arg = [&](size_t i) {
+        Constraints constraints{call, {}};
+        auto forbid_arg = [&](size_t i, AliasContract contract = AliasContract::kDisjoint) {
           if (i < call->args_.size()) {
-            if (auto v = AsVarLike(call->args_[i])) forbidden_inputs.push_back(v);
+            if (auto v = AsVarLike(call->args_[i])) constraints.inputs.push_back({v, contract, true});
           }
         };
         const auto rule = GetOutputAliasRule(call);
@@ -338,12 +468,25 @@ class ForbidAliasCollector : public IRVisitor {
         }
         // Buffer conversion contracts constrain packing before lowering. This
         // is scoped to selected kernels, preserving legacy Tile allocation.
-        if (views_) {
-          if (const auto* axis = backend::FindLogicalBufferAxisRecipe(call->op_->name_);
-              axis && axis->reduction) {
-            // Buffer reduction results have a different physical extent. Keep
-            // them disjoint instead of treating a source prefix as an exact alias.
-            forbid_arg(0);
+        if (buffer_selected_) {
+          if (const auto* axis = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
+            const bool supported =
+                !declared_bases_.empty() && backend::SupportsLogicalBufferAxis(*axis, call);
+            if (axis->reduction) {
+              // Preserve reduction packing even when a low-level pipeline
+              // supplies operands outside the supported Buffer recipe.
+              forbid_arg(0, supported ? AliasContract::kDisjoint : AliasContract::kPackingOnly);
+            } else if (supported) {
+              if (auto matrix = AsVarLike(call->args_[0])) {
+                constraints.inputs.push_back({matrix, AliasContract::kExactOrDisjoint, false});
+              }
+            }
+            if (supported && axis->InputCount() == 2) {
+              // The repeated vector or scratch cannot alias the destination.
+              if (auto operand = AsVarLike(call->args_[1])) {
+                constraints.inputs.push_back({operand, AliasContract::kDisjoint, false});
+              }
+            }
           }
           if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
             // Gather already forbids every input alias. Scatter's destination
@@ -354,31 +497,41 @@ class ForbidAliasCollector : public IRVisitor {
             }
           }
           if (const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
+            // Low-level pipelines can enable Buffer IR without selecting the
+            // supported operand types. Keep their conservative packing edges,
+            // but only enforce the conversion contract on a realizable recipe.
+            const auto contract =
+                !declared_bases_.empty() && backend::SupportsLogicalBufferConversion(*conversion, call)
+                    ? AliasContract::kDisjoint
+                    : AliasContract::kPackingOnly;
             for (const auto& pair : backend::BufferConversionAliasPairs(*conversion)) {
-              if (pair.second == conversion->input_count && !pair.exact_allowed) forbid_arg(pair.first);
+              if (pair.second == conversion->input_count && !pair.exact_allowed) {
+                forbid_arg(pair.first, contract);
+              }
             }
           }
         }
         // In-place safety permits exact aliases, not a packed output placed
         // inside a strided input window. Constrain the input's whole storage
         // family before either planner chooses addresses.
-        if (views_ && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+        if (buffer_selected_ && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
           for (size_t i = 0; i < call->args_.size(); ++i) {
-            if (views_->IsWindow(call->args_[i])) forbid_arg(i);
+            if (views_->IsWindow(call->args_[i])) forbid_arg(i, AliasContract::kPackingOnly);
           }
         }
-        if (views_ && IsOp(call, "tile.assemble")) {
+        if (buffer_selected_ && IsOp(call, "tile.assemble")) {
           const auto target = GetTypeMemRef(call->args_[0]->GetType()).value_or(nullptr);
           const auto source = GetTypeMemRef(call->args_[1]->GetType()).value_or(nullptr);
-          if (target && source && target->base_ != source->base_) forbid_arg(1);
+          if (target && source && target->base_ != source->base_) forbid_arg(1, AliasContract::kPackingOnly);
         }
-        RecordForOutput(op->var_, forbidden_inputs);
+        if (!declared_bases_.empty()) CollectExactContracts(call, constraints);
+        RecordForOutput(op->var_, constraints);
         if (const auto tuple = tuples_.Get(op->var_)) {
           for (const auto& output : tuple->outputs) {
-            auto forbidden = forbidden_inputs;
+            auto forbidden = constraints;
             // Native outputs are simultaneous writes, including unread ones.
             for (const auto& other : tuple->outputs) {
-              if (other != output) forbidden.push_back(other);
+              if (other != output) forbidden.inputs.push_back({other, AliasContract::kDisjoint, true});
             }
             RecordForOutput(output, forbidden);
           }
@@ -394,23 +547,73 @@ class ForbidAliasCollector : public IRVisitor {
   ForbidAliasMap Take() { return std::move(forbidden_); }
 
  private:
-  void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& forbidden_inputs) {
-    if (!output || forbidden_inputs.empty()) return;
+  // Exact aliases are legal for these value operands. A shifted or differently
+  // pitched overlap is not. These obligations add no packing edges.
+  void CollectExactContracts(const CallPtr& call, Constraints& constraints) const {
+    auto exact = [&](size_t i) {
+      if (i < call->args_.size()) {
+        if (auto value = AsVarLike(call->args_[i])) {
+          constraints.inputs.push_back({value, AliasContract::kExactOrDisjoint, false});
+        }
+      }
+    };
+    if (const auto* recipe = backend::FindLogicalBufferElementwiseRecipe(call->op_->name_);
+        recipe && recipe->destination_alias == backend::BufferDestinationAliasPolicy::ExactOrDisjoint) {
+      for (const auto& operand : recipe->inputs) exact(operand.logical_index);
+    }
+    if (const auto* recipe = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
+      for (const auto& pair : backend::BufferConversionAliasPairs(*recipe)) {
+        if (pair.second == recipe->input_count && pair.exact_allowed) exact(pair.first);
+      }
+    }
+  }
+
+  void ValidateDeclaredAlias(const VarPtr& output, const Constraints& constraints) const {
+    if (declared_bases_.empty()) return;
+    const auto* base = TileMemRefBase(output);
+    if (!declared_bases_.count(base)) return;
+    const auto* context = PassContext::Current();
+    const auto* target = context ? context->TryGetBackend()
+                                 : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+    for (const auto& [input, contract, pack] : constraints.inputs) {
+      if (contract == AliasContract::kPackingOnly || TileMemRefBase(input) != base) continue;
+      const auto relation = DeclaredRelation(input, output, *declared_views_, target);
+      // Unknown rotations remain the author's responsibility. They are never
+      // evidence of disjointness for the independent Buffer IR verifier.
+      if (relation == WindowRelation::kUnknown || relation == WindowRelation::kDisjoint) continue;
+      const bool exact_allowed = contract == AliasContract::kExactOrDisjoint;
+      CHECK_SPAN(exact_allowed && relation == WindowRelation::kExact, output->span_)
+          << constraints.call->op_->name_ << " requires "
+          << (exact_allowed ? "exact or disjoint" : "disjoint") << " storage for input '" << input->name_hint_
+          << "' and output '" << output->name_hint_ << "' in declared allocation '" << base->name_hint_
+          << "'. Use separate allocations or slots.";
+    }
+  }
+
+  void RecordForOutput(const VarPtr& output, const Constraints& constraints) {
+    if (!output || constraints.inputs.empty()) return;
     if (As<TupleType>(output->GetType())) {
-      tuple_forbidden_[output.get()] = forbidden_inputs;
+      tuple_forbidden_[output.get()] = constraints;
       return;
     }
     if (!As<TileType>(output->GetType())) return;
+    // Validate the actual values before representative lookup collapses a
+    // declared input and output onto the same physical allocation.
+    ValidateDeclaredAlias(output, constraints);
     const auto rep_it = member_to_rep_.find(output.get());
     const Var* out_key = rep_it != member_to_rep_.end() ? rep_it->second : output.get();
-    auto& recorded = forbidden_[out_key];
-    recorded.insert(recorded.end(), forbidden_inputs.begin(), forbidden_inputs.end());
+    for (const auto& constraint : constraints.inputs) {
+      if (constraint.pack) forbidden_[out_key].push_back(constraint.input);
+    }
   }
 
   ForbidAliasMap forbidden_;
   const BufferViewAnalysis* views_;
+  const BufferViewAnalysis* declared_views_;
+  bool buffer_selected_;
   BufferTupleResults tuples_;
-  std::map<const Var*, std::vector<VarPtr>> tuple_forbidden_;
+  const std::set<const Var*>& declared_bases_;
+  std::map<const Var*, Constraints> tuple_forbidden_;
   std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
 };
 
@@ -825,6 +1028,188 @@ void RejectOverlap(const StorageWindow& prev, const StorageWindow& cur) {
       << "A write would overwrite data that is still needed. Use disjoint bytes or separate lifetimes.";
 }
 
+// Precompute the intervals used by WriteHistory. A patch writes only its
+// destination rectangle, but the result still reads the whole destination.
+// Project only windows sharing a coordinate system, before merging histories.
+class DeclaredWindows {
+  struct Range {
+    uint64_t begin;
+    uint64_t end;
+    uint64_t pitch;
+    uint64_t width;
+    const Stmt* patch = nullptr;
+  };
+  struct Rows {
+    VarPtr root;
+    std::optional<ExprPtr> origin;
+    bool mixed = false;
+  };
+
+ public:
+  explicit DeclaredWindows(const BufferViewAnalysis& views) : views_(views) {}
+
+  void Collect(const VarPtr& var, const AssignStmtPtr& definition, const backend::Backend* target,
+               uint64_t capacity) {
+    const auto tile = GetTileTypeWithMemRef(var->GetType());
+    const auto space = tile->GetMemorySpace();
+    const auto call = definition ? As<Call>(definition->value_) : nullptr;
+    const auto assemble = IsOp(call, "tile.assemble") ? call : nullptr;
+    if (space == MemorySpace::Left || space == MemorySpace::Right) {
+      CollectRows(var, assemble, definition.get(), capacity);
+      return;
+    }
+    if (space != MemorySpace::Vec) return;
+    const auto ref = GetDefinedMemRef(tile);
+    const auto start = As<ConstInt>(ref->byte_offset_);
+    const auto access = GetAccessWindow(var, views_, target);
+    const auto* base = ref->base_.get();
+    if (!start || start->value_ < 0 || !access || static_cast<uint64_t>(start->value_) >= capacity ||
+        access->bytes > capacity - static_cast<uint64_t>(start->value_)) {
+      unknown_.insert(base);
+      return;
+    }
+    const auto begin = static_cast<uint64_t>(start->value_);
+    Range range{begin, begin + access->bytes, access->pitch, access->width};
+    auto& group = vec_[base];
+    group.push_back(&reads_.emplace(var.get(), range).first->second);
+    if (assemble) {
+      RestrictAssembleWrite(assemble, range);
+      range.patch = definition.get();
+      group.push_back(&writes_.emplace(var.get(), range).first->second);
+    }
+  }
+
+  void Finish(std::vector<StoragePoint>& coords) {
+    for (auto& [base, ranges] : vec_) {
+      if (!unknown_.count(base)) ProjectColumns(ranges);
+    }
+    for (const auto* table : {&reads_, &writes_}) {
+      for (const auto& [var, range] : *table) {
+        const auto id = GetDefinedMemRef(GetTileTypeWithMemRef(var->GetType()))->base_->UniqueId();
+        coords.emplace_back(id, range.begin);
+        coords.emplace_back(id, range.end);
+      }
+    }
+  }
+
+  void Refine(StorageWindow& window, bool write) const {
+    const auto* base = TileMemRefBase(window.variable);
+    const auto rows = rows_.find(base);
+    if (rows != rows_.end() && rows->second.mixed) return;
+    const auto* var = window.variable.get();
+    if (write) {
+      if (auto it = writes_.find(var); it != writes_.end() && it->second.patch == window.writer) {
+        window.begin = it->second.begin;
+        window.end = it->second.end;
+        return;
+      }
+    }
+    if (auto it = reads_.find(var); it != reads_.end()) {
+      window.begin = it->second.begin;
+      window.end = it->second.end;
+    }
+  }
+
+ private:
+  // With a common row pitch and identical row spans, column overlap
+  // is identical in every row. Dense accesses must cover that entire
+  // band or miss it. Otherwise retain the enclosing byte intervals.
+  static void ProjectColumns(const std::vector<Range*>& ranges) {
+    const auto it =
+        std::find_if(ranges.begin(), ranges.end(), [](const Range* r) { return r->width < r->pitch; });
+    if (it == ranges.end()) return;
+    const auto& first = **it;
+    const auto pitch = first.pitch;
+    const auto start = first.begin - first.begin % pitch;
+    const auto stop = first.end - first.width - first.begin % pitch;
+    for (const auto* r : ranges) {
+      if (r->width == r->pitch) {
+        if (r->end <= start || (r->begin >= stop && r->begin - stop >= pitch)) continue;
+        if (r->begin > start || r->end < stop || r->end - stop < pitch) return;
+      } else if (r->pitch != pitch || r->begin < start || r->begin - start > pitch - r->width ||
+                 r->end - r->width != stop + (r->begin - start)) {
+        return;
+      }
+    }
+    for (auto* r : ranges) {
+      if (r->width < r->pitch) r->end = r->begin + r->width;
+    }
+  }
+
+  // Boxed L0A/B layouts do not have a flat row pitch. Compare direct
+  // slices and inserts in logical rows of one common parent. The parent
+  // covers all such rows, including when the common origin is symbolic.
+  void CollectRows(const VarPtr& var, const CallPtr& assemble, const Stmt* definition, uint64_t capacity) {
+    const auto view = views_.Get(var);
+    auto& rows = rows_[TileMemRefBase(var)];
+    if (!rows.root) rows.root = view.root;
+    if (!view.root || rows.root != view.root) rows.mixed = true;
+    const auto op = assemble ? assemble : view.slice;
+    if (!op || rows.mixed) return;
+    // An unprojectable subview must not mix physical bytes with logical rows.
+    rows.mixed = true;
+    if (op->args_.size() < 3) return;
+    const auto parent = views_.Get(op->args_[0]);
+    if (parent.window || parent.root != view.root) return;
+    const auto tile = As<TileType>((assemble ? op->args_[1] : var)->GetType());
+    const auto offsets = As<MakeTuple>(op->args_[2]);
+    if (!tile || tile->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) return;
+    const auto height = As<ConstInt>(tile->shape_[0]);
+    const auto ref = GetTypeMemRef(view.root->GetType()).value_or(nullptr);
+    const auto start = ref ? As<ConstInt>(ref->byte_offset_) : nullptr;
+    if (!height || height->value_ <= 0 || !start || start->value_ < 0) return;
+    const auto origin = SplitOrigin(offsets->elements_[0]);
+    if (!rows.origin) rows.origin = origin.symbolic;
+    const auto begin = start->value_ + origin.displacement;
+    const auto end = begin + height->value_;
+    if (!AreExprsEqual(*rows.origin, origin.symbolic) || origin.displacement < 0 || end > capacity) {
+      return;
+    }
+    rows.mixed = false;
+    auto& table = assemble ? writes_ : reads_;
+    table[var.get()] = {static_cast<uint64_t>(begin), static_cast<uint64_t>(end), 0, 0, definition};
+  }
+
+  // Narrow only the write. Later reads of the assembled result can still
+  // observe any byte of the destination. Keep the full window for unknown
+  // offsets and for layouts where a row pitch cannot describe the transfer.
+  static void RestrictAssembleWrite(const CallPtr& call, Range& write) {
+    if (!write.pitch || call->args_.size() != 3) return;
+    const auto dst = As<TileType>(call->args_[0]->GetType());
+    const auto src = As<TileType>(call->args_[1]->GetType());
+    const auto offsets = As<MakeTuple>(call->args_[2]);
+    if (!dst || dst->GetMemorySpace() != MemorySpace::Vec || dst->shape_.size() != 2 ||
+        !tile_view_semantics::GetEffectiveTileLayout(*dst).IsND() || !src || src->shape_.size() != 2 ||
+        !offsets || offsets->elements_.size() != 2) {
+      return;
+    }
+    const auto row = As<ConstInt>(offsets->elements_[0]);
+    const auto col = As<ConstInt>(offsets->elements_[1]);
+    const auto rows = As<ConstInt>(src->shape_[0]);
+    const auto cols = As<ConstInt>(src->shape_[1]);
+    const auto bits = dst->dtype_.GetBit();
+    if (!row || !col || !rows || !cols || row->value_ < 0 || col->value_ < 0 || rows->value_ <= 0 ||
+        cols->value_ <= 0 || bits <= 0 || bits % 8 != 0) {
+      return;
+    }
+    const __int128 bytes = bits / 8;
+    const __int128 pitch = write.pitch;
+    const auto last_row = static_cast<__int128>(row->value_) + rows->value_ - 1;
+    const auto right = (static_cast<__int128>(col->value_) + cols->value_) * bytes;
+    if (right > write.width || last_row > (write.end - write.begin - right) / pitch) return;
+    write.end = static_cast<uint64_t>(write.begin + last_row * pitch + right);
+    write.begin += static_cast<uint64_t>(row->value_ * pitch + col->value_ * bytes);
+    write.width = static_cast<uint64_t>(cols->value_ * bytes);
+  }
+
+  const BufferViewAnalysis& views_;
+  std::unordered_map<const Var*, Range> reads_;
+  std::unordered_map<const Var*, Range> writes_;
+  std::unordered_map<const Var*, Rows> rows_;
+  std::unordered_set<const Var*> unknown_;
+  std::unordered_map<const Var*, std::vector<Range*>> vec_;
+};
+
 /// A region exports the reads that can see its input, the last writes that
 /// can reach its output, and whether any path preserves the input (per byte).
 /// Sequence checks only the crossing write/read pairs. Choice unions the two
@@ -1021,11 +1406,13 @@ class WriteHistory {
     coords_.erase(std::unique(coords_.begin(), coords_.end()), coords_.end());
   }
 
-  void Record(Region& region, const StorageWindow& window, bool write) const {
+  void Record(Region& region, const StorageWindow& window, bool write, const DeclaredWindows& ranges) const {
     Ends ends;
     auto& access = write ? ends.writes.first : ends.reads.first;
     access = &window;
-    Record(region, 0, coords_.size() - 1, Index(window.Begin()), Index(window.End()), ends);
+    auto interval = window;
+    ranges.Refine(interval, write);
+    Record(region, 0, coords_.size() - 1, Index(interval.Begin()), Index(interval.End()), ends);
   }
 
  private:
@@ -1056,8 +1443,12 @@ class WriteHistory {
 class DeclaredStorageValidator : public IRVisitor {
  public:
   DeclaredStorageValidator(const std::map<const Var*, uint64_t>& sizes, const StmtPtr& body,
-                           const backend::Backend* backend)
-      : tuple_results_(body), backend_(backend), sizes_(sizes), history_(CollectEndpoints(body)) {}
+                           const backend::Backend* backend, const BufferViewAnalysis& views)
+      : tuple_results_(body),
+        backend_(backend),
+        sizes_(sizes),
+        ranges_(views),
+        history_(CollectEndpoints(body)) {}
 
   void Validate(const StmtPtr& body) {
     VisitStmt(body);
@@ -1081,7 +1472,7 @@ class DeclaredStorageValidator : public IRVisitor {
 
   class StorageUseCollector : public IRVisitor {
    public:
-    explicit StorageUseCollector(const DeclaredStorageValidator& validator) : validator_(validator) {}
+    explicit StorageUseCollector(DeclaredStorageValidator& validator) : validator_(validator) {}
 
     void CollectUnobserved(UnobservedYields& unused) {
       // Results are consumed after their definition, so one reverse walk
@@ -1098,11 +1489,12 @@ class DeclaredStorageValidator : public IRVisitor {
     std::vector<StoragePoint> coords;
 
    private:
-    void RecordVar(const VarPtr& var) {
+    void RecordVar(const VarPtr& var, const AssignStmtPtr& definition = nullptr) {
       if (!var) return;
       const auto* base = TileMemRefBase(var);
       const auto range = validator_.sizes_.find(base);
-      if (range == validator_.sizes_.end()) return;
+      if (range == validator_.sizes_.end() || !recorded_.insert(var.get()).second) return;
+      validator_.ranges_.Collect(var, definition, validator_.backend_, range->second);
       const auto tile = GetTileTypeWithMemRef(var->GetType());
       const auto ref = GetDefinedMemRef(tile);
       const auto start = As<ConstInt>(ref->byte_offset_);
@@ -1188,6 +1580,7 @@ class DeclaredStorageValidator : public IRVisitor {
     void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
 
     void VisitStmt_(const AssignStmtPtr& op) override {
+      RecordVar(op->var_, op);
       if (paths_ && As<ScalarType>(op->var_->GetType()) && GetScalarDtype(op->var_) == DataType::INDEX &&
           !As<Call>(op->value_)) {
         paths_->BindIndex(op);
@@ -1259,15 +1652,17 @@ class DeclaredStorageValidator : public IRVisitor {
     bool repeat_ = false;
     bool exit_ = true;
     std::unique_ptr<LoopPaths> paths_;
+    std::unordered_set<const Var*> recorded_;
     std::unordered_set<const Var*> observed_;
     std::vector<Forward> forwards_;
-    const DeclaredStorageValidator& validator_;
+    DeclaredStorageValidator& validator_;
   };
 
   std::vector<StoragePoint> CollectEndpoints(const StmtPtr& body) {
     StorageUseCollector collector(*this);
     collector.VisitStmt(body);
     collector.CollectUnobserved(unobserved_);
+    ranges_.Finish(collector.coords);
     return std::move(collector.coords);
   }
 
@@ -1276,10 +1671,52 @@ class DeclaredStorageValidator : public IRVisitor {
     return it == bindings_.end() ? nullptr : it->second;
   }
 
+  // Unrolled stages often test (step // group) % count against distinct
+  // constants. Keep the SSA index and both divisors in the selector key.
+  using StageSelector = std::tuple<VarPtr, int64_t, int64_t>;
+  struct StageGuard {
+    StageSelector selector;
+    int64_t stage;
+  };
+  std::map<StageSelector, std::vector<int64_t>> active_stages_;
+  std::map<const Var*, StageGuard> guarded_payloads_;
+  std::unordered_set<const Var*> handles_;
+
+  static std::optional<StageGuard> GetStageGuard(const ExprPtr& condition) {
+    const auto eq = As<Eq>(condition);
+    const auto stage = eq ? As<ConstInt>(eq->right_) : nullptr;
+    const auto mod = eq ? As<FloorMod>(eq->left_) : nullptr;
+    const auto count = mod ? As<ConstInt>(mod->right_) : nullptr;
+    if (!stage || !count || count->value_ <= 0 || GetScalarDtype(mod) != DataType::INDEX) {
+      return std::nullopt;
+    }
+    const auto div = As<FloorDiv>(mod->left_);
+    const auto group = div ? As<ConstInt>(div->right_) : nullptr;
+    if (div && (!group || group->value_ <= 0 || GetScalarDtype(div) != DataType::INDEX)) {
+      return std::nullopt;
+    }
+    const auto index = AsVarLike(div ? div->left_ : mod->left_);
+    if (!index || GetScalarDtype(index) != DataType::INDEX) return std::nullopt;
+    return StageGuard{{index, group ? group->value_ : 1, count->value_}, stage->value_};
+  }
+
+  // Only the then arm wrote a payload. A later, mutually exclusive stage
+  // necessarily sees the else arm's handle. Outside that arm the payload
+  // remains live through every forwarding use.
+  bool ForwardsHandleOnThisPath(const Var* owner) const {
+    const auto guard = guarded_payloads_.find(owner);
+    if (guard == guarded_payloads_.end()) return false;
+    const auto& stages = active_stages_.at(guard->second.selector);
+    return !stages.empty() && stages.back() != guard->second.stage;
+  }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
+    const auto guard = GetStageGuard(op->condition_);
     auto prefix = std::exchange(region_, {});
+    if (guard) active_stages_[guard->selector].push_back(guard->stage);
     VisitControlFlowBody(op->then_body_);
+    if (guard) active_stages_.at(guard->selector).pop_back();
     auto arms = std::exchange(region_, {});
     if (op->HasElse()) VisitControlFlowBody(op->else_body_);
     arms.Join(std::move(region_), WriteHistory::Merge::Choice);
@@ -1288,7 +1725,24 @@ class DeclaredStorageValidator : public IRVisitor {
 
     // The arms observe their own yielded values. The result starts at the
     // join, in the result window chosen by InitMemRef and yield repair.
-    for (const auto& result : op->return_vars_) Bind(result, nullptr, nullptr);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto* result = Bind(op->return_vars_[i], nullptr, nullptr);
+      if (!result || !op->HasElse() || i >= op->then_body_->yield_values_.size() ||
+          i >= op->else_body_->yield_values_.size()) {
+        continue;
+      }
+      const auto* lhs = Lookup(op->then_body_->yield_values_[i]);
+      const auto* rhs = Lookup(op->else_body_->yield_values_[i]);
+      const auto forwards = [result](const StorageWindow* source) {
+        return source && source->Begin() == result->Begin() && source->End() == result->End();
+      };
+      if (!forwards(lhs) || !forwards(rhs) || !handles_.count(rhs->owner)) continue;
+      if (handles_.count(lhs->owner)) {
+        handles_.insert(result->owner);
+      } else if (guard) {
+        guarded_payloads_.emplace(result->owner, *guard);
+      }
+    }
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -1355,14 +1809,17 @@ class DeclaredStorageValidator : public IRVisitor {
     TagYieldCopies(body);
     VisitStmt(body->stmts_);
     for (size_t i = 0; i < body->yield_values_.size(); ++i) {
-      if (!unobserved_.count({body.get(), i})) VisitExpr(body->yield_values_[i]);
+      const auto& value = body->yield_values_[i];
+      const auto* window = Lookup(value);
+      if (window && ForwardsHandleOnThisPath(window->owner)) continue;
+      if (!unobserved_.count({body.get(), i})) VisitExpr(value);
     }
   }
 
   void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
 
   void VisitVarLike_(const VarPtr& var) override {
-    if (const auto* window = Lookup(var)) history_.Record(region_, *window, false);
+    if (const auto* window = Lookup(var)) history_.Record(region_, *window, false, ranges_);
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -1378,7 +1835,10 @@ class DeclaredStorageValidator : public IRVisitor {
     const auto* parent = Lookup(op_predicates::GetBufferAliasSource(value));
     if (AsVarLike(value) ||
         (entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess)) {
-      if (output) Bind(output, parent, nullptr);
+      if (output) {
+        const auto* bound = Bind(output, parent, nullptr);
+        if (bound && IsOp(call, "tile.create")) handles_.insert(bound->owner);
+      }
       return;
     }
 
@@ -1398,7 +1858,14 @@ class DeclaredStorageValidator : public IRVisitor {
       if (const auto* tuple = tuple_results_.Get(output)) {
         for (const auto& var : tuple->outputs) Bind(var, nullptr, stmt);
       } else {
-        Bind(output, parent, stmt);
+        const auto* result = Bind(output, parent, stmt, std::nullopt, call);
+        // Writes through a descriptor refresh it, but each SSA result
+        // observes that particular update, including through later views.
+        if (result && parent && (IsOp(call, "tile.extract_into") || IsOp(call, "tile.matmul_acc"))) {
+          auto snapshot = *result;
+          snapshot.owner = output.get();
+          bindings_[output.get()] = &windows_.emplace_back(snapshot);
+        }
       }
     }
     if (!mutates) return;
@@ -1481,7 +1948,8 @@ class DeclaredStorageValidator : public IRVisitor {
   }
 
   const StorageWindow* Bind(const VarPtr& var, const StorageWindow* parent, const Stmt* writer,
-                            std::optional<uint64_t> inherited_bytes = std::nullopt) {
+                            std::optional<uint64_t> inherited_bytes = std::nullopt,
+                            const CallPtr& call = nullptr) {
     if (!var) return nullptr;
     const auto* base = TileMemRefBase(var);
     auto range = sizes_.find(base);
@@ -1521,6 +1989,12 @@ class DeclaredStorageValidator : public IRVisitor {
     INTERNAL_CHECK_SPAN(begin < capacity && bytes <= capacity - begin, var->span_)
         << "Tile '" << var->name_hint_ << "' exceeds the declared allocation '" << base->name_hint_ << "'";
     const auto* owner = parent ? parent->owner : var.get();
+    if (parent && writer) {
+      if (IsOp(call, "tile.assemble") ||
+          (IsOp(call, "tile.fillpad_inplace") && parent->variable.get() != parent->owner)) {
+        owner = var.get();
+      }
+    }
     if (auto copy = copy_owners_.find(var.get()); copy != copy_owners_.end()) {
       owner = copy->second;
     }
@@ -1536,13 +2010,14 @@ class DeclaredStorageValidator : public IRVisitor {
     if (As<TileType>(window.variable->GetType())->memory_space_ == MemorySpace::Scaling) {
       scaling_.emplace(window.Begin(), &window);
     }
-    history_.Record(region_, window, true);
+    history_.Record(region_, window, true, ranges_);
   }
 
   BufferTupleResults tuple_results_;
   const backend::Backend* backend_;
   const std::map<const Var*, uint64_t>& sizes_;
   UnobservedYields unobserved_;
+  DeclaredWindows ranges_;
   WriteHistory history_;
   WriteHistory::Region region_;
   std::multimap<StoragePoint, const StorageWindow*> scaling_;
@@ -1638,7 +2113,18 @@ void CollectAccessConstraints(const FunctionPtr& func,
 
   std::optional<BufferViewAnalysis> views;
   if (context && context->GetEnableBufferIR() && IsBufferIRSelected(func)) views.emplace(func->body_);
-  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_);
+  std::optional<BufferViewAnalysis> declared_views;
+  if (!result.declared_allocation_bases.empty()) {
+    declared_views.emplace(func->body_, true);
+    const auto* backend = context
+                              ? context->TryGetBackend()
+                              : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+    DeclaredStorageValidator(result.declared_allocation_sizes, func->body_, backend, *declared_views)
+        .Validate(func->body_);
+  }
+  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr,
+                                        declared_views ? &*declared_views : nullptr, views.has_value(),
+                                        func->body_, result.declared_allocation_bases);
   forbid_collector.VisitStmt(func->body_);
   result.forbid_alias = forbid_collector.Take();
 }
@@ -1655,12 +2141,6 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     result.declared_allocation_bases.insert(base);
   }
   result.remote_allocation_bases = CollectRemoteAllocBases(func->body_, func->span_, consumer);
-  if (!result.declared_allocation_sizes.empty()) {
-    const auto* ctx = PassContext::Current();
-    const auto* backend = ctx ? ctx->TryGetBackend()
-                              : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
-    DeclaredStorageValidator(result.declared_allocation_sizes, func->body_, backend).Validate(func->body_);
-  }
   CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.
   // Keep this proof out of the shared, lifetime-free storage-selection path.

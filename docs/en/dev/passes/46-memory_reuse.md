@@ -212,6 +212,22 @@ The cost is the author's to manage: pinning trades capacity for parallelism, and
 over-pinned kernel surfaces as a hard `AllocateMemoryAddr` overflow rather than being
 silently coalesced back.
 
+**Operand contracts.** Before grouping a declared allocation, both planners
+check each operation's original inputs and results, including tuple projections.
+A last read can share its slot with `tile.exp` when the physical windows match.
+`tile.recip` requires disjoint storage even at that last read. A proven partial
+overlap also violates an exact-or-disjoint contract. The comparison uses the
+accessed extent and inherited slice pitch, since a slot can hold a larger tile.
+An identity join or loop carry retains the pitch when it forwards the same
+physical window. Branches may have different producers if their addresses,
+shapes, and pitches agree. A transfer to a different buffer uses its own layout.
+If incoming pitches differ, or a reshape hides the gaps in a strided slice,
+the planner cannot prove an exact match at the same address. It rejects
+in-place reuse there, including uses inside the loop after a backedge.
+Repeated use of the same symbolic index identifies the same slot. Unresolved
+rotations remain the author's responsibility and do not establish disjointness
+for Buffer IR verification. Packing-only restrictions remain placement rules.
+
 **Overlap check.** Independently written tiles whose static physical byte ranges
 overlap must not clobber a value that is still read later on the same control-flow path.
 For each byte range, `DeclaredStorageValidator` in `AnalyzeAllocationConstraints`
@@ -234,6 +250,25 @@ such as `tile.mark_remote_written` or `tile.extract_into`) refreshes a descripto
 view's observation point along the path where it executes. A path that skips the
 write retains its incoming value. Every path reaching a read must supply valid
 bytes, including each loop backedge and the path that skips a loop entirely.
+
+Reading a refreshed descriptor observes its current contents. Reading the
+result of an earlier `tile.extract_into` or `tile.matmul_acc` still requires
+the bytes produced by that update. Filling the padding of a narrower view
+can also overwrite valid elements of its parent.
+
+For a static 2D row-major Vec `tile.assemble`, only the patch is written.
+The result can still read the whole destination. Windows spanning the same
+rows at a common pitch can be compared by column when every dense access
+covers those rows or misses them. For direct L0A and L0B slices and inserts
+with a common parent and row expression, the validator compares logical rows.
+For example, 64 rows at `slot * 128` end just before the 64 rows at
+`slot * 128 + 64`. Unrelated expressions may overlap.
+
+If one stage writes a payload and the other arm forwards a newly created
+handle, a different stage of the same index can forward that handle without
+reading the payload. The index, group size and stage count must all match.
+A loop result or carry can hold earlier data even when its initializer was
+an empty handle.
 
 Forwarding a tile through a yield in the same physical window needs no copy.
 When a counted loop can no longer repeat, the validator checks such a yield

@@ -759,6 +759,82 @@ def _run_lower_then_canon(program: ir.Program) -> ir.Program:
     return without_pipeline_metadata(canon)
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("stop", ["8", "n"])
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("groups", [11, 2])
+def test_nested_flat_tail_scheduling_order(planner, stop, prefix, groups):
+    """Eleven inner regions expose the packed-string order across groups 9 and 10."""
+    source = (
+        "@pl.program\nclass Siblings:\n"
+        "    @pl.function(type=pl.FunctionType.AIV)\n"
+        "    def kernel(self, a: pl.Tensor[[8, 32], pl.FP32], n: pl.Scalar[pl.INDEX], "
+        "out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):\n"
+    )
+    if prefix:
+        # A previous sibling consumes three primary IDs (inner, main, tail).
+        # The nested copy must not consume the next sibling's original rank.
+        source += (
+            "        for k in pl.pipeline(0, 8, 1, stage=3):\n"
+            "            for l in pl.pipeline(0, 2, 1, stage=3):\n"
+            "                u = pl.tile.load(a, [0, 0], [8, 32], target_memory=pl.Mem.Vec)\n"
+            "                v = pl.tile.exp(u)\n"
+            "                pl.tile.store(v, [0, 0], out)\n"
+        )
+    source += f"        for i in pl.pipeline(0, {stop}, 1, stage=3):\n"
+    for group in range(groups):
+        source += (
+            f"            for j{group} in pl.pipeline(0, 2, 1, stage=3):\n"
+            f"                x{group} = pl.tile.load(a, [0, 0], [8, 32], target_memory=pl.Mem.Vec)\n"
+            f"                y{group} = pl.tile.exp(x{group}, attrs={{'source_group': {group}}})\n"
+            f"                pl.tile.store(y{group}, [0, 0], out)\n"
+        )
+    if groups == 2:
+        source += (
+            "            u = pl.tile.load(a, [0, 0], [8, 32], target_memory=pl.Mem.Vec)\n"
+            "            v = pl.tile.exp(u, attrs={'source_group': 2, 'pipeline_membership': '25:0'})\n"
+            "            pl.tile.store(v, [0, 0], out)\n"
+        )
+    with passes.PassContext([], memory_planner=planner):
+        lowered = passes.lower_pipeline_loops()(pl.parse_program(source))
+        scheduled = passes.canonicalize_io_order()(lowered)
+    function = scheduled.get_function("kernel")
+    assert function is not None
+    loop = [stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt)][-1]
+    stmts = ir.flatten_to_stmts(loop.body.stmts)
+    computes = [
+        (stmt.value.attrs["source_group"], stmt.value.attrs["pipeline_membership"])
+        for stmt in stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.exp").name
+    ]
+    # Compare source order and stage ordinals independently of the physical
+    # group IDs. Packed keys compare the colon as well as the group digits.
+    initial = 3 if prefix else 0
+    expected = [
+        (group, [inner, outer])
+        for group in sorted(range(groups), key=lambda group: f"{group + initial}:")
+        for inner in range(2)
+        for outer in range(3)
+    ]
+    assert [
+        (group, [int(pair.split(":")[1]) for pair in packed.split(";")])
+        for group, packed in computes
+        if group < groups
+    ] == expected
+    if groups == 2:
+        imported = [packed for group, packed in computes if group == 2]
+        assert len(imported) == 3
+        assert all(packed.split(";")[0] == "25:0" for packed in imported)
+        defined = set()
+        for stmt in stmts:
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call):
+                if stmt.value.op.name == ir.get_op("tile.exp").name:
+                    assert stmt.value.args[0] in defined
+                defined.add(stmt.var)
+
+
 class TestCanonicalizeCrossCore:
     """CanonicalizeIOOrder no longer has any cross-core (cube/vector) handling —
     cross-core software-pipelining is done upstream by SkewCrossCorePipeline, which
