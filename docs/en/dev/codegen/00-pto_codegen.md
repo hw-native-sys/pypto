@@ -491,6 +491,11 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
   `[9, 128]` on lane 0 and `[8, 128]` on lane 1 under `split = 3`.
 - `system.tfree_*` derives `split` from its tile argument, so the frontend must free the exact SSA value produced by `tile.tpop_*`, even though the PTO instruction itself does not take the tile as an explicit operand
 - `ExpandMixedKernel` now auto-generates consumer-side `system.tfree_*` after split-generated `tile.tpop_*`, preserving `tpop -> direct users -> tfree -> next tpop`
+- A5 EmitC control channels use operand-free `pto.aic_initialize_pipe` and
+  `pto.aiv_initialize_pipe` with `#pto.ctrl_pipe<payload = i32, ...>`.
+  Scalar push and pop preserve the bits of `UINT32` across the `ui32` / `i32`
+  boundary. Push, pop and free use `split = 0`. PTOAS pairs peers in one
+  module, checks the release sequence and assigns SSBUF addresses and flags.
 - `reserve_buffer` and `import_reserved_buffer` return `i32` SSA values; `initialize_pipe` references them as operands
 - Under `memory_planner=PYPTO` or `DSA_RP`, `AllocateMemoryAddr` resolves
   `reserve_buffer(base=AUTO)` before PTO emission, so PTO emits

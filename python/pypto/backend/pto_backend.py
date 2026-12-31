@@ -268,6 +268,11 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
+        # The first supporting master and the preceding release both identify as 0.86.
+        if ("initialize_pipe'" in detail and "unexpected keyword 'channel'" in detail) or (
+            "unknown attribute" in detail and "ctrl_pipe" in detail
+        ):
+            detail += "\nA5 control FIFO requires PTOAS with commit 9c9fc3407d87. Set PTOAS_ROOT accordingly."
         raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 
@@ -1789,9 +1794,14 @@ def _extract_group_member_names(
 def _extract_peer_function_names(
     func: _ir_core.Function,
 ) -> list[str]:
-    """Extract peer function names referenced by import_peer_buffer ops."""
+    """Extract peer function names referenced by peer buffers and control channels."""
     peer_names: list[str] = []
     seen_names: set[str] = set()
+    peer_ops = {
+        _ir_core.get_op("system.import_peer_buffer").name,
+        _ir_core.get_op("system.aic_initialize_ctrl_pipe").name,
+        _ir_core.get_op("system.aiv_initialize_ctrl_pipe").name,
+    }
     stmts = _ir_core.flatten_to_stmts(func.body)
     for stmt in stmts:
         call = None
@@ -1802,7 +1812,7 @@ def _extract_peer_function_names(
         if not isinstance(call, _ir_core.Call):
             continue
         op = getattr(call, "op", None)
-        if not isinstance(op, _ir_core.Op) or op.name != _ir_core.get_op("system.import_peer_buffer").name:
+        if not isinstance(op, _ir_core.Op) or op.name not in peer_ops:
             continue
         kwargs = getattr(call, "kwargs", {}) or {}
         peer_func = kwargs.get("peer_func", "")

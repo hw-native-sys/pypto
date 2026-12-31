@@ -109,6 +109,7 @@ class CrossCoreSplitCollector : public IRVisitor {
  public:
   [[nodiscard]] std::optional<SplitMode> GetInferredMode() const { return inferred_mode_; }
   [[nodiscard]] bool HasFixpipe() const { return has_fixpipe_; }
+  [[nodiscard]] bool NeedsControlLaneOne() const { return needs_control_lane_one_; }
   [[nodiscard]] bool HasRowSplitGmEntry() const { return has_row_split_gm_entry_; }
   [[nodiscard]] bool HasUnsplitTileTransfer() const { return has_unsplit_tile_transfer_; }
 
@@ -128,8 +129,13 @@ class CrossCoreSplitCollector : public IRVisitor {
   bool has_fixpipe_ = false;
   bool has_row_split_gm_entry_ = false;
   bool has_unsplit_tile_transfer_ = false;
+  bool needs_control_lane_one_ = false;
 
   void ConsiderCall(const CallPtr& call) {
+    if (call && IsOp(call, "system.aiv_initialize_ctrl_pipe")) {
+      needs_control_lane_one_ |= call->GetKwarg<std::string>("aivs") != "aiv0";
+      return;
+    }
     has_fixpipe_ |= call && call->HasKwarg("acc_push_epilogue");
     if (op_predicates::IsGmFifoEntryOp(call)) {
       has_row_split_gm_entry_ |= call->GetKwarg<int>("split", 0) == 1;
@@ -1163,12 +1169,15 @@ Pass SplitVectorKernel() {
           changed = true;
           continue;
         }
-        if (func->func_type_ == FunctionType::AIV && collector.HasRowSplitGmEntry()) {
+        if (func->func_type_ == FunctionType::AIV &&
+            (collector.HasRowSplitGmEntry() || collector.NeedsControlLaneOne())) {
+          // The runtime dispatches only AIV0 by default. Enable AIV1 without
+          // halving shapes for control messages or lane-local GM entries.
           // This path bypasses both the native C2V lane guard and the GM-backed empty-lane replay.
           CHECK_SPAN(!collector.HasUnsplitTileTransfer(), func->span_)
-              << "Row-split GM FIFO entries dispatch both AIV lanes, but only one lane should send or "
+              << (collector.HasRowSplitGmEntry() ? "Row-split GM FIFO entries" : "AIV1 control pipes")
+              << " dispatch both AIV lanes, but only one lane should send or "
                  "consume an unsplit Tile. Use explicit pl.split_aiv regions for the two transfers.";
-          // Both lanes execute the authored body; the FIFO already offsets each lane's GM view.
           auto dual = MutableCopy(func);
           dual->attrs_ = WithSplitAttrs(func, SplitMode::None, false);
           dual->attrs_.emplace_back(kAttrDualAivDispatch, true);

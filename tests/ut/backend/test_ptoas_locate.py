@@ -380,6 +380,13 @@ def test_required_ptoas_prevents_silent_compilation_skip(tmp_path, compiler, req
     [
         (-11, "", "", "(signal 11) no diagnostic output"),
         (1, "", "bad tile", "(exit code 1) bad tile"),
+        (
+            1,
+            "",
+            "custom op 'pto.aic_initialize_pipe' unexpected keyword 'channel'",
+            "(exit code 1) custom op 'pto.aic_initialize_pipe' unexpected keyword 'channel'\n"
+            "A5 control FIFO requires PTOAS with commit 9c9fc3407d87. Set PTOAS_ROOT accordingly.",
+        ),
         (2, "assembler error", "", "(exit code 2) assembler error"),
     ],
 )

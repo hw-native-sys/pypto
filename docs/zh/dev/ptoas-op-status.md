@@ -284,8 +284,8 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | **Frontend Pipe（15）** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲，或通过 `ctrl=pl.CtrlPipe(...)` 使用 A5 SSBUF |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲，或通过 `ctrl=pl.CtrlPipe(...)` 使用 A5 SSBUF |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_gm_entry_to_aiv` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_gm_entry_to_aic` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogue 支持标量与按列控制字，并校验对应的传输类型。详见[量化模式表](passes/26-expand_mixed_kernel.md#c2v-fixpipe-契约)。 `pl.system.tpush_gm_entry_to_aiv` 发布已写入的 GM 槽。 |

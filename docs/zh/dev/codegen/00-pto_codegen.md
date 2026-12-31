@@ -454,6 +454,10 @@ PTOAS 继续检查两端配置和切分方式。预留缓冲区与 FIFO 槽位�
   的 tile 在 `split = 3` 下，lane 0 弹出 `[9, 128]`，lane 1 弹出 `[8, 128]`。
 - `system.tfree_*` 的 `split` 来自其 tile 参数，因此前端必须释放由 `tile.tpop_*` 产生的那个确切 SSA 值，即使 PTO 指令本身并不显式接收该 tile 作为操作数
 - `ExpandMixedKernel` 现在会在 split 生成的消费侧 `tile.tpop_*` 之后自动补 `system.tfree_*`，保持 `tpop -> direct users -> tfree -> next tpop`
+- A5 EmitC 控制通道使用无操作数的 `pto.aic_initialize_pipe` 和
+  `pto.aiv_initialize_pipe`，附带 `#pto.ctrl_pipe<payload = i32, ...>`。
+  标量收发在 `ui32` 与 `i32` 间保留 `UINT32` 的全部位。收发和释放均固定 `split = 0`。
+  PTOAS 在同一模块内配对两端，校验释放顺序并分配 SSBUF 地址与同步标志。
 - `reserve_buffer` 和 `import_reserved_buffer` 返回 `i32` SSA 值；`initialize_pipe` 以操作数引用这些值
 - `memory_planner=PYPTO` 或 `DSA_RP` 时，`AllocateMemoryAddr` 会在 PTO 输出前
   解析 `reserve_buffer(base=AUTO)`，因此 PTO 输出

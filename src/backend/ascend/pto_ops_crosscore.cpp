@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -241,6 +242,52 @@ static std::string FormatFrontendPipeAttrs(const CallPtr& op, int split) {
   }
   oss << "split = " << split << "}";
   return oss.str();
+}
+
+// SSBUF addresses and synchronization flags belong to PTOAS. Emit the
+// frontend protocol in one module so it can pair endpoint-local pipe IDs.
+enum class CtrlAction { Init, Push, Pop, Free };
+
+static BackendCodegenFunc CtrlCodegen(AscendPtoTarget target, bool cube, CtrlAction action) {
+  return [target, cube, action](const CallPtr& op, codegen::CodegenBase& base) -> std::string {
+    auto& cg = AsPto(base);
+    CHECK_SPAN(target == AscendPtoTarget::kA5, op->span_) << "Control pipes require A5 EmitC";
+    CHECK_SPAN(cube ? cg.IsAICFunction() : cg.IsAIVFunction(), op->span_)
+        << op->op_->name_ << " requires an " << (cube ? "AIC" : "AIV") << " function";
+    if (action == CtrlAction::Init) {
+      std::ostringstream init;
+      init << "pto." << (cube ? "aic" : "aiv") << "_initialize_pipe {id = " << op->GetKwarg<int>("id", 0)
+           << ", dir_mask = " << op->GetKwarg<int>("dir_mask")
+           << ", slot_num = " << op->GetKwarg<int>("slot_num")
+           << ", channel = " << std::quoted(op->GetKwarg<std::string>("channel")) << ", peer_func = @"
+           << op->GetKwarg<std::string>("peer_func")
+           << ", ctrl = #pto.ctrl_pipe<payload = i32, aivs = " << op->GetKwarg<std::string>("aivs")
+           << ", merge = " << op->GetKwarg<std::string>("merge") << std::boolalpha
+           << ", enable_forward = " << op->GetKwarg<bool>("enable_forward", true)
+           << ", enable_backward = " << op->GetKwarg<bool>("enable_backward", true) << ">} ()";
+      cg.Emit(init.str());
+      return "";
+    }
+    const std::string peer = cube ? "aiv" : "aic";
+    const auto attrs = FormatFrontendPipeAttrs(op, 0);
+    // The frontend accepts only signless i32. Preserve all UINT32 bits.
+    if (action == CtrlAction::Push) {
+      const auto value = cg.GetExprAsCode(op->args_.at(0));
+      const auto word = cg.NewNamedTemp("ctrl_word");
+      cg.Emit(word + " = builtin.unrealized_conversion_cast " + value + " : ui32 to i32");
+      cg.Emit("pto.tpush_to_" + peer + "(" + word + " : i32) " + attrs);
+    } else if (action == CtrlAction::Pop) {
+      const auto word = cg.NewNamedTemp("ctrl_word");
+      cg.Emit(word + " = pto.tpop_from_" + peer + " " + attrs + " -> i32");
+      const auto result = cg.GetCurrentResultTarget();
+      if (!result.empty()) {
+        cg.Emit(result + " = builtin.unrealized_conversion_cast " + word + " : i32 to ui32");
+      }
+    } else {
+      cg.Emit("pto.tfree_from_" + peer + " " + attrs);
+    }
+    return "";
+  };
 }
 
 static std::string FormatInitializePipeAttrs(const CallPtr& op, int dir_mask, int slot_size,
@@ -1010,6 +1057,14 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   reg("system.tfree_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTfreeCodegenPTO("aiv", op, codegen);
   });
+  reg("system.aic_initialize_ctrl_pipe", CtrlCodegen(pto_target, true, CtrlAction::Init));
+  reg("system.tpush_ctrl_to_aiv", CtrlCodegen(pto_target, true, CtrlAction::Push));
+  reg("system.tpop_ctrl_from_aiv", CtrlCodegen(pto_target, true, CtrlAction::Pop));
+  reg("system.tfree_ctrl_to_aiv", CtrlCodegen(pto_target, true, CtrlAction::Free));
+  reg("system.aiv_initialize_ctrl_pipe", CtrlCodegen(pto_target, false, CtrlAction::Init));
+  reg("system.tpush_ctrl_to_aic", CtrlCodegen(pto_target, false, CtrlAction::Push));
+  reg("system.tpop_ctrl_from_aic", CtrlCodegen(pto_target, false, CtrlAction::Pop));
+  reg("system.tfree_ctrl_to_aic", CtrlCodegen(pto_target, false, CtrlAction::Free));
   reg("system.aic_initialize_pipe", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeInitializePipeCodegenPTO("aic", op, codegen);
   });

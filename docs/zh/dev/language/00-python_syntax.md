@@ -497,6 +497,43 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
+**A5 标量控制 FIFO（EmitC）**
+
+每个通道使用一个单向 SSBUF FIFO。将 AIC 与 AIV 函数放在同一个 Group 中，
+两端的 `peer_func` 分别填写对端函数名。通道名、方向、正整数 `slot_num` 和策略必须一致。
+`id` 在函数内生效。省略缓冲区句柄、`slot_size` 与 Tile 参数。
+OR 和 AND 将非零的 `pl.UINT32` 视为真，归约结果为 0 或 1。
+例如 2 与 4 做逻辑或得到 1。单路使用 `NONE` 可保留全部 32 位。
+选择 AIV1 或 BOTH 时会派发两个向量核，其他仅应在单核执行的操作需显式判断核号。
+
+```python
+# vec (AIV)
+pl.aiv_initialize_pipe(
+    id=7, dir_mask=2, slot_num=2, channel="req", peer_func="cube",
+    ctrl=pl.CtrlPipe(aivs=pl.CtrlAivs.BOTH, merge=pl.CtrlMerge.OR),
+)
+pl.tpush_ctrl_to_aic(word, id=7)
+
+# cube (AIC)
+pl.aic_initialize_pipe(
+    id=20, dir_mask=2, slot_num=2, channel="req", peer_func="vec",
+    ctrl=pl.CtrlPipe(aivs=pl.CtrlAivs.BOTH, merge=pl.CtrlMerge.OR),
+)
+msg = pl.tpop_ctrl_from_aiv(id=20)
+pl.tfree_ctrl_to_aiv(id=20)
+```
+
+- V2C（`dir_mask=2`）可选择 `CtrlAivs.AIV0` 或 `AIV1` 单路发送。
+  选择 `BOTH` 时须指定 `CtrlMerge.OR` 或 `AND`。
+- C2V（`dir_mask=1`）使用默认的 `CtrlMerge.NONE` 向选中的 AIV 广播原值。
+  收发与释放分别使用 `pl.tpop_ctrl_from_aic`、`pl.tpush_ctrl_to_aiv`、`pl.tfree_ctrl_to_aic`。
+- `enable_forward` 和 `enable_backward` 默认开启。每次 pop 后在同一基本块内按 FIFO 顺序释放一次。
+  关闭反向同步时省略 free，调用方须保证生产者不会覆盖未读消息。
+  关闭正向同步时须自行保证 pop 前消息已就绪。
+
+将 `PTOAS_ROOT` 指向包含 [A5 控制通道](https://github.com/hw-native-sys/PTOAS/commit/9c9fc3407d87f4c65b98e198d1843d38f8bf62dc) 的构建。
+当前固定的 v0.85 和已发布的 v0.86 均未包含该功能。
+
 `pl.system.barrier(*, pipe, core_type=None)` 要求传入 `pl.PipeType` 成员，全部成员均被接受。
 `core_type`（`pl.KernelType.AIC` / `.AIV`）用于在混合 InCore 函数被展开成 AIC 与 AIV 两个
 kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水，而无操作数的屏障默认会被复制到

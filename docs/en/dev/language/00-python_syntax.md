@@ -545,6 +545,46 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
+**A5 scalar control FIFO (EmitC)**
+
+Use one unidirectional SSBUF FIFO per channel. Put the AIC and AIV functions in
+the same Group. Give each endpoint the other function's name in `peer_func`.
+The channel, direction, positive `slot_num` and policy must match. The `id` is
+local to the function. Omit buffer handles, `slot_size` and Tile options.
+OR and AND treat nonzero `pl.UINT32` words as true and return 0 or 1.
+For example, OR of 2 and 4 yields 1. Use a single lane with `NONE` to preserve all 32 bits.
+Selecting AIV1 or BOTH dispatches both vector lanes. Guard unrelated lane-specific work explicitly.
+
+```python
+# vec (AIV)
+pl.aiv_initialize_pipe(
+    id=7, dir_mask=2, slot_num=2, channel="req", peer_func="cube",
+    ctrl=pl.CtrlPipe(aivs=pl.CtrlAivs.BOTH, merge=pl.CtrlMerge.OR),
+)
+pl.tpush_ctrl_to_aic(word, id=7)
+
+# cube (AIC)
+pl.aic_initialize_pipe(
+    id=20, dir_mask=2, slot_num=2, channel="req", peer_func="vec",
+    ctrl=pl.CtrlPipe(aivs=pl.CtrlAivs.BOTH, merge=pl.CtrlMerge.OR),
+)
+msg = pl.tpop_ctrl_from_aiv(id=20)
+pl.tfree_ctrl_to_aiv(id=20)
+```
+
+- V2C (`dir_mask=2`) accepts `CtrlAivs.AIV0` or `AIV1` for a single producer.
+  With `BOTH`, select `CtrlMerge.OR` or `AND`.
+- C2V (`dir_mask=1`) broadcasts the original word to the selected lanes with
+  `CtrlMerge.NONE` (default). Use `pl.tpush_ctrl_to_aiv`, `pl.tpop_ctrl_from_aic`
+  and `pl.tfree_ctrl_to_aic`.
+- `enable_forward` and `enable_backward` default to true. Release each pop once
+  in FIFO order in the same basic block. With backward synchronization disabled,
+  omit free and ensure the producer cannot overwrite unread words. With forward
+  synchronization disabled, ensure the word is ready before pop.
+
+Set `PTOAS_ROOT` to a build containing [A5 control pipes](https://github.com/hw-native-sys/PTOAS/commit/9c9fc3407d87f4c65b98e198d1843d38f8bf62dc).
+The pinned v0.85 and release v0.86 lack this feature.
+
 `pl.system.barrier(*, pipe, core_type=None)` requires a `pl.PipeType` member; every
 member is accepted. `core_type` (`pl.KernelType.AIC` / `.AIV`) pins the barrier to one
 lane when a mixed InCore function is expanded into an AIC and an AIV kernel — the two
