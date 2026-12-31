@@ -119,6 +119,24 @@ def test_marker_adapts_annotationless_parser_function_return():
     assert marker(from_int(1, pl.INT32)).unwrap().type == expected[0]
 
 
+def test_marker_adapts_conflicting_returns_without_missing_fallback():
+    """Conflicting body returns stay unknown instead of crashing the adapter."""
+    span = ir.Span.unknown()
+    body = ir.SeqStmts(
+        [
+            ir.ReturnStmt([ir.ConstInt(1, pl.INT32, span)], span),
+            ir.ReturnStmt([ir.ConstFloat(1.0, pl.FP32, span)], span),
+        ],
+        span,
+    )
+    function = ir.Function("conflicting_returns", [], [], body, span)
+
+    marker = Marker._from_ir_function(function)
+
+    assert marker.body_derived_return_types == []
+    assert isinstance(marker().unwrap().type, ir.UnknownType)
+
+
 def test_operation_attrs_normalize_facades_without_changing_producer():
     value = pl.tensor.create([8], pl.FP32)
     routed_add: Any = classify_op_errors(pl.add)

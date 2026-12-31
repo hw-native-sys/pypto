@@ -9897,6 +9897,8 @@ class TestB03TriAndGatherOps:
         with pytest.raises(ValueError, match="coalesce"):
             tile.mgather(mem, idx, coalesce=2)
         with pytest.raises(ValueError, match="coalesce"):
+            tile.mgather(mem, idx, coalesce=cast(Any, 0.0))
+        with pytest.raises(ValueError, match="coalesce"):
             tile.mgather(mem, idx, coalesce=True)
 
     @pytest.mark.parametrize(("gather_oob", "expected"), [("clamp", 1), ("wrap", 2), ("zero", 3), (2, 2)])
@@ -9909,7 +9911,7 @@ class TestB03TriAndGatherOps:
 
         assert dict(call.kwargs) == {"coalesce": 0, "gather_oob": expected}
 
-    @pytest.mark.parametrize("gather_oob", ["invalid", 4, True])
+    @pytest.mark.parametrize("gather_oob", ["invalid", 4, True, 0.0, 1.0])
     def test_mgather_rejects_invalid_out_of_bounds_mode(self, gather_oob):
         span = ir.Span.unknown()
         mem = ir.Var("mem", ir.TensorType([64, 32], DataType.FP32), span)
