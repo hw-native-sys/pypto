@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, cast, overload
 
 import torch
 
@@ -66,14 +66,12 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_artifact_metadata`` (both feed the build-kind marker table there) and is
 # re-exported here, where the rest of the L3 metadata contract lives. Bump
 # ``_META_SCHEMA`` on any incompatible format change.
-# All three formats embed generated HOST code. Older entries can construct
-# MappedArg without a direction or use the removed TensorArgType.NO_DEP.
-_META_SCHEMA = 15
-_EXTERNAL_META_SCHEMA = 16
-_TENSOR_ARRAY_META_SCHEMA = 17
+# All signatures use positional TaskArgs. Earlier HOST callbacks accepted
+# a tensor dictionary and cannot be called with this ABI.
+_META_SCHEMA = 18
 
 if TYPE_CHECKING:
-    from _task_interface import ChipCallable
+    from _task_interface import ChipCallable, TaskArgs
     from simpler.worker import CallableHandle
 
     from pypto.runtime._artifact_runtime import ArtifactRuntime
@@ -86,7 +84,6 @@ class SimplerHostCallable:
     """Generated HOST entry and the dependencies needed by a Simpler caller."""
 
     entry: Callable[..., None]
-    alloc_intermediates: Callable[[dict[str, Any]], None] | None
     parameter_names: tuple[str, ...]
     chip_callables: Mapping[str, "ChipCallable"]
     sub_workers: Mapping[str, Callable[..., None]]
@@ -110,10 +107,32 @@ class SimplerHostCallable:
 
         return _bind_sub_workers(dict(self.sub_workers), dict(callbacks or {}), set(self.required_callbacks))
 
+    def pack_args(self, worker: Any, *args: Any) -> "TaskArgs":
+        """Pack a public HOST signature for an initialized Simpler Worker.
+
+        Pass shared CPU tensors or Simpler descriptors in declaration order.
+        Retain the underlying storage until the run completes. External windows
+        require the owning DistributedWorker or a caller-built TaskArgs.
+        """
+        from pypto.runtime.distributed_args import bind_tensor_array, pack_entry_args  # noqa: PLC0415
+        from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
+
+        def descriptor(value: Any) -> Any:
+            return _bind_host_tensor(worker, value) if isinstance(value, torch.Tensor) else value
+
+        def bind(info: _ParamInfo, value: Any) -> Any:
+            if info.array_extent is None:
+                return descriptor(value)
+            if isinstance(value, (tuple, list)):
+                value = tuple(descriptor(element) for element in cast(Sequence[Any], value))
+            return bind_tensor_array(info, value)
+
+        packed, _ = pack_entry_args(self._params, args, bind_tensor=bind)
+        return packed
+
     def bind(
         self,
         *,
-        tensors: dict[str, Any],
         callables: Mapping[str, "CallableHandle"],
         sub_ids: Mapping[str, "CallableHandle"],
         keepalive: list[Any],
@@ -122,17 +141,11 @@ class SimplerHostCallable:
         domain_prefix: str = "",
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     ) -> Callable[..., None]:
-        """Bind caller-owned arguments to a root orchestration callback.
+        """Bind the registered callables and execution options for a root callback.
 
-        Register the result with worker.register(callback, kind="orch") and
-        pass that handle to worker.run() or worker.submit().
-
-        Supply Simpler descriptors and the handles returned by the caller's Worker
-        registration. For CPU tensors and generated scratch, call
-        ``pypto.runtime.distributed_runner.bind_host_tensors(worker, tensors)``
-        after Worker initialization and pass its result here. The binding preserves
-        the generated tensor transfer contracts and logical dispatch order.
-        Keep tensors and temporary arguments live through completion.
+        Register the result with worker.register(callback, kind="orch").
+        Pass the handle and the result of pack_args to worker.run or worker.submit.
+        Keep argument storage and the keepalive list live through completion.
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
@@ -150,17 +163,8 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
-        if any(p.array_extent is not None for p in self._params):
-            from pypto.runtime.distributed_args import bind_tensor_arrays  # noqa: PLC0415
-
-            # Preserve each bind's ordered descriptor snapshot through completion,
-            # even when the caller mutates its dict or input lists after submission.
-            tensors = dict(tensors)
-            bind_tensor_arrays(self._params, tensors)
-            keepalive.append(tensors)
         return _make_dispatch_orchestration(
             self.entry,
-            tensors,
             dict(callables),
             dict(sub_ids),
             None,
@@ -174,7 +178,9 @@ class SimplerHostCallable:
 
 def _host_entry_digest(entry: Path, params: list[_ParamInfo]) -> str:
     """Bind the generated HOST entry to the ordered public signature used at submission."""
-    digest = hashlib.sha256(entry.read_bytes())
+    # Direct IR construction also supports metadata-only programs. Distinguish
+    # those from an emitted entry so adding or removing the source invalidates it.
+    digest = hashlib.sha256(b"entry\0" + entry.read_bytes() if entry.is_file() else b"metadata\0")
     digest.update(json.dumps([_param_info_to_dict(p) for p in params], sort_keys=True).encode())
     return digest.hexdigest()
 
@@ -413,6 +419,9 @@ class DistributedCompiledProgram:
         dc = self._distributed_config
         meta = {
             "schema": _META_SCHEMA,
+            "entry_digest": _host_entry_digest(
+                self._output_dir / "orchestration" / "host_orch.py", param_infos
+            ),
             "supported_execution_modes": self.execution_capabilities.record(),
             "params": [_param_info_to_dict(p) for p in param_infos],
             "num_return_types": len(return_types),
@@ -425,12 +434,6 @@ class DistributedCompiledProgram:
                 "aicpu_thread_num": dc.aicpu_thread_num,
             },
         }
-        arrays = any(p.array_extent is not None for p in param_infos)
-        if arrays or any(p.is_distributed for p in param_infos):
-            meta["schema"] = _TENSOR_ARRAY_META_SCHEMA if arrays else _EXTERNAL_META_SCHEMA
-            meta["entry_digest"] = _host_entry_digest(
-                self._output_dir / "orchestration" / "host_orch.py", param_infos
-            )
         _write_meta_atomically(self._output_dir / _DISTRIBUTED_META_FILENAME, meta)
 
     @classmethod
@@ -495,7 +498,7 @@ class DistributedCompiledProgram:
         meta = _load_meta(
             meta_path,
             filename=_DISTRIBUTED_META_FILENAME,
-            schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA, _TENSOR_ARRAY_META_SCHEMA),
+            schema=_META_SCHEMA,
         )
         platform = _reload_platform(
             meta["backend_type"],
@@ -507,26 +510,11 @@ class DistributedCompiledProgram:
         param_infos = meta["param_infos"]
         raw = meta["raw"]
         entry = meta_path.parent / "orchestration" / "host_orch.py"
-        external = any(p.is_distributed for p in param_infos)
-        arrays = any(p.array_extent is not None for p in param_infos)
-        if arrays != (raw["schema"] == _TENSOR_ARRAY_META_SCHEMA):
-            raise ValueError(f"Tensor arrays require distributed schema {_TENSOR_ARRAY_META_SCHEMA}")
-        if arrays:
-            if not entry.is_file() or raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
-                raise ValueError("Tensor array metadata disagrees with the generated HOST entry")
-        elif raw["schema"] == _EXTERNAL_META_SCHEMA:
-            if (
-                not external
-                or not entry.is_file()
-                or raw.get("entry_digest") != _host_entry_digest(entry, param_infos)
-            ):
-                raise ValueError("External window parameter metadata disagrees with the generated HOST entry")
-        elif (
-            external
-            or "entry_digest" in raw
-            or (entry.is_file() and "\n_PYPTO_WINDOW_REQUIREMENTS = " in entry.read_text())
-        ):
-            raise ValueError(f"External windows require distributed schema {_EXTERNAL_META_SCHEMA}")
+        if raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
+            raise ValueError(
+                "Distributed parameter metadata disagrees with the generated HOST entry. "
+                "Please recompile the program."
+            )
         output_indices = [i for i, p in enumerate(param_infos) if p.direction == ParamDirection.Out]
         # ``return_types`` contents are never inspected at runtime — only the
         # count matters (has_return = len(...) > 0), so placeholders suffice.
@@ -559,9 +547,9 @@ class DistributedCompiledProgram:
     def get_simpler_callable(self, entry: str | None = None) -> SimplerHostCallable | SimplerCallable:
         """Export the generated HOST entry or a named CHIP entry for Simpler.
 
-        Omitting the name loads the HOST entry, its optional intermediate
-        allocator, the CHIP callables, and the SubWorker dependencies. Passing
-        a name exports the CHIP callable and its native signature. The caller
+        Omitting the name loads the HOST entry, the CHIP callables, and the
+        SubWorker dependencies. Passing a name exports the CHIP callable
+        and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
         if entry is None:
@@ -573,7 +561,7 @@ class DistributedCompiledProgram:
                 _requires_sdma,
             )
 
-            host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
+            host_entry = _load_orch_entry(self.output_dir)
             chips, runtime_name, chip_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
             params, _, _ = self._get_metadata()
             required = _load_required_callbacks(self.output_dir)
@@ -583,7 +571,6 @@ class DistributedCompiledProgram:
                 sub_workers.pop(name, None)
             return SimplerHostCallable(
                 entry=host_entry,
-                alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
                 chip_callables=chips,
                 sub_workers=sub_workers,
@@ -687,8 +674,9 @@ class DistributedCompiledProgram:
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Execute the distributed program via a Simpler L3 Worker.
 
-        The optional ``config`` sets the one-shot worker's ring capacities
-        (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) at startup. Its
+        The optional ``config`` sets the one-shot worker's HOST heap
+        (``l3_heap_ring_size``) and CHIP ring capacities (``ring_task_window``,
+        ``ring_heap``, ``ring_dep_pool``) at startup. Its
         runtime-diagnostic DFX flags (``enable_dump_args`` / ``enable_pmu`` /
         ``enable_dep_gen`` / ``enable_scope_stats`` / ``enable_chip_swimlane``) are
         written per dispatch under ``<output_dir>/dfx_outputs/rank{r}/d{k}/``
@@ -793,8 +781,9 @@ class DistributedCompiledProgram:
         through an owned POSIX shared-memory ``Buffer``.
 
         Args:
-            config: Optional :class:`~pypto.runtime.RunConfig` specifying the ring
-                capacities for this worker and every prepared program. Omitted
+            config: Optional :class:`~pypto.runtime.RunConfig` specifying the HOST
+                heap (``l3_heap_ring_size``) and CHIP ring capacities shared by
+                this worker and every prepared program. Omitted
                 sizes use Simpler defaults. Later dispatches may omit those
                 settings or repeat matching values. To change capacities, prepare
                 a new worker. Pass diagnostics and Calendar PGO mode at dispatch.

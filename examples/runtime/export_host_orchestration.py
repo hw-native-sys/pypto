@@ -10,7 +10,7 @@
 """Execute a generated HOST orchestration with a caller-owned Simpler Worker.
 
 Run with `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
-Use Direct MPI when available and bind shared CPU tensors for HOST scratch.
+Use Direct MPI when available and pass shared CPU tensors through TaskArgs.
 """
 
 import pypto.language as pl
@@ -63,9 +63,6 @@ def main() -> None:
     assert isinstance(compiled, DistributedCompiledProgram)
     exported = compiled.get_simpler_callable()
     sub_workers = exported.bind_sub_workers()
-    tensors = dict(zip(exported.parameter_names, (x, y, out), strict=True))
-    if exported.alloc_intermediates is not None:
-        exported.alloc_intermediates(tensors)
 
     children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
     children.extend(WorkerSpec(kind="sub") for _ in sub_workers)
@@ -79,13 +76,9 @@ def main() -> None:
         chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
         subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
         worker.init()
-        from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
-
-        bound = bind_host_tensors(worker, tensors)
-        entry = exported.bind(
-            tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=world_size
-        )
-        worker.run(worker.register(entry, kind="orch"))
+        args = exported.pack_args(worker, x, y, out)
+        entry = exported.bind(callables=chips, sub_ids=subs, keepalive=[], world_size=world_size)
+        worker.run(worker.register(entry, kind="orch"), args)
     finally:
         worker.close()
 

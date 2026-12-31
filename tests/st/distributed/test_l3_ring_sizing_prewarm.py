@@ -55,7 +55,38 @@ class L3AddProgram:
         return out_f
 
 
+@pl.jit.host
+def staged_add(
+    x: pl.Tensor[[128, 128], pl.FP32],
+    y: pl.Tensor[[128, 128], pl.FP32],
+    out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+):
+    tmp = pl.create_tensor([128, 128], dtype=pl.FP32)
+    tmp = pl.assemble(tmp, x, [0, 0])
+    with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            value = pl.add(tmp, y)
+            pl.assemble(out, value, [0, 0])
+
+
 class TestL3RingSizing:
+    @pytest.mark.platforms("a2a3sim", reason="Exercise the Simpler HOST heap boundary on the CPU simulator")
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(staged_add, name="l3_host_heap"))
+    def test_host_heap_capacity(self, case_run):
+        """The 64 KiB HOST intermediate must fit even when the CHIP rings use defaults."""
+        compiled = case_run.compiled
+        x, y, out = [torch.full((128, 128), v).share_memory_() for v in (2.0, 3.0, 0.0)]
+        size = x.numel() * x.element_size()
+        with pytest.raises(RuntimeError, match="requested allocation exceeds per-ring heap size"):
+            compiled(x, y, out, config=RunConfig(l3_heap_ring_size=size // 2))
+
+        with compiled.prepare(config=RunConfig(l3_heap_ring_size=size)) as rt:
+            for value in (2.0, 4.0):
+                x.fill_(value)
+                rt(x, y, out)
+                torch.testing.assert_close(out, x + y)
+
     @pytest.mark.compile(num_sub_workers=0)
     @pytest.mark.stages("compile")
     @st.cases(st.case(L3AddProgram, name="l3_ring_sizing_add"))

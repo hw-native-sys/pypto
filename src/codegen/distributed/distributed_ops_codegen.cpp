@@ -28,7 +28,6 @@
 #include "pypto/codegen/distributed/distributed_op_registry.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
-#include "pypto/core/python_string.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -211,7 +210,22 @@ std::string DistributedCodegen::ResolveBuiltinCollective(const CallPtr& op) {
 }
 
 // ============================================================================
-// tensor.slice — emit Python tensor indexing into ``tensors[...]``.
+// tensor.create — allocate at the IR statement, inside the active Run and
+// any enclosing control flow. The buffer and its descriptor share one shape.
+// ============================================================================
+REGISTER_DISTRIBUTED_OP(tensor_create, "tensor.create") {
+  auto& dist = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto type = ir::As<ir::TensorType>(op->GetType());
+  INTERNAL_CHECK_SPAN(type, op->span_) << "tensor.create must return a Tensor";
+  const auto shape = dist.LocalImportName("__alloc_shape");
+  const auto dtype = dist.BindDType(type->dtype_);
+  codegen.Emit(shape + " = " + dist.FormatShapeTuple(type->shape_));
+  const auto args = "(" + shape + ", " + dtype + ")";
+  return "orch.alloc" + args + ".tensor" + args;
+}
+
+// ============================================================================
+// tensor.slice — emit Python tensor indexing.
 //
 // IR form:
 //   t = tensor.slice(input, shape, offset, valid_shape, drop_dims)
@@ -234,8 +248,7 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
          "got "
       << op->args_.size();
 
-  // This handler indexes the host tensors dict. Distributed windows are
-  // resolved through per-rank buffers and have no entry in that dict.
+  // Distributed windows are resolved through per-rank buffers.
   CHECK_SPAN(ir::As<ir::TensorType>(op->args_[0]->GetType()), op->span_)
       << "tensor.slice in a HOST orchestrator currently supports plain Tensor operands only";
 
@@ -292,13 +305,12 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
     }
   }
 
-  std::ostringstream line;
-  line << "tensors[\"" << lhs << "\"] = tensors[\"" << input_name << "\"][" << indices.str() << "]";
-  codegen.Emit(line.str());
-  return "";
+  return input_name + "[" + indices.str() + "]";
 }
 
-std::string host_tensor::TorchDType(const DataType& dtype) {
+namespace {
+
+std::string TorchDType(const DataType& dtype) {
   static const std::unordered_map<std::string, std::string> kRenames = {
       {"fp16", "float16"},
       {"fp32", "float32"},
@@ -319,8 +331,6 @@ std::string host_tensor::TorchDType(const DataType& dtype) {
   CHECK(name != "unknown") << "Unsupported HOST tensor dtype: " << name;
   return it != kRenames.end() ? it->second : name;
 }
-
-namespace {
 
 // Simpler exposes integer and FP32 host elements. Use the same carrier for
 // the Simpler descriptor and Torch conversion, including the sign bit on
@@ -347,9 +357,8 @@ std::string HostStorage(DistributedCodegen& cg, const std::string& tensor, const
 // Materialize just the selected values. Torch never aliases the Worker mapping.
 std::string DecodeHostValues(const std::string& torch, const std::string& values, const DataType& dtype) {
   const auto storage = HostStorageType(dtype);
-  auto result =
-      torch + ".tensor(" + values + ", dtype=" + torch + "." + host_tensor::TorchDType(storage) + ")";
-  if (storage != dtype) result += ".view(" + torch + "." + host_tensor::TorchDType(dtype) + ")";
+  auto result = torch + ".tensor(" + values + ", dtype=" + torch + "." + TorchDType(storage) + ")";
+  if (storage != dtype) result += ".view(" + torch + "." + TorchDType(dtype) + ")";
   return result;
 }
 
@@ -357,10 +366,9 @@ std::string ConvertAssemblyValues(const std::string& torch, const std::string& v
                                   const DataType& target) {
   // Convert as a tensor before the first write. Constructing individual target
   // scalars can reject narrowing values that a tensor assignment would wrap.
-  auto result =
-      DecodeHostValues(torch, values, source) + ".to(" + torch + "." + host_tensor::TorchDType(target) + ")";
+  auto result = DecodeHostValues(torch, values, source) + ".to(" + torch + "." + TorchDType(target) + ")";
   const auto storage = HostStorageType(target);
-  if (storage != target) result += ".view(" + torch + "." + host_tensor::TorchDType(storage) + ")";
+  if (storage != target) result += ".view(" + torch + "." + TorchDType(storage) + ")";
   return result + ".tolist()";
 }
 
@@ -392,8 +400,7 @@ REGISTER_DISTRIBUTED_OP(tensor_read, "tensor.read") {
   const auto& tensor = op->args_.at(0);
   cg.CheckHostRead(tensor);
   const auto dtype = As<ir::TensorType>(tensor->GetType())->dtype_;
-  const auto descriptor = "tensors[" + QuotePythonString(cg.GetExprAsCode(tensor)) + "]";
-  return host_tensor::ReadElement(cg, descriptor, dtype, indices->elements_);
+  return host_tensor::ReadElement(cg, cg.GetExprAsCode(tensor), dtype, indices->elements_);
 }
 
 // ============================================================================
@@ -464,11 +471,8 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
   }
   codegen.Emit("from itertools import product as " + product);
   codegen.Emit("from builtins import range as " + range);
-  const auto storage =
-      HostStorage(dist_codegen, "tensors[" + QuotePythonString(source_name) + "]", source_type->dtype_);
-  codegen.Emit(
-      target + " = " +
-      HostStorage(dist_codegen, "tensors[" + QuotePythonString(target_name) + "]", target_type->dtype_));
+  const auto storage = HostStorage(dist_codegen, source_name, source_type->dtype_);
+  codegen.Emit(target + " = " + HostStorage(dist_codegen, target_name, target_type->dtype_));
   codegen.Emit("with orch.host_view(" + storage + ") as " + source + ":");
   const auto indices = product + "(" + ranges.str() + ")";
   auto value = source + "[" + index + "]";
@@ -487,10 +491,7 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
     codegen.Emit("    for " + index + ", " + value + " in " + zip + "(" + indices + ", " + values + "):");
   }
   codegen.Emit("        orch.set_tensor_data(" + target + ", " + coordinates.str() + ", " + value + ")");
-  if (lhs != target_name) {
-    codegen.Emit("tensors[\"" + lhs + "\"] = tensors[\"" + target_name + "\"]");
-  }
-  return "";
+  return lhs == target_name ? "" : target_name;
 }
 
 }  // namespace codegen

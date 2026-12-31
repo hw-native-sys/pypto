@@ -13,6 +13,7 @@ import json
 import py_compile
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -25,7 +26,7 @@ from pypto.runtime.comm_domain import CommDomain, DomainState, build_domain_layo
 from pypto.runtime.distributed_args import (
     decode_domain_ref,
     encode_domain_ref,
-    pack_window_args,
+    pack_entry_args,
 )
 
 # This HOST dimension must not overwrite the first external window's generated rank map.
@@ -90,9 +91,11 @@ def test_domain_prefix_survives_host_bindings(dim_name):
     for persistent in (False, True):
         module["host"](
             orch,
+            MagicMock(
+                tensor=MagicMock(side_effect=[SimpleNamespace(shapes=(8,))]),
+                scalar=MagicMock(side_effect=[3]),
+            ),
             None,
-            None,
-            tensors={"x": SimpleNamespace(shapes=(8,)), "domain_prefix": 3},
             callables={},
             sub_ids={},
             _keep=[],
@@ -144,7 +147,6 @@ def test_rdma_config_reaches_generated_domain_acquisition(persistent):
         # A zero world size exercises domain acquisition without launching CHIP work.
         dispatch = _make_dispatch_orchestration(
             module["host"],
-            {},
             {},
             {},
             None,
@@ -217,9 +219,56 @@ def test_codegen_rejects_context_before_materialized_suffix():
         codegen.DistributedCodegen().generate(ExtraContext)
 
 
+@pytest.fixture
+def host_wire():
+    buffer = pytest.importorskip("simpler.buffer")
+    from simpler.task_interface import DataType as WireType  # noqa: PLC0415
+
+    store = buffer.create_host_shared_buffer(
+        16, buffer.mint_owner_instance_id(), 1, access=buffer.AccessMode.READ
+    )
+    try:
+        yield store.tensor(shapes=(4,), dtype=WireType.FLOAT32)
+    finally:
+        store.close()
+
+
+def test_entry_unpacks_each_slot_once_before_repeated_dispatch(host_wire):
+    @pl.program
+    class Mixed:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[4], pl.FP32], n: pl.Scalar[pl.INT32], scale: pl.Scalar[pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, orch: pl.Tensor[[4], pl.FP32], n: pl.Scalar[pl.INT32], scale: pl.Scalar[pl.FP32]):
+            for i in pl.range(3):
+                self.chip(orch, n, scale, worker=i)
+
+    host = Mixed.get_function("host")
+    assert host is not None
+    params, _, _ = _extract_func_param_infos(host, host_entry=True)
+    packed, _ = pack_entry_args(params, [host_wire, -7, 1.25])
+    entry_args = MagicMock(wraps=packed)
+    module = {}
+    source = codegen.DistributedCodegen().generate(Mixed)
+    assert "tensors" not in source and "_intermediate_specs" not in source
+    exec(source, module)
+    module["TaskArgs"] = MagicMock
+    orch = MagicMock()
+    module["host"](orch, entry_args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=3)
+    entry_args.tensor.assert_called_once_with(0)
+    assert entry_args.scalar.call_args_list == [mock_call(0), mock_call(1)]
+    assert orch.submit_next_level.call_count == 3
+    for invocation in orch.submit_next_level.call_args_list:
+        child = invocation.args[1]
+        assert child.add_scalar.call_args_list == [mock_call(-7), mock_call(1.25)]
+        assert child.add_tensor.call_args.args[0].shapes == (4,)
+
+
 @pytest.mark.parametrize("borrowed", [False, True])
 @pytest.mark.parametrize("second_ref", [(b"instance", 2, 1), (b"instance", 1, 2), (b"another!", 1, 1)])
-def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
+def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref, host_wire):
     CommDomainRef = pytest.importorskip("simpler.comm_domain").CommDomainRef
 
     program, params = plan()
@@ -254,8 +303,8 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
         (e.tensor("p"), d.tensor("q"), ["2/p", "1/q", -7]),
         (e.tensor("p"), e.tensor("p"), ["2/p", "2/p", -7]),
     ]:
-        entry_args, owners = pack_window_args(
-            params, [a, -7, b, object()], worker, module["_PYPTO_WINDOW_REQUIREMENTS"]
+        entry_args, owners = pack_entry_args(
+            params, [a, -7, b, host_wire], worker, module["_PYPTO_WINDOW_REQUIREMENTS"]
         )
         assert tuple(owner.ref for owner in owners) == tuple(dict.fromkeys((a.domain_ref, b.domain_ref)))
         scalars = tuple(entry_args.scalar(i) for i in range(entry_args.scalar_count()))
@@ -266,8 +315,8 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
             *encode_domain_ref(a.domain_ref),
             *encode_domain_ref(b.domain_ref),
         )
-        assert entry_args.tensor_count() == 0
-        tensors = {"n": -7, "x": SimpleNamespace(shapes=(4,))}
+        assert entry_args.tensor_count() == 1
+        assert entry_args.tensor(0).shapes == (4,)
         orch.get_domain.reset_mock()
         module["CommDomainRef"].reset_mock()
         for _, native in domains:
@@ -276,7 +325,6 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
             orch,
             entry_args,
             None,
-            tensors=tensors,
             callables={"chip": 1},
             sub_ids={},
             _keep=[],
@@ -298,6 +346,7 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
         submit.reset_mock()
         for pos in (0, 2):
             invalid_args = type(entry_args)()
+            invalid_args.add_tensor(host_wire)
             for i, value in enumerate(scalars):
                 invalid_args.add_scalar(2 if i == pos else value)  # Both domains have two buffers.
             with pytest.raises(IndexError):
@@ -305,7 +354,6 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
                     orch,
                     invalid_args,
                     None,
-                    tensors=tensors,
                     callables={"chip": 1},
                     sub_ids={},
                     _keep=[],
@@ -313,15 +361,15 @@ def test_actual_dispatch_values_follow_runtime_slots(borrowed, second_ref):
                 )
         submit.assert_not_called()
     reqs = module["_PYPTO_WINDOW_REQUIREMENTS"]
-    args = [d.tensor("p"), 7, e.tensor("q"), object()]
+    args = [d.tensor("p"), 7, e.tensor("q"), host_wire]
     with pytest.raises(ValueError, match="different worker"):
-        pack_window_args(params, args, MagicMock(_external_domains={}, dc=worker.dc), reqs)
+        pack_entry_args(params, args, MagicMock(_external_domains={}, dc=worker.dc), reqs)
     with pytest.raises(ValueError, match="target worker 1"):
-        pack_window_args(params, args, worker, {**reqs, 0: (True, (), None)})
+        pack_entry_args(params, args, worker, {**reqs, 0: (True, (), None)})
     with pytest.raises(ValueError, match="requires urma"):
-        pack_window_args(params, args, worker, {**reqs, 2: (False, (2,), "urma")})
+        pack_entry_args(params, args, worker, {**reqs, 2: (False, (2,), "urma")})
     with pytest.raises(TypeError, match="requires DomainTensor"):
-        pack_window_args(params, [object(), *args[1:]], worker, reqs)
+        pack_entry_args(params, [object(), *args[1:]], worker, reqs)
     ref = CommDomainRef(b"\xff" * 8, 2**64 - 1, 2**63)
     encoded = encode_domain_ref(ref)
     from simpler.task_interface import TaskArgs  # noqa: PLC0415
@@ -373,7 +421,7 @@ def test_external_window_cold_load(tmp_path):
     compiled = read_window.compile(config=RunConfig(save_kernels_dir=str(tmp_path)))
     metadata = tmp_path / "distributed_meta.json"
     raw = json.loads(metadata.read_text())
-    assert raw["schema"] == 16
+    assert raw["schema"] == 18
     assert [p.get("is_distributed", False) for p in raw["params"]] == [True, False]
     assert "l3_entry" not in raw
     assert type(compiled).from_dir(tmp_path)._get_metadata()[0] == compiled._get_metadata()[0]
@@ -456,7 +504,7 @@ def test_external_parameter_and_local_scratch_have_separate_bindings():
     entry_args = MagicMock()
     entry_args.scalar.side_effect = (0, *encode_domain_ref(domain_ref)).__getitem__
     bound = _make_dispatch_orchestration(
-        module["host"], {}, {"chip": 1}, {}, None, 1, [], persistent=True, domain_prefix="p:"
+        module["host"], {"chip": 1}, {}, None, 1, [], persistent=True, domain_prefix="p:"
     )
     bound(orch, entry_args, None)
     orch.get_domain.assert_called_once_with(domain_ref)

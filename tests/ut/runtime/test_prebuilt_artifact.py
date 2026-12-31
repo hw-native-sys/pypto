@@ -33,7 +33,12 @@ from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.compiled_program import _COMPILED_META_SCHEMA, CompiledProgram
-from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram, DistributedConfig
+from pypto.ir.distributed_compiled_program import (
+    _META_SCHEMA,
+    DistributedCompiledProgram,
+    DistributedConfig,
+    _host_entry_digest,
+)
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit._persistent import JITArtifactStore
@@ -100,6 +105,16 @@ def _chip(root: Path) -> None:
     )
 
 
+def _write_host_entry(root: Path, source: str) -> None:
+    """Pair a synthetic HOST callback with the fixture's empty public signature."""
+    entry = root / "orchestration/host_orch.py"
+    _write(entry, source)
+    path = root / "distributed_meta.json"
+    meta = json.loads(path.read_text())
+    meta["entry_digest"] = _host_entry_digest(entry, [])
+    _write(path, json.dumps(meta))
+
+
 def _generated(
     root: Path,
     kind: BuildKind,
@@ -131,9 +146,7 @@ def _generated(
             ),
         )
         _write(root / "distributed_meta.json", json.dumps(meta))
-        _write(
-            root / "orchestration/host_orch.py", "def entry(): pass\nentry._pypto_distributed_entry = True"
-        )
+        _write_host_entry(root, "def entry(): pass\nentry._pypto_distributed_entry = True")
 
 
 def _spec(kind=BuildKind.SINGLE_CHIP):
@@ -225,8 +238,7 @@ def test_single_chip_restore_rejects_distributed_config(tmp_path):
 
 def test_export_named_ready_chip_without_loading_host_entry(tmp_path, fake_runtime, monkeypatch):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
-    entry = tmp_path / "orchestration" / "host_orch.py"
-    entry.write_text("raise AssertionError('HOST entry loaded during CHIP export')\n")
+    _write_host_entry(tmp_path, "raise AssertionError('HOST entry loaded during CHIP export')\n")
     right = tmp_path / "next_levels" / "right" / "kernel_config.py"
     right.write_text(right.read_text().replace("function_name='entry'", "function_name='right_entry'"))
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
@@ -270,7 +282,7 @@ def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_
         config.write_text(config.read_text().replace("enable_sdma=True, ", ""))
     if host_sdma:
         entry = tmp_path / "orchestration/host_orch.py"
-        entry.write_text(entry.read_text() + "\nentry._requires_sdma = True\n")
+        _write_host_entry(tmp_path, entry.read_text() + "\nentry._requires_sdma = True\n")
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3", BuildKind.DISTRIBUTED)
 
     exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
@@ -279,11 +291,10 @@ def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_
 
 def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runtime, monkeypatch):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
-    _write(
-        tmp_path / "orchestration/host_orch.py",
-        "def _intermediate_specs(): yield 'scratch', (2,), 'int32'\n"
-        "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
-        "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
+    _write_host_entry(
+        tmp_path,
+        "def entry(orch, args, config, *, callables, sub_ids, _keep, world_size):\n"
+        "    orch.record(args, config, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
     )
     _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
@@ -309,27 +320,23 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     callback = Mock()
     bound = exported.bind_sub_workers({"inspect": callback})
     assert bound == {"record": exported.sub_workers["record"], "inspect": callback}
-    assert exported.alloc_intermediates is not None
-    tensors: dict[str, Any] = {}
-    exported.alloc_intermediates(tensors)
-    assert tensors["scratch"].tolist() == [0, 0]
+    assert not hasattr(exported, "alloc_intermediates")
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
     keepalive: list[Any] = []
     with pytest.raises(ValueError, match="SubWorker handles.*inspect"):
         exported.bind(
-            tensors=tensors,
             callables=chips,
             sub_ids={"record": subs["record"]},
             keepalive=keepalive,
             world_size=2,
         )
-    run = exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
+    run = exported.bind(callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
     orch = SimpleNamespace(record=Mock())
     args, config = object(), object()
     run(orch, args, config)
-    orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
+    orch.record.assert_called_once_with(args, config, chips, subs, keepalive, 2)
 
 
 def test_export_single_hbg_chip_preserves_host_tensor_callable(tmp_path, fake_runtime):
@@ -3001,7 +3008,7 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     # must not inspect the tensor layout, aliases or packed scalar arguments.
     args = Mock(spec=["add_tensor", "add_scalar"])
     fake_runtime.interface.TaskArgs = Mock(return_value=args)
-    _write(tmp_path / "orchestration/host_orch.py", source)
+    _write_host_entry(tmp_path, source)
     dynamic = Mock()
     fixed = Mock()
     chips = {
@@ -3020,15 +3027,12 @@ def test_exported_hbg_chips_preserve_original_callables(tmp_path, fake_runtime, 
     dynamic._with_calendar_pgo_disabled.assert_not_called()
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
-    tensors = {"x": object(), "count": 1}
-    run = exported.bind(
-        tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
-    )
+    run = exported.bind(callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2)
     orch = MagicMock()
     config = SimpleNamespace(output_prefix="")
     for count in (1, 0, 2):
-        tensors["count"] = count
-        run(orch, None, config)
+        entry_args = Mock(tensor=Mock(side_effect=[object()]), scalar=Mock(side_effect=[count]))
+        run(orch, entry_args, config)
     assert orch.submit_next_level.call_count == 6
     assert all(call.args[2] is config for call in orch.submit_next_level.call_args_list)
     assert not hasattr(config, "outer_calendar_hash")

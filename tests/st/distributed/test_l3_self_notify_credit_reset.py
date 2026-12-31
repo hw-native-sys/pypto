@@ -171,9 +171,6 @@ class TestL3SelfNotifyCreditReset:
         compiled = case_run.compiled
         exported = compiled.get_simpler_callable()
         outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
-        tensors = {exported.parameter_names[0]: outputs}
-        if exported.alloc_intermediates is not None:
-            exported.alloc_intermediates(tensors)
 
         device_ids = compiled._distributed_config.device_ids
         children = [WorkerSpec(2, device_id=device_id) for device_id in device_ids]
@@ -185,14 +182,11 @@ class TestL3SelfNotifyCreditReset:
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()
-            from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
-
-            bound = bind_host_tensors(worker, tensors)
+            args = exported.pack_args(worker, outputs)
 
             def dispatch(**options):
                 outputs.fill_(-1)
                 callback = exported.bind(
-                    tensors=bound,
                     callables=chips,
                     sub_ids={},
                     keepalive=[],
@@ -201,7 +195,7 @@ class TestL3SelfNotifyCreditReset:
                 )
                 entry = worker.register(callback, kind="orch")
                 try:
-                    worker.run(entry)
+                    worker.run(entry, args)
                 finally:
                     worker.unregister(entry)
                 self._assert_zeroed(outputs)

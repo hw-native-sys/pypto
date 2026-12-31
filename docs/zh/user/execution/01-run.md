@@ -153,6 +153,7 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 | `platform` / `device_id` | 用哪块设备，以及 worker 会接受哪种产物 |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
+| `l3_heap_ring_size` | [L3 HOST 堆](../../dev/05-runtime-ring-sizing.md)每个环的字节数，在构造 Worker 时确定 |
 | `calendar_pgo_mode` | A5 Host Build Graph（HBG）Calendar 缓存未命中时的性能反馈优化（PGO）策略 |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`

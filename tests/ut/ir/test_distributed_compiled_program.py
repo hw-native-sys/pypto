@@ -154,7 +154,7 @@ def test_compile_persists_distributed_meta(compiled, tmp_path):
     meta_path = tmp_path / _DISTRIBUTED_META_FILENAME
     assert meta_path.exists()
     meta = json.loads(meta_path.read_text())
-    assert meta["schema"] == 15
+    assert meta["schema"] == 18
 
     # Param metadata mirrors the HOST orchestrator (post-SSA names that match
     # the generated host_orch.py): a, b are In; f is Out; all 128x128 fp32.
@@ -169,6 +169,26 @@ def test_compile_persists_distributed_meta(compiled, tmp_path):
     assert meta["backend_type"] == "Ascend910"
     assert meta["distributed_config"]["runtime"] == "tensormap_and_ringbuffer"
     assert meta["distributed_config"]["aicpu_thread_num"] == 0
+
+
+@pytest.mark.parametrize("change", ["order", "entry", "missing", "digest"])
+def test_from_dir_checks_positional_host_signature(compiled, tmp_path, change):
+    meta_path = tmp_path / _DISTRIBUTED_META_FILENAME
+    meta = json.loads(meta_path.read_text())
+    if change == "order":
+        # Identically typed input slots are still distinct arguments.
+        params = meta["params"]
+        params[0], params[1] = params[1], params[0]
+    elif change == "entry":
+        entry = tmp_path / "orchestration" / "host_orch.py"
+        entry.write_text(entry.read_text().replace("_args.tensor(0)", "_args.tensor(1)"))
+    elif change == "missing":
+        (tmp_path / "orchestration" / "host_orch.py").unlink()
+    else:
+        del meta["entry_digest"]
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="parameter metadata.*recompile"):
+        DistributedCompiledProgram.from_dir(tmp_path)
 
 
 def test_from_dir_preserves_backend_metadata(compiled, tmp_path):
@@ -228,7 +248,7 @@ def test_from_dir_missing_meta_raises(tmp_path):
         DistributedCompiledProgram.from_dir(tmp_path)
 
 
-@pytest.mark.parametrize("schema", [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 999])
+@pytest.mark.parametrize("schema", [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 999])
 def test_from_dir_incompatible_schema_raises(compiled, tmp_path, schema):
     """A distributed_meta.json written under a different schema version is rejected."""
     meta_path = tmp_path / _DISTRIBUTED_META_FILENAME

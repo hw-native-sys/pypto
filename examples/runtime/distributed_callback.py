@@ -129,7 +129,6 @@ def run_with_callback(*, direct: bool = False) -> None:
         assert isinstance(compiled, ir.DistributedCompiledProgram)
         exported = compiled.get_simpler_callable()
         sub_workers = exported.bind_sub_workers(callbacks)
-        tensors = dict(zip(exported.parameter_names, (host_a, host_b, host_f, observed), strict=True))
         children = [WorkerSpec(2, device_id=0)]
         children.extend(WorkerSpec(kind="sub") for _ in sub_workers)
         with Worker(
@@ -141,11 +140,9 @@ def run_with_callback(*, direct: bool = False) -> None:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
             worker.init()
-            from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
-
-            bound = bind_host_tensors(worker, tensors)
-            entry = exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
-            worker.run(worker.register(entry, kind="orch"))
+            args = exported.pack_args(worker, host_a, host_b, host_f, observed)
+            entry = exported.bind(callables=chips, sub_ids=subs, keepalive=[], world_size=1)
+            worker.run(worker.register(entry, kind="orch"), args)
     else:
         with compiled.prepare(callbacks=callbacks) as rt:
             rt(host_a, host_b, host_f, observed)

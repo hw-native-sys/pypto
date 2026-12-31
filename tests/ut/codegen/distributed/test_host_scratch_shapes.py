@@ -7,7 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""HOST scratch must be sized before dispatch arguments exist."""
+"""HOST scratch uses the current invocation and allocates only on executed paths."""
+
+from unittest.mock import MagicMock
 
 import pypto.language as pl
 import pytest
@@ -17,7 +19,7 @@ from pypto.backend import BackendType
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("dynamic_scratch", [True, False])
-def test_host_scratch_shape_before_worker_startup(tmp_path, ascend_backend, dynamic_scratch):
+def test_host_scratch_uses_current_shape(tmp_path, ascend_backend, dynamic_scratch):
     # A tensor extent can share the spelling of the worker count without sharing its value.
     rows = pl.dynamic("world_size")
     extent = rows if dynamic_scratch else 3
@@ -43,16 +45,93 @@ def test_host_scratch_shape_before_worker_startup(tmp_path, ascend_backend, dyna
             skip_ptoas=True,
         )
 
-    if dynamic_scratch:
-        with pytest.raises(ValueError, match="HOST scratch.*dimension 0.*before Worker"):
-            compile_program()
-    else:
-        compiled = compile_program()
-        code = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
-        namespace = {}
-        exec(code[code.index("def _intermediate_specs") : code.index("def host(")], namespace)
-        [(_, shape, dtype)] = namespace["_intermediate_specs"]()
-        assert (shape, dtype) == ((3, 4), "float32")
+    code = (compile_program().output_dir / "orchestration" / "host_orch.py").read_text()
+    assert "_intermediate_specs" not in code
+    interface = pytest.importorskip("simpler.task_interface")
+    namespace = {}
+    exec(code, namespace)
+    namespace["TaskArgs"] = MagicMock
+    for rows_now in (2, 7):
+        orch = MagicMock()
+        args = MagicMock()
+        args.tensor.return_value.shapes = (rows_now, 4)
+        namespace["host"](orch, args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=2)
+        args.tensor.assert_called_once_with(0)
+        shape = (rows_now if dynamic_scratch else 3, 4)
+        orch.alloc.assert_called_once_with(shape, interface.DataType.FLOAT32)
+        orch.alloc.return_value.tensor.assert_called_once_with(shape, interface.DataType.FLOAT32)
+        child = orch.submit_next_level.call_args.args[1]
+        assert child.add_tensor.call_args.args[0] is orch.alloc.return_value.tensor.return_value
+
+
+def test_loop_carried_scratch_survives_the_iteration():
+    pytest.importorskip("simpler.task_interface")
+    from pypto import codegen, passes  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32], n: pl.Scalar[pl.INT32]):
+            current = x
+            for i in pl.range(n):
+                self.chip(current, worker=0)
+                current = pl.create_tensor([4], dtype=pl.FP32)
+            self.chip(current, worker=0)
+
+    namespace = {}
+    source = codegen.DistributedCodegen().generate(passes.convert_to_ssa()(Program))
+    # CHIP input snapshots have their own scope. The loop allocation must outlive it.
+    assert source.index("with orch.scope():") < source.index("orch.alloc(")
+    assert source.count("with orch.scope():") == 2
+    exec(source, namespace)
+    namespace["TaskArgs"] = MagicMock
+    orch, args = MagicMock(), MagicMock()
+    buffers = [MagicMock(), MagicMock()]
+    orch.alloc.side_effect = buffers
+    args.scalar.return_value = 2
+    namespace["host"](orch, args, None, callables={"chip": 1}, sub_ids={}, _keep=[], world_size=1)
+    dispatched = [c.args[1].add_tensor.call_args.args[0] for c in orch.submit_next_level.call_args_list]
+    assert dispatched == [args.tensor.return_value, *(b.tensor.return_value for b in buffers)]
+
+
+def test_conditional_scratch_uses_the_run_scope():
+    interface = pytest.importorskip("simpler.task_interface")
+    from pypto import codegen, passes  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, n: pl.Scalar[pl.INT32]):
+            for i in pl.range(n):
+                if i > 0:
+                    _tmp = pl.create_tensor([4], dtype=pl.FP32)
+
+    namespace = {}
+    source = codegen.DistributedCodegen().generate(passes.convert_to_ssa()(Program))
+    exec(source, namespace)
+    seen = []
+
+    def root(orch, args, config):
+        tracked = MagicMock(wraps=orch)
+        namespace["host"](tracked, args, config, callables={}, sub_ids={}, _keep=[], world_size=1)
+        tracked.scope.assert_not_called()
+        seen.append(tracked.alloc.call_count)
+
+    with Worker(
+        WorkerSpec(3), platform="a2a3sim", runtime="tensormap_and_ringbuffer", transport="mailbox"
+    ) as worker:
+        handle = worker.register(root, kind="orch")
+        worker.init()
+        for count in (0, 1, 4):
+            args = interface.TaskArgs()
+            args.add_scalar(count)
+            worker.run(handle, args)
+    assert seen == [0, 0, 3]
 
 
 if __name__ == "__main__":

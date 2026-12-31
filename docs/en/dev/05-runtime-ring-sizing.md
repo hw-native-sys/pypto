@@ -1,10 +1,11 @@
 # Worker Ring Sizing
 
-A worker fixes its ring capacities at initialization. PyPTO passes the three
+A worker fixes its ring capacities at startup. PyPTO passes the three CHIP
 ring fields from [`RunConfig`](../../../python/pypto/runtime/runner.py) to
 Simpler as `Worker.init(runtime_env=...)`. Simpler copies the `RuntimeEnv`
 and allocates storage on demand. All programs and chip workers under the
-same distributed worker share these settings.
+same distributed worker share these settings. The L3 worker takes a separate
+HOST heap size at construction.
 
 ## Where to set capacities
 
@@ -24,7 +25,7 @@ Program dispatches still take [DFX settings](03-runtime-dfx.md) and Calendar
 PGO mode through `CallConfig`. For eager kernels, `pypto.torch.init` supplies
 these settings for every submission.
 
-## Fields and validation
+## CHIP fields and validation
 
 | `RunConfig` field | Unit per ring | Valid nonzero values |
 | ----------------- | ------------- | -------------------- |
@@ -62,6 +63,32 @@ with ChipWorker(config=cfg) as worker:
 A one-shot replay through `CompiledProgram.from_dir(...)` can use another
 configuration without recompiling. The dependency-capture subprocess for
 onboard swimlane collection uses the same capacities as the device run.
+
+## Sizing the L3 HOST heap
+
+`RunConfig(l3_heap_ring_size=2 << 30)` gives each HOST heap ring 2 GiB.
+PyPTO passes this value to the root Simpler `Worker(heap_ring_size=...)`.
+It takes one unsigned 64-bit byte count. `None` uses Simpler's default
+(currently 1 GiB per ring) and `0` disables the heap. The CHIP `ring_heap`
+setting has no effect on HOST allocations.
+
+HOST `pl.create_tensor` allocations share the Run's implicit scope. Include
+all executed iterations when sizing the heap. For example, five allocations
+of 256 MiB require at least 1.25 GiB in that ring. Leave room for other live
+allocations and any overlapping Runs.
+
+For a program that writes to `out`, allocate `x`, `y`, and `out` in shared CPU
+memory before starting the Worker. Pass all three tensors to both calls.
+
+```python
+from pypto.runtime import RunConfig
+
+cfg = RunConfig(l3_heap_ring_size=2 << 30)
+compiled(x, y, out, config=cfg)
+
+with compiled.prepare(config=cfg) as worker:
+    worker.run(compiled, x, y, out)
+```
 
 ## Sharing an L3 worker
 

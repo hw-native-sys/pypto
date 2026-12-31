@@ -384,7 +384,8 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
   const auto workers = args + "_workers";
   const auto chip_name =
       QuotePythonString(plan.collective ? ResolveBuiltinCollective(plan.dispatch) : plan.chip->name_);
-  emitter_.EmitLine(workers + " = " + (ids.empty() ? "[*range(" + world_size_var_ + ")]" : WorkerList(ids)));
+  emitter_.EmitLine(workers + " = " +
+                    (ids.empty() ? "[*" + PythonBuiltin("range") + "(world_size)]" : WorkerList(ids)));
   const auto helper = args + "_spmd";
   auto& body = spmd_helpers_;
   std::string parameters = workers;
@@ -395,17 +396,16 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     parameters += ", " + formal;
     actuals += ", " + actual;
   };
-  // HOST descriptors live in the caller's tensor dictionary. The wrapper
-  // receives the actual objects, including loop carries and branch results.
+  // Capture the current descriptor, including loop carries and branch results.
   for (size_t i = 0; i < wrapper->params_.size(); ++i) {
     const auto& formal = wrapper->params_[i];
     const auto& actual = call->args_[i];
     const auto type = formal->GetType();
     if (ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type)) {
       const auto local = args + "_p" + std::to_string(i);
-      const auto name = QuotePythonString(GetExprAsCode(actual));
-      parameter(local, "tensors[" + name + "]");
-      tensors.Capture(formal, local, name);
+      const auto name = GetExprAsCode(actual);
+      parameter(local, name);
+      tensors.Capture(formal, local, QuotePythonString(name));
     } else if (ir::IsA<ir::ScalarType>(type)) {
       parameter(GetVarName(formal), GetExprAsCode(actual));
     }
@@ -502,8 +502,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       INTERNAL_CHECK_SPAN(type, arg->span_) << "Expected a tensor argument";
       if (binding.rank_row && !binding.sequence) {
         const auto rows = std::to_string(ids.size());
-        body.EmitLine("if len(" + tensor + ".shapes) < 2 or " + tensor + ".shapes[0] < " + rows + ":");
-        body.EmitLine("    raise ValueError(" +
+        body.EmitLine("if " + PythonBuiltin("len") + "(" + tensor + ".shapes) < 2 or " + tensor +
+                      ".shapes[0] < " + rows + ":");
+        body.EmitLine("    raise " + PythonBuiltin("ValueError") + "(" +
                       QuotePythonString("SPMD slice of " + name + " requires " + rows + " rows") + ")");
         fields = ", shape=" + tensor + ".shapes[1:], strides=" + tensor +
                  ".strides[1:], rank_stride_bytes=" + tensor + ".strides[0] * " +

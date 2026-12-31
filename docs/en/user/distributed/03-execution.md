@@ -2,17 +2,9 @@
 
 ## Export HOST orchestration to Simpler
 
-For a newly generated entry, pass Simpler descriptors to `exported.bind`.
-After `worker.init()`, bind shared CPU parameters and scratch with
-`bind_host_tensors(worker, tensors)` from
-`pypto.runtime.distributed_runner`. Keep the result through completion.
-A custom binding must support the generated indexing expressions and expose
-`.shapes` whenever the entry reads a dynamic extent.
-
-Call `compiled.get_simpler_callable()` on a distributed program to get the
-generated HOST entry, its optional `alloc_intermediates` function, and its
-named CHIP and SubWorker callables. `parameter_names` lists the binding keys
-in signature order, and `required_callbacks` names the SubWorkers that need
+Call `compiled.get_simpler_callable()` to get the generated HOST entry and
+the named CHIP and SubWorker callables. `parameter_names` lists the HOST
+arguments in signature order. `required_callbacks` names the SubWorkers that need
 a caller-supplied implementation. `sub_workers` contains only concrete
 implementations. Before registration, call
 `exported.bind_sub_workers(callbacks={"inspect_result": inspect_result})`
@@ -23,12 +15,24 @@ before Worker initialization. See `examples/runtime/distributed_callback.py`.
 Create a Simpler Worker with `runtime=exported.runtime_name`. The
 `exported.enable_sdma` field describes CHIP prefetch and HOST peer-access
 requirements. Simpler manages the SDMA workspace per device. Register the CHIP
-and SubWorker callables (use `kind="sub"` for SubWorkers), then initialize the Worker. Bind the caller's tensors and
-registration handles with `callback = exported.bind(...)`. Register the root
-with `entry = worker.register(callback, kind="orch")` and call `worker.run(entry)`.
-Keep the entry registered until its runs finish. For fork-inherited shared host tensors,
-call `exported.alloc_intermediates(tensors)` before initialization if the
-allocator is present. It adds the scratch tensors to the supplied dictionary.
+and SubWorker callables (use `kind="sub"` for SubWorkers), then initialize the Worker.
+Bind the registered handles and execution options once. For each run, pass
+the HOST arguments in signature order, including outputs.
+
+```python
+callback = exported.bind(callables=chips, sub_ids=subs, keepalive=[], world_size=world_size)
+entry = worker.register(callback, kind="orch")
+args = exported.pack_args(worker, x, y, out)
+worker.run(entry, args)
+```
+
+Create shared CPU storage before Worker initialization. Keep the registration
+and argument storage alive through completion. The entry unpacks `TaskArgs`
+once. HOST `pl.create_tensor` allocates temporary storage at the statement,
+including in branches and loops. Its shape may depend on the current call.
+Write the data before reading it. All iterations share the Run's implicit
+scope. Allow for their combined allocations when creating a caller-owned
+Simpler Worker with `heap_ring_size` in bytes.
 The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
@@ -130,13 +134,11 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
-| `rt.bind_tensors(compiled, *tensors)` | Validate and bind all non-scalar HOST arguments once. Returns a `TensorBinding`. |
+| `rt.bind_tensors(compiled, *tensors)` | Bind all non-scalar HOST arguments once. Returns a `TensorBinding`. |
 | `rt.submit(compiled, binding, *scalars)` | Reuse bound descriptors and supply all ordinary scalars for this dispatch. `rt.run` accepts the same arguments and waits for completion. |
-| `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | Dynamically register a compatible program after worker initialization. |
+| `rt.register_program(compiled, *, callbacks=None, window_sources=None)` | Dynamically register a compatible program after worker initialization. |
 | `rt.unregister_program(compiled)` | Drain dispatches, release program-scoped persistent domains, and unregister callables. Returns `False` if not registered. |
-| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Atomically register `new_compiled` reusing `old_compiled`'s pre-fork intermediate frames, optionally unregistering `old_compiled`. |
-| `rt.fork_shm_layout_signature(compiled)` | Return canonical sorted `(name, shape, dtype)` signature of a program's pre-fork `FORK_SHM` scratch tensors. |
-| `rt.is_fork_shm_layout_compatible(donor, candidate)` | Return `True` if `candidate` has no `FORK_SHM` scratch tensors or matches live `donor`'s canonical layout signature. |
+| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Register `new_compiled` and optionally unregister `old_compiled` under the same dispatch lock. |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate an owned resident tensor. `init` copies from the host once. |
 | `rt.free_tensor(tensor)` | Release an owned resident tensor. |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged H2D copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_host_ptr + src_offset` into `dst_dev_ptr + dst_offset`. `dst_offset + nbytes` must fit the device allocation. A host `torch.Tensor` source only needs to be CPU-contiguous and may be created after `prepare()`. |
@@ -179,6 +181,7 @@ or a host pointer and pass the byte count explicitly.
 
 - **`config`** sets [ring capacities](../../dev/05-runtime-ring-sizing.md)
   for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
+  Use `l3_heap_ring_size` for HOST temporaries and `ring_heap` for CHIP outputs.
   Later dispatches can omit the ring fields or repeat the same sizes. Prepare
   a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
 - **`disable_pgo=True`** disables Calendar caching and training across the worker
@@ -274,6 +277,10 @@ non-scalar parameters in declaration order, including outputs and external
 windows. A tensor array counts as one argument. A one-element tensor is still
 a tensor. On each submission pass every ordinary scalar in its own declaration
 order. Omit `*scalars` when there are none.
+
+For shared CPU `torch.Tensor` arguments, supply the declared dtype and match
+every static dimension. The HOST binding path reads the actual view metadata
+and relies on the caller to meet this contract.
 
 For a HOST signature `decode(tokens, seq_len, weights, window, scale, output)`
 with scalars `seq_len` and `scale`, allocate shared HOST tensors before
@@ -495,17 +502,9 @@ and `rt.unregister_program(compiled_a)`:
   `window_sources`. Direct MPI workers can register and replace programs with
   internal domains or external windows. Recompile older HOST entries before
   registering them. HOST arguments and CHIP signatures must use the same ABI.
-- **`reuse_base_tensors_from` restriction:** `DistributedWorker` forks child
-  processes during `prepare()`/`__init__()`, so post-`init()` registration
-  cannot create new pre-fork `FORK_SHM` host intermediate tensors.
-  A program with no host intermediates can be registered directly.
-  A program with host intermediates must pass
-  `reuse_base_tensors_from=donor` (or use `replace_program`) where `donor` is a
-  currently registered program with matching intermediate tensor keys, shapes,
-  and dtypes. Call `rt.fork_shm_layout_signature(compiled)` or
-  `rt.is_fork_shm_layout_compatible(donor, candidate)` to preflight compatibility;
-  on mismatch, registration raises `RuntimeError` with per-key diffs while
-  leaving live frames intact.
+- **HOST temporaries.** A new program can allocate its own temporaries
+  after Worker initialization. Their shapes and types can differ from those
+  used by any program already registered.
 - **Single- vs multi-program dispatch:** having two or more live programs puts
   the worker in multi-program mode, where the `rt(*args)` shortcut is ambiguous
   and raises `TypeError` — dispatch explicitly via `rt.run(...)`. Unregistering

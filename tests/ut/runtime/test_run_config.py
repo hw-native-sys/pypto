@@ -367,6 +367,20 @@ class TestRunConfigRingSizing:
         assert cfg.ring_task_window is None
         assert cfg.ring_heap is None
         assert cfg.ring_dep_pool is None
+        assert cfg.l3_heap_ring_size is None
+
+    @pytest.mark.parametrize("size", [0, 1, 2 << 30, 2**64 - 1])
+    def test_l3_heap_is_a_worker_constructor_setting(self, size):
+        cfg = RunConfig(l3_heap_ring_size=size)
+        assert cfg.run_options().l3_heap_ring_size == size
+        assert _ring_config.build_runtime_env(cfg) is None
+        assert cfg.compile_kwargs() == RunConfig().compile_kwargs()
+        assert run_config_compile_identity(cfg) == run_config_compile_identity(RunConfig())
+
+    @pytest.mark.parametrize("bad", [True, False, -1, 2**64, 1024.0, [4096] * 4, (4096,) * 4])
+    def test_l3_heap_requires_one_uint64(self, bad):
+        with pytest.raises(ValueError, match="l3_heap_ring_size"):
+            RunConfig(l3_heap_ring_size=bad)
 
     def test_valid_ring_values_accepted(self):
         cfg = RunConfig(

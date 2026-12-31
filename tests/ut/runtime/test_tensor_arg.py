@@ -33,7 +33,7 @@ from pypto.ir.param_info import ParamInfo
 from pypto.pypto_core import DataType as PyPTOType
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor
-from pypto.runtime.distributed_args import bind_tensor_arrays
+from pypto.runtime.distributed_args import bind_tensor_array
 from pypto.runtime.distributed_runner import DistributedWorker
 
 # ``task_interface`` eagerly imports the optional ``simpler`` runtime package;
@@ -315,6 +315,15 @@ def test_host_tensor_delegates_to_simpler():
     assert result is sentinel
 
 
+def _entry_args(*tensors):
+    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+
+    args = TaskArgs()
+    for tensor in tensors:
+        args.add_tensor(tensor)
+    return args
+
+
 def _submit_host_arg(wire, *, control=True):
     from types import SimpleNamespace  # noqa: PLC0415
 
@@ -340,9 +349,8 @@ def _submit_host_arg(wire, *, control=True):
     submit = MagicMock()
     module["host"](
         SimpleNamespace(submit_next_level=submit, scope=nullcontext),
+        _entry_args(wire),
         None,
-        None,
-        tensors={"x": wire},
         callables={"chip": 1},
         sub_ids={},
         _keep=[],
@@ -418,7 +426,7 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
 
     import pypto.language as pl  # noqa: PLC0415
     from pypto import codegen  # noqa: PLC0415
-    from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
     from simpler.task_interface import TensorTransfer  # noqa: PLC0415
     from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
@@ -455,16 +463,15 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
         for n in (2, 3):
             x = storage[8:].as_strided((2, n, 4), (16, 4, 1))
             y = storage[48:56].reshape(1, 8)
-            bound = bind_host_tensors(owner, {"x": x, "y": y})
+            bound = _entry_args(_bind_host_tensor(owner, x), _bind_host_tensor(owner, y))
             received.clear()
             with patch(
                 "pypto.runtime.tensor_arg.make_tensor_arg", side_effect=AssertionError("late binding")
             ):
                 module["host"](
                     SimpleNamespace(submit_next_level=submit, scope=nullcontext),
-                    None,
+                    bound,
                     SimpleNamespace(output_prefix=None),
-                    tensors=bound,
                     callables=chips,
                     sub_ids={},
                     _keep=[],
@@ -571,14 +578,14 @@ def test_prepared_host_failed_rebind_keeps_previous_view(prepared_host_worker):
 
 @pytest.mark.parametrize("size", [1, 2])
 def test_host_binding_rejects_lazy_negative_views(size):
-    from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
 
     storage = torch.tensor([2 + 1j, 4 + 3j], dtype=torch.complex64).share_memory_()
     view = storage.conj().imag[:size]
     assert view.is_neg() and view.is_contiguous() == (size == 1)
     owner = _worker(3)
     with pytest.raises(ValueError, match="resolve_neg"):
-        bind_host_tensors(owner, {"x": view})
+        _bind_host_tensor(owner, view)
     owner.make_tensor_arg.assert_not_called()
 
 
@@ -640,7 +647,6 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name, host_or
             target,
             args,
             config,
-            tensors={"x": wire},
             callables={"chip": 1},
             sub_ids={},
             _keep=[],
@@ -653,7 +659,7 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name, host_or
         for count in (2, 1):
             storage[2, 3] = count
             ranks.clear()
-            host_orch_worker.run(entry)
+            host_orch_worker.run(entry, args=_entry_args(wire))
             assert ranks == [1 - r for r in range(count)]
 
 
@@ -682,9 +688,8 @@ def test_host_assemble_maps_strided_aliases_without_setup(host_orch_worker):
         def run(x, out):
             module["host"](
                 orch,
-                args,
+                _entry_args(x, out),
                 config,
-                tensors={"x": x, "out": out},
                 callables={},
                 sub_ids={},
                 _keep=[],
@@ -733,27 +738,27 @@ def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
         shared = store.tensor(shapes=(3,), dtype=DataType.FLOAT32)
         supplied = [b, a]
         entry = MagicMock()
-        host = SimplerHostCallable(entry, None, ("w", "x"), {}, {}, frozenset(), "test", False, params)
-        callback = host.bind(
-            tensors={"w": supplied, "x": shared}, callables={}, sub_ids={}, keepalive=[], world_size=2
-        )
+        host = SimplerHostCallable(entry, ("w", "x"), {}, {}, frozenset(), "test", False, params)
+        callback = host.bind(callables={}, sub_ids={}, keepalive=[], world_size=2)
+        args = host.pack_args(None, supplied, shared)
         supplied.reverse()
-        callback(SimpleNamespace(), None, None)
-        bound = entry.call_args.kwargs["tensors"]["w"]
-        assert bound[0] is b and bound[1] is a
-        assert entry.call_args.kwargs["tensors"]["x"] is shared
+        callback(SimpleNamespace(), args, None)
+        assert entry.call_args.args[1] is args
+        assert "tensors" not in entry.call_args.kwargs
+        assert [args.tensor(i).byte_offset for i in range(3)] == [64, 16, 0]
+        assert args.tensor(2).shapes == (3,)
         with pytest.raises(TypeError, match="dtype"):
-            bind_tensor_arrays(params, {"w": [a, store.tensor(shapes=(2, 4), dtype=DataType.FLOAT16)]})
+            bind_tensor_array(params[0], [a, store.tensor(shapes=(2, 4), dtype=DataType.FLOAT16)])
         with pytest.raises(TypeError, match="bound shape"):
-            bind_tensor_arrays(params, {"w": [a, store.tensor(shapes=(3, 4), dtype=DataType.FLOAT32)]})
+            bind_tensor_array(params[0], [a, store.tensor(shapes=(3, 4), dtype=DataType.FLOAT32)])
         with pytest.raises(TypeError, match="layout"):
             non_nd = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, strides=(1, 2))
-            bind_tensor_arrays(params, {"w": [a, non_nd]})
+            bind_tensor_array(params[0], [a, non_nd])
         with pytest.raises(TypeError, match="registered Simpler Tensor"):
-            bind_tensor_arrays(params, {"w": [a, 4096]})
+            bind_tensor_array(params[0], [a, 4096])
         out = ParamInfo("out", ParamDirection.Out, [2, 4], PyPTOType.FP32, array_extent=2)
         with pytest.raises(ValueError, match="writable"):
-            bind_tensor_arrays([out], {"out": [a, b]})
+            bind_tensor_array(out, [a, b])
     finally:
         store.close()
 
@@ -778,9 +783,7 @@ def test_tensor_array_nz_rebinds_logical_shape_without_changing_storage(batch):
         # The bytes are already NZ. Only the descriptor changes, once, at binding time.
         a = store.tensor(logical, DataType.BFLOAT16, byte_offset=32)
         b = store.tensor(blocked, DataType.BFLOAT16, byte_offset=16384)
-        tensors = {"w": [a, b]}
-        bind_tensor_arrays([param], tensors)
-        first, second = tensors["w"]
+        first, second = bind_tensor_array(param, [a, b])
         assert first.shapes == blocked and first.strides == (2048, 512, 256, 16, 1)
         assert first.buffer == a.buffer and first.byte_offset == 32
         assert second is b
@@ -788,11 +791,11 @@ def test_tensor_array_nz_rebinds_logical_shape_without_changing_storage(batch):
         if batch is None:
             padded = store.tensor((32, 64), DataType.BFLOAT16, strides=(80, 1))
             with pytest.raises(TypeError, match="contiguous"):
-                bind_tensor_arrays([param], {"w": [padded, b]})
+                bind_tensor_array(param, [padded, b])
         else:
             wrong_batch = store.tensor((2, 32, 64), DataType.BFLOAT16)
             with pytest.raises(TypeError, match="bound shape"):
-                bind_tensor_arrays([param], {"w": [a, wrong_batch]})
+                bind_tensor_array(param, [a, wrong_batch])
     finally:
         store.close()
 
@@ -813,21 +816,19 @@ def test_unmapped_nz_array_binds_matching_resident_carriers(monkeypatch, dtype, 
     buffers = [wrap_device_malloc(0x10000 * i, 8192, owner, i) for i in (1, 2)]
     shards = [DeviceTensor(b.base, (32, 64), carrier, buffer=b) for b in buffers]
     wires = tuple(make_tensor_arg(_worker(3), shard) for shard in shards)
-    tensors = {"w": wires}
-    bind_tensor_arrays([info], tensors)
-    for bound, wire in zip(tensors["w"], wires, strict=True):
+    for bound, wire in zip(bind_tensor_array(info, wires), wires, strict=True):
         assert bound.shapes == shape
         assert bound.dtype == wire.dtype and bound.buffer == wire.buffer
 
     wrong_width = buffers[1].tensor((32, 64), DataType.FLOAT32)
     with pytest.raises(TypeError, match="dtype"):
-        bind_tensor_arrays([info], {"w": [wrong_width, wrong_width]})
+        bind_tensor_array(info, [wrong_width, wrong_width])
     mixed = buffers[1].tensor((32, 64), DataType.INT8 if c0 == 32 else DataType.FLOAT16)
     with pytest.raises(TypeError, match="must match the first element"):
-        bind_tensor_arrays([info], {"w": [wires[0], mixed]})
+        bind_tensor_array(info, [wires[0], mixed])
     nd = ParamInfo("w", ParamDirection.In, (32, 64), dtype, "ND", array_extent=2)
     with pytest.raises(TypeError, match="unsupported Simpler dtype"):
-        bind_tensor_arrays([nd], {"w": wires})
+        bind_tensor_array(nd, wires)
 
 
 def test_nz_array_with_torch_mapping_requires_exact_wire_dtype():
@@ -837,7 +838,7 @@ def test_nz_array_with_torch_mapping_requires_exact_wire_dtype():
     info = ParamInfo("w", ParamDirection.In, (1, 4, 2, 16, 16), PyPTOType.BF16, "NZ", array_extent=1)
     wire = wrap_device_malloc(0x10000, 4096, mint_owner_instance_id(), 1).tensor((32, 64), DataType.FLOAT16)
     with pytest.raises(TypeError, match="dtype"):
-        bind_tensor_arrays([info], {"w": [wire]})
+        bind_tensor_array(info, [wire])
 
 
 def test_six_dimensional_host_tensor_keeps_full_view_and_multi_axis_indexing():

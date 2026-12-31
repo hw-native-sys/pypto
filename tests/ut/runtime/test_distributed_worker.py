@@ -181,6 +181,40 @@ def test_exportable_allocation_and_retirement_preserve_distributed_owner(kernel_
     backend.close.assert_called_once()
 
 
+def _word(value):
+    return value if isinstance(value, int) else int.from_bytes(bytes(value), sys.byteorder)
+
+
+class _EntryArgs:
+    """Record the positional pools while the fake worker uses stand-in descriptors."""
+
+    def __init__(self, descriptors=(), words=()):
+        self.descriptors = tuple(descriptors)
+        self.words = tuple(words)
+
+    def add_tensor(self, tensor, tag):
+        assert not self.words
+        self.descriptors += (tensor,)
+
+    def add_scalar(self, value):
+        self.words += (_word(value),)
+
+    def tensor(self, index):
+        return self.descriptors[index]
+
+    def scalar(self, index):
+        return self.words[index]
+
+    def scalar_count(self):
+        return len(self.words)
+
+    def _copy_for_submit(self):
+        return _EntryArgs(self.descriptors, self.words)
+
+    def _with_scalar_values(self, values):
+        return _EntryArgs(self.descriptors, values)
+
+
 @pytest.fixture
 def patched_setup():
     """Patch every setup helper so DistributedWorker() does no real work.
@@ -191,7 +225,9 @@ def patched_setup():
     simpler = ModuleType("simpler")
     simpler.__path__ = []
     task_interface = ModuleType("simpler.task_interface")
-    setattr(task_interface, "TaskArgs", MagicMock)
+    setattr(task_interface, "TaskArgs", _EntryArgs)
+    setattr(task_interface, "scalar_to_uint64", _word)
+    setattr(task_interface, "TensorArgType", SimpleNamespace(INPUT=0, OUTPUT_EXISTING=1, INOUT=2))
     setattr(task_interface, "DataType", SimpleNamespace(UINT8=object(), INT32=object()))
     setattr(task_interface, "RuntimeEnv", SimpleNamespace)
     setattr(simpler, "task_interface", task_interface)
@@ -218,7 +254,10 @@ def patched_setup():
     worker.create_buffer.side_effect = lambda nbytes: _FakeBuffer(0, nbytes, host=True)
     # This fake uses the registered root function itself as its opaque handle.
     worker.register.side_effect = lambda fn, **kwargs: fn if kwargs.get("kind") == "orch" else MagicMock()
-    worker.submit.side_effect = lambda fn: (fn(worker._orch, None, None), _ImmediateNativeHandle())[1]
+    worker.submit.side_effect = lambda fn, args=None: (
+        fn(worker._orch, args, None),
+        _ImmediateNativeHandle(),
+    )[1]
 
     mod = "pypto.runtime.distributed_runner"
     chip_callables = ({"chip_orch": object()}, "rt_name", False)
@@ -239,7 +278,7 @@ def patched_setup():
         patch(f"{mod}._assemble_chip_callables", return_value=chip_callables) as assemble,
         patch(
             f"{mod}._load_orch_entry",
-            return_value=(MagicMock(name="entry_fn"), None),
+            return_value=MagicMock(name="entry_fn"),
         ) as load_entry,
         patch(f"{mod}._load_sub_worker_fns", return_value={}) as load_subs,
         patch(f"{mod}._load_required_callbacks", return_value=set()) as load_required,
@@ -303,8 +342,8 @@ def test_prepared_host_entry_receives_bound_shards_in_logical_order(patched_setu
     worker = patched_setup["worker"]
     buffers = _alloc_by_worker(worker, [_FakeBuffer(0x1000, 64), _FakeBuffer(0x2000, 64)])
 
-    def submit(_worker, _entry, tensors, *_args, **_kwargs):
-        bound = tensors["w"]
+    def submit(_worker, _entry, entry_args, *_args, **_kwargs):
+        bound = entry_args.descriptors
         assert isinstance(bound, tuple)
         assert [item.shapes for item in bound] == [(4, 4), (4, 4)]
         assert [item.buffer for item in bound] == buffers[::-1]
@@ -428,8 +467,6 @@ def test_bind_tensors_reuses_descriptors_and_isolates_dispatch_frames(patched_se
         shards = [_resident(rt, (4,), worker_id=i) for i in (1, 0)]
         stack = StackedDeviceTensor(shards, (2, 4), [1, 0])
         io_array = [stack_wires(None, shard) for shard in reversed(shards)]
-        scratch = ({"scratch": object()}, {"scratch": object()})
-        rt._states[compiled]["base_tensor_frames"] = scratch
         with pytest.raises(ValueError, match="expects 2 elements"):
             rt.bind_tensors(compiled, stack, io_array[:1], shards[1])
         misplaced = StackedDeviceTensor(shards, (2, 4), [0, 1])
@@ -444,18 +481,14 @@ def test_bind_tensors_reuses_descriptors_and_isolates_dispatch_frames(patched_se
         with patch.object(rt, "_bind_prepared_dispatch_arg", side_effect=AssertionError("rebound")):
             first = rt.submit(compiled, binding, -1)
             a = submit.call_args.args[2]
-            assert "entry_args" not in submit.call_args.kwargs
-            a["temporary"] = a["resident"]  # A generated HOST alias belongs to one invocation.
             second = rt.submit(compiled, binding, 2)
             b = submit.call_args.args[2]
-            assert a["n"] == -1 and b["n"] == 2
-            assert a["scratch"] is scratch[0]["scratch"]
-            assert b["scratch"] is scratch[1]["scratch"]
-            assert "temporary" not in b
-            assert a["weights"] is b["weights"]
-            assert [t.buffer for t in a["weights"]] == [s.buffer for s in shards]
-            assert a["io"] is b["io"] and a["io"] == tuple(io_array)
-            assert a["resident"] is b["resident"]
+            assert a is not b
+            assert a.scalar(0) == 0xFFFFFFFF and b.scalar(0) == 2
+            assert a.descriptors == b.descriptors
+            assert [t.buffer for t in a.descriptors[:2]] == [s.buffer for s in shards]
+            assert a.descriptors[2:4] == tuple(io_array)
+            assert a.tensor(4) is b.tensor(4)
             first.result()
             second.result()
             rt.run(compiled, binding, 3)
@@ -530,14 +563,14 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
         submit.assert_not_called()
         first = rt.submit(compiled, stacked)
         try:
-            original = submit.call_args.args[2]["w"]
+            original = submit.call_args.args[2].descriptors
             assert isinstance(original, tuple)
             assert [t.buffer for t in original] == [shard.buffer for shard in shards]
             edited = list(reversed(original))
             second = rt.submit(compiled, edited)
             edited.clear()
-            assert submit.call_args.args[2]["w"] == tuple(reversed(original))
-            assert submit.call_args_list[0].args[2]["w"] == original
+            assert submit.call_args.args[2].descriptors == tuple(reversed(original))
+            assert submit.call_args_list[0].args[2].descriptors == original
         finally:
             for handle in handles:
                 handle.complete()
@@ -565,7 +598,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
 def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
     compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    patched_setup["load_entry"].return_value[0]._requires_group_task_args = spmd
+    patched_setup["load_entry"].return_value._requires_group_task_args = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
         with patch.object(rt, "_next_dispatch_frame") as reserve:
@@ -673,7 +706,7 @@ class TestAsyncDispatchHandle:
         caller = threading.Thread(target=submit_third)
         caller.start()
         assert natives[0].result_started.wait(timeout=2)
-        # Backpressure happens before a CallConfig or frame-local tensor map is
+        # Backpressure happens before a CallConfig or TaskArgs is
         # created for the third dispatch.
         assert m["make_call_config"].call_count == 2
         assert not third_result
@@ -713,19 +746,8 @@ class TestAsyncDispatchHandle:
         third.result()
         rt.close()
 
-    def test_in_flight_dispatches_use_distinct_host_scratch(self, patched_setup):
+    def test_in_flight_dispatches_use_independent_entry_args(self, patched_setup):
         m = patched_setup
-        allocated: list[object] = []
-
-        def alloc_intermediates(tensors):
-            scratch = object()
-            allocated.append(scratch)
-            tensors["scratch"] = scratch
-
-        m["load_entry"].return_value = (
-            MagicMock(name="entry_fn"),
-            alloc_intermediates,
-        )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         natives = [_ControlledNativeHandle(), _ControlledNativeHandle()]
         m["submit_dispatch"].side_effect = natives
@@ -735,11 +757,10 @@ class TestAsyncDispatchHandle:
         first = rt.submit(compiled, arg)
         second = rt.submit(compiled, arg)
 
-        assert len(allocated) == 2
-        first_tensors = m["submit_dispatch"].call_args_list[0].args[2]
-        second_tensors = m["submit_dispatch"].call_args_list[1].args[2]
-        assert first_tensors["scratch"] is allocated[0]
-        assert second_tensors["scratch"] is allocated[1]
+        first_call, second_call = m["submit_dispatch"].call_args_list
+        assert first_call.args[2] is not second_call.args[2]
+        assert first_call.args[2].tensor(0) is second_call.args[2].tensor(0) is arg.buffer
+        assert "scratch" not in first_call.kwargs
         natives[0].complete()
         natives[1].complete()
         first.result()
@@ -854,7 +875,7 @@ class TestAsyncDispatchHandle:
 class TestWorkerRingSizing:
     """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
-    # ``_submit_dispatch(root, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
+    # ``_submit_dispatch(root, entry_fn, entry_args, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
     def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
@@ -920,8 +941,23 @@ class TestWorkerRingSizing:
         with DistributedWorker(compiled) as rt:
             with pytest.raises(ValueError, match="ring_task_window"):
                 rt(config=RunConfig(ring_task_window=64))
+            with pytest.raises(ValueError, match="l3_heap_ring_size"):
+                rt(config=RunConfig(l3_heap_ring_size=0))
             patched_setup["make_call_config"].assert_not_called()
             patched_setup["submit_dispatch"].assert_not_called()
+
+    def test_prepared_l3_heap_is_fixed_across_programs(self, patched_setup):
+        first = _fake_compiled([], [])
+        second = _fake_compiled([], [])
+        config = RunConfig(l3_heap_ring_size=2 << 30)
+        with DistributedWorker([first, second], config=config) as rt:
+            config.l3_heap_ring_size = 0
+            with pytest.raises(ValueError, match="l3_heap_ring_size"):
+                rt.submit(first, config=config)
+            patched_setup["submit_dispatch"].assert_not_called()
+            rt.run(first)
+            rt.run(second, config=RunConfig(l3_heap_ring_size=2 << 30))
+        assert patched_setup["submit_dispatch"].call_count == 2
 
 
 class TestPreparedSwimlaneTwoPass:
@@ -1176,7 +1212,12 @@ class TestRuntimeEnvAtInit:
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         compiled = _fake_compiled([], [])
-        rc = RunConfig(ring_task_window=[64] * 4, ring_heap=[4096, 0, 8192, 0], ring_dep_pool=[256] * 4)
+        rc = RunConfig(
+            ring_task_window=[64] * 4,
+            ring_heap=[4096, 0, 8192, 0],
+            ring_dep_pool=[256] * 4,
+            l3_heap_ring_size=2 << 30,
+        )
         if one_shot:
             _execute_distributed(compiled, [], config=rc)
             patched_setup["dispatch"].assert_called_once()
@@ -1186,29 +1227,25 @@ class TestRuntimeEnvAtInit:
                 rt()
             patched_setup["submit_dispatch"].assert_called_once()
 
+        # HOST capacity goes to the root constructor before CHIP startup.
+        assert patched_setup["construct"].call_args.kwargs["heap_ring_size"] == 2 << 30
         init = patched_setup["worker"].init
         init.assert_called_once()
         env = init.call_args.kwargs["runtime_env"]
         assert env.ring_task_window == [64] * 4
         assert env.ring_heap == [4096, 0, 8192, 0]
         assert env.ring_dep_pool == [256] * 4
+        assert not hasattr(env, "heap_ring_size")
         patched_setup["make_call_config"].assert_called_once()
 
 
 class TestPerCallValidation:
     def test_accepts_device_tensor_allocated_by_same_worker(self, patched_setup):
-        submitted_tensors: dict[str, Any] = {}
-
-        def submit_dispatch(*args, **_kwargs):
-            submitted_tensors.update(args[2])
-            return _ImmediateNativeHandle()
-
-        patched_setup["submit_dispatch"].side_effect = submit_dispatch
         compiled = _fake_compiled([_param("a", [128, 128]), _param("b", [128, 128])], [])
         rt = DistributedWorker(compiled)
         rt(_resident(rt, (128, 128)), _resident(rt, (128, 128)))
         patched_setup["submit_dispatch"].assert_called_once()
-        assert set(submitted_tensors) == {"a", "b"}
+        assert len(patched_setup["submit_dispatch"].call_args.args[2].descriptors) == 2
         rt.close()
 
     def test_rejects_raw_device_tensor_before_dispatch(self, patched_setup):
@@ -1271,7 +1308,7 @@ class TestPerCallValidation:
                     handles[i - 2].result()
                 handles.append(rt.submit(compiled, storage[start : start + 4]))
                 natives[i].complete()
-                wires.append(submit.call_args.args[2]["x"])
+                wires.append(submit.call_args.args[2].tensor(0))
             assert wires[0] is wires[2] and wires[1] is wires[3]
             assert wires[4] is not wires[0]
             assert len(rt._bound_host_views) == 2
@@ -1363,21 +1400,12 @@ class TestPerCallValidation:
         with pytest.raises(expected_exception, match=r"torch\.Tensor|contiguous CPU"):
             DistributedWorker(compiled, inherited_host_tensors=[weight])
 
-    def test_scalar_param_forwarded_as_is(self, patched_setup):
-        # Scalar params (shape=None, e.g. seq_len) bypass tensor validation and
-        # are forwarded verbatim to the entry — common in serving dispatch.
-        submitted_tensors: dict[str, Any] = {}
-
-        def submit_dispatch(*args, **_kwargs):
-            submitted_tensors.update(args[2])
-            return _ImmediateNativeHandle()
-
-        patched_setup["submit_dispatch"].side_effect = submit_dispatch
+    def test_scalar_param_encoded_with_declared_type(self, patched_setup):
         scalar = _ParamInfo(name="seq_len", direction=ParamDirection.In, shape=None, dtype=DataType.FP32)
         compiled = _fake_compiled([scalar, _param("kv", [16, 16])], [])
         rt = DistributedWorker(compiled)
         rt(7, _resident(rt, (16, 16)))
-        assert submitted_tensors["seq_len"] == 7
+        assert patched_setup["submit_dispatch"].call_args.args[2].scalar(0) == _word(ctypes.c_float(7))
         rt.close()
 
     def test_rejects_wrong_arg_count(self, patched_setup):
@@ -1418,9 +1446,9 @@ class TestPreparedStackValidation:
                         handles[i - 2].result()
                     handles.append(rt.submit(compiled, stacks[i % 2], i))
                     native.complete()
-                    tensors = submit.call_args.args[2]
-                    assert tensors["x"][0].buffer is stacks[i % 2].shards[0].buffer
-                    lengths.append(tensors["length"])
+                    entry = submit.call_args.args[2]
+                    assert entry.tensor(0).buffer is stacks[i % 2].shards[0].buffer
+                    lengths.append(entry.scalar(0))
                 assert lengths == [0, 1, 2, 3]
                 assert check.call_count == 2
 
@@ -2249,9 +2277,8 @@ class TestOneShotRegression:
 
         bind.assert_called_once_with(patched_setup["worker"], x)
         bound = patched_setup["dispatch"].call_args.args[2]
-        assert bound["x"] is bind.return_value
-        assert type(bound["n"]) is type(value)
-        assert bound["n"] == value
+        assert bound.tensor(0) is bind.return_value
+        assert bound.scalar(0) == int.from_bytes(n.numpy().tobytes(), sys.byteorder)
         assert x.is_shared()
         assert not n.is_shared()
 
@@ -2363,6 +2390,11 @@ class TestWorkerConstruction:
         _construct_worker(DistributedConfig(device_ids=[0]), "a5", "host_build_graph", 0, disable_pgo=True)
         assert worker_cls.call_args.kwargs["disable_pgo"] is True
 
+    @pytest.mark.parametrize("size", [0, 2 << 30])
+    def test_forwards_host_heap_including_explicit_zero(self, worker_cls, size):
+        _construct_worker(DistributedConfig(), "a2a3sim", "host_build_graph", 0, heap_ring_size=size)
+        assert worker_cls.call_args.kwargs["heap_ring_size"] == size
+
     def test_forwards_startup_timeout_to_simpler_worker(self, worker_cls, fake_worker_spec):
         # Device order determines rank assignment. Additional CPU workers follow the devices.
         dc = DistributedConfig(device_ids=[4, 1])
@@ -2434,7 +2466,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([param], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=spmd), None)
+        patched_setup["load_entry"].return_value = SimpleNamespace(_requires_group_task_args=spmd)
 
         with DistributedWorker(compiled, l2_transport=transport):
             assert patched_setup["construct"].call_args.kwargs["l2_transport"] == transport
@@ -2445,7 +2477,7 @@ class TestWorkerConstruction:
         compiled = _fake_compiled([_param("x", [2, 8])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_group_task_args=True), None)
+        patched_setup["load_entry"].return_value = SimpleNamespace(_requires_group_task_args=True)
 
         _execute_distributed(compiled, [torch.zeros(2, 8)])
 
@@ -2545,7 +2577,7 @@ class TestWorkerConstruction:
         entry = SimpleNamespace(_requires_host_domain=True, _has_internal_domains=True)
         if peer:
             entry._requires_sdma = True
-        patched_setup["load_entry"].return_value = (entry, None)
+        patched_setup["load_entry"].return_value = entry
 
         if one_shot:
             _execute_distributed(compiled, [])
@@ -2553,7 +2585,7 @@ class TestWorkerConstruction:
             # Host peer access on the second program must still permit a shared MPI worker.
             first = _fake_compiled([], [])
             first.platform = compiled.platform
-            patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
+            patched_setup["load_entry"].side_effect = [SimpleNamespace(), entry]
             with DistributedWorker([first, compiled]):
                 assert patched_setup["construct"].call_args.kwargs["l2_transport"] is None
         assert "enable_sdma" not in patched_setup["construct"].call_args.kwargs
@@ -2728,9 +2760,8 @@ class TestLoadOrchEntry:
             "    return 'ok'\n\n\n"
             "moe_ep_l3._pypto_distributed_entry = True\n",
         )
-        entry_fn, alloc_fn = _load_orch_entry(root)
+        entry_fn = _load_orch_entry(root)
         assert entry_fn.__name__ == "moe_ep_l3"
-        assert alloc_fn is None
 
     @pytest.mark.parametrize("initialized", [False, True])
     def test_host_capabilities_checked_at_load_not_dispatch(self, tmp_path, monkeypatch, initialized):
@@ -2748,32 +2779,11 @@ class TestLoadOrchEntry:
             f"host._window_source_keys = {('table',) if initialized else ()!r}\n",
         )
         with patch("pypto.runtime.distributed_runner.validate_host_domain_runtime") as check:
-            entry, _ = _load_orch_entry(root)
+            entry = _load_orch_entry(root)
             check.assert_called_once_with(orch_type, initialized=initialized)
             for _ in range(3):
                 assert entry(None, None, None) == "ok"
             assert check.call_count == 1
-
-    def test_allocates_shared_scratch_from_intermediate_specs(self, tmp_path):
-        from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
-
-        root = self._write_orch(
-            tmp_path,
-            "def host_orch(orch, _args, config, **kw):\n"
-            "    return 'ok'\n\n\n"
-            "host_orch._pypto_distributed_entry = True\n\n\n"
-            "def _intermediate_specs():\n"
-            "    yield 'scratch', (4,), 'int32'\n",
-        )
-        entry_fn, alloc_fn = _load_orch_entry(root)
-        assert entry_fn.__name__ == "host_orch"
-        assert alloc_fn is not None
-        tensors = {}
-        alloc_fn(tensors)
-        assert set(tensors) == {"scratch"}
-        scratch = tensors["scratch"]
-        assert scratch.is_shared()
-        torch.testing.assert_close(scratch, torch.zeros(4, dtype=torch.int32))
 
     def test_no_marker_raises(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
@@ -2830,7 +2840,7 @@ class TestMultiProgram:
         # Distinct entry_fns per program so we can prove dispatch picks the
         # selected program's state, not the primary's.
         entry_a, entry_b = MagicMock(name="entry_a"), MagicMock(name="entry_b")
-        m["load_entry"].side_effect = [(entry_a, None), (entry_b, None)]
+        m["load_entry"].side_effect = [entry_a, entry_b]
         prog_a = _fake_compiled([_param("a", [4])], [])
         prog_b = _fake_compiled([_param("b", [8])], [])
         rt = DistributedWorker([prog_a, prog_b])
@@ -2852,13 +2862,13 @@ class TestMultiProgram:
         with DistributedWorker([prog_a, prog_b]) as rt:
             rt.run(prog_a, x)
             handle = rt.submit(prog_b, x)
-            view_b = submit.call_args.args[2]["b"]
+            view_b = submit.call_args.args[2].tensor(0)
             handle.result()
             assert len(rt._bound_host_views) == 2
             assert rt.unregister_program(prog_a)
             assert len(rt._bound_host_views) == 1
             handle = rt.submit(prog_b, x)
-            assert submit.call_args.args[2]["b"] is view_b
+            assert submit.call_args.args[2].tensor(0) is view_b
             handle.result()
 
     def test_num_sub_workers_is_max_across_programs(self, patched_setup):
@@ -2906,13 +2916,6 @@ class TestMultiProgram:
 
     def test_shared_device_tensor_across_programs(self, patched_setup):
         m = patched_setup
-        submitted_tensors: list[dict[str, Any]] = []
-
-        def submit_dispatch(*args, **_kwargs):
-            submitted_tensors.append(dict(args[2]))
-            return _ImmediateNativeHandle()
-
-        m["submit_dispatch"].side_effect = submit_dispatch
         # Both programs take a same-shaped KV param; one resident DeviceTensor
         # is dispatched through both (the serving KV-cache sharing contract).
         prog_a = _fake_compiled([_param("kv", [16, 16])], [])
@@ -2924,8 +2927,8 @@ class TestMultiProgram:
         rt.run(prog_b, kv)
 
         assert m["submit_dispatch"].call_count == 2
-        for tensors in submitted_tensors:
-            assert tensors["kv"] is kv.buffer
+        for invocation in m["submit_dispatch"].call_args_list:
+            assert invocation.args[2].tensor(0) is kv.buffer
         rt.close()
 
     def test_register_each_program_returns_handle(self, patched_setup):
@@ -2933,7 +2936,7 @@ class TestMultiProgram:
 
         m = patched_setup
         entry_a, entry_b = MagicMock(name="entry_a"), MagicMock(name="entry_b")
-        m["load_entry"].side_effect = [(entry_a, None), (entry_b, None)]
+        m["load_entry"].side_effect = [entry_a, entry_b]
         prog_a = _fake_compiled([_param("a", [4])], [])
         prog_b = _fake_compiled([_param("b", [8])], [])
         rt = DistributedWorker([prog_a, prog_b])
@@ -3147,7 +3150,7 @@ def test_rdma_config_does_not_change_external_entry_arguments():
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
 
     entry = MagicMock()
-    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, {}, None, 2, [], rdma_config=object())
+    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, None, 2, [], rdma_config=object())
     dispatch(SimpleNamespace(), None, None)
     assert "_rdma_config" not in entry.call_args.kwargs
     assert "_domain_provider" not in entry.call_args.kwargs
@@ -4077,7 +4080,7 @@ class _PersistentOrch:
         finally:
             self._retire_run(resources)
 
-    def run_with_abandoned_finalization(self, fn):
+    def run_with_abandoned_finalization(self, fn, args):
         """Leave the owner unretired, as an ambiguous finalizer boundary does."""
         resources = self._begin_run()
         try:
@@ -4149,7 +4152,6 @@ def _persistent_entry(
         _args,
         config,
         *,
-        tensors,
         callables,
         sub_ids,
         _keep,
@@ -4157,7 +4159,7 @@ def _persistent_entry(
         persistent,
         domain_prefix,
     ):
-        del _args, config, tensors, callables, sub_ids, _keep
+        del _args, config, callables, sub_ids, _keep
         resource_kwargs = (
             {} if memory_source is None else {"memory_source": memory_source, "workspace_engines": ("urma",)}
         )
@@ -4187,11 +4189,13 @@ def test_window_sources_are_forwarded_only_at_runtime(patched_setup, persistent)
         seen.append(_window_sources)
 
     setattr(entry, "_window_source_keys", ("engram",))
-    m["load_entry"].return_value = (entry, None)
+    m["load_entry"].return_value = entry
     compiled = _fake_compiled([_param("a", [16, 16])], [])
     source = io.BytesIO(b"shard")
     files = [source]
-    m["worker"].submit.side_effect = lambda fn: (fn(MagicMock(), None, None), _ImmediateNativeHandle())[1]
+    m["worker"].submit.side_effect = lambda fn, args: (fn(MagicMock(), args, None), _ImmediateNativeHandle())[
+        1
+    ]
     m["submit_dispatch"].side_effect = _submit_dispatch
     with DistributedWorker(compiled, persistent=persistent, window_sources={"engram": files}) as rt:
         files.clear()
@@ -4208,7 +4212,7 @@ def test_window_sources_validate_before_worker_init(patched_setup, bindings, pat
         pass
 
     setattr(entry, "_window_source_keys", ("engram",) if not bindings else ())
-    m["load_entry"].return_value = (entry, None)
+    m["load_entry"].return_value = entry
     compiled = _fake_compiled([_param("a", [16, 16])], [])
     with pytest.raises(ValueError, match=pattern):
         DistributedWorker(compiled, window_sources=bindings)
@@ -4232,12 +4236,12 @@ class TestPersistentDistributedWorker:
             assert persistent
             orch.get_or_allocate_domain(name=domain_prefix + "comm_d0", retain_after_run=persistent)
 
-        def submit(fn):
+        def submit(fn, args):
             fn(worker._orch, None, None)
             return next(handles)
 
         setattr(entry, "_has_internal_domains", True)
-        patched_setup["load_entry"].return_value = (entry, None)
+        patched_setup["load_entry"].return_value = entry
         patched_setup["assemble"].return_value = ({"chip_orch": object()}, "tensormap_and_ringbuffer", False)
         worker.submit.side_effect = submit
         compiled = _fake_compiled([], [])
@@ -4271,15 +4275,14 @@ class TestPersistentDistributedWorker:
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
 
-        def worker_submit(fn):
+        def worker_submit(fn, args):
             orch.run(fn)
             return _ImmediateNativeHandle()
 
         m["worker"].submit.side_effect = worker_submit
         handles = []
-        m["load_entry"].return_value = (
-            _persistent_entry(256, handles, buffer_nbytes=(64, 192), memory_source="host"),
-            None,
+        m["load_entry"].return_value = _persistent_entry(
+            256, handles, buffer_nbytes=(64, 192), memory_source="host"
         )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
@@ -4310,7 +4313,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
+        m["worker"].submit.side_effect = lambda fn, args: (orch.run(fn), _ImmediateNativeHandle())[1]
         m["worker"].create_buffer.side_effect = lambda size: _FakeBuffer(0, size, host=True)
         source = torch.tensor(list(b"table"), dtype=torch.uint8) if tensor_source else io.BytesIO(b"table")
         device_entry = _persistent_entry(64, [])
@@ -4334,7 +4337,7 @@ class TestPersistentDistributedWorker:
 
         setattr(entry, "_has_internal_domains", True)
         setattr(entry, "_window_source_keys", ("engram",))
-        m["load_entry"].return_value = (entry, None)
+        m["load_entry"].return_value = entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         with DistributedWorker(compiled, persistent=True, window_sources={"engram": [source]}) as rt:
             arg = _resident(rt, (16, 16))
@@ -4353,7 +4356,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         del m["worker"]._live_domains
         del m["worker"]._building_run_resources
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
 
         rt = DistributedWorker(compiled, persistent=True)
@@ -4371,7 +4374,7 @@ class TestPersistentDistributedWorker:
             assert resources.live_domains == {"p0:comm_d0": orch.handles[0]}
             assert orch.handles[0].owner is resources
 
-        def worker_submit(fn):
+        def worker_submit(fn, args):
             submit_threads.append(threading.get_ident())
             orch.run(fn, before_retire=assert_domain_owned_by_current_run)
             return _ImmediateNativeHandle()
@@ -4379,9 +4382,8 @@ class TestPersistentDistributedWorker:
         m["worker"].submit.side_effect = worker_submit
         seen_handles: list[Any] = []
         window_size = (1 << 20) + 64
-        m["load_entry"].return_value = (
-            _persistent_entry(window_size, seen_handles, buffer_nbytes=(1 << 20, 64)),
-            None,
+        m["load_entry"].return_value = _persistent_entry(
+            window_size, seen_handles, buffer_nbytes=(1 << 20, 64)
         )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
@@ -4422,13 +4424,13 @@ class TestPersistentDistributedWorker:
         natives = [_ImmediateNativeHandle(), first_native, second_native]
 
         # The native API must receive the normal submit call, even on reuse.
-        def worker_submit(fn):
+        def worker_submit(fn, args):
             orch.run(fn)
             return natives.pop(0)
 
         m["worker"].submit.side_effect = worker_submit
         seen_handles: list[Any] = []
-        m["load_entry"].return_value = (_persistent_entry(64, seen_handles), None)
+        m["load_entry"].return_value = _persistent_entry(64, seen_handles)
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4472,13 +4474,12 @@ class TestPersistentDistributedWorker:
             _args,
             config,
             *,
-            tensors,
             callables,
             sub_ids,
             _keep,
             world_size,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, world_size
+            del orch, _args, config, callables, sub_ids, world_size
             nonlocal task_args_ref
             task_args = TaskArgsSentinel()
             task_args_ref = weakref.ref(task_args)
@@ -4490,13 +4491,13 @@ class TestPersistentDistributedWorker:
 
         native = _ControlledNativeHandle(on_result=assert_task_args_alive)
 
-        def worker_submit(fn):
+        def worker_submit(fn, args):
             orch.run(fn, before_retire=assert_task_args_alive)
             native.complete()
             return native
 
         m["worker"].submit.side_effect = worker_submit
-        m["load_entry"].return_value = (entry, None)
+        m["load_entry"].return_value = entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
 
         rt = DistributedWorker(compiled, persistent=True)
@@ -4512,12 +4513,12 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
+        m["worker"].submit.side_effect = lambda fn, args: (orch.run(fn), _ImmediateNativeHandle())[1]
         seen_a: list[Any] = []
         seen_b: list[Any] = []
         m["load_entry"].side_effect = [
-            (_persistent_entry(64, seen_a), None),
-            (_persistent_entry(128, seen_b), None),
+            _persistent_entry(64, seen_a),
+            _persistent_entry(128, seen_b),
         ]
         compiled_a = _fake_compiled([_param("a", [16, 16])], [])
         compiled_b = _fake_compiled([_param("b", [16, 16])], [])
@@ -4547,8 +4548,8 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["worker"].submit.side_effect = lambda fn, args: (orch.run(fn), _ImmediateNativeHandle())[1]
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         rt(_resident(rt, (16, 16)))
@@ -4569,7 +4570,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         m["worker"]._live_domains = {}
         orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
+        m["worker"].submit.side_effect = lambda fn, args: (orch.run(fn), _ImmediateNativeHandle())[1]
 
         acquire = _persistent_entry(64, [])
 
@@ -4578,7 +4579,7 @@ class TestPersistentDistributedWorker:
             raise RuntimeError("persistent dispatch failed")
 
         setattr(failing_entry, "_has_internal_domains", True)
-        m["load_entry"].return_value = (failing_entry, None)
+        m["load_entry"].return_value = failing_entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4608,7 +4609,7 @@ class TestPersistentDistributedWorker:
         m = patched_setup
         orch = _PersistentOrch(m["worker"])
         m["worker"].submit.side_effect = orch.run_with_abandoned_finalization
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
+        m["load_entry"].return_value = _persistent_entry(64, [])
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -4638,7 +4639,7 @@ class TestPersistentDistributedWorker:
         m["worker"]._live_domains = {}
         native = _ControlledNativeHandle()
 
-        def worker_submit(fn):
+        def worker_submit(fn, args):
             del fn
             return native
 
@@ -4649,15 +4650,14 @@ class TestPersistentDistributedWorker:
             _args,
             config,
             *,
-            tensors,
             callables,
             sub_ids,
             _keep,
             world_size,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, _keep, world_size
+            del orch, _args, config, callables, sub_ids, _keep, world_size
 
-        m["load_entry"].return_value = (persistent_entry, None)
+        m["load_entry"].return_value = persistent_entry
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
@@ -5262,7 +5262,7 @@ def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_
     compiled.platform = "a2a3"
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
     patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {0: (True, (), "mapped")}
 
     monkeypatch.setitem(
@@ -5317,7 +5317,7 @@ def external_window_worker(patched_setup, tmp_path, request):
     compiled = _fake_compiled([param], [])
     compiled.output_dir = tmp_path
     compiled.platform = "a2a3"
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {0: (True, (), None)}
     patched_setup["worker"]._accepted_run_handles = set()
     patched_setup["worker"]._abandoned_run_handles = []
@@ -5338,10 +5338,10 @@ def test_bound_static_windows_copy_entry_and_track_release(
     monkeypatch.setattr(sys.modules["simpler.task_interface"], "TaskArgs", lambda: template)
     binding = rt.bind_tensors(compiled, domain.tensor("table"))
     submit = patched_setup["submit_dispatch"]
-    with patch("pypto.runtime.distributed_runner.pack_window_args", side_effect=AssertionError("repacked")):
+    with patch("pypto.runtime.distributed_runner.pack_entry_args", side_effect=AssertionError("repacked")):
         first = rt.submit(compiled, binding)
         second = rt.submit(compiled, binding)
-        assert [c.kwargs["entry_args"] for c in submit.call_args_list] == copies[:2]
+        assert [c.args[2] for c in submit.call_args_list] == copies[:2]
         domain.release()
         assert first.done and second.done
         with pytest.raises(RuntimeError, match="released"):
@@ -5374,7 +5374,7 @@ def test_bound_windows_replace_only_scalar_slots(patched_setup, monkeypatch):
         _ParamInfo("scale", ParamDirection.In, None, DataType.FP32),
     ]
     compiled = _fake_compiled(params, [])
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in (0, 3)}
     submit = patched_setup["submit_dispatch"]
     with DistributedWorker(compiled) as rt:
@@ -5391,8 +5391,7 @@ def test_bound_windows_replace_only_scalar_slots(patched_setup, monkeypatch):
         first = rt.submit(compiled, binding, -7, 1.25)
         second = rt.submit(compiled, binding, 5, -0.5)
         for invocation, n, scale in zip(submit.call_args_list, (-7, 5), (1.25, -0.5), strict=True):
-            assert invocation.args[2]["n"] == n and invocation.args[2]["scale"] == scale
-            assert invocation.kwargs["entry_args"] == (
+            assert invocation.args[2] == (
                 1,
                 n & 0xFFFFFFFF,
                 0,
@@ -5423,7 +5422,7 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             for handle in (first, second):
                 assert handle._frame is not None
                 assert handle._frame.external_domains == (domain,)
-                assert not handle._frame.tensors
+                assert not hasattr(handle._frame, "tensors")
         finally:
             native.complete()
     domain.release()
@@ -5438,7 +5437,7 @@ def test_a5_mixed_windows_wait_only_for_first_internal_creation(patched_setup):
     seen: list[Any] = []
     entry = _persistent_entry(64, seen)
     setattr(entry, "_window_requirements", {0: (True, (), None)})
-    patched_setup["load_entry"].return_value = (entry, None)
+    patched_setup["load_entry"].return_value = entry
     patched_setup["assemble"].return_value = ({"chip_orch": object()}, "host_build_graph", False)
     patched_setup["submit_dispatch"].side_effect = _submit_dispatch
     native = patched_setup["worker"]
@@ -5558,7 +5557,7 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
 
 def test_failed_internal_domain_creation_prevents_reuse(patched_setup):
     compiled = _fake_compiled([_param("a", [16, 16])], [])
-    patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+    patched_setup["load_entry"].return_value = _persistent_entry(64, [])
     failed = _ControlledNativeHandle()
     submit = patched_setup["submit_dispatch"]
     submit.side_effect = [failed, _ImmediateNativeHandle()]
@@ -5580,7 +5579,7 @@ def test_releasing_second_domain_leaves_unrelated_error_on_first_handle(patched_
     ]
     compiled = _fake_compiled(params, [])
     compiled.platform = "a2a3"
-    entry, _ = patched_setup["load_entry"].return_value
+    entry = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in range(2)}
     failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
     patched_setup["submit_dispatch"].side_effect = [failed, successor, _ImmediateNativeHandle()]
@@ -5616,7 +5615,7 @@ def test_shared_window_never_implies_reuse_of_another_program_internal_domain(
     source, target = (_fake_compiled([param], []) for _ in range(2))
     source.platform = target.platform = "a5"
     patched_setup["load_entry"].side_effect = [
-        (MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=internal), None)
+        MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=internal)
         for internal in (source_internal, not source_internal)
     ]
     native = _ControlledNativeHandle()
