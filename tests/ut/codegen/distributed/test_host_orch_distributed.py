@@ -40,6 +40,7 @@ from pypto.backend import BackendType, pto_backend
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import passes  # match the import path used by ut/conftest.py
 from pypto.runtime import ExecutionMode
+from pypto.runtime.distributed_args import encode_domain_ref
 
 SIZE = 64
 
@@ -1604,7 +1605,8 @@ def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_worker
     exec(source, namespace)
     owner = mint_owner_instance_id()
     workers = (0, 1, 2, 3) if all_workers else (1, 3)
-    domain_workers = (0, 3, 2, 1) if borrowed else workers
+    # Domain rank order can differ from dispatch order even on the owning L3.
+    domain_workers = (0, 3, 2, 1) if borrowed else workers[::-1]
     topology = []
     contexts = {}
     for rank, worker in enumerate(domain_workers):
@@ -1622,7 +1624,7 @@ def test_builtin_group_expands_workers_and_real_operands(monkeypatch, all_worker
     # An owner can have no mappings. A borrower sees only its local grants.
     domain = interface.CommDomainHandle(
         name="d",
-        workers=() if borrowed else workers,
+        workers=() if borrowed else domain_workers,
         members=tuple(topology),
         contexts=contexts if borrowed else {},
         ref=interface.CommDomainRef(owner, 1, 1),
@@ -4090,6 +4092,50 @@ def test_host_spmd_window_uses_group_member_order():
     assert source.count("orch.submit_next_level_group(") == 1
 
 
+def test_host_spmd_rejects_ungranted_window_before_group_submit():
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+    from simpler.buffer import wrap_device_malloc  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pld.DistributedTensor[[64], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pld.DistributedTensor[[64], pl.FP32]):
+            with pld.spmd([0, 1]):
+                self.chip(x)
+
+    # The topology lists both ranks, but only worker 0 is mapped on this L3.
+    ref = interface.CommDomainRef(b"external", 3, 1)
+    buffers = {"payload": wrap_device_malloc(0x1000, 256, b"external", 1)}
+    domain = interface.CommDomainHandle(
+        name="borrowed",
+        ref=ref,
+        buffers=(interface.GlobalDomainBuffer("payload", 256, dtype="opaque", count=256),),
+        members=(interface.CommDomainMember(0, 0, 0, 0, buffers), interface.CommDomainMember(1, 1, 1, 1)),
+        contexts={0: interface.ChipDomainContext("borrowed", 0, 2, 100, 0, 256, buffers)},
+        _release_fn=None,
+    )
+    args = interface.TaskArgs()
+    for value in (0, *encode_domain_ref(ref)):
+        args.add_scalar(value)
+    orch = Mock()
+    orch.get_domain.return_value = domain
+    namespace = {}
+    exec(_host_spmd_source(Program), namespace)
+    with pytest.raises(KeyError) as error:
+        namespace["host"](
+            orch, args, None, tensors={}, callables={"chip": object()}, sub_ids={}, _keep=[], world_size=2
+        )
+    assert error.value.args == (1,)
+    orch.get_domain.assert_called_once_with(ref)
+    orch.submit_next_level_group.assert_not_called()
+
+
 def test_host_spmd_builds_one_template_in_logical_rank_order():
     @pl.program
     class Program:
@@ -4418,7 +4464,8 @@ def test_host_spmd_cannot_write_through_read_only_capture():
         _host_spmd_source(Program)
 
 
-def test_host_spmd_dynamic_array_index_without_group():
+@pytest.fixture
+def dynamic_array_host() -> str:
     @pl.program
     class Program:
         @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
@@ -4430,11 +4477,44 @@ def test_host_spmd_dynamic_array_index_without_group():
             for i in pl.range(2):
                 self.chip(weights[(i + 1) % 2], worker=i)
 
-    source = _host_spmd_source(Program)
+    return _host_spmd_source(Program)
+
+
+def test_host_spmd_dynamic_array_index_without_group(dynamic_array_host):
+    source = dynamic_array_host
     assert "from simpler.group import array_element" in source
     assert "array_element(tensors[" in source and "% 2" in source
     assert "GroupTaskArgs" not in source
     assert "orch.submit_next_level(" in source
+
+
+def test_host_dynamic_array_dispatches_selected_views(dynamic_array_host):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    buffer = pytest.importorskip("simpler.buffer")
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    orch = Mock()
+    namespace = {}
+    exec(dynamic_array_host, namespace)
+    # Distinguish two views of the same backing by the offsets sent to each worker.
+    backing = buffer.create_host_shared_buffer(64, buffer.mint_owner_instance_id(), 1)
+    try:
+        weights = [backing.tensor((8,), DataType.FLOAT32, byte_offset=offset) for offset in (0, 32)]
+        namespace["host"](
+            orch,
+            None,
+            None,
+            tensors={"weights__ssa_v0": weights},
+            callables={"chip": object()},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+        calls = orch.submit_next_level.call_args_list
+        assert [(c.kwargs["worker"], c.args[1].tensor(0).byte_offset) for c in calls] == [(0, 32), (1, 0)]
+    finally:
+        backing.close()
 
 
 if __name__ == "__main__":
