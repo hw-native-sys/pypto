@@ -262,9 +262,9 @@ manual V→C push is encountered.
 On backends with direct on-chip C2V transport (A5), an unused FIFO token cannot
 order an independent GM load: the C2V wait runs on PIPE_V, while GM loads run on
 MTE2. `ExpandMixedKernel` therefore promotes a complete static two-dimensional
-row-partition write phase to actual C2V data transfers. Each Acc partition is
-pushed and popped through the ordinary boundary-move lowering, then assembled
-into private Vec storage. The FIFO finalizer frees each payload after assembly,
+row-partition write phase to actual C2V data transfers. The ordinary boundary-move
+lowering pushes and pops each Acc partition. By default, the pass assembles the
+partitions in private Vec storage. The FIFO finalizer frees each payload after assembly,
 so the number of producer partitions is not limited by the ring depth.
 
 Consumer loads, including loads inside loops or branches, copy a window of the
@@ -275,7 +275,23 @@ fresh tile of the requested physical shape and restores its valid shape.
 An ND `TINSERT` checks both physical dimensions of its source. A `tile.slice`
 retains the snapshot's physical dimensions in native code, so when either exceeds
 the destination, the pass first packs the multi-column window with `tile.extract`.
-Single-column windows keep their separate column-major copy path.
+
+For an FP32 `[N, 1]` load from a wider snapshot, a per-row vector move can
+misalign the source at the column offset and the destination at its four-byte
+row stride. The pass gathers from the aligned matrix base using element indices
+`(row + i) * width + col`. Its internal `tile.gather` uses `column_result=True`
+so the original `[N, 1]` load owns the result and retains any explicit `MemRef`.
+Codegen gives `TGATHER` a temporary `[1, N]` view of that storage. This writes
+the column contiguously without a copy and leaves the column descriptor
+available for later `pl.set_validshape` calls.
+For a tail with `V` valid rows, the pass clamps the row indices to
+`row + V - 1` before gathering and sets `valid_shape=[V, 1]` on the column
+afterward. The physical row stays aligned even when only one element is valid.
+If a single full-matrix store is immediately followed by its only top-level load,
+the gather reads the received tile directly. The pass prepares indices before
+the pop and frees the FIFO slot after the gather. Other readers use the private
+snapshot so a slot never has to span a loop, branch, or another transfer.
+
 Dynamic or empty consumer valid extents require explicit tile moves. Producer GM stores are
 retained to preserve caller-visible tensor writes; consumer data comes entirely
 from C2V rather than those GM stores. The pass inserts no pipeline barriers or

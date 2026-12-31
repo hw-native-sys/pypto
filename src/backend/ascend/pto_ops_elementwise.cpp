@@ -228,6 +228,25 @@ static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t ari
                                       std::optional<size_t> i32_operand_idx = std::nullopt) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, arity);
+  if (ir::IsOp(op, "tile.gather") && op->GetKwarg<bool>("column_result", false)) {
+    // TGATHER writes contiguous rows. Reinterpret only its output operand
+    // so subsequent users keep the original mutable [N, 1] allocation.
+    const auto indices = As<ir::TileType>(op->args_[1]->GetType());
+    const auto column = codegen.GetCurrentResultTileType();
+    INTERNAL_CHECK_SPAN(indices && column, op->span_) << "Expected tile indices and column destination";
+    const auto row = std::make_shared<ir::TileType>(indices->shape_, column->dtype_, std::nullopt,
+                                                    std::nullopt, ir::MemorySpace::Vec);
+    const auto packed = codegen.EnsureTileView(
+        codegen.GetCurrentResultTarget(), codegen.GetCurrentResultTileBufTypeString(), row, "gather_row");
+    std::vector<std::pair<std::string, std::string>> inputs;
+    inputs.reserve(arity);
+    for (const auto& arg : op->args_) {
+      const auto value = codegen.GetExprAsCode(arg);
+      inputs.emplace_back(value, codegen.GetExprTypeAnnotation(arg));
+    }
+    EmitInsOutsWithViewTypes(codegen, pto_op_name, inputs, packed, row);
+    return "";
+  }
   if (i32_operand_idx.has_value()) {
     INTERNAL_CHECK_SPAN(*i32_operand_idx < op->args_.size(), op->span_)
         << "Internal error: " << pto_op_name << " i32 operand index " << *i32_operand_idx

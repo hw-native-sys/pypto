@@ -503,8 +503,11 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // Physical transfers and URMA sessions with a compiler-supplied WQE tile
   // have no public DSL spelling. RDMA accepts an explicit scratch tile.
   const bool internal_async = IsTileEventTransfer(op) || (op->args_.size() == 2 && IsUrmaSession(op));
+  // Only the direct C2V lowering requests a column destination. The public
+  // tile.gather wrapper always returns the shape of its indices.
+  const bool column_gather = IsOp(op, "tile.gather") && op->HasKwarg("column_result");
   if (!internal_async && !storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
-      !empty_launch &&
+      !empty_launch && !column_gather &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;
