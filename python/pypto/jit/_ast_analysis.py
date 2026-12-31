@@ -19,7 +19,7 @@ import textwrap
 from typing import Any
 
 from ._call_syntax import dependency_call
-from ._specialize_values import math_constant_reference
+from ._specialize_values import constant_names_in_definition, definition_local_names
 from .specializer import (
     DynDim,
     _collect_annotation_dynamic_dims,
@@ -183,19 +183,7 @@ def body_local_names(func: Any) -> frozenset[str]:
     rule through ``BodyTransformer._used_names``; keeping one definition here
     is what stops a folded value and the emitted source from disagreeing.
     """
-    return _definition_local_names(get_func_def(func))
-
-
-@functools.lru_cache(maxsize=512)
-def _definition_local_names(definition: ast.FunctionDef) -> frozenset[str]:
-    """Cache local names for the same read-only definition as other AST analyses."""
-    local_names = {arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)}
-    local_names.update(
-        node.id
-        for node in ast.walk(definition)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-    )
-    return frozenset(local_names)
+    return definition_local_names(get_func_def(func))
 
 
 def constant_dependency_names(func: Any) -> tuple[str, ...]:
@@ -205,37 +193,4 @@ def constant_dependency_names(func: Any) -> tuple[str, ...]:
     names resolve in the defining namespace independently of body locals.
     Decorators and defaults are already evaluated when the function is defined.
     """
-    return _constant_names_in_definition(get_func_def(func))
-
-
-@functools.lru_cache(maxsize=512)
-def _constant_names_in_definition(definition: ast.FunctionDef) -> tuple[str, ...]:
-    """Cache source-only names while callers resolve their current values per request."""
-    local_names = _definition_local_names(definition)
-    names = {
-        node.id
-        for statement in definition.body
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local_names
-    }
-    # Qualified constants fold as a unit during specialization, so fingerprint
-    # the same qualified reference rather than only its opaque module binding.
-    names.update(
-        reference
-        for statement in definition.body
-        for node in ast.walk(statement)
-        if (reference := math_constant_reference(node)) is not None
-        and reference.split(".", 1)[0] not in local_names
-    )
-    annotations = [arg.annotation for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)]
-    annotations.append(definition.returns)
-    for annotation in annotations:
-        if annotation is None:
-            continue
-        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-            try:
-                annotation = ast.parse(annotation.value, mode="eval")
-            except SyntaxError:
-                continue
-        names.update(node.id for node in ast.walk(annotation) if isinstance(node, ast.Name))
-    return tuple(sorted(names))
+    return constant_names_in_definition(get_func_def(func))

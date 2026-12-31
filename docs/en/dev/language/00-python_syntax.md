@@ -269,6 +269,14 @@ A declaration inside a branch or loop stays local to that path. To select a slot
 using a runtime index or a `pl.unroll` loop variable, pass the full handle and
 index it inside the callee.
 
+With `@pl.jit`, declare the handle in an `@pl.jit.incore(level=pl.Level.CORE_GROUP)`
+function and pass it to AIC, AIV or `@pl.jit.inline` helpers using the same
+`pl.MemRef` parameter annotation. The handle exists only during compilation.
+A top-level JIT entry cannot declare or receive a MemRef parameter. JIT helpers
+can also capture a declared handle from a module or enclosing scope. The cache
+distinguishes helpers sharing a declaration from helpers using separate allocations
+with identical sizes.
+
 Inline helpers can accept the same handle or capture it from the enclosing scope.
 An unnamed declaration inside a helper creates a fresh allocation at each call site.
 Writing the same local variable name in two methods does not link their allocations.

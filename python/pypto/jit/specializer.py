@@ -70,6 +70,11 @@ from pypto.pypto_core.ir import TensorLayout
 
 from . import _specialize_values as values
 from ._call_syntax import dependency_call
+from ._captured_memrefs import (
+    CapturedMemRefRegistry,
+    is_memref_param_type,
+    is_pinned_memref,
+)
 from ._source import _UNBOUND, cache_in_snapshot, function_namespace
 from ._specialize_body import BodyTransformer, remap_peer_references, return_value
 from ._specialize_types import DynDim, ShapeDim, TensorMeta
@@ -109,6 +114,9 @@ class _EagerTileAnnotations:
         default_factory=dict[str, tuple[_TileMetadataOverride, ...]]
     )
     parameter_placeholders: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    pinned_memrefs: dict[str, tuple[tuple[tuple[int, ...], _ir.MemRef], ...]] = field(
+        default_factory=dict[str, tuple[tuple[tuple[int, ...], _ir.MemRef], ...]]
+    )
 
 
 @dataclass
@@ -609,6 +617,8 @@ def _fold_const_names(
     py_globals: Mapping[str, Any],
     constexpr_values: Mapping[str, str] | None = None,
     annotation_renderer: Callable[[Any], ast.expr | None] | None = None,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> ast.expr:
     """Replace ``Name`` nodes bound to renderable free values with their source form.
 
@@ -632,7 +642,11 @@ def _fold_const_names(
     ``func_def`` is shared with the body specialization pass.
     """
 
-    renderer = annotation_renderer or _render_annotation_value
+    renderer: Callable[[Any], ast.expr | None] = (
+        annotation_renderer
+        if annotation_renderer is not None
+        else (lambda value: _render_annotation_value(value, captured_memrefs=captured_memrefs))
+    )
 
     class _Folder(ast.NodeTransformer):
         def visit_Name(self, node: ast.Name) -> ast.expr:
@@ -787,13 +801,72 @@ def _inline_annotation_ir_type(annotation: Any, path: tuple[int, ...] = ()) -> _
     return _ir.TensorType(shape, annotation.dtype, memref=annotation.memref, tensor_view=view)
 
 
-def _tile_annotation_source(annotation: Any) -> str | None:
+def _collect_pinned_memrefs(
+    annotation: Any, path: tuple[int, ...] = ()
+) -> tuple[tuple[tuple[int, ...], _ir.MemRef], ...]:
+    """Extract ``(tuple_path, pinned_memref)`` pairs from an eager annotation object."""
+    elements = _tuple_annotation_elements(annotation)
+    if elements is not None:
+        collected: list[tuple[tuple[int, ...], _ir.MemRef]] = []
+        for index, element in enumerate(elements):
+            collected.extend(_collect_pinned_memrefs(element, (*path, index)))
+        return tuple(collected)
+    memref = getattr(annotation, "memref", None)
+    if is_pinned_memref(memref):
+        return ((path, memref),)
+    return ()
+
+
+def _is_printed_memref_expr(expr: ast.expr) -> bool:
+    """Match ``pl.MemRef(...)`` or ``pl.MemRef(...)[slot]`` emitted by ``python_print_type``."""
+    root = expr.value if isinstance(expr, ast.Subscript) else expr
+    return isinstance(root, ast.Call) and isinstance(root.func, ast.Attribute) and root.func.attr == "MemRef"
+
+
+def _replace_pinned_memrefs_in_annotation_ast(
+    node: ast.expr,
+    pinned_memrefs: Sequence[tuple[tuple[int, ...], _ir.MemRef]],
+    captured_memrefs: CapturedMemRefRegistry,
+) -> None:
+    """Rewrite printer-emitted pinned ``pl.MemRef(...)`` slots to hoisted captured handles."""
+    for path, memref in pinned_memrefs:
+        leaf = _annotation_node_at_path(node, path)
+        assert isinstance(leaf.slice, ast.Tuple)
+        replacement = captured_memrefs.reference_expr(memref)
+        replaced = False
+        for index in range(2, len(leaf.slice.elts)):
+            if _is_printed_memref_expr(leaf.slice.elts[index]):
+                leaf.slice.elts[index] = replacement
+                replaced = True
+                break
+        if not replaced:
+            leaf.slice.elts.append(replacement)
+
+
+def _tile_annotation_source(
+    annotation: Any,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> str | None:
     """Render a complete annotation through the native printer, including Tuple leaves."""
     annotation_type = _inline_annotation_ir_type(annotation)
-    return _ir.python_print_type(annotation_type, format=False) if annotation_type is not None else None
+    if annotation_type is None:
+        return None
+    printed = _ir.python_print_type(annotation_type, format=False)
+    if captured_memrefs is not None:
+        pinned = _collect_pinned_memrefs(annotation)
+        if pinned:
+            node = ast.parse(printed, mode="eval").body
+            _replace_pinned_memrefs_in_annotation_ast(node, pinned, captured_memrefs)
+            return ast.unparse(node)
+    return printed
 
 
-def _render_annotation_value(value: Any) -> ast.expr | None:
+def _render_annotation_value(
+    value: Any,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> ast.expr | None:
     """Render annotation constants, including generic shapes and prebuilt metadata.
 
     Cache fingerprints must serialize these values even when a different
@@ -805,13 +878,18 @@ def _render_annotation_value(value: Any) -> ast.expr | None:
         # The Python alias need not match the DynVar's emitted name.
         _validate_dynamic_symbol_name(value.name, declaration=True)
         return ast.Name(id=value.name, ctx=ast.Load())
+    if captured_memrefs is not None and is_pinned_memref(value):
+        return captured_memrefs.reference_expr(value)
     if isinstance(value, (_LangTile, _LangTensor)) or _tuple_annotation_elements(value) is not None:
-        source = _tile_annotation_source(value)
+        source = _tile_annotation_source(value, captured_memrefs=captured_memrefs)
         return ast.parse(source, mode="eval").body if source is not None else None
     if isinstance(value, TensorLayout):
         return ast.parse(f"pl.TensorLayout.{value.name}", mode="eval").body
     if isinstance(value, (list, tuple)):
-        elements = [_render_annotation_value(element) for element in cast("Sequence[Any]", value)]
+        elements = [
+            _render_annotation_value(element, captured_memrefs=captured_memrefs)
+            for element in cast("Sequence[Any]", value)
+        ]
         if any(element is None for element in elements):
             return None
         rendered = cast("list[ast.expr]", elements)
@@ -1283,6 +1361,9 @@ def _eager_tile_annotation_data(func: Any) -> _EagerTileAnnotations:
             data.sources[arg.arg] = source
             data.overrides[arg.arg] = overrides
             data.parameter_placeholders[arg.arg] = placeholders
+            pinned = _collect_pinned_memrefs(annotation)
+            if pinned:
+                data.pinned_memrefs[arg.arg] = pinned
             # Both the factory-derived base and deferred expressions affect
             # generated types. Constexpr values remain request-key-owned.
             data.fingerprints[arg.arg] = repr(
@@ -1314,15 +1395,12 @@ def _eager_tile_annotation_data(func: Any) -> _EagerTileAnnotations:
     return data
 
 
-@cache_in_snapshot
-def tile_annotation_fingerprints(func: Any) -> dict[str, str]:
-    """Hash the canonical annotation spelling, including postponed DynVar aliases.
-
-    Generic annotation aliases have no body-value rendering. Their canonical
-    names still change generated source, so they need annotation-only cache
-    records in both the memory and persistent keys.
-    """
-    fingerprints = dict(_eager_tile_annotation_data(func).fingerprints)
+def _tile_annotation_fingerprints_impl(
+    func: Any,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> dict[str, str]:
+    eager = _eager_tile_annotation_data(func)
+    fingerprints = dict(eager.fingerprints)
     namespace = dict(func_name_lookup(func))
     ann_globals: dict[str, Any] = {
         "pl": importlib.import_module("pypto.language"),
@@ -1332,6 +1410,31 @@ def tile_annotation_fingerprints(func: Any) -> dict[str, str]:
     }
     param_names = set(inspect.signature(func).parameters)
     render_globals = {name: value for name, value in namespace.items() if name not in param_names}
+    if captured_memrefs is not None:
+        for arg_name, source in eager.sources.items():
+            pinned = eager.pinned_memrefs.get(arg_name, ())
+            overrides = eager.overrides.get(arg_name, ())
+            if not pinned and not any(o.kind == "MemRef" for o in overrides):
+                continue
+            overridden_paths = {o.path for o in overrides if o.kind == "MemRef"}
+            remaining_pinned = [(path, mr) for path, mr in pinned if path not in overridden_paths]
+            if remaining_pinned:
+                node = ast.parse(source, mode="eval").body
+                _replace_pinned_memrefs_in_annotation_ast(node, remaining_pinned, captured_memrefs)
+                source = ast.unparse(node)
+            override_records: list[tuple[tuple[int, ...], str, str]] = []
+            for o in overrides:
+                canonical = o.canonical_source
+                if o.kind == "MemRef":
+                    folded = _fold_const_names(
+                        ast.parse(o.source, mode="eval").body,
+                        render_globals,
+                        captured_memrefs=captured_memrefs,
+                    )
+                    canonical = ast.unparse(folded)
+                override_records.append((o.path, o.kind, canonical))
+            placeholders = eager.parameter_placeholders.get(arg_name, {})
+            fingerprints[arg_name] = repr((source, tuple(override_records), tuple(placeholders.items())))
     for name, annotation in inspect.get_annotations(func, eval_str=False).items():
         if name == "return" or not isinstance(annotation, str):
             continue
@@ -1344,7 +1447,11 @@ def tile_annotation_fingerprints(func: Any) -> dict[str, str]:
             # without any subscript in this annotation. Emission evaluates
             # that object too, so both cache paths must include its value.
             ann_obj = _eval_annotation(ast.unparse(node), ann_globals)
-            source = _tile_annotation_source(ann_obj) if _contains_tile_annotation(ann_obj) else None
+            source = (
+                _tile_annotation_source(ann_obj, captured_memrefs=captured_memrefs)
+                if _contains_tile_annotation(ann_obj)
+                else None
+            )
             if source is not None:
                 fingerprints[name] = source
                 continue
@@ -1355,8 +1462,31 @@ def tile_annotation_fingerprints(func: Any) -> dict[str, str]:
             # With unbound formals, fold independent aggregates/metadata and
             # keep formal expressions for the per-call constexpr identity
             # layered onto this function hash.
-            fingerprints[name] = ast.unparse(_fold_const_names(node, render_globals))
+            fingerprints[name] = ast.unparse(
+                _fold_const_names(node, render_globals, captured_memrefs=captured_memrefs)
+            )
     return fingerprints
+
+
+@cache_in_snapshot
+def _cached_tile_annotation_fingerprints(func: Any) -> dict[str, str]:
+    return _tile_annotation_fingerprints_impl(func)
+
+
+def tile_annotation_fingerprints(
+    func: Any,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> dict[str, str]:
+    """Hash the canonical annotation spelling, including postponed DynVar aliases.
+
+    Generic annotation aliases have no body-value rendering. Their canonical
+    names still change generated source, so they need annotation-only cache
+    records in both the memory and persistent keys.
+    """
+    if captured_memrefs is None:
+        return _cached_tile_annotation_fingerprints(func)
+    return _tile_annotation_fingerprints_impl(func, captured_memrefs)
 
 
 def _specialize_eager_tile_annotation(
@@ -1364,6 +1494,8 @@ def _specialize_eager_tile_annotation(
     param_name: str,
     ann_globals: Mapping[str, Any],
     scalar_param_names: set[str],
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> str:
     """Apply per-call metadata values without losing the factory-derived base."""
     annotations = ctx.eager_tile_annotations
@@ -1377,6 +1509,7 @@ def _specialize_eager_tile_annotation(
         "pl": importlib.import_module("pypto.language"),
         "__builtins__": {},
     }
+    overridden_memref_paths: set[tuple[int, ...]] = set()
     for override in annotations.overrides.get(param_name, ()):
         leaf = _annotation_node_at_path(node, override.path)
         assert isinstance(leaf.slice, ast.Tuple)
@@ -1391,7 +1524,9 @@ def _specialize_eager_tile_annotation(
                 f"metadata component {override.source!r} must retain its original "
                 f"{override.kind} kind, got {actual_kind}"
             )
-        rendered = _render_annotation_value(value)
+        if kind == "MemRef":
+            overridden_memref_paths.add(override.path)
+        rendered = _render_annotation_value(value, captured_memrefs=captured_memrefs)
         assert rendered is not None
         # The printer orders fields by kind, not by original source position.
         # Replace the proven originating kind instead of adding a duplicate.
@@ -1412,14 +1547,28 @@ def _specialize_eager_tile_annotation(
                 if name not in scalar_param_names
             }
         )
+    if captured_memrefs is not None:
+        remaining_pinned = [
+            (path, mr)
+            for path, mr in annotations.pinned_memrefs.get(param_name, ())
+            if path not in overridden_memref_paths
+        ]
+        if remaining_pinned:
+            _replace_pinned_memrefs_in_annotation_ast(node, remaining_pinned, captured_memrefs)
     return ast.unparse(node)
 
 
-def _extern_annotation_source(annotation: Any) -> str | None:
+def _extern_annotation_source(
+    annotation: Any,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> str | None:
     """Snapshot eager tensors without conflating a result list with a tuple value."""
     elements = _tuple_annotation_elements(annotation)
     if elements is not None:
-        children = [_extern_annotation_source(element) for element in elements]
+        children = [
+            _extern_annotation_source(element, captured_memrefs=captured_memrefs) for element in elements
+        ]
         if any(child is None for child in children):
             return None
         head = "pl.Tuple" if isinstance(annotation, _LangTuple) else "tuple"
@@ -1444,16 +1593,29 @@ def _extern_annotation_source(annotation: Any) -> str | None:
             memref=tensor_type.memref,
             tensor_view=tensor_type.tensor_view,
         )
-        return _ir.python_print_type(distributed_type, format=False)
-    return _tile_annotation_source(annotation) if isinstance(annotation, _LangTensor) else None
+        printed = _ir.python_print_type(distributed_type, format=False)
+        if captured_memrefs is not None and is_pinned_memref(annotation.memref):
+            node = ast.parse(printed, mode="eval").body
+            _replace_pinned_memrefs_in_annotation_ast(node, (((), annotation.memref),), captured_memrefs)
+            return ast.unparse(node)
+        return printed
+    return (
+        _tile_annotation_source(annotation, captured_memrefs=captured_memrefs)
+        if isinstance(annotation, _LangTensor)
+        else None
+    )
 
 
-def _render_extern_annotation_value(value: Any) -> ast.expr | None:
+def _render_extern_annotation_value(
+    value: Any,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
+) -> ast.expr | None:
     """Keep tuple aliases distinct and let incomplete extern contracts decline."""
     if isinstance(value, _LangTensor) or _tuple_annotation_elements(value) is not None:
-        source = _extern_annotation_source(value)
+        source = _extern_annotation_source(value, captured_memrefs=captured_memrefs)
         return ast.parse(source, mode="eval").body if source is not None else None
-    return _render_annotation_value(value)
+    return _render_annotation_value(value, captured_memrefs=captured_memrefs)
 
 
 @cache_in_snapshot
@@ -1546,13 +1708,20 @@ def _render_complete_return_annotation(
     annotation: ast.expr | None,
     py_globals: Mapping[str, Any],
     constexpr_values: Mapping[str, str] | None = None,
+    *,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> str | None:
     """Render complete return types after resolving aliases and call-owned constants."""
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         annotation = ast.parse(annotation.value, mode="eval").body
     if annotation is not None:
         annotation = _fold_const_names(
-            annotation, py_globals, constexpr_values, annotation_renderer=_render_extern_annotation_value
+            annotation,
+            py_globals,
+            constexpr_values,
+            annotation_renderer=lambda value: _render_extern_annotation_value(
+                value, captured_memrefs=captured_memrefs
+            ),
         )
         annotation = _normalize_extern_return_calls(
             annotation, {**py_globals, "pl": importlib.import_module("pypto.language")}
@@ -1712,6 +1881,7 @@ def _infer_expression_return_type(  # noqa: PLR0913
     eager_annotation: Any,
     *,
     emit_declared_contract: bool,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> str | None:
     """Emit a resolved declaration when Submit needs an explicit contract."""
     if not emit_declared_contract:
@@ -1728,12 +1898,16 @@ def _infer_expression_return_type(  # noqa: PLR0913
         namespace = {**canonical, **py_globals}
         namespace.update({name: _eval_annotation(text, canonical) for name, text in bindings.items()})
         resolved = _arguments.resolve_call_annotation(annotation, eager_annotation, namespace, bindings)
-        rendered = _extern_annotation_source(resolved)
+        rendered = _extern_annotation_source(resolved, captured_memrefs=captured_memrefs)
     else:
-        rendered = _render_complete_return_annotation(annotation, py_globals, constexpr_values)
+        rendered = _render_complete_return_annotation(
+            annotation, py_globals, constexpr_values, captured_memrefs=captured_memrefs
+        )
     known_names = {"pl", "pld", "tuple"} | {
         dim.name for meta in tensor_meta.values() for dim in meta.shape if isinstance(dim, DynDim)
     }
+    if captured_memrefs is not None:
+        known_names |= captured_memrefs.declared_names()
     # Annotation-only factory locals have no closure cells. A spelling that
     # still contains their names is not a contract the generated module can use.
     if rendered is not None and _annotation_names(ast.parse(rendered, mode="eval").body) <= known_names:
@@ -1748,6 +1922,7 @@ def _infer_tuple_return_type(  # noqa: PLR0913
     dist_set: set[str],
     py_globals: Mapping[str, Any],
     return_metas: tuple[TensorMeta | None, ...] | None,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> str | None:
     """Combine specialized tensor elements with declared scalar or opaque slots."""
     explicit_elements: list[ast.expr] | None = None
@@ -1792,7 +1967,9 @@ def _infer_tuple_return_type(  # noqa: PLR0913
         elif explicit_elements is not None and isinstance(explicit_elements[index], ast.Subscript):
             # Complete explicit element; fold module int constants in its shape
             # to literals so the emitted source carries concrete extents.
-            folded = _fold_const_names(explicit_elements[index], py_globals)
+            folded = _fold_const_names(
+                explicit_elements[index], py_globals, captured_memrefs=captured_memrefs
+            )
             elt_annotations.append(ast.unparse(folded))
         elif explicit_elements is not None:
             # Un-inferrable element with a bare (shapeless) explicit annotation.
@@ -1841,6 +2018,7 @@ def _infer_return_type(  # noqa: PLR0913
     eager_annotation: Any = None,
     emit_expression_contract: bool = False,
     return_metas: tuple[TensorMeta | None, ...] | None = None,
+    captured_memrefs: CapturedMemRefRegistry | None = None,
 ) -> str | None:
     """Infer the return type annotation string from the return statement.
 
@@ -1899,6 +2077,7 @@ def _infer_return_type(  # noqa: PLR0913
                 constexpr_values,
                 eager_annotation,
                 emit_declared_contract=True,
+                captured_memrefs=captured_memrefs,
             )
         if return_metas and (
             all(meta is not None for meta in return_metas)
@@ -1914,7 +2093,13 @@ def _infer_return_type(  # noqa: PLR0913
             return None
         if isinstance(value, ast.Tuple):
             return _infer_tuple_return_type(
-                value.elts, annotation, tensor_meta, dist_set, py_globals or {}, return_metas
+                value.elts,
+                annotation,
+                tensor_meta,
+                dist_set,
+                py_globals or {},
+                return_metas,
+                captured_memrefs=captured_memrefs,
             )
 
     # A TASK_ID (or another explicit Scalar) has no TensorMeta entry. Preserve
@@ -1926,7 +2111,9 @@ def _infer_return_type(  # noqa: PLR0913
         and isinstance(func_def.returns, ast.Subscript)
         and _is_scalar_annotation(func_def.returns.value)
     ):
-        return ast.unparse(_fold_const_names(func_def.returns, py_globals or {}))
+        return ast.unparse(
+            _fold_const_names(func_def.returns, py_globals or {}, captured_memrefs=captured_memrefs)
+        )
 
     # `return f(...)`: the result type depends on f's declared return types,
     # which we don't have here. Emit no annotation rather than wrongly assuming
@@ -1943,6 +2130,7 @@ def _infer_return_type(  # noqa: PLR0913
             constexpr_values,
             eager_annotation,
             emit_declared_contract=emit_expression_contract,
+            captured_memrefs=captured_memrefs,
         )
 
     # `return name`: use that name's tensor type if known.
@@ -2060,6 +2248,37 @@ def _resolve_annotation_overrides(
         else:
             resolved[name] = value
     return resolved
+
+
+@cache_in_snapshot
+def memref_param_names(func: Any) -> tuple[str, ...]:
+    """Share the parameter contract across source emission, cache keys and entry checks.
+
+    An eager alias may only exist in a factory's locals, or have been rebound
+    since definition. Only deferred names need the current request's namespace.
+    """
+    names: list[str] = []
+    for name, annotation in inspect.get_annotations(func, eval_str=False).items():
+        if name in ("return", "self"):
+            continue
+        if isinstance(annotation, str):
+            # Resolve only type names. In particular, don't evaluate shape or
+            # metadata constructors just to classify a parameter.
+            path = annotation.strip()
+            if path.startswith(("'", '"')):
+                try:
+                    path = ast.literal_eval(path)
+                except (SyntaxError, ValueError):
+                    continue
+            if not isinstance(path, str) or not all(part.isidentifier() for part in path.split(".")):
+                continue
+            root, *attrs = path.split(".")
+            annotation = func_name_lookup(func).get(root)
+            for attr in attrs:
+                annotation = getattr(annotation, attr, None)
+        if is_memref_param_type(annotation):
+            names.append(name)
+    return tuple(names)
 
 
 def _resolve_extra_param_annotation(
@@ -2400,6 +2619,7 @@ class Specializer:
         # self-contained (mirrors the ``import pypto.language as pl`` line).
         self._needs_pld_import: bool = False
         self._external_calls: dict[str, CallBinding] = {}
+        self._captured_memrefs = CapturedMemRefRegistry()
 
     @property
     def rename_map(self) -> dict[str, str]:
@@ -2420,6 +2640,49 @@ class Specializer:
         """
         return dict(self._source_map)
 
+    def _prepare_captured_memrefs(self) -> CapturedMemRefRegistry:
+        """Hoist captured pinned ``pl.MemRef`` handles in canonical specialization order.
+
+        Walks entry first then leaf-first deps (matching ``_get_source_hash``
+        and ``_persistent_source_digest``) so local ordinals in generated source
+        align with cache keys.
+        """
+        reserved_names: set[str] = {"pl", "pld"}
+        parsed_defs: dict[int, ast.FunctionDef] = {}
+        for ctx in self._contexts:
+            reserved_names.update(ctx.dynvar_literals())
+            tree = ast.parse(textwrap.dedent(ctx.source))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    reserved_names.add(node.id)
+            func_def = _find_func_def(tree, ctx.source_def_name)
+            if func_def is not None:
+                parsed_defs[id(ctx)] = func_def
+                for arg in func_def.args.args:
+                    reserved_names.add(arg.arg)
+
+        registry = CapturedMemRefRegistry(reserved_names=reserved_names)
+        if not self._contexts:
+            return registry
+
+        ordered_contexts = [self._contexts[-1], *self._contexts[:-1]]
+        for ctx in ordered_contexts:
+            func_def = parsed_defs.get(id(ctx))
+            if func_def is not None:
+                for name in values.constant_names_in_definition(func_def):
+                    value = ctx.py_globals.get(name, _UNBOUND)
+                    if is_pinned_memref(value):
+                        registry.reference_source(value)
+                for arg in func_def.args.args:
+                    for _, memref in ctx.eager_tile_annotations.pinned_memrefs.get(arg.arg, ()):
+                        registry.reference_source(memref)
+            for _, memref in _collect_pinned_memrefs(ctx.eager_return_annotation):
+                registry.reference_source(memref)
+            for name in sorted(ctx.annotation_overrides):
+                for _, memref in _collect_pinned_memrefs(ctx.annotation_overrides[name]):
+                    registry.reference_source(memref)
+        return registry
+
     def specialize(self) -> str:
         """Generate @pl.program source code string.
 
@@ -2430,9 +2693,10 @@ class Specializer:
         self._graph_rebinds = {}
         self._needs_pld_import = False
         self._external_calls = {}
+        self._captured_memrefs = self._prepare_captured_memrefs()
 
         # Specialize bodies first so per-context state (DynVars,
-        # _needs_pld_import) is fully populated before assembling the preamble.
+        # _needs_pld_import, captured MemRefs) is populated before assembling the preamble.
         body_lines: list[str] = []
         for ctx in self._contexts:
             method_lines = self._specialize_function(ctx)
@@ -2454,6 +2718,12 @@ class Specializer:
                     dv_seen.add(dv_name)
                     lines.append(f'{dv_name} = pl.dynamic("{dv_literal}")')
         if dv_seen:
+            lines.append("")
+
+        # Emit module-level captured pl.MemRef declarations (once per unique base)
+        memref_decls = self._captured_memrefs.declaration_lines()
+        if memref_decls:
+            lines.extend(memref_decls)
             lines.append("")
 
         # Open @pl.program class
@@ -2555,10 +2825,72 @@ class Specializer:
             eager_annotation=ctx.eager_return_annotation,
             emit_expression_contract=ctx.requires_return_contract and implicit_out is None,
             return_metas=ctx.return_metas,
+            captured_memrefs=self._captured_memrefs,
         )
         if ret_type is None and ctx.requires_return_contract and ctx.return_metas:
             self._submit_return_arities[ctx.func_name] = len(ctx.return_metas)
         return ret_type
+
+    def _collect_extra_param_anns(
+        self,
+        func_def: ast.FunctionDef,
+        ctx: SpecializeContext,
+        tensor_params: list[str],
+        scalar_dtype_strs: Mapping[str, str],
+        resolved_overrides: Mapping[str, Any],
+        ann_globals: dict[str, Any],
+        *,
+        is_inline: bool,
+    ) -> dict[str, str]:
+        """Render non-tensor, non-scalar parameter annotations (Array, MemRef, Tile)."""
+        scalar_param_names = set(scalar_dtype_strs)
+        extra_param_anns: dict[str, str] = {}
+        for arg in func_def.args.args:
+            has_override = arg.arg in resolved_overrides
+            if (
+                arg.arg == "self"
+                or (arg.annotation is None and not has_override)
+                or arg.arg in tensor_params
+                or arg.arg in scalar_dtype_strs
+            ):
+                continue
+            # Eager annotations preserve their defining factory's values even
+            # after it returns (or when a module global has the same name).
+            # Parameter-dependent axes remain source expressions in this
+            # snapshot; resolve this call's constexpr variant only now.
+            if is_inline and not has_override and arg.arg in ctx.eager_tile_annotations.sources:
+                extra_param_anns[arg.arg] = _specialize_eager_tile_annotation(
+                    ctx,
+                    arg.arg,
+                    ann_globals,
+                    scalar_param_names,
+                    captured_memrefs=self._captured_memrefs,
+                )
+                continue
+            ann_obj = _resolve_extra_param_annotation(arg, resolved_overrides, ann_globals)
+            if isinstance(ann_obj, _LangArray) and ann_obj.extent is not None and ann_obj.dtype is not None:
+                extra_param_anns[arg.arg] = _array_annotation_source(ann_obj, ctx.tensor_meta, arg.arg)
+            elif is_memref_param_type(ann_obj):
+                extra_param_anns[arg.arg] = "pl.MemRef"
+            elif _contains_tile_annotation(ann_obj):
+                # Keep the declared type independently of the function kind.
+                # Inlining reuses the caller's actual Tile without a Tile copy.
+                # Render the evaluated object so prebuilt TileView/MemRef and
+                # aggregate shapes cannot leave undefined module aliases.
+                # Symbolic Scalar bindings above preserve local dimensions.
+                source = _tile_annotation_source(ann_obj, captured_memrefs=self._captured_memrefs)
+                if source is not None:
+                    extra_param_anns[arg.arg] = source
+                ctx.annotation_dynvars.update(
+                    {
+                        name: literal
+                        for name, literal in _tile_annotation_dynvars(
+                            ann_obj, _scalar_annotation_variable_ids(ann_globals, scalar_param_names)
+                        ).items()
+                        if name not in scalar_param_names
+                    }
+                )
+        return extra_param_anns
 
     def _specialize_function(self, ctx: SpecializeContext) -> list[str]:
         """Generate lines for a single @pl.function method."""
@@ -2629,47 +2961,15 @@ class Specializer:
             name: _scalar_dtype_source(text, ann_globals) for name, text in scalar_dtype_strs.items()
         }
         _bind_scalar_annotation_names(scalar_dtype_strs, ann_globals, canonical_globals, is_inline)
-        scalar_param_names = set(scalar_dtype_strs)
-        extra_param_anns: dict[str, str] = {}
-        for arg in func_def.args.args:
-            has_override = arg.arg in resolved_overrides
-            if (
-                arg.arg == "self"
-                or (arg.annotation is None and not has_override)
-                or arg.arg in tensor_params
-                or arg.arg in scalar_dtype_strs
-            ):
-                continue
-            # Eager annotations preserve their defining factory's values even
-            # after it returns (or when a module global has the same name).
-            # Parameter-dependent axes remain source expressions in this
-            # snapshot; resolve this call's constexpr variant only now.
-            if is_inline and not has_override and arg.arg in ctx.eager_tile_annotations.sources:
-                extra_param_anns[arg.arg] = _specialize_eager_tile_annotation(
-                    ctx, arg.arg, ann_globals, scalar_param_names
-                )
-                continue
-            ann_obj = _resolve_extra_param_annotation(arg, resolved_overrides, ann_globals)
-            if isinstance(ann_obj, _LangArray) and ann_obj.extent is not None and ann_obj.dtype is not None:
-                extra_param_anns[arg.arg] = _array_annotation_source(ann_obj, ctx.tensor_meta, arg.arg)
-            elif _contains_tile_annotation(ann_obj):
-                # Keep the declared type independently of the function kind.
-                # Inlining reuses the caller's actual Tile without a Tile copy.
-                # Render the evaluated object so prebuilt TileView/MemRef and
-                # aggregate shapes cannot leave undefined module aliases.
-                # Symbolic Scalar bindings above preserve local dimensions.
-                source = _tile_annotation_source(ann_obj)
-                if source is not None:
-                    extra_param_anns[arg.arg] = source
-                ctx.annotation_dynvars.update(
-                    {
-                        name: literal
-                        for name, literal in _tile_annotation_dynvars(
-                            ann_obj, _scalar_annotation_variable_ids(ann_globals, scalar_param_names)
-                        ).items()
-                        if name not in scalar_param_names
-                    }
-                )
+        extra_param_anns = self._collect_extra_param_anns(
+            func_def,
+            ctx,
+            tensor_params,
+            scalar_dtype_strs,
+            resolved_overrides,
+            ann_globals,
+            is_inline=is_inline,
+        )
 
         params = self._build_params(
             all_param_names,
@@ -2724,6 +3024,7 @@ class Specializer:
                 if ctx.dep_call_variants
                 else {}
             ),
+            captured_memrefs=self._captured_memrefs,
         )
         new_body = [transformer.visit(stmt) for stmt in func_def.body]
         self._graph_rebinds[ctx.func_name] = (
@@ -3186,10 +3487,10 @@ class Specializer:
             elif name in scalar_dtype_strs:
                 dtype_s = scalar_dtype_strs[name]
                 result.append(f"{name}: pl.Scalar[{dtype_s}]")
-            elif name in ctx.scalar_dtypes:
-                result.append(f"{name}: pl.Scalar[{values.dtype_str(ctx.scalar_dtypes[name])}]")
             elif extra_anns and name in extra_anns:
                 result.append(f"{name}: {extra_anns[name]}")
+            elif name in ctx.scalar_dtypes:
+                result.append(f"{name}: pl.Scalar[{values.dtype_str(ctx.scalar_dtypes[name])}]")
             else:
                 result.append(name)
         return result
@@ -3322,6 +3623,7 @@ def build_specialize_context(  # noqa: PLR0913 — pass-through assembler; each 
         peer_func_scope_ambiguous=peer_func_scope_ambiguous,
         auto_scope=auto_scope,
         py_globals=func_name_lookup(func),
+        annotation_overrides={name: _ir.MemRef for name in memref_param_names(func)},
         eager_tile_annotations=eager_data,
         annotation_dynvars=dict(eager_data.dynvars),
         eager_return_annotation=signature.return_annotation,
