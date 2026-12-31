@@ -174,6 +174,7 @@ in-core code preserves their declared element types.
 | `platform` / `device_id` | Which device, and which artifact the worker will accept |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
+| `l3_heap_ring_size` | [L3 HOST heap](../../dev/05-runtime-ring-sizing.md) bytes per ring, fixed at worker construction |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar profile-guided optimization (PGO) on a cache miss |
 
 For one-shot execution, pass ring sizes in `config`. For reuse, set them on

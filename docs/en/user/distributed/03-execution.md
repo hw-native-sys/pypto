@@ -30,7 +30,9 @@ Create shared CPU storage before Worker initialization. Keep the registration
 and argument storage alive through completion. The entry unpacks `TaskArgs`
 once. HOST `pl.create_tensor` allocates temporary storage at the statement,
 including in branches and loops. Its shape may depend on the current call.
-Write the data before reading it. Simpler handles reclamation.
+Write the data before reading it. All iterations share the Run's implicit
+scope. Allow for their combined allocations when creating a caller-owned
+Simpler Worker with `heap_ring_size` in bytes.
 The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
@@ -179,6 +181,7 @@ or a host pointer and pass the byte count explicitly.
 
 - **`config`** sets [ring capacities](../../dev/05-runtime-ring-sizing.md)
   for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
+  Use `l3_heap_ring_size` for HOST temporaries and `ring_heap` for CHIP outputs.
   Later dispatches can omit the ring fields or repeat the same sizes. Prepare
   a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
 - **`disable_pgo=True`** disables Calendar caching and training across the worker

@@ -678,6 +678,7 @@ def _construct_worker(
     num_sub: int,
     startup_timeout_s: float | None = None,
     *,
+    heap_ring_size: int | None = None,
     disable_pgo: bool = False,
     l2_transport: str | None = None,
 ) -> Any:
@@ -703,6 +704,10 @@ def _construct_worker(
     if l2_transport == "mpi" and not use_direct_mpi:
         raise ValueError("l2_transport='mpi' requires Linux A2/A3, MPI-enabled Simpler and mpi4py")
     options = {} if startup_timeout_s is None else {"startup_timeout_s": startup_timeout_s}
+    # Simpler sizes the HOST allocator at construction, before init(runtime_env)
+    # configures the CHIP rings. An explicit zero disables HOST allocation.
+    if heap_ring_size is not None:
+        options["heap_ring_size"] = heap_ring_size
     worker = Worker(
         WorkerSpec(3, children=children),
         platform=platform,
@@ -1667,9 +1672,9 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
             :class:`~pypto.runtime.DeviceTensor` or
             :class:`~pypto.runtime.StackedDeviceTensor` is rejected on this
             one-shot path.
-        config: Optional :class:`RunConfig`. Its ring capacities
-            (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) apply at
-            initialization of each one-shot worker. Its
+        config: Optional :class:`RunConfig`. Its HOST heap size
+            (``l3_heap_ring_size``) and CHIP ring capacities apply at
+            startup of each one-shot worker. Its
             runtime-diagnostic DFX flags (``enable_dump_args`` / ``enable_pmu``
             / ``enable_dep_gen`` / ``enable_scope_stats`` / ``enable_chip_swimlane``)
             are written per dispatch under
@@ -1705,6 +1710,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     claim_program_mode()
 
     runtime_env = _ring_config.build_runtime_env(config)
+    heap_ring_size = config.l3_heap_ring_size if config is not None else None
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
@@ -1755,6 +1761,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 compiled.platform,
                 runtime_name,
                 num_sub,
+                heap_ring_size=heap_ring_size,
                 l2_transport=None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
@@ -2146,17 +2153,19 @@ class DistributedWorker(Worker):
             self._num_sub = num_sub
             self._enable_sdma = enable_sdma
             self._next_persistent_index = len(programs)
+            self._ring_config = _ring_config.snapshot(config)
             self._w = _construct_worker(
                 self.dc,
                 primary.platform,
                 runtime_name,
                 num_sub,
+                heap_ring_size=self._ring_config.l3_heap_ring_size if self._ring_config is not None else None,
                 disable_pgo=disable_pgo,
                 startup_timeout_s=startup_timeout_s,
                 l2_transport="mailbox" if inherited else l2_transport,
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
-            self._register_and_start_worker(loaded, config, disabled_names)
+            self._register_and_start_worker(loaded, disabled_names)
             self._root = _RootOrchestration(self._w)
 
             # ``Worker.init()`` eagerly starts the chip/sub-worker hierarchy, so
@@ -2212,7 +2221,6 @@ class DistributedWorker(Worker):
     def _register_and_start_worker(
         self,
         loaded: Sequence[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]],
-        config: RunConfig | None,
         disable_pgo_for: frozenset[str],
     ) -> None:
         """Publish all callables before the shared worker starts its children."""
@@ -2227,7 +2235,6 @@ class DistributedWorker(Worker):
             self._states[prog]["sub_ids"] = sub_ids
             self._states[prog]["chip_cids"] = chip_cids
 
-        self._ring_config = _ring_config.snapshot(config)
         runtime_env = _ring_config.build_runtime_env(self._ring_config)
         claim_program_mode()
         _init_local_worker(self._w, runtime_env)
@@ -3459,7 +3466,7 @@ class DistributedWorker(Worker):
                 f"got {len(args) - 1}"
             )
 
-        _ring_config.check_compatible(self._ring_config, config)
+        _ring_config.check_l3_compatible(self._ring_config, config)
         frame, dispatch_id = self._next_dispatch_frame()
         call_config, capture_directory, two_pass_swimlane = self._prepare_dispatch_config(
             compiled, config, dispatch_id

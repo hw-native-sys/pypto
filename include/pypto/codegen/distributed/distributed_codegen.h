@@ -366,9 +366,6 @@ class DistributedCodegen : public CodegenBase {
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 
-  // The innermost loop in which a temporary can be reclaimed after each iteration.
-  std::unordered_set<const ir::ControlFlowBody*> allocation_scopes_;
-
   // Tuple-return support: maps (tuple_tmp_var_name, element_index) to the
   // actual Out/InOut parameter tensor local name.  Populated by
   // EmitCallToWorker when the callee has a TupleType return; consumed by

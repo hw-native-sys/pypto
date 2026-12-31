@@ -76,6 +76,20 @@ def check_compatible(initial: "RunConfig | None", requested: "RunConfig | None")
             )
 
 
+def check_l3_compatible(initial: "RunConfig | None", requested: "RunConfig | None") -> None:
+    """Check both the CHIP capacities and the L3 Worker's separate HOST heap."""
+    check_compatible(initial, requested)
+    if requested is None or requested.l3_heap_ring_size is None:
+        return
+    # Zero explicitly disables the HOST heap. Keep it distinct from an unset size.
+    expected = initial.l3_heap_ring_size if initial is not None else None
+    if requested.l3_heap_ring_size != expected:
+        raise ValueError(
+            f"l3_heap_ring_size is fixed at worker initialization. Expected {expected}, "
+            f"got {requested.l3_heap_ring_size}. Create a new worker to change its capacity."
+        )
+
+
 def capture_overrides(  # noqa: PLR0913
     *,
     platform: str,

@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""HOST scratch uses the current invocation and control-flow scope."""
+"""HOST scratch uses the current invocation and allocates only on executed paths."""
 
 from unittest.mock import MagicMock
 
@@ -98,7 +98,7 @@ def test_loop_carried_scratch_survives_the_iteration():
     assert dispatched == [args.tensor.return_value, *(b.tensor.return_value for b in buffers)]
 
 
-def test_conditional_scratch_uses_a_real_simpler_scope():
+def test_conditional_scratch_uses_the_run_scope():
     interface = pytest.importorskip("simpler.task_interface")
     from pypto import codegen, passes  # noqa: PLC0415
     from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
@@ -118,10 +118,9 @@ def test_conditional_scratch_uses_a_real_simpler_scope():
 
     def root(orch, args, config):
         tracked = MagicMock(wraps=orch)
-        tracked.scope.side_effect = orch.scope
-        tracked.alloc.side_effect = orch.alloc
         namespace["host"](tracked, args, config, callables={}, sub_ids={}, _keep=[], world_size=1)
-        seen.append((tracked.scope.call_count, tracked.alloc.call_count))
+        tracked.scope.assert_not_called()
+        seen.append(tracked.alloc.call_count)
 
     with Worker(
         WorkerSpec(3), platform="a2a3sim", runtime="tensormap_and_ringbuffer", transport="mailbox"
@@ -132,7 +131,7 @@ def test_conditional_scratch_uses_a_real_simpler_scope():
             args = interface.TaskArgs()
             args.add_scalar(count)
             worker.run(handle, args)
-    assert seen == [(0, 0), (1, 0), (4, 3)]
+    assert seen == [0, 0, 3]
 
 
 if __name__ == "__main__":

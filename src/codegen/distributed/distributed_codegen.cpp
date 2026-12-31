@@ -143,7 +143,6 @@ std::string DistributedCodegen::Generate(
   entry_func_ = nullptr;
   all_funcs_.clear();
   used_levels_.clear();
-  allocation_scopes_.clear();
   host_orch_var_defs_.clear();
   unwrap_hoisted_var_refs_ = false;
   tuple_element_tensors_.clear();
@@ -663,11 +662,7 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ir::ForStmtPtr& op) override { VisitLoop(op); }
-  void VisitStmt_(const ir::WhileStmtPtr& op) override { VisitLoop(op); }
-
   void VisitExpr_(const ir::CallPtr& op) override {
-    if (scope_ && ir::IsOp(op, "tensor.create")) allocation_scopes.insert(scope_);
     CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
@@ -682,24 +677,9 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   };
   std::unordered_map<const ir::Var*, Registration> registrations;
   bool has_spmd = false;
-  std::unordered_set<const ir::ControlFlowBody*> allocation_scopes;
   std::vector<std::vector<ir::VarPtr>> binding_tables;
 
  private:
-  // A descriptor yielded by a loop may refer to a slice or an alias of the
-  // allocation. Keep it in the enclosing scope through subsequent iterations.
-  const ir::ControlFlowBody* scope_ = nullptr;
-  template <typename T>
-  void VisitLoop(const T& op) {
-    const auto* outer = scope_;
-    if (std::all_of(op->iter_args_.begin(), op->iter_args_.end(),
-                    [](const auto& arg) { return ir::IsA<ir::ScalarType>(arg->GetType()); })) {
-      scope_ = op->body_.get();
-    }
-    IRVisitor::VisitStmt_(op);
-    scope_ = outer;
-  }
-
   template <typename T>
   void CollectDispatch(const T& op) {
     if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
@@ -718,7 +698,6 @@ bool DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   if (!func->body_) return false;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
-  allocation_scopes_ = std::move(collector.allocation_scopes);
 
   // Place each table immediately after its last registration. All handles are then live
   // in the owning domains, and repeated dispatches can share it across rank loops.
@@ -1335,13 +1314,9 @@ void DistributedCodegen::EmitLoop(const std::string& header, const std::vector<i
   EmitBindings(carries, seeds);
   emitter_.EmitLine(header);
   emitter_.IncreaseIndent();
-  const bool scoped = allocation_scopes_.count(body.get());
-  if (scoped) {
-    emitter_.EmitLine("with orch.scope():");
-    emitter_.IncreaseIndent();
-  }
+  // HOST allocations belong to the Run. Loop structure alone cannot establish
+  // when a descriptor or one of its aliases is safe to release.
   EmitRegion(body, carries);
-  if (scoped) emitter_.DecreaseIndent();
   emitter_.DecreaseIndent();
   EmitBindings(results, std::vector<ir::ExprPtr>(args.begin(), args.end()));
 }

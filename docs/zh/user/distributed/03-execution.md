@@ -48,7 +48,9 @@ worker.run(entry, args)
 
 在初始化 Worker 前创建共享 CPU 存储，保留注册和参数存储直到运行结束。
 HOST 入口只解包一次 `TaskArgs`。HOST 中的 `pl.create_tensor` 在执行到该语句时分配临时存储，
-可用于分支和循环，形状可以依赖本次调用。请先写入数据再读取，存储由 Simpler 回收。
+可用于分支和循环，形状可以依赖本次调用。请先写入数据再读取。所有迭代共用本次 Run 的
+隐式作用域。自行创建 Simpler Worker 时，可通过 `heap_ring_size` 指定每个环的字节数，
+应计入各轮迭代的分配总量。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
@@ -141,7 +143,8 @@ A3 Host 窗口及使用 SDMA 或 RDMA 工作区的通信域要求在实卡上使
 mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量或 Host 指针，并显式指定字节数。
 
 - **`config`** 为同一 Worker 上的所有程序设置[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)。
-  将 `RunConfig` 传给 `compiled.prepare`。后续派发可省略容量字段或重复传入相同值。
+  将 `RunConfig` 传给 `compiled.prepare`，用 `l3_heap_ring_size` 设置 HOST 临时张量堆容量，
+  用 `ring_heap` 设置 CHIP 输出堆容量。后续派发可省略容量字段或重复传入相同值。
   修改容量需重新准备 Worker。诊断和 Calendar 模式在派发时指定。
 - **`disable_pgo=True`** 在 A5 真机或仿真的 `host_build_graph` 运行时上为整个 Worker
   关闭 Calendar 缓存和训练。读取 HOST 控制张量时，缓存默认仍然开启。

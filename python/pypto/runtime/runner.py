@@ -373,13 +373,17 @@ class RunConfig:
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
             A zero entry selects the runtime default for that ring.
-        ring_heap: Worker output heap in bytes per ring. Each size must be
+        ring_heap: CHIP output heap in bytes per ring. Each size must be
             a multiple of 1024 in ``[1024, UINT64_MAX]``. Accepts the same
             scalar or four-entry form as ``ring_task_window``.
         ring_dep_pool: Worker dependency-edge capacity per ring in
             ``[4, INT32_MAX]``. Accepts the same forms as ``ring_task_window``.
             Set ring sizes when creating a worker or on a one-shot call.
             Later calls can omit them or repeat the same sizes.
+        l3_heap_ring_size: Bytes per HOST heap ring for L3 workers, including
+            HOST ``pl.create_tensor`` allocations. One unsigned 64-bit integer
+            applies to every ring. ``None`` uses Simpler's default and ``0``
+            disables the heap. Set it at worker creation or on a one-shot call.
         distributed_config: Optional L3 distributed-execution config, consumed
             only on the ``@pl.jit`` path. When set, it is forwarded to
             ``ir.compile()`` (via :meth:`RunConfig.compile_kwargs`)
@@ -446,6 +450,7 @@ class RunConfig:
     ring_task_window: int | list[int] | tuple[int, ...] | None = None
     ring_heap: int | list[int] | tuple[int, ...] | None = None
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
+    l3_heap_ring_size: int | None = None
     cache_config: CacheConfig | None = None
     distributed_config: "DistributedConfig | None" = None
     analyze_auto_scopes_for_deps: bool = False
@@ -497,6 +502,7 @@ class RunConfig:
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
+            l3_heap_ring_size: int | None = ...,
             cache_config: CacheConfig | None = ...,
             distributed_config: "DistributedConfig | None" = ...,
             analyze_auto_scopes_for_deps: bool = ...,
@@ -551,16 +557,20 @@ class RunConfig:
     def _validate_ring_overrides(self) -> None:
         """Validate worker ring capacities (scalar or per-ring list).
 
-        Mirrors the constraints enforced by the runtime's
-        ``RuntimeEnv::validate()``. ``None`` means "unset" and is always allowed
-        (the runtime falls back to its own default).
+        The L3 HOST heap follows the Simpler Worker constructor contract.
+        The CHIP fields below follow ``RuntimeEnv::validate()``. ``None`` leaves
+        a capacity at its runtime default.
 
-        A scalar is broadcast to every ring. A list sizes each scope-depth ring
+        For CHIP fields, a scalar is broadcast to every ring. A list sizes each scope-depth ring
         independently and must have exactly ``_ring_config.RING_DEPTH`` entries; a ``0``
         list-entry leaves that ring at its runtime default — the same
         fall-through the runtime allows. Scalars do not accept ``0`` (use
         ``None`` to leave the whole field unset).
         """
+
+        size = self.l3_heap_ring_size
+        if size is not None and (type(size) is not int or not 0 <= size < 2**64):
+            raise ValueError(f"l3_heap_ring_size must be a non-negative uint64 byte count, got {size!r}")
 
         def _is_int(v: object) -> bool:
             # bool is an int subtype; reject it so True/False can't masquerade
@@ -686,6 +696,7 @@ class RunConfig:
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
+            l3_heap_ring_size=self.l3_heap_ring_size,
             dfx=self.dfx_options(),
         )
 
@@ -953,6 +964,7 @@ class RunOptions:
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
     calendar_pgo_mode: int | str = 0
+    l3_heap_ring_size: int | None = None
 
 
 @dataclass(frozen=True)

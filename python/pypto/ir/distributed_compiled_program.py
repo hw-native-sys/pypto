@@ -674,8 +674,9 @@ class DistributedCompiledProgram:
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Execute the distributed program via a Simpler L3 Worker.
 
-        The optional ``config`` sets the one-shot worker's ring capacities
-        (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) at startup. Its
+        The optional ``config`` sets the one-shot worker's HOST heap
+        (``l3_heap_ring_size``) and CHIP ring capacities (``ring_task_window``,
+        ``ring_heap``, ``ring_dep_pool``) at startup. Its
         runtime-diagnostic DFX flags (``enable_dump_args`` / ``enable_pmu`` /
         ``enable_dep_gen`` / ``enable_scope_stats`` / ``enable_chip_swimlane``) are
         written per dispatch under ``<output_dir>/dfx_outputs/rank{r}/d{k}/``
@@ -780,8 +781,9 @@ class DistributedCompiledProgram:
         through an owned POSIX shared-memory ``Buffer``.
 
         Args:
-            config: Optional :class:`~pypto.runtime.RunConfig` specifying the ring
-                capacities for this worker and every prepared program. Omitted
+            config: Optional :class:`~pypto.runtime.RunConfig` specifying the HOST
+                heap (``l3_heap_ring_size``) and CHIP ring capacities shared by
+                this worker and every prepared program. Omitted
                 sizes use Simpler defaults. Later dispatches may omit those
                 settings or repeat matching values. To change capacities, prepare
                 a new worker. Pass diagnostics and Calendar PGO mode at dispatch.

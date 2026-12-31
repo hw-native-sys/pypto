@@ -941,8 +941,23 @@ class TestWorkerRingSizing:
         with DistributedWorker(compiled) as rt:
             with pytest.raises(ValueError, match="ring_task_window"):
                 rt(config=RunConfig(ring_task_window=64))
+            with pytest.raises(ValueError, match="l3_heap_ring_size"):
+                rt(config=RunConfig(l3_heap_ring_size=0))
             patched_setup["make_call_config"].assert_not_called()
             patched_setup["submit_dispatch"].assert_not_called()
+
+    def test_prepared_l3_heap_is_fixed_across_programs(self, patched_setup):
+        first = _fake_compiled([], [])
+        second = _fake_compiled([], [])
+        config = RunConfig(l3_heap_ring_size=2 << 30)
+        with DistributedWorker([first, second], config=config) as rt:
+            config.l3_heap_ring_size = 0
+            with pytest.raises(ValueError, match="l3_heap_ring_size"):
+                rt.submit(first, config=config)
+            patched_setup["submit_dispatch"].assert_not_called()
+            rt.run(first)
+            rt.run(second, config=RunConfig(l3_heap_ring_size=2 << 30))
+        assert patched_setup["submit_dispatch"].call_count == 2
 
 
 class TestPreparedSwimlaneTwoPass:
@@ -1197,7 +1212,12 @@ class TestRuntimeEnvAtInit:
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         compiled = _fake_compiled([], [])
-        rc = RunConfig(ring_task_window=[64] * 4, ring_heap=[4096, 0, 8192, 0], ring_dep_pool=[256] * 4)
+        rc = RunConfig(
+            ring_task_window=[64] * 4,
+            ring_heap=[4096, 0, 8192, 0],
+            ring_dep_pool=[256] * 4,
+            l3_heap_ring_size=2 << 30,
+        )
         if one_shot:
             _execute_distributed(compiled, [], config=rc)
             patched_setup["dispatch"].assert_called_once()
@@ -1207,12 +1227,15 @@ class TestRuntimeEnvAtInit:
                 rt()
             patched_setup["submit_dispatch"].assert_called_once()
 
+        # HOST capacity goes to the root constructor before CHIP startup.
+        assert patched_setup["construct"].call_args.kwargs["heap_ring_size"] == 2 << 30
         init = patched_setup["worker"].init
         init.assert_called_once()
         env = init.call_args.kwargs["runtime_env"]
         assert env.ring_task_window == [64] * 4
         assert env.ring_heap == [4096, 0, 8192, 0]
         assert env.ring_dep_pool == [256] * 4
+        assert not hasattr(env, "heap_ring_size")
         patched_setup["make_call_config"].assert_called_once()
 
 
@@ -2366,6 +2389,11 @@ class TestWorkerConstruction:
     def test_forwards_disable_pgo_to_simpler_worker(self, worker_cls):
         _construct_worker(DistributedConfig(device_ids=[0]), "a5", "host_build_graph", 0, disable_pgo=True)
         assert worker_cls.call_args.kwargs["disable_pgo"] is True
+
+    @pytest.mark.parametrize("size", [0, 2 << 30])
+    def test_forwards_host_heap_including_explicit_zero(self, worker_cls, size):
+        _construct_worker(DistributedConfig(), "a2a3sim", "host_build_graph", 0, heap_ring_size=size)
+        assert worker_cls.call_args.kwargs["heap_ring_size"] == size
 
     def test_forwards_startup_timeout_to_simpler_worker(self, worker_cls, fake_worker_spec):
         # Device order determines rank assignment. Additional CPU workers follow the devices.

@@ -1,9 +1,10 @@
 # Worker 的环形缓冲区定容（Worker Ring Sizing）
 
-Worker 在初始化时确定环形缓冲区（ring）的容量。PyPTO 将
-[`RunConfig`](../../../python/pypto/runtime/runner.py) 的三个容量字段通过
+Worker 在启动时确定环形缓冲区（ring）的容量。PyPTO 将
+[`RunConfig`](../../../python/pypto/runtime/runner.py) 的三个 CHIP 容量字段通过
 `Worker.init(runtime_env=...)` 传给 Simpler。Simpler 复制 `RuntimeEnv`，
 按需分配存储。同一个分布式 Worker 下的所有程序和芯片 Worker 共用这组容量。
+L3 Worker 在构造时单独设置 HOST 堆的大小。
 
 ## 在哪里设置容量
 
@@ -21,7 +22,7 @@ Worker 在初始化时确定环形缓冲区（ring）的容量。PyPTO 将
 程序仍可通过 `CallConfig` 在每次派发时设置 [DFX 诊断](03-runtime-dfx.md)
 和 Calendar PGO 模式。即时执行内核的每次提交都使用 `pypto.torch.init` 指定的设置。
 
-## 字段与校验
+## CHIP 字段与校验
 
 | `RunConfig` 字段 | 每个环的计量单位 | 有效非零值 |
 | ---------------- | ---------------- | ---------- |
@@ -55,6 +56,27 @@ with ChipWorker(config=cfg) as worker:
 
 通过 `CompiledProgram.from_dir(...)` 一次性重放时可以换用另一组容量，无需重新编译。
 板端泳道图采集所用的依赖捕获子进程与设备执行使用相同的容量。
+
+## 设置 L3 HOST 堆容量
+
+`RunConfig(l3_heap_ring_size=2 << 30)` 将每个 HOST 堆环的容量设为 2 GiB。
+PyPTO 将该值传给 Simpler 根 Worker 的构造参数 `heap_ring_size`。该参数只接受一个
+64 位无符号整数，单位为字节。`None` 使用 Simpler 默认值（当前每个环为 1 GiB），
+`0` 禁用该堆。CHIP 的 `ring_heap` 设置不影响 HOST 分配。
+
+HOST 的 `pl.create_tensor` 分配共用本次 Run 的隐式作用域。估算堆容量时应计入所有
+实际执行的迭代。例如，连续分配五次 256 MiB，所在环至少需要 1.25 GiB。还需为
+其他存活的分配和可能重叠的 Run 预留空间。
+
+```python
+from pypto.runtime import RunConfig
+
+cfg = RunConfig(l3_heap_ring_size=2 << 30)
+compiled(*args, config=cfg)
+
+with compiled.prepare(config=cfg) as worker:
+    worker.run(compiled, *args)
+```
 
 ## 共享 L3 Worker
 

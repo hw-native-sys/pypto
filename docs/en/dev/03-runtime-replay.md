@@ -238,11 +238,11 @@ default to `TensorArgType.INPUT`. Each HOST invocation builds fresh task argumen
 
 The `tensor.create` handler emits `orch.alloc(shape, dtype).tensor(shape, dtype)`
 at the original assignment. The shape can depend on the current invocation.
-A skipped branch allocates nothing. A loop with local allocations and only
-scalar carries opens `orch.scope()` per iteration. When a loop carries a
-descriptor, allocations stay in the enclosing scope so a later iteration or
-consumer can use its aliases. Simpler reclaims storage after the scope ends
-and all downstream consumers finish. Initialize any bytes that will be read.
+A skipped branch allocates nothing. HOST codegen leaves all loop iterations
+in the Run's implicit scope. Size the [L3 HOST heap](05-runtime-ring-sizing.md)
+for the sum of the allocations on the executed path, including repeated
+allocations in a loop. Simpler can reclaim storage once the scope ends and
+downstream consumers finish. Initialize any bytes that will be read.
 
 Within one HOST invocation, external windows with the same owner instance,
 domain ID and generation share a domain handle and a worker-to-rank map.

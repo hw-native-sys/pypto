@@ -106,7 +106,8 @@ def test_host_orch_allocates_within_while_iteration():
             self.chip(x, worker=0)
 
     source = _lower(Prog, convert_to_ssa=True)
-    assert source.index("while ") < source.index("with orch.scope():") < source.index("orch.alloc(")
+    assert source.index("while ") < source.index("orch.alloc(")
+    assert "orch.scope(" not in source
     assert "yield " not in source
     compile(source, "<host_orch>", "exec")
 
