@@ -24,9 +24,10 @@ from pypto.backend.pto_backend import (
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 
-def _roundtrip(lanes="BOTH", merge="OR", *, depth=2, credit=True):
+def _roundtrip(lanes="BOTH", merge="OR", *, depth=2, credit=True, stage=None, reuse=False):
     request = f"pl.CtrlPipe(aivs=pl.CtrlAivs.{lanes}, merge=pl.CtrlMerge.{merge}, enable_backward={credit})"
     reply = f"pl.CtrlPipe(aivs=pl.CtrlAivs.{lanes}, enable_backward={credit})"
+    loop = "pl.range(4)" if stage is None else f"pl.pipeline(4, stage={stage})"
     return pl.parse_program(f"""
 @pl.program
 class Control:
@@ -36,7 +37,7 @@ class Control:
                                peer_func="vec", ctrl={request})
         pl.aic_initialize_pipe(id=21, dir_mask=1, slot_num={depth}, channel="rsp",
                                peer_func="vec", ctrl={reply})
-        for i in pl.range(4):
+        for i in {loop}:
             msg = pl.tpop_ctrl_from_aiv(id=20)
             {"pl.tfree_ctrl_to_aiv(id=20)" if credit else ""}
             pl.tpush_ctrl_to_aiv(msg, id=21)
@@ -49,7 +50,7 @@ class Control:
                                peer_func="cube", ctrl={reply})
         pl.aiv_initialize_pipe(id=7, dir_mask=2, slot_num={depth}, channel="req",
                                peer_func="cube", ctrl={request})
-        for i in pl.range(4):
+        for i in {loop}:
             word = pl.read(src, [i])
             pl.tpush_ctrl_to_aic(word, id=7)
             unused = pl.tpop_ctrl_from_aic(id=8)
@@ -66,6 +67,7 @@ class Control:
     def main(
         self, src: pl.Tensor[[4], pl.UINT32], out: pl.Out[pl.Tensor[[4], pl.UINT32]]
     ) -> pl.Tensor[[4], pl.UINT32]:
+        {"out = self.cube(out)" if reuse else ""}
         return self.paired(src, out)
 """)
 
@@ -84,7 +86,9 @@ def _generate(program, *, dual=True):
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_ctrl_roundtrip(ascend_backend):
     program = _roundtrip()
-    assert _extract_peer_function_names(program.get_function("cube")) == ["vec"]
+    cube = program.get_function("cube")
+    assert cube is not None
+    assert _extract_peer_function_names(cube) == ["vec"]
     ir.assert_structural_equal(program, pl.parse_program(program.as_python()))
     source = _generate(program)
     assert source.count("#pto.ctrl_pipe<payload = i32") == 4
@@ -95,6 +99,30 @@ def test_ctrl_roundtrip(ascend_backend):
     assert " : ui32 to i32" in source
     assert " : i32 to ui32" in source
     assert "slot_size" not in source
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("stage", [1, 3])
+def test_pipeline_keeps_ctrl_order(ascend_backend, stage):
+    source = _generate(_roundtrip(stage=stage))
+    for peer in ("aic", "aiv"):
+        push = f"pto.tpush_to_{peer}"
+        pop = f"pto.tpop_from_{peer}"
+        free = f"pto.tfree_from_{peer}"
+        assert source.count(push) == source.count(pop) == source.count(free) == 1
+        assert source.index(pop) < source.index(free)
+    assert source.index("pto.tpush_to_aic") < source.index("pto.tpop_from_aic")
+    assert source.index("pto.tfree_from_aiv") < source.index("pto.tpush_to_aiv")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_ctrl_group_adapters_rebind_peers(ascend_backend):
+    program = passes.convert_to_ssa()(_roundtrip(reuse=True))
+    expanded = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(program))
+    first, second = _build_group_mapping(expanded)[0]["paired"]
+    assert {first.name, second.name}.isdisjoint({"cube", "vec"})
+    assert _extract_peer_function_names(first) == [second.name]
+    assert _extract_peer_function_names(second) == [first.name]
 
 
 @pytest.mark.usefixtures("ascend_backend")
@@ -147,6 +175,46 @@ def _assemble_control(source, tmp_path):
             pytest.skip("PTOAS predates the A5 control FIFO frontend")
         raise
     return cpp.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("credit", [True, False])
+@pytest.mark.parametrize(("producer", "consumer", "direction"), [("aiv", "aic", 2), ("aic", "aiv", 1)])
+def test_ctrl_while_refreshes_and_releases_each_test(
+    ascend_backend, credit, producer, consumer, direction, tmp_path
+):
+    policy = f"pl.CtrlPipe(aivs=pl.CtrlAivs.AIV0, enable_backward={credit})"
+    program = pl.parse_program(f"""
+@pl.program
+class Poll:
+    @pl.function(type=pl.FunctionType.{consumer.upper()})
+    def receive(self, out: pl.Out[pl.Tensor[[4], pl.UINT32]]) -> pl.Tensor[[4], pl.UINT32]:
+        pl.{consumer}_initialize_pipe(id=20, dir_mask={direction}, slot_num=1, channel="req",
+                             peer_func="send", ctrl={policy})
+        while pl.tpop_ctrl_from_{producer}(id=20) != pl.const(0, pl.UINT32):
+            pl.write(out, [0], pl.const(1, pl.UINT32))
+        return out
+
+    @pl.function(type=pl.FunctionType.{producer.upper()})
+    def send(self, src: pl.Tensor[[4], pl.UINT32]):
+        pl.{producer}_initialize_pipe(id=7, dir_mask={direction}, slot_num=1, channel="req",
+                             peer_func="receive", ctrl={policy})
+        pl.tpush_ctrl_to_{consumer}(pl.const(0, pl.UINT32), id=7)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(
+        self, src: pl.Tensor[[4], pl.UINT32], out: pl.Out[pl.Tensor[[4], pl.UINT32]]
+    ) -> pl.Tensor[[4], pl.UINT32]:
+        self.send(src)
+        return self.receive(out)
+""")
+    source = _generate(program, dual=False)
+    before, body = source.split("scf.while")
+    for block in (before, body):
+        assert block.count(f"pto.tpop_from_{producer}") == 1
+        assert block.count(f"pto.tfree_from_{producer}") == int(credit)
+    _assemble_control(source, tmp_path)
 
 
 @pytest.mark.ptoas_compile
@@ -206,8 +274,6 @@ def test_ctrl_with_tile_fifo(ascend_backend, tmp_path):
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
-            data = pl.reserve_buffer(name="data", size=2048, base=4096)
-            pl.aiv_initialize_pipe(data, dir_mask=1, slot_size=1024, slot_num=2)
             pl.aiv_initialize_pipe(
                 id=1,
                 dir_mask=2,
@@ -216,6 +282,8 @@ def test_ctrl_with_tile_fifo(ascend_backend, tmp_path):
                 peer_func="cube",
                 ctrl=pl.CtrlPipe(aivs=pl.CtrlAivs.AIV0),
             )
+            data = pl.reserve_buffer(name="data", size=2048, base=4096)
+            pl.aiv_initialize_pipe(data, dir_mask=1, slot_size=1024, slot_num=2)
             tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
             out = pl.store(tile, [0, 0], out)
             pl.tfree_to_aic(tile)
@@ -223,6 +291,8 @@ def test_ctrl_with_tile_fifo(ascend_backend, tmp_path):
             return out
 
     lowered = PassManager(OptimizationStrategy.Default).run_passes(Mixed)
+    vec = lowered.get_function("vec")
+    assert vec is not None and vec.attrs["dual_aiv_dispatch"]
     source = codegen.PTOCodegen().generate(lowered, emit_source_loc=False)
     assert "slot_size = 1024" in source and 'channel = "ack"' in source
     result = _assemble_control(source, tmp_path)

@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/utils/pipeline_origin.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 
 namespace pypto {
 namespace ir {
@@ -260,7 +261,7 @@ class SkewCrossCoreMutator : public IRMutator {
 
   ExprPtr VisitExpr_(const CallPtr& op) override {
     // FIFO publication and release must stay ordered with payload stores and loads.
-    if (op_predicates::IsGmFifoEntryOp(op) || IsOp(op, "system.set_intra_block") ||
+    if (IsControlPipeOp(op) || op_predicates::IsGmFifoEntryOp(op) || IsOp(op, "system.set_intra_block") ||
         IsOp(op, "system.wait_intra_block") || IsOp(op, "system.set_quant_scalar") ||
         IsOp(op, "system.set_quant_vector")) {
       ++ordered_effect_count_;

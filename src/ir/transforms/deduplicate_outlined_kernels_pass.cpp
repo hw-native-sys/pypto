@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/call_shape_binding.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 #include "utils/bounded_kernel_index.h"
 #include "utils/structural_inspection.h"
 
@@ -44,12 +45,6 @@ namespace pypto::ir {
 namespace {
 using structural_comparison_detail::Inspection;
 using Names = std::map<std::string, std::string>;
-
-bool IsPeerReference(const OpPtr& op) {
-  return As<Op>(op) &&
-         (IsOp(op, "system.import_peer_buffer") || IsOp(op, "system.aic_initialize_ctrl_pipe") ||
-          IsOp(op, "system.aiv_initialize_ctrl_pipe"));
-}
 
 // Callee replacement does not change arguments or caller-coordinate result types.
 // Memoization keeps shared expression DAGs shared during the single rewrite.

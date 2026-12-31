@@ -869,7 +869,7 @@ class CtrlPipe:
     def __post_init__(self) -> None:
         _check_enum(self.aivs, CtrlAivs, "aivs", "CtrlPipe")
         _check_enum(self.merge, CtrlMerge, "merge", "CtrlPipe")
-        if not isinstance(self.enable_forward, bool) or not isinstance(self.enable_backward, bool):
+        if type(self.enable_forward) is not bool or type(self.enable_backward) is not bool:
             raise TypeError("CtrlPipe sync options must be bool")
 
 
@@ -889,7 +889,7 @@ def _initialize_pipe(  # noqa: PLR0913
     ptoas_buffer_id_sync: bool,
     nosplit: bool | None,
     acc_push_epilogue: dict[str, str] | None,
-    ctrl: CtrlPipe | None,
+    ctrl: object,
     channel: str | None,
     peer_func: str | None,
     span: Span,

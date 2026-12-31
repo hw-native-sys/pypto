@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <sstream>

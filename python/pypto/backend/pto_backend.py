@@ -59,7 +59,7 @@ from pypto._target import runtime_implementation_name
 from pypto.backend import driver
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
 from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
-from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
+from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER, format_ptoas_diagnostic
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
 from pypto.backend._ptoas_config import get_ptoas_timeout as _get_ptoas_timeout
 from pypto.backend._ptoas_fp4 import check_native_fp4_mx_support, uses_native_fp4_mx
@@ -268,11 +268,7 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
-        # The first supporting master and the preceding release both identify as 0.86.
-        if ("initialize_pipe'" in detail and "unexpected keyword 'channel'" in detail) or (
-            "unknown attribute" in detail and "ctrl_pipe" in detail
-        ):
-            detail += "\nA5 control FIFO requires PTOAS with commit 9c9fc3407d87. Set PTOAS_ROOT accordingly."
+        detail = format_ptoas_diagnostic(detail)
         raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 

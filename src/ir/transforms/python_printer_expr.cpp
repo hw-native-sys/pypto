@@ -1161,8 +1161,10 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     need_comma = true;
   }
   for (const auto& [key, value] : op->kwargs_) {
-    if (ctrl_init && (key == "aivs" || key == "merge" || key == "enable_forward" || key == "enable_backward"))
+    if (ctrl_init &&
+        (key == "aivs" || key == "merge" || key == "enable_forward" || key == "enable_backward")) {
       continue;
+    }
     if (key == "as_ptr" && (IsOp(op, "system.reserve_buffer") || IsOp(op, "system.import_peer_buffer"))) {
       continue;
     }

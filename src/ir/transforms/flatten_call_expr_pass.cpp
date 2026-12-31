@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 
 namespace pypto {
 namespace ir {
@@ -49,7 +50,7 @@ class PollLoadFinder : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     // A cached read also observes the loop-carried descriptor on each test.
     // Hoisting it would hide a stale read after a bypass write in the body.
-    if (IsOp(call, "tensor.read")) found = true;
+    if (IsOp(call, "tensor.read") || IsControlPop(call)) found = true;
     if (!found) IRVisitor::VisitExpr_(call);
   }
 };
@@ -161,6 +162,16 @@ class FlattenCallExprMutator : public IRMutator {
 
  private:
   bool preserve_while_conditions_;
+  bool evaluating_poll_ = false;
+  std::unordered_map<int, bool> backward_sync_;
+
+  VarPtr BindPoll(const ExprPtr& condition) {
+    evaluating_poll_ = true;
+    auto result = BindToTemp(VisitExpr(condition));
+    evaluating_poll_ = false;
+    return result;
+  }
+
   int temp_var_counter_ = 0;
   std::unordered_map<const IterArg*, ExprPtr> condition_inputs_;
   std::vector<StmtPtr> pending_stmts_;
@@ -198,6 +209,17 @@ class FlattenCallExprMutator : public IRMutator {
   VarPtr BindToTemp(const ExprPtr& expr) {
     auto temp = std::make_shared<Var>(GenerateTempVarName(), expr->GetType(), expr->span_);
     pending_stmts_.push_back(std::make_shared<AssignStmt>(temp, expr, expr->span_));
+    // A condition-only pop has no user-visible handle. Return its credit in
+    // the same block, including the last test that never enters the body.
+    if (auto call = As<Call>(expr); evaluating_poll_ && call && IsControlPop(call)) {
+      auto sync = backward_sync_.find(call->GetKwarg<int>("id", 0));
+      if (sync != backward_sync_.end() && sync->second) {
+        const auto* name =
+            IsOp(call, "system.tpop_ctrl_from_aic") ? "system.tfree_ctrl_to_aic" : "system.tfree_ctrl_to_aiv";
+        auto release = OpRegistry::GetInstance().Create(name, {}, call->kwargs_, call->span_);
+        pending_stmts_.push_back(std::make_shared<EvalStmt>(release, call->span_));
+      }
+    }
     return temp;
   }
 
@@ -371,12 +393,12 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const WhileStmtPtr& op) {
     auto loop = MutableCopy(op);
     auto body = VisitControlFlowBody(op->body_);
     for (const auto& arg : op->iter_args_) condition_inputs_[arg.get()] = arg->initValue_;
-    auto first_test = BindToTemp(VisitExpr(new_condition));
+    auto first_test = BindPoll(new_condition);
     auto outer_pending = std::exchange(pending_stmts_, {});
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
       condition_inputs_[op->iter_args_[i].get()] = body->yield_values_[i];
     }
-    auto next_test = BindToTemp(VisitExpr(new_condition));
+    auto next_test = BindPoll(new_condition);
     condition_inputs_.clear();
     body = transform_utils::AppendInTrailingScope(body, pending_stmts_);
     pending_stmts_ = std::move(outer_pending);
@@ -554,6 +576,9 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const TupleGetItemExprPtr& op) {
 }
 
 ExprPtr FlattenCallExprMutator::VisitExpr_(const CallPtr& op) {
+  if (IsControlPipeInit(op->op_)) {
+    backward_sync_[op->GetKwarg<int>("id", 0)] = op->GetKwarg<bool>("enable_backward", true);
+  }
   std::vector<ExprPtr> new_args;
   bool changed = false;
 

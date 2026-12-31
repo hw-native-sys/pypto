@@ -545,10 +545,8 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
-**A5 scalar control FIFO (EmitC)**
-
-Use one unidirectional SSBUF FIFO per channel. Put the AIC and AIV functions in
-the same Group. Give each endpoint the other function's name in `peer_func`.
+For A5 scalar control messages (EmitC), use one unidirectional SSBUF FIFO per channel.
+Put the AIC and AIV functions in the same Group. Give each endpoint the other function's name in `peer_func`.
 The channel, direction, positive `slot_num` and policy must match. The `id` is
 local to the function. Omit buffer handles, `slot_size` and Tile options.
 OR and AND treat nonzero `pl.UINT32` words as true and return 0 or 1.
@@ -581,6 +579,9 @@ pl.tfree_ctrl_to_aiv(id=20)
   in FIFO order in the same basic block. With backward synchronization disabled,
   omit free and ensure the producer cannot overwrite unread words. With forward
   synchronization disabled, ensure the word is ready before pop.
+- A pop in a `while` condition consumes a fresh word on every test, including the
+  final false test. With backward synchronization enabled, the compiler releases
+  these words automatically. Do not free them in the loop body.
 
 Set `PTOAS_ROOT` to a build containing [A5 control pipes](https://github.com/hw-native-sys/PTOAS/commit/9c9fc3407d87f4c65b98e198d1843d38f8bf62dc).
 The pinned v0.85 and release v0.86 lack this feature.

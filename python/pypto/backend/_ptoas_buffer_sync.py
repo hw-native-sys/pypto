@@ -13,7 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from ._ptoas_config import get_ptoas_timeout
+from ._ptoas_config import format_ptoas_diagnostic, get_ptoas_timeout
 
 _BUFID = "--enable-bufid_sync"
 _PRIVATE_ADAPTER = re.compile(r"\s*private\s+@__pypto_(?:vf_[\w.$-]+_tile_adapter|simt_[\w.$-]+_adapter)\(")
@@ -29,7 +29,8 @@ def _emit_ir(binary: str, source: str, flags: list[str]) -> str:
         check=False,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"PTOAS could not establish manual Buffer-ID ownership: {result.stderr.strip()}")
+        detail = format_ptoas_diagnostic(result.stderr.strip() or result.stdout.strip())
+        raise RuntimeError(f"PTOAS could not establish manual Buffer-ID ownership: {detail}")
     return result.stdout
 
 

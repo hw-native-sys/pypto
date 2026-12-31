@@ -497,7 +497,7 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
-**A5 标量控制 FIFO（EmitC）**
+A5 标量控制 FIFO 通过 EmitC 后端传递控制消息。
 
 每个通道使用一个单向 SSBUF FIFO。将 AIC 与 AIV 函数放在同一个 Group 中，
 两端的 `peer_func` 分别填写对端函数名。通道名、方向、正整数 `slot_num` 和策略必须一致。
@@ -530,6 +530,8 @@ pl.tfree_ctrl_to_aiv(id=20)
 - `enable_forward` 和 `enable_backward` 默认开启。每次 pop 后在同一基本块内按 FIFO 顺序释放一次。
   关闭反向同步时省略 free，调用方须保证生产者不会覆盖未读消息。
   关闭正向同步时须自行保证 pop 前消息已就绪。
+- 在 `while` 条件中使用 pop 时，每次判断都会消费一个新值，包括最后一次条件为假的判断。
+  开启反向同步后，编译器会自动释放这些槽位，无需在循环体中手动释放。
 
 将 `PTOAS_ROOT` 指向包含 [A5 控制通道](https://github.com/hw-native-sys/PTOAS/commit/9c9fc3407d87f4c65b98e198d1843d38f8bf62dc) 的构建。
 当前固定的 v0.85 和已发布的 v0.86 均未包含该功能。

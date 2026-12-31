@@ -54,6 +54,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/control_pipe.h"
 
 namespace pypto {
 namespace ir {
@@ -325,8 +326,9 @@ CallPtr RebuildLane1CallWithZeroValidShape(const CallPtr& call, const ExprReplac
 
 bool IsNoSplitSharedPipeSetupCall(const CallPtr& call) {
   if (!call || !call->op_) return false;
-  return IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer") ||
-         IsOp(call, "system.aiv_initialize_pipe") || IsOp(call, "system.aic_initialize_pipe");
+  return IsControlPipeInit(call->op_) || IsOp(call, "system.reserve_buffer") ||
+         IsOp(call, "system.import_peer_buffer") || IsOp(call, "system.aiv_initialize_pipe") ||
+         IsOp(call, "system.aic_initialize_pipe");
 }
 
 struct NoSplitSharedPrefix {

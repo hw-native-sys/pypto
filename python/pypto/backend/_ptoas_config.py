@@ -27,3 +27,13 @@ def get_ptoas_timeout() -> int:
     if timeout <= 0:
         raise ValueError(f"{PTOAS_TIMEOUT_ENV} must be a positive integer in seconds, got {value!r}")
     return timeout
+
+
+def format_ptoas_diagnostic(detail: str) -> str:
+    """Explain missing control FIFO syntax in both preflight and final assembly."""
+    # The first supporting master and the preceding release both identify as 0.86.
+    if ("initialize_pipe'" in detail and "unexpected keyword 'channel'" in detail) or (
+        "unknown attribute" in detail and "ctrl_pipe" in detail
+    ):
+        detail += "\nA5 control FIFO requires PTOAS with commit 9c9fc3407d87. Set PTOAS_ROOT accordingly."
+    return detail
