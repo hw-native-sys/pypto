@@ -84,6 +84,9 @@ class OpParser:
         self.services = services
         # Buffer metadata registry for reserve_buffer().base attribute access
         self.buffer_meta: dict[str, dict[str, Any]] = {}
+        # Ptr vars produced by printer-emitted pl.tile.alloc(...); allowed in
+        # initialize_pipe so normalized IR round-trips while user pl.Ptr stays rejected.
+        self.printed_tile_alloc_ptrs: set[int] = set()
 
     def parse_mx_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Use the same Tensor/Tile wrappers as the top-level MX aliases."""
@@ -697,6 +700,12 @@ class OpParser:
         if isinstance(value.value, ast.Name):
             meta = self.buffer_meta.get(value.value.id)
             if meta is not None and value.attr in meta:
+                if value.attr == "base":
+                    # Preserve the SSA handle rather than folding to an integer so
+                    # normalization keeps the link to reserve_buffer / import_peer_buffer.
+                    buf_var = self.services.scope_manager.lookup_var(value.value.id)
+                    if isinstance(buf_var, ir.Expr) and isinstance(buf_var.type, ir.ScalarType):
+                        return buf_var
                 return meta[value.attr]
             tensor = self.services.scope_manager.lookup_var(value.value.id)
             if (
@@ -792,6 +801,46 @@ class OpParser:
             raise InvalidOperationError(f"pl.system.{func.attr}: {exc}", span=span) from exc
         return self.attrs.attach_op_attrs(result, attrs)
 
+    def record_ptr_binding(self, target: ir.Var, value: ir.Expr) -> None:
+        """Keep the allocation origin across Ptr copies and drop it on reassignment."""
+        if not isinstance(target.type, ir.PtrType):
+            return
+        if (isinstance(value, ir.Call) and value.op.name == ir.get_op("tile.alloc").name) or (
+            isinstance(value, ir.Var) and value.unique_id in self.printed_tile_alloc_ptrs
+        ):
+            self.printed_tile_alloc_ptrs.add(target.unique_id)
+        else:
+            self.printed_tile_alloc_ptrs.discard(target.unique_id)
+
+    def _extract_printed_pipe_ptrs(
+        self, op_name: str, args: list[object], kwargs: dict[str, Any]
+    ) -> dict[int, ir.Var]:
+        """Swap printer-emitted tile.alloc Ptr vars out of initialize_pipe during validation."""
+        printed_pipe_ptrs: dict[int, ir.Var] = {}
+        if op_name not in ("aic_initialize_pipe", "aiv_initialize_pipe") or not self.printed_tile_alloc_ptrs:
+            return printed_pipe_ptrs
+        for idx, key in enumerate(("c2v_consumer_buf", "v2c_consumer_buf")):
+            if idx < len(args):
+                val = args[idx]
+                if isinstance(val, ir.Var) and val.unique_id in self.printed_tile_alloc_ptrs:
+                    printed_pipe_ptrs[idx] = val
+                    args[idx] = 1
+            elif key in kwargs:
+                val = kwargs[key]
+                if isinstance(val, ir.Var) and val.unique_id in self.printed_tile_alloc_ptrs:
+                    printed_pipe_ptrs[idx] = val
+                    kwargs[key] = 1
+        return printed_pipe_ptrs
+
+    @staticmethod
+    def _restore_printed_pipe_ptrs(result: Any, printed_pipe_ptrs: dict[int, ir.Var], span: ir.Span) -> Any:
+        if not printed_pipe_ptrs or not isinstance(result, ir.Call):
+            return result
+        call_args = list(result.args)
+        for idx, ptr_var in printed_pipe_ptrs.items():
+            call_args[idx] = ptr_var
+        return ir.create_op_call(result.op.name, call_args, result.kwargs, span)
+
     def dispatch_op(
         self,
         module: Any,
@@ -841,6 +890,9 @@ class OpParser:
         for index, arg in enumerate(call.args):
             if expression_args or index in expression_arg_indices:
                 args.append(self.callbacks.expression(arg))
+            elif op_name in ("aic_initialize_pipe", "aiv_initialize_pipe") and index < 2:
+                # Buffer handles use the keyword semantics, including None and .base.
+                args.append(self.parse_op_value(arg))
             elif index == inferred_index:
                 args.append(self.parse_op_value(arg, infer_dtype=True))
             else:
@@ -853,12 +905,15 @@ class OpParser:
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)
         span = self.services.span_tracker.get_span(call)
+        printed_pipe_ptrs = self._extract_printed_pipe_ptrs(op_name, args, kwargs)
         if module_name == "pl" and any(
             isinstance(arg, ir.Expr) and isinstance(arg.type, ir.RegType) for arg in (*args, *kwargs.values())
         ):
             self.regions.require_reg_scope(span)
         try:
-            result = invoke_dsl(op_func, args, kwargs, span)
+            result = self._restore_printed_pipe_ptrs(
+                invoke_dsl(op_func, args, kwargs, span), printed_pipe_ptrs, span
+            )
             if module_name == "pl" and isinstance(result, ir.Expr) and isinstance(result.type, ir.RegType):
                 self.regions.require_reg_scope(span)
             if preserve_omitted_kwargs and isinstance(result, ir.Call):
@@ -1119,10 +1174,16 @@ class OpParser:
         # - `pinned`: author-declared allocation isolated from compiler packing
         # - `shared_id`: canonical `<group>::<base>` id linking cross-core allocs
         # - `is_remote`: proxy alloc aliasing a peer core's physical SRAM
+        # - `fixed_base`: legacy reserve_buffer(base=X >= 0) placement constraint
+        # - `addr`: physical byte address assigned by AllocateMemoryAddr
+        # - `peer_func`: peer owner function name for remote FIFO/reserved-Mat proxy
         span = self.services.span_tracker.get_span(call)
         kwargs: dict[str, Any] = {}
         for keyword in call.keywords:
-            if keyword.arg in ("shared_id", "is_remote") and op_name != "tile.alloc":
+            if (
+                keyword.arg in ("shared_id", "is_remote", "fixed_base", "addr", "peer_func")
+                and op_name != "tile.alloc"
+            ):
                 raise InvalidOperationError(
                     f"{op_name} in printed IR accepts no keyword argument '{keyword.arg}'",
                     span=span,
@@ -1134,17 +1195,29 @@ class OpParser:
                         span=span,
                     )
                 kwargs[keyword.arg] = keyword.value.value
-            elif keyword.arg == "shared_id":
+            elif keyword.arg in ("shared_id", "peer_func"):
                 if not (
                     isinstance(keyword.value, ast.Constant)
                     and isinstance(keyword.value.value, str)
                     and keyword.value.value
                 ):
                     raise InvalidOperationError(
-                        f"{op_name} 'shared_id' must be a non-empty string literal",
+                        f"{op_name} '{keyword.arg}' must be a non-empty string literal",
                         span=span,
                     )
-                kwargs["shared_id"] = keyword.value.value
+                kwargs[keyword.arg] = keyword.value.value
+            elif keyword.arg in ("fixed_base", "addr"):
+                if not (
+                    isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, int)
+                    and not isinstance(keyword.value.value, bool)
+                    and keyword.value.value >= 0
+                ):
+                    raise InvalidOperationError(
+                        f"{op_name} '{keyword.arg}' must be a non-negative int literal",
+                        span=span,
+                    )
+                kwargs[keyword.arg] = keyword.value.value
             else:
                 raise InvalidOperationError(
                     f"{op_name} in printed IR accepts no keyword argument '{keyword.arg}'",

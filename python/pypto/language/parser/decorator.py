@@ -1503,7 +1503,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         external_functions[ext_name] = ext_func
 
             ordered = _order_function_defs_by_dependencies(func_defs, closure_vars)
-            method_names = bindings.bind(ordered, parse_method)
+            method_names = bindings.bind(ordered, parse_method, gvar_to_func)
             for caller_level, target, span, has_worker in pending_placements:
                 validate_placement_callee(caller_level, gvar_to_func[target], span, has_worker=has_worker)
 

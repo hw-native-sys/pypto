@@ -46,6 +46,9 @@ def alloc(
     pinned: bool = False,
     shared_id: str | None = None,
     is_remote: bool = False,
+    fixed_base: int | None = None,
+    addr: int | None = None,
+    peer_func: str | None = None,
 ) -> Ptr:
     """Stub for the internal ``tile.alloc`` IR operation.
 
@@ -77,6 +80,12 @@ def alloc(
         is_remote: True when this alloc is a proxy aliasing a peer core's
             physical SRAM (matched via ``shared_id``) rather than reserving
             local memory.
+        fixed_base: Optional fixed byte address constraint from legacy
+            ``reserve_buffer(base=X >= 0)``.
+        addr: Optional physical byte address assigned by ``AllocateMemoryAddr``
+            under PyPTO / DSA-RP planning.
+        peer_func: Optional peer owner function name for ``is_remote=True``
+            allocations that emit ``pto.import_reserved_buffer``.
 
     Returns:
         ``Ptr`` facade wrapping the detached ``tile.alloc`` Call.
@@ -86,11 +95,22 @@ def alloc(
         _ir_core.ConstInt(memory_space.value, DataType.INDEX, span),
         _ir_core.ConstInt(size, DataType.INDEX, span),
     ]
-    # ``pinned`` rides only when set: the C++ planners and the printer omit it
-    # for ordinary (unpinned) allocations, and structural comparison treats the
-    # kwarg as significant — emitting ``pinned=False`` unconditionally made every
-    # traced alloc unequal to its C++-synthesized counterpart.
-    alloc_kwargs = {"pinned": True} if pinned else {}
+    # Optional attributes ride only when set: the C++ planners and the printer
+    # omit defaults for ordinary allocations, and structural comparison treats
+    # kwargs as significant.
+    alloc_kwargs: dict[str, Any] = {}
+    if pinned:
+        alloc_kwargs["pinned"] = True
+    if shared_id is not None:
+        alloc_kwargs["shared_id"] = shared_id
+    if is_remote:
+        alloc_kwargs["is_remote"] = True
+    if fixed_base is not None:
+        alloc_kwargs["fixed_base"] = fixed_base
+    if addr is not None:
+        alloc_kwargs["addr"] = addr
+    if peer_func is not None:
+        alloc_kwargs["peer_func"] = peer_func
     call = _ir_core.create_op_call("tile.alloc", args, alloc_kwargs, span)
     return Ptr(expr=call)
 

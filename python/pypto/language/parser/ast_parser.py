@@ -833,6 +833,7 @@ class ASTParser:
             ptr = self.type_resolver.interned_base_ptr(target.id) or ir.Var(target.id, ir.PtrType(), span)
             self.builder.emit(ir.AssignStmt(ptr, alloc, span))
             self.scope_manager.define_var(target.id, ptr, span=span)
+            self.ops.record_ptr_binding(ptr, alloc)
             return True
         if is_pld_call(call, "alloc_window_buffer") or _is_dump_call(call, "alloc_window_buffer"):
             self._parse_alloc_window_buffer_assignment(target, call)
@@ -1257,6 +1258,7 @@ class ASTParser:
                     f"_{var_name}_binding", value_expr, type=override_type, span=span
                 )
             self.builder.assign(existing_var, value_expr, span=span)
+            self.ops.record_ptr_binding(existing_var, value_expr)
             return existing_var
         if (
             override_type is None
@@ -1273,6 +1275,7 @@ class ASTParser:
                 inferred.shape, inferred.dtype, None, inferred.tile_view, inferred.memory_space
             )
         var = self.builder.let(var_name, value_expr, type=override_type, span=span)
+        self.ops.record_ptr_binding(var, value_expr)
         if isinstance(value_expr, ir.Call) and value_expr.op.name == ir.get_op("tensor.dim").name:
             self.function.shape_dim_aliases[var.unique_id] = value_expr
         return var

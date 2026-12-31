@@ -753,8 +753,15 @@ AUTO: int = -1
 PipeBufOperand = Expr | int | float | _UnwrapsToExpr
 
 
-def _consumer_buf_operand(buf: PipeBufOperand, span: Span) -> Expr:
-    """Build positional operand for pipe init: Expr passthrough; int (incl. 0 / ``AUTO``) -> ConstInt."""
+def _consumer_buf_operand(buf: PipeBufOperand | None, *, enabled: bool, span: Span) -> Expr:
+    """Build positional operand for pipe init.
+
+    Omitted (``None``) becomes ``AUTO`` (-1) when the direction is enabled and
+    ``0`` when disabled. Explicit ``Expr`` / ``Scalar`` / ``int`` values pass
+    through, while ``pl.Ptr`` continues to be rejected in user DSL.
+    """
+    if buf is None:
+        return ConstInt(AUTO if enabled else 0, DataType.INT32, span)
     if isinstance(buf, _UnwrapsToExpr):
         buf = buf.unwrap()
     if isinstance(buf, Expr):
@@ -767,19 +774,23 @@ def _consumer_buf_operand(buf: PipeBufOperand, span: Span) -> Expr:
 
 
 def _build_pipe_init_args(
-    c2v_consumer_buf: PipeBufOperand,
-    v2c_consumer_buf: PipeBufOperand,
+    c2v_consumer_buf: PipeBufOperand | None,
+    v2c_consumer_buf: PipeBufOperand | None,
+    dir_mask: int,
     span: Span,
     gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
 ) -> list[Expr]:
     """A global-entry initializer binds a single GM descriptor instead of SRAM handles."""
     if gm_slot_tensor is not None:
-        if not all(isinstance(buf, int) and buf == 0 for buf in (c2v_consumer_buf, v2c_consumer_buf)):
+        if not all(
+            buf is None or (isinstance(buf, int) and not isinstance(buf, bool) and buf == 0)
+            for buf in (c2v_consumer_buf, v2c_consumer_buf)
+        ):
             raise ValueError("gm_slot_tensor is mutually exclusive with consumer buffers")
         return [gm_slot_tensor if isinstance(gm_slot_tensor, Expr) else gm_slot_tensor.unwrap()]
     return [
-        _consumer_buf_operand(c2v_consumer_buf, span),
-        _consumer_buf_operand(v2c_consumer_buf, span),
+        _consumer_buf_operand(c2v_consumer_buf, enabled=bool(dir_mask & 1), span=span),
+        _consumer_buf_operand(v2c_consumer_buf, enabled=bool(dir_mask & 2), span=span),
     ]
 
 
@@ -841,8 +852,8 @@ def _build_pipe_init_kwargs(
 
 
 def aic_initialize_pipe(  # noqa: PLR0913
-    c2v_consumer_buf: PipeBufOperand = 0,
-    v2c_consumer_buf: PipeBufOperand = 0,
+    c2v_consumer_buf: PipeBufOperand | None = None,
+    v2c_consumer_buf: PipeBufOperand | None = None,
     *,
     gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
@@ -861,8 +872,12 @@ def aic_initialize_pipe(  # noqa: PLR0913
     """Initialize cross-core pipe on AIC side.
 
     Args:
-        c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
-        v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
+        c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``).
+            Omit (``None``) to let the compiler allocate the receive ring automatically
+            when C2V is enabled, or emit 0 when disabled.
+        v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``).
+            Omit (``None``) to let the compiler allocate the receive ring automatically
+            when V2C is enabled, or emit 0 when disabled.
         gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
             Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
@@ -902,13 +917,13 @@ def aic_initialize_pipe(  # noqa: PLR0913
         ptoas_buffer_id_sync,
         (nosplit, acc_push_epilogue),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
+    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, dir_mask, actual_span, gm_slot_tensor)
     return _ir_core.create_op_call("system.aic_initialize_pipe", args, kwargs, actual_span)
 
 
 def aiv_initialize_pipe(  # noqa: PLR0913
-    c2v_consumer_buf: PipeBufOperand = 0,
-    v2c_consumer_buf: PipeBufOperand = 0,
+    c2v_consumer_buf: PipeBufOperand | None = None,
+    v2c_consumer_buf: PipeBufOperand | None = None,
     *,
     gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
@@ -927,8 +942,12 @@ def aiv_initialize_pipe(  # noqa: PLR0913
     """Initialize cross-core pipe on AIV side.
 
     Args:
-        c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
-        v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
+        c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``).
+            Omit (``None``) to let the compiler allocate the receive ring automatically
+            when C2V is enabled, or emit 0 when disabled.
+        v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``).
+            Omit (``None``) to let the compiler allocate the receive ring automatically
+            when V2C is enabled, or emit 0 when disabled.
         gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
             Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
@@ -966,7 +985,7 @@ def aiv_initialize_pipe(  # noqa: PLR0913
         ptoas_buffer_id_sync,
         (nosplit, acc_push_epilogue),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
+    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, dir_mask, actual_span, gm_slot_tensor)
     return _ir_core.create_op_call("system.aiv_initialize_pipe", args, kwargs, actual_span)
 
 
