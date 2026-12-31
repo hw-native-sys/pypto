@@ -1026,6 +1026,32 @@ def test_adapter_drift_returns_unavailable_evidence(monkeypatch, tmp_path, error
 
 @pytest.mark.usefixtures("compiler_metadata")
 @pytest.mark.parametrize("policy", ["build", "content"])
+def test_inline_vf_separates_a5_ready_entries(tmp_path, monkeypatch, policy):
+    """An opt-in compile must not hit a previously built native VF artifact."""
+    payload = tmp_path / "toolchain"
+    payload.write_bytes(b"compiler resources")
+    component = _toolchain._component({payload})
+    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
+    compiler = SimpleNamespace(project_root=tmp_path, _sanitizers=None)
+    monkeypatch.setattr(_toolchain, "_compiler", lambda *args: compiler)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_discover", lambda *args: inputs)
+    monkeypatch.setattr("pypto.jit._build_identity.discover_builds", lambda *args: inputs)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", policy)
+    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
+    monkeypatch.delenv("PYPTO_INLINE_VF", raising=False)
+    native = _toolchain.capture_toolchain("a5", "runtime")
+    other = _toolchain.capture_toolchain("a2a3", "runtime")
+    monkeypatch.setenv("PYPTO_INLINE_VF", "1")
+    inline = _toolchain.capture_toolchain("a5", "runtime")
+    assert native.usable and inline.usable and native.digest != inline.digest
+    assert _toolchain.capture_toolchain("a2a3", "runtime") is other
+    monkeypatch.setenv("PYPTO_INLINE_VF", "0")
+    assert _toolchain.capture_toolchain("a5", "runtime") is native
+
+
+@pytest.mark.usefixtures("compiler_metadata")
+@pytest.mark.parametrize("policy", ["build", "content"])
 @pytest.mark.parametrize("selection", ["cwd", "PATH"])
 def test_search_changes_rediscover_but_reuse_identical_evidence(tmp_path, monkeypatch, policy, selection):
     import pypto._identity as identity_module  # noqa: PLC0415

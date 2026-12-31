@@ -146,6 +146,24 @@ code and data needed at execution to fit the validated text-only image.
 Structural validation does not prove that arbitrary handwritten machine code
 is position independent; helpers still have to obey the device-call ABI.
 
+### Experimental A5 VF inlining
+
+Set `PYPTO_INLINE_VF=1` before compiling to let Bisheng inline generated
+`pl.reg_scope()` wrappers into their AIV caller. The default path still links
+separate objects. Changing this setting selects different JIT and kernel cache
+entries. Rebuild any prebuilt device image to try the other mode.
+
+PTOAS lowers each marked scope to LLVM IR with its original synchronization
+policy. PyPTO marks only the exported wrapper `alwaysinline`, combines the
+modules with the CANN SDK's `llvm-link` and imports the bitcode when compiling
+the caller. All imported scopes must agree on the VF stack guard because it
+applies to the entire caller. A failed import or spill check fails the build.
+Scalar access helpers, SIMT and legacy unmarked objects still link separately.
+
+Inlining targets scalar calls to the wrappers. The device still executes VF
+instructions. Check call targets in the disassembly when comparing builds,
+since unrelated scalar calls can remain and code size can grow.
+
 ## Supported execution subset
 
 | Property | Current support |

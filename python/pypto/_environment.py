@@ -28,6 +28,11 @@ _PROBE_IGNORED_ENV = (
 _DISABLED_VALUES = frozenset(("0", "false", "no"))
 
 
+def inline_vf_enabled(platform: str) -> bool:
+    """Keep the experimental VF link policy identical for JIT discovery and device compilation."""
+    return platform == "a5" and os.environ.get("PYPTO_INLINE_VF") == "1"
+
+
 def toolchain_probe_env(*, c_locale: bool = False) -> dict[str, str]:
     """Copy the environment for an existing metadata probe, never a build.
 

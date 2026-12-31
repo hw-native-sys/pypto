@@ -194,6 +194,10 @@
       "category": "semantic",
       "reason": "Resolve effective source-location emission into compilation options."
     },
+    "PYPTO_INLINE_VF": {
+      "category": "semantic",
+      "reason": "Opt in to compiling generated A5 register helpers into their AIV caller before device code generation."
+    },
     "PYPTO_LOG_LEVEL": {
       "category": "nonsemantic",
       "reason": "Logging threshold; does not select compiler transformations."
