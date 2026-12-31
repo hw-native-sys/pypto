@@ -18,7 +18,7 @@ import sys
 import warnings
 from collections.abc import Mapping, Sequence
 from types import GenericAlias
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
@@ -39,6 +39,9 @@ from .specializer import (
     _unwrap_direction_annotation,
     func_name_lookup,
 )
+
+if TYPE_CHECKING:
+    from ._captured_memrefs import CapturedMemRefRegistry
 
 # ---------------------------------------------------------------------------
 # torch-optional dtype conversion
@@ -310,7 +313,12 @@ def _resolve_tensor_annotation_fields(
     return cast("Any", type(eager))[tuple([dimensions, *values])]
 
 
-def eager_tensor_annotation_fingerprints(func: Any, definition: ast.FunctionDef) -> dict[str, str]:
+def eager_tensor_annotation_fingerprints(
+    func: Any,
+    definition: ast.FunctionDef,
+    *,
+    captured_memrefs: "CapturedMemRefRegistry | None" = None,
+) -> dict[str, str]:
     """Include definition-owned Out and return fields in JIT cache identity."""
     signature = inspect.signature(func)
     captures = {name: signature.parameters[name].annotation for name in _classify_params(definition)[0]}
@@ -318,7 +326,7 @@ def eager_tensor_annotation_fingerprints(func: Any, definition: ast.FunctionDef)
     return {
         name: source
         for name, value in captures.items()
-        if (source := _extern_annotation_source(value)) is not None
+        if (source := _extern_annotation_source(value, captured_memrefs=captured_memrefs)) is not None
     }
 
 

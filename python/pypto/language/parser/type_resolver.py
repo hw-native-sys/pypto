@@ -859,21 +859,21 @@ class TypeResolver:
         # 3 args: [shape, dtype, layout_or_memref_or_tensorview] for Tensor / DistributedTensor
         if n_elts == 3:
             third = slice_value.elts[2]
-            if self._is_memref_node(third):
-                memref = self.resolve_memref(third)
+            memref = self.try_resolve_memref(third)
+            if memref is not None:
                 return tensor_ctor(shape, dtype, memref, None)
             return tensor_ctor(shape, dtype, None, self._resolve_tensor_view_slot(third, type_name))
 
         # Tensor / DistributedTensor 4 args: [shape, dtype, layout_or_tensorview, memref]
         tensor_view = self._resolve_tensor_view_slot(slice_value.elts[2], type_name)
         memref_node = slice_value.elts[3]
-        if not self._is_memref_node(memref_node):
+        memref = self.try_resolve_memref(memref_node)
+        if memref is None:
             raise ParserTypeError(
                 f"{type_name} 4th argument must be pl.MemRef(...)",
                 span=self._get_span(memref_node),
                 hint=f"Use {type_name}[[shape], dtype, layout, pl.MemRef(...)]",
             )
-        memref = self.resolve_memref(memref_node)
         return tensor_ctor(shape, dtype, memref, tensor_view)
 
     def _resolve_tile_annotation_args(
@@ -1211,12 +1211,17 @@ class TypeResolver:
         explicit = declared.base_.name_hint
         name = explicit or node.id
         span = self._get_span(node)
+        # Explicit names belong to the base allocation so derived slot/offset
+        # views (sharing ``base_``) remain valid while two distinct same-named
+        # declarations still collide. Anonymous declarations key on object id
+        # so aliasing one handle under two names is still rejected.
+        decl_id = declared.base_.unique_id if explicit else id(declared)
 
         if not hasattr(self, "_declared_alloc_names"):
             self._declared_alloc_names: dict[int, str] = {}
             self._declared_alloc_owners: dict[str, int] = {}
 
-        seen = self._declared_alloc_names.setdefault(id(declared), name)
+        seen = self._declared_alloc_names.setdefault(decl_id, name)
         if seen != name:
             raise ParserTypeError(
                 f"Declared allocation '{seen}' is also referenced as '{name}'",
@@ -1226,8 +1231,8 @@ class TypeResolver:
                 f'separate pl.MemRef(), or name it explicitly with pl.MemRef("...")',
             )
 
-        owner = self._declared_alloc_owners.setdefault(name, id(declared))
-        if owner != id(declared):
+        owner = self._declared_alloc_owners.setdefault(name, decl_id)
+        if owner != decl_id:
             raise ParserTypeError(
                 f"Two separate pl.MemRef() declarations both resolve to the name '{name}'",
                 span=span,

@@ -216,6 +216,51 @@ def fold_free_name(name: str, py_globals: Mapping[str, Any], node: ast.expr) -> 
     return ast.fix_missing_locations(ast.copy_location(rendered, node))
 
 
+@functools.lru_cache(maxsize=512)
+def definition_local_names(definition: ast.FunctionDef) -> frozenset[str]:
+    """Return local parameter and Store-target names for a read-only FunctionDef."""
+    local_names = {arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)}
+    local_names.update(
+        node.id
+        for node in ast.walk(definition)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    return frozenset(local_names)
+
+
+@functools.lru_cache(maxsize=512)
+def constant_names_in_definition(definition: ast.FunctionDef) -> tuple[str, ...]:
+    """Collect sorted free-name candidates from body loads and annotations."""
+    local_names = definition_local_names(definition)
+    names = {
+        node.id
+        for statement in definition.body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local_names
+    }
+    # Qualified constants fold as a unit during specialization, so fingerprint
+    # the same qualified reference rather than only its opaque module binding.
+    names.update(
+        reference
+        for statement in definition.body
+        for node in ast.walk(statement)
+        if (reference := math_constant_reference(node)) is not None
+        and reference.split(".", 1)[0] not in local_names
+    )
+    annotations = [arg.annotation for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)]
+    annotations.append(definition.returns)
+    for annotation in annotations:
+        if annotation is None:
+            continue
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value, mode="eval")
+            except SyntaxError:
+                continue
+        names.update(node.id for node in ast.walk(annotation) if isinstance(node, ast.Name))
+    return tuple(sorted(names))
+
+
 # ---------------------------------------------------------------------------
 # DataType → pl.XXX string mapping
 # ---------------------------------------------------------------------------

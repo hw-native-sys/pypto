@@ -107,6 +107,7 @@ from pypto.runtime.jit_cache import (
 )
 
 from . import _arguments, _ast_analysis, _call_binding, _tensor_meta
+from ._captured_memrefs import CapturedMemRefRegistry
 from ._signature_variants import build_contexts as _build_signature_contexts
 from ._source import cache_in_snapshot, capture_namespaces
 from ._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
@@ -122,6 +123,7 @@ from .specializer import (
     extern_return_annotation_fingerprint,
     free_name_source,
     func_name_lookup,
+    memref_param_names,
     tile_annotation_fingerprints,
 )
 
@@ -129,6 +131,37 @@ if TYPE_CHECKING:
     from pypto.backend.external_bridge import ExternalTask
     from pypto.jit.external.protocols import ContentIdentifiedJITBinding, ExternalJITBinding
     from pypto.runtime.kernel.session import KernelConfig
+
+
+def _top_level_memref_error(func_name: str, param_name: str) -> TypeError:
+    """Clear diagnostic when a top-level ``@pl.jit`` entry receives or declares ``pl.MemRef``."""
+    return TypeError(
+        f"@pl.jit function '{func_name}': parameter '{param_name}' cannot accept or declare "
+        "'pl.MemRef' at a top-level @pl.jit entry point. 'pl.MemRef' is a compile-time handle "
+        "that can only be passed between CORE_GROUP, AIC/AIV member kernels, and @pl.jit.inline "
+        "helpers, or captured from an enclosing/module scope."
+    )
+
+
+def _collect_free_value_entries(
+    func: Any,
+    namespace: Mapping[str, Any],
+    captured_memrefs: CapturedMemRefRegistry,
+) -> list[tuple[str, Any]]:
+    """Collect sorted ``(name, canonical_value)`` pairs for folded constants and captured MemRefs."""
+    entries: list[tuple[str, Any]] = []
+    if handles := memref_param_names(func):
+        entries.append(("<memref-params>", handles))
+    for name in _ast_analysis.constant_dependency_names(func):
+        folded = free_name_source(name, namespace)
+        if folded is not None:
+            entries.append((name, folded))
+            continue
+        memref_fp = captured_memrefs.fingerprint_name(name, namespace)
+        if memref_fp is not None:
+            entries.append((name, memref_fp))
+    return entries
+
 
 # ---------------------------------------------------------------------------
 # Error message rewriting for JIT compilation
@@ -620,25 +653,25 @@ class JITFunction:
         request; :func:`_request_source_hash` layers it on top.
         """
         source_hash = self._get_static_source_hash()
+        captured_memrefs = CapturedMemRefRegistry()
         records: list[tuple[Any, ...]] = []
         for index, jit_func in enumerate([self, *self._get_deps()]):
             func = jit_func._func
             namespace = func_name_lookup(func)
-            for name in _ast_analysis.constant_dependency_names(func):
-                folded = free_name_source(name, namespace)
-                if folded is None:
-                    continue
-                records.append((index, func.__module__, func.__qualname__, name, folded))
+            for name, entry in _collect_free_value_entries(func, namespace, captured_memrefs):
+                records.append((index, func.__module__, func.__qualname__, name, entry))
             if jit_func._func_type != "extern":
                 for name, source in _arguments.eager_tensor_annotation_fingerprints(
-                    func, _ast_analysis.get_func_def(func)
+                    func, _ast_analysis.get_func_def(func), captured_memrefs=captured_memrefs
                 ).items():
                     records.append((index, func.__module__, func.__qualname__, f"<eager:{name}>", source))
             if jit_func._func_type == "inline":
                 # Tile annotations can retain factory values without closure
                 # cells or name DynVars with no body-value rendering. Hash the
                 # canonical annotation snapshot specialization uses.
-                for name, source in tile_annotation_fingerprints(func).items():
+                for name, source in tile_annotation_fingerprints(
+                    func, captured_memrefs=captured_memrefs
+                ).items():
                     records.append(
                         (index, func.__module__, func.__qualname__, f"<annotation:{name}>", source)
                     )
@@ -652,6 +685,8 @@ class JITFunction:
                         extern_return_annotation_fingerprint(func),
                     )
                 )
+        if captured_memrefs:
+            records.append(("<captured-memrefs>", captured_memrefs.declarations_fingerprint()))
         return compute_source_hash([source_hash, json.dumps(records, separators=(",", ":"))])
 
     def _resolve_constexpr_bindings(self, entry_constexpr: Mapping[str, str]) -> _call_binding.VariantPlan:
@@ -833,6 +868,8 @@ class JITFunction:
         from pypto.language.typing.scalar import RUNTIME  # noqa: PLC0415
 
         for name, value in arguments.items():
+            if isinstance(value, _ir.MemRef):
+                raise _top_level_memref_error(self.__name__, name)
             # ``pl.RUNTIME`` is a compile-time marker, not a value. This path
             # binds real arguments (dispatch, or sample-argument compile), where
             # it would otherwise reach the runtime and fail much later with an
@@ -993,6 +1030,9 @@ class JITFunction:
                 except Exception:  # noqa: BLE001 - leave as string; handled below as "cannot infer"
                     pass
 
+            if isinstance(kwargs.get(name), _ir.MemRef):
+                raise _top_level_memref_error(self.__name__, name)
+
             # A bare ``pl.Tensor`` is the Tensor *class* itself (no shape);
             # ``pl.Tensor[[...], dtype]`` is a Tensor *instance* carrying
             # shape/dtype. ``pl.Out[...]``/``pl.InOut[...]`` unwrap to their
@@ -1088,6 +1128,9 @@ class JITFunction:
         Returns:
             The specialization metadata and the consumed ``RunConfig``.
         """
+        if handles := memref_param_names(self._func):
+            raise _top_level_memref_error(self.__name__, handles[0])
+
         # Extract RunConfig without mutating *kwargs* — although the caller's
         # ``**kwargs`` dict is normally owned by Python at this scope, building
         # a fresh dict is the same cost and removes the ambiguity for readers
@@ -1350,20 +1393,21 @@ class JITFunction:
             if wiring:
                 records.append(("<wrapper-calls>", wiring))
             state.persistent_source_hash = digest_record(records)
+        captured_memrefs = CapturedMemRefRegistry()
         values: list[tuple[Any, ...]] = []
         for index, fn in enumerate(functions):
             namespace = func_name_lookup(fn._func)
-            for name in _ast_analysis.constant_dependency_names(fn._func):
-                folded = free_name_source(name, namespace)
-                if folded is not None:
-                    values.append((index, name, folded))
+            for name, entry in _collect_free_value_entries(fn._func, namespace, captured_memrefs):
+                values.append((index, name, entry))
             if fn._func_type != "extern":
                 for name, source in _arguments.eager_tensor_annotation_fingerprints(
-                    fn._func, _ast_analysis.get_func_def(fn._func)
+                    fn._func, _ast_analysis.get_func_def(fn._func), captured_memrefs=captured_memrefs
                 ).items():
                     values.append((index, f"<eager:{name}>", source))
             if fn._func_type == "inline":
-                for name, source in tile_annotation_fingerprints(fn._func).items():
+                for name, source in tile_annotation_fingerprints(
+                    fn._func, captured_memrefs=captured_memrefs
+                ).items():
                     values.append((index, f"<annotation:{name}>", source))
             if fn._func_type == "extern":
                 values.append((index, "<extern-return>", extern_return_annotation_fingerprint(fn._func)))
@@ -1383,6 +1427,8 @@ class JITFunction:
                     values.append((index, "<include_dirs>", tuple(include_records)))
                 external = external_source_digest(sources, include_dirs=local_dirs, metadata=sources)
                 values.append((index, "<extern>", external))
+        if captured_memrefs:
+            values.append(("<captured-memrefs>", captured_memrefs.declarations_fingerprint()))
         return _persistent_dynamic_digest(state.persistent_source_hash, tuple(values))
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:

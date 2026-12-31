@@ -31,6 +31,7 @@ from ._call_syntax import (
 from ._specialize_types import DynDim, TensorMeta
 
 if TYPE_CHECKING:
+    from ._captured_memrefs import CapturedMemRefRegistry
     from .specializer import SpecializeContext
 
 _BindingValue = TypeVar("_BindingValue")
@@ -119,12 +120,14 @@ class BodyTransformer(ast.NodeTransformer):
         dep_func_names: dict[str, str] | None = None,
         constexpr_values: Mapping[str, str] | None = None,
         dep_call_targets: Mapping[int, str] | None = None,
+        captured_memrefs: "CapturedMemRefRegistry | None" = None,
     ) -> None:
         super().__init__()
         self._meta = dict(tensor_meta)
         self._constexpr = dict(constexpr_values or {})
         self._callee_contexts = callee_contexts or {}
         self._dep_names = dep_names
+        self._captured_memrefs = captured_memrefs
         # Call name → generated function name, for deps this body reaches
         # under a different name (an aliased import). ``visit_Call`` resolves
         # through it so ``kern(...)`` becomes ``self.kernel(...)``; a name
@@ -619,6 +622,10 @@ class BodyTransformer(ast.NodeTransformer):
                 folded = values.fold_free_name(node.id, self._py_globals, node)
                 if folded is not None:
                     return folded
+                if self._captured_memrefs is not None:
+                    folded = self._captured_memrefs.fold_name(node.id, self._py_globals, node)
+                    if folded is not None:
+                        return folded
         return node
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
