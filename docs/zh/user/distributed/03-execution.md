@@ -132,8 +132,12 @@ with compiled.prepare() as rt:
 指定回调时仍沿用常规的传输选择规则。两种传输都会序列化回调，包括闭包捕获的张量。
 通过显式可写的任务参数返回结果，让调度器能追踪生产者和消费者之间的依赖。
 使用 `compiled.prepare(l2_transport="mpi")` 可以指定 Direct MPI。
-每个 MPI SubWorker 任务的 Host 数据暂存和写回
-各限 1 MiB。本机回调超出该限制时，应选择 mailbox。
+同一主机上的 CPU SubWorker 可以与调用方共享 Host 内存。
+即使任务失败或被取消，调用方也可能看到对共享视图的写入。
+复用前请恢复或完整覆盖这些区域。
+对于跨主机或无法共享的视图，每个任务的暂存和写回上限各为 512 MiB，共享视图不计入上限。
+任一总量超过 1 MiB 时，Direct MPI 会分块传输数据。
+使用拷贝时，只有任务成功且未被取消、结果通过 Worker 校验后，才会写回输出。
 A3 Host 窗口及使用 SDMA 或 RDMA 工作区的通信域要求在实卡上使用 `tensormap_and_ringbuffer`，且所有成员均位于 L3 所在主机。
 原先用 `MpiDeviceTensor` 判断类型的调用方可改用 `tensor.is_mpi`。只有指针型张量提供 `tensor.data_ptr`。
 需要设备指针时，使用 `compiled.prepare(l2_transport="mailbox")`。两条传输路径都支持 `exportable=True` 分配及 `rt.export_buffer(device)`、`rt.release_export(exported)`。
