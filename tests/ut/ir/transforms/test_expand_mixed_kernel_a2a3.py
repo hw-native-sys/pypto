@@ -1698,11 +1698,16 @@ def test_v2c_boundary_uses_nz_layout_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ):
-            main_incore_0_v2c_slot_buffer = pl.reserve_buffer(
-                name="main_incore_0_v2c_slot_buffer", size=8192, base=-1
+            main_incore_0_v2c_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Mat, 8192, pinned=True, shared_id="main_incore_0::pipe_0_v2c"
             )
-            main_incore_0_c2v_slot_buffer_import = pl.import_peer_buffer(
-                name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+            main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                8192,
+                pinned=True,
+                shared_id="main_incore_0::pipe_0_c2v",
+                is_remote=True,
+                peer_func="main_incore_0_aiv",
             )
             pl.aic_initialize_pipe(
                 main_incore_0_c2v_slot_buffer_import,
@@ -1733,11 +1738,16 @@ def test_v2c_boundary_uses_nz_layout_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
-            main_incore_0_v2c_slot_buffer_import = pl.import_peer_buffer(
-                name="main_incore_0_v2c_slot_buffer", peer_func="main_incore_0_aic"
+            main_incore_0_v2c_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Mat,
+                8192,
+                pinned=True,
+                shared_id="main_incore_0::pipe_0_v2c",
+                is_remote=True,
+                peer_func="main_incore_0_aic",
             )
-            main_incore_0_c2v_slot_buffer = pl.reserve_buffer(
-                name="main_incore_0_c2v_slot_buffer", size=8192, base=-1
+            main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 8192, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
             )
             pl.aiv_initialize_pipe(
                 main_incore_0_c2v_slot_buffer,
@@ -1809,8 +1819,13 @@ def test_c2v_boundary_preserves_vec_pop_layout_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ):
-            main_incore_0_c2v_slot_buffer_import = pl.import_peer_buffer(
-                name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+            main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                8192,
+                pinned=True,
+                shared_id="main_incore_0::pipe_0_c2v",
+                is_remote=True,
+                peer_func="main_incore_0_aiv",
             )
             pl.aic_initialize_pipe(
                 main_incore_0_c2v_slot_buffer_import,
@@ -1837,8 +1852,8 @@ def test_c2v_boundary_preserves_vec_pop_layout_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
-            main_incore_0_c2v_slot_buffer = pl.reserve_buffer(
-                name="main_incore_0_c2v_slot_buffer", size=8192, base=-1
+            main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 8192, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
             )
             pl.aiv_initialize_pipe(
                 main_incore_0_c2v_slot_buffer,
@@ -1911,8 +1926,13 @@ def test_gm_mediated_cross_lane_store_load_gets_handshake_on_a2a3():
             scratch: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ):
-            gm_relay_c2v_slot_buffer_import = pl.import_peer_buffer(
-                name="gm_relay_c2v_slot_buffer", peer_func="gm_relay_aiv"
+            gm_relay_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                8192,
+                pinned=True,
+                shared_id="gm_relay::pipe_0_c2v",
+                is_remote=True,
+                peer_func="gm_relay_aiv",
             )
             pl.aic_initialize_pipe(
                 gm_relay_c2v_slot_buffer_import,
@@ -1944,7 +1964,9 @@ def test_gm_mediated_cross_lane_store_load_gets_handshake_on_a2a3():
             scratch: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
-            gm_relay_c2v_slot_buffer = pl.reserve_buffer(name="gm_relay_c2v_slot_buffer", size=8192, base=-1)
+            gm_relay_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 8192, pinned=True, shared_id="gm_relay::pipe_0_c2v"
+            )
             pl.aiv_initialize_pipe(
                 gm_relay_c2v_slot_buffer,
                 pl.const(0, pl.INT32),
@@ -2321,8 +2343,13 @@ def test_split_slot_num_override_sizes_c2v_ring_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ):
-            main_incore_0_c2v_slot_buffer_import = pl.import_peer_buffer(
-                name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+            main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                65536,
+                pinned=True,
+                shared_id="main_incore_0::pipe_0_c2v",
+                is_remote=True,
+                peer_func="main_incore_0_aiv",
             )
             pl.aic_initialize_pipe(
                 main_incore_0_c2v_slot_buffer_import,
@@ -2349,8 +2376,8 @@ def test_split_slot_num_override_sizes_c2v_ring_on_a2a3():
             y: pl.Tensor[[128, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
-            main_incore_0_c2v_slot_buffer = pl.reserve_buffer(
-                name="main_incore_0_c2v_slot_buffer", size=65536, base=-1
+            main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 65536, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
             )
             pl.aiv_initialize_pipe(
                 main_incore_0_c2v_slot_buffer,
@@ -2416,8 +2443,13 @@ def test_local_slot_num_sizes_reserve_and_both_peer_initializers():
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ):
             pl.func_attr({"slot_num": 16, "local_slot_num": 4})
-            main_incore_0_c2v_slot_buffer_import = pl.import_peer_buffer(
-                name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
+            main_incore_0_c2v_slot_buffer_import: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec,
+                16384,
+                pinned=True,
+                shared_id="main_incore_0::pipe_0_c2v",
+                is_remote=True,
+                peer_func="main_incore_0_aiv",
             )
             pl.aic_initialize_pipe(
                 main_incore_0_c2v_slot_buffer_import,
@@ -2446,8 +2478,8 @@ def test_local_slot_num_sizes_reserve_and_both_peer_initializers():
             out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
             pl.func_attr({"slot_num": 16, "local_slot_num": 4, "dual_aiv_dispatch": True})
-            main_incore_0_c2v_slot_buffer = pl.reserve_buffer(
-                name="main_incore_0_c2v_slot_buffer", size=16384, base=-1
+            main_incore_0_c2v_slot_buffer: pl.Ptr = pl.tile.alloc(
+                pl.Mem.Vec, 16384, pinned=True, shared_id="main_incore_0::pipe_0_c2v"
             )
             pl.aiv_initialize_pipe(
                 main_incore_0_c2v_slot_buffer,

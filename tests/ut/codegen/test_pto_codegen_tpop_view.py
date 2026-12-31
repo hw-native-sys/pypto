@@ -116,7 +116,7 @@ def test_borrowed_if_result_codegen(tmp_path: Path, planner: passes.MemoryPlanne
         def kernel(
             self, flag: pl.Scalar[pl.BOOL], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            buffer = pl.reserve_buffer(name="c2v", size=2048)
             pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
             if flag:
@@ -150,7 +150,7 @@ def test_dynamic_reinterpret_after_borrowed_if(
             rows: pl.Scalar[pl.INDEX],
             out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
         ) -> pl.Tensor[[16, 16], pl.INT32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            buffer = pl.reserve_buffer(name="c2v", size=2048)
             pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[rows, 8])] = (
                 pl.tpop_from_aic(split=0)
@@ -189,7 +189,7 @@ def test_borrowed_if_view_result_codegen(
         def kernel(
             self, flag: pl.Scalar[pl.BOOL], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
         ) -> pl.Tensor[[8, 32], pl.FP32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            buffer = pl.reserve_buffer(name="c2v", size=2048)
             pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
             if flag:
@@ -222,7 +222,7 @@ def test_different_borrowed_if_sources_keep_phi_copy(
         def kernel(
             self, flag: pl.Scalar[pl.BOOL], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            buffer = pl.reserve_buffer(name="c2v", size=2048)
             pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
             second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
@@ -417,7 +417,7 @@ def test_borrowed_fillpad_writeback_codegen(
     class Program:
         @pl.function(type=pl.FunctionType.AIV)
         def kernel(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            buffer = pl.reserve_buffer(name="c2v", size=2048)
             pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
             received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
             padded = pl.tile.fillpad_inplace(received, pad_value=pl.PadValue.zero)
@@ -445,7 +445,7 @@ class TpopReshapeView:
         a: pl.Tensor[[16, 16], pl.FP32],
         output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=4096, base=0x2000)
+        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=4096)
         v2c_peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="cube_producer")
         pl.aiv_initialize_pipe(
             dir_mask=3, slot_size=1024, c2v_consumer_buf=c2v_buf, v2c_consumer_buf=v2c_peer
@@ -515,7 +515,7 @@ class TpopTransposeView:
         a: pl.Tensor[[16, 32], pl.FP32],
         output: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
     ) -> pl.Tensor[[32, 16], pl.FP32]:
-        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=4096, base=0x2000)
+        c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=4096)
         v2c_peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="cube_producer")
         pl.aiv_initialize_pipe(
             dir_mask=3, slot_size=1024, c2v_consumer_buf=c2v_buf, v2c_consumer_buf=v2c_peer
@@ -662,7 +662,7 @@ def test_tpop_view_replay_compiles(tmp_path, program, planner):
 class Producer:
     @pl.function(type=pl.FunctionType.AIC)
     def cube_producer(self):
-        local = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=4096)
+        local = pl.reserve_buffer(name="v2c_slot_buffer", size=4096)
         peer = pl.import_peer_buffer(name="c2v_slot_buffer", peer_func="vector_consumer")
         pl.aic_initialize_pipe(dir_mask=3, slot_size=1024, c2v_consumer_buf=peer, v2c_consumer_buf=local)
         received: pl.Tile[{shape}, pl.FP32, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
@@ -704,7 +704,7 @@ class Program:
     @pl.function(type=pl.FunctionType.AIV)
     def vector_consumer(self):
         pl.func_attr({{"dual_aiv_dispatch": True}})
-        local = pl.reserve_buffer(name="c2v_slot_buffer", size=131072, base=0)
+        local = pl.reserve_buffer(name="c2v_slot_buffer", size=131072)
         peer = pl.import_peer_buffer(name="v2c_slot_buffer", peer_func="cube_producer")
         pl.aiv_initialize_pipe(dir_mask=3, slot_size=65536, slot_num=2,
                                c2v_consumer_buf=local, v2c_consumer_buf=peer)
@@ -715,7 +715,7 @@ class Program:
 
     @pl.function(type=pl.FunctionType.AIC)
     def cube_producer(self):
-        local = pl.reserve_buffer(name="v2c_slot_buffer", size=131072, base=0)
+        local = pl.reserve_buffer(name="v2c_slot_buffer", size=131072)
         peer = pl.import_peer_buffer(name="c2v_slot_buffer", peer_func="vector_consumer")
         pl.aic_initialize_pipe(dir_mask=3, slot_size=65536, slot_num=2,
                                c2v_consumer_buf=peer, v2c_consumer_buf=local)

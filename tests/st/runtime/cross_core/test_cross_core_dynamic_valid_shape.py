@@ -23,7 +23,8 @@ COLS = 16
 VALID_ROWS = 8
 VALID_COLS = COLS  # the column extent is pinned to the physical box by the FIFO transport
 SLOT_SIZE_BYTES = ROWS * COLS * 4
-BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * 4
+SLOT_COUNT = 4
+BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * SLOT_COUNT
 
 
 class C2VDynamicTpopValidShapeTestCase(PTOTestCase):
@@ -71,6 +72,7 @@ class C2VDynamicTpopValidShapeTestCase(PTOTestCase):
                 pl.aic_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_peer,
                 )
 
@@ -106,6 +108,7 @@ class C2VDynamicTpopValidShapeTestCase(PTOTestCase):
                 pl.aiv_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_buf,
                 )
 
@@ -202,6 +205,7 @@ class C2VDynamicTpushValidShapeTestCase(PTOTestCase):
                 pl.aic_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_peer,
                 )
 
@@ -243,6 +247,7 @@ class C2VDynamicTpushValidShapeTestCase(PTOTestCase):
                 pl.aiv_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_buf,
                 )
 

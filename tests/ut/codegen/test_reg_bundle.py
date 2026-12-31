@@ -1318,7 +1318,7 @@ class FIFO:
 
 @pytest.mark.parametrize(
     ("slot_size", "reserved", "message"),
-    [(512, 2048, "fit within the received tile"), (1024, 1024, "covering its ring")],
+    [(512, 2048, "fit within the received tile"), (1024, 1024, "smaller than required FIFO ring capacity")],
 )
 def test_fifo_capture_checks_physical_capacity(slot_size, reserved, message):
     program = fifo_program(
@@ -1332,9 +1332,9 @@ def test_fifo_capture_checks_physical_capacity(slot_size, reserved, message):
         slot_size=slot_size,
         reserved=reserved,
     )
-    with passes.PassContext([]):
-        program = passes.init_mem_ref()(program)
     with pytest.raises(ValueError, match=message):
+        with passes.PassContext([]):
+            program = passes.init_mem_ref()(program)
         codegen.PTOCodegen().generate_bundle(program)
 
 

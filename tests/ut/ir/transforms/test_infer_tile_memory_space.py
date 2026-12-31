@@ -4275,9 +4275,19 @@ out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
         printed = ir.python_print(self._run_tensor_infer(Before))
         assert self._line_index(printed, "lhs__ssa_v0_mat", "tile.load") > self._line_index(printed, "for n")
 
-    def test_marked_gate_fixture_positive_control(self):
-        """The shared decline fixture hoists when no tested blocker is present."""
-        body = "for n in pl.range(0, 2, 1):\n" + textwrap.indent(self._marked_matmul_chain(), "    ")
+    @pytest.mark.parametrize(
+        ("setup", "hoist"),
+        [
+            ("", True),
+            ("pl.system.aic_initialize_pipe(dir_mask=2, slot_size=65536, slot_num=3, id=1)", False),
+        ],
+        ids=["no_reservation", "omitted_v2c_fifo"],
+    )
+    def test_marked_gate_fixture_respects_mat_reservation(self, setup, hoist):
+        """The same InCore bridge can hoist only when its Mat budget is known."""
+        body = f"{setup}\nfor n in pl.range(0, 2, 1):\n" + textwrap.indent(
+            self._marked_matmul_chain(), "    "
+        )
         before = self._parse_marked_program(
             self._basic_marked_params(),
             "lhs, rhs, trips, out",
@@ -4287,8 +4297,8 @@ out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
         )
         printed = ir.python_print(self._run_infer(before))
         loop = self._line_index(printed, "for n")
-        assert self._line_index(printed, "tile.load(lhs") < loop
-        assert self._line_index(printed, "lhs_left", "tile.move") < loop
+        assert (self._line_index(printed, "tile.load(lhs") < loop) == hoist
+        assert (self._line_index(printed, "lhs_left", "tile.move") < loop) == hoist
         assert "__compiler_tensor_to_tile_mat_bridge" not in printed
 
     def test_marked_stationary_rhs_positive_control(self):

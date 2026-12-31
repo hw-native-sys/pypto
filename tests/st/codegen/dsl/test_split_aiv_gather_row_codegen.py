@@ -36,6 +36,7 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto import ir
 from pypto.runtime import RunConfig
 
 POOL_ROWS, HEAD_DIM = 16384, 512
@@ -76,22 +77,40 @@ def test_per_lane_gather_row_lowers_to_split_aiv_kernels():
     """The region lowers to an AIV lane that gathers into a HALF UB tile and pushes
     it, and an AIC that pops the FULL tile — no GM staging, no manual barrier."""
     program = sparse_kv_qk.lower(config=RunConfig(platform="a2a3"))
-    text = str(program)
+    cube = program.get_function("sparse_kv_aic")
+    vector = program.get_function("sparse_kv_aiv")
+    assert cube is not None and vector is not None
 
-    aiv = text.split("def sparse_kv_aiv")[1].split("def ")[0]
+    aiv = str(vector)
     # Half extent per lane, gathered at a lane-derived source offset.
     assert "pl.Tile[[64, 512], pl.BF16" in aiv
     assert '"tile.gather_row"' in aiv
     assert '"tile.tpush_to_aic"' in aiv
 
-    aic = text.split("def sparse_kv_aic")[1].split("def ")[0]
+    aic = str(cube)
     # The cube pops the reassembled FULL tile into L1 and matmuls it.
     assert "pl.tile.tpop_from_aiv(" in aic
     assert "pl.Tile[[128, 512], pl.BF16" in aic
     assert '"tile.matmul_acc"' in aic
-    # The ring was sized by pl.cross_core_slot, not the 8-slot default.
-    assert "slot_num=2" in aic
-    assert "size=262144" in aic
+
+    # Follow the V2C operand to its allocation. Each slot holds the full BF16 tile.
+    stmts = ir.flatten_to_stmts(cube.body)
+    (init,) = [
+        stmt.expr
+        for stmt in stmts
+        if isinstance(stmt, ir.EvalStmt)
+        and isinstance(stmt.expr, ir.Call)
+        and stmt.expr.op.name == ir.get_op("system.aic_initialize_pipe").name
+    ]
+    assert init.kwargs["slot_num"] == 2
+    assert init.kwargs["slot_size"] == ROWS * HEAD_DIM * 2
+    (ring,) = [
+        stmt.value for stmt in stmts if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(init.args[1])
+    ]
+    assert isinstance(ring, ir.Call) and ring.op.name == ir.get_op("tile.alloc").name
+    space, size = ring.args
+    assert isinstance(space, ir.ConstInt) and space.value == pl.Mem.Mat.value
+    assert isinstance(size, ir.ConstInt) and size.value == init.kwargs["slot_num"] * init.kwargs["slot_size"]
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
@@ -152,7 +171,7 @@ def test_oversized_ring_depth_reports_the_reserved_bytes():
     """An 8-slot ring overflows L1, and the diagnostic must attribute the bytes and
     name the knob rather than reporting a bare number the author cannot act on.
 
-    The reserve-buffer overflow is caught by the PyPTO planner's in-pass
+    The ring overflow is caught by the PyPTO planner's in-pass
     ``CHECK`` (``pypto::ValueError`` -> a builtin ``ValueError``), not by the
     ``AllocatedMemoryAddr`` verifier — which is why both carry the same note.
     """
@@ -160,7 +179,7 @@ def test_oversized_ring_depth_reports_the_reserved_bytes():
         _deep_ring_kv_qk.lower(config=RunConfig(platform="a2a3"))
     message = str(exc.value)
     assert "Mat buffer usage (1064960 bytes) exceeds platform limit (524288 bytes)" in message
-    assert "The first 1048576 bytes of that space are reserved by system.reserve_buffer" in message
+    assert "1048576 bytes of that space are reserved" in message
     assert "cross-core pipe ring" in message
     assert "pl.cross_core_slot(slot_num=N)" in message
 

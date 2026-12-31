@@ -4,10 +4,11 @@
 
 ## 概述
 
-该 Pass 为非 DDR 的 MemRef 分配具体地址。`tile.alloc` 语句声明分配根和大小，
-因此其 Ptr 结果与 Call 参数保持不变；带地址的 MemRef 位于 tile 和 tensor 类型上。
-它还会在 PTO codegen 之前解析 `system.reserve_buffer(base=AUTO)`。地址放置由
-`MemoryPlanner` 选择：
+该 Pass 为非 DDR 的 MemRef 以及独立的 `tile.alloc` 分配根（例如归一化后的
+Tile FIFO 环形缓冲区和预留 Mat 存储）分配具体地址。普通 Tile 的 `tile.alloc`
+保持为指针与大小声明，带地址的 MemRef 位于 tile 和 tensor 类型上；被
+`initialize_pipe` 或 `tile.bind_reserved_mat` 引用的所有者 `tile.alloc` 会在
+PTO codegen 之前回填解析后的 `addr` 属性。地址放置由 `MemoryPlanner` 选择：
 
 - `PYPTO` 在 `MemoryReuse` 之后使用确定性的顺序分配器。
 - `DSA_RP` 在进程内构建并求解带复用惩罚、受容量约束的动态存储分配问题。
@@ -15,12 +16,13 @@
 
 **核心职责**：
 
-- 从 TileType 变量中收集唯一的 MemRef 对象
-- 在每个函数中把 `system.reserve_buffer` 的 base 解析成显式地址
+- 收集存活的 `tile.alloc` 根以及 TileType 变量中的唯一 MemRef 对象
+- 将可移动和固定基址（`fixed_base >= 0`）的所有者 `tile.alloc` 根与普通 Tile
+  统一放置，并为需要显式地址的所有者根回填 `addr`
 - 在每个独立内存空间内分配对齐地址
 - `DSA_RP` 在满足容量的放置中保持正确性约束并最小化已识别的高代价复用
 - 更新变量类型中的 MemRef，在改写 scratch 操作数时保留 `completion_mode` 等调用属性
-- 保留 `tile.alloc` 指针声明，同时更新所有 MemRef 使用点
+- 保留 `tile.alloc` 指针身份，同时更新所有 MemRef 使用点
 
 **使用时机**：代码生成前的最后一个内存管理 pass。`PYPTO` 下它在
 `MemoryReuse` 之后运行；`DSA_RP` 下跳过 `MemoryReuse`，本 pass 直接消费
@@ -58,15 +60,21 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ## 算法
 
-1. 解析 AUTO 预留区的基址，并将预留范围从普通放置中排除。
-2. 收集唯一的 MemRef 及其相对于分配基址的偏移量。
-3. 两种规划器都以基址变量 `Var` 的对象身份为键，为每个分配记录一个字节地址。
-   `PYPTO` 按分配策略确定的顺序和对齐要求放置缓冲区。`DSA_RP` 验证各内存空间的解，
-   并将该空间的局部缓冲区 ID 映射回分配基址变量。
+1. 通过 `CollectLiveAllocRoots` 收集存活的 `tile.alloc` 根，以及唯一的 MemRef
+   及其相对于分配基址的偏移量。
+2. 在两种规划器中为固定基址所有者根（`fixed_base >= 0`）预留请求区间
+   （`PYPTO` 使用 `SpaceFootprint::ReserveFixed`，`DSA_RP` 使用
+   `DsaProblem::Reserve`），校验对齐且互不重叠，同时保留 `fixed_base`
+   下方的空闲区间供可移动缓冲区使用。
+3. 两种规划器都以基址变量 `Var` 的对象身份为键，为每个所有者分配记录一个字节地址，
+   并将远端代理（`is_remote=True`）排除在本地放置之外。`PYPTO` 通过
+   `SpaceFootprint` 按策略顺序和对齐要求放置可移动根与缓冲区；`DSA_RP`
+   将独立的可移动所有者根建模为全函数生命周期的 pinned 缓冲区，验证各内存空间的解，
+   并将局部缓冲区 ID 映射回分配基址变量。
 4. 所有内存空间均放置成功后，共用的写回逻辑为每个 MemRef 创建新对象，
    地址为 `基址 + 相对偏移量`。视图保留符号偏移量和槽位元数据。
-   IR 改写器同步更新类型、操作数和调用属性中的引用，并将解析后的
-   `base` 写入 `system.reserve_buffer`。
+   IR 改写器同步更新类型、操作数和调用属性中的引用，并将解析后的 `addr`
+   属性写回需要显式地址的所有者 `tile.alloc` 根。
 
 ### 共享片上存储
 
@@ -156,9 +164,13 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 
 ### 顺序 `PYPTO` 策略
 
-- 每个内存空间有独立的地址空间；如果该空间前面已有 `system.reserve_buffer` 保留窗口，则 tile 会从该窗口之后开始分配
+- 每个内存空间有独立的地址空间并从 0 开始。固定基址的 `tile.alloc` 根在
+  `SpaceFootprint` 中预留 `[fixed_base, aligned_end)` 区间，可移动缓冲区按
+  first-fit 放入首个满足对齐的空闲区间（可利用高 `fixed_base` 下方的空间）。
+  不存在固定基址根时，`SpaceFootprint` 只维护单一区间 `[0, ∞)`，与单游标分配逐字节等价。
 - 默认策略按名称对 MemRef 排序。每个基址首次出现的位置决定其初始顺序，
-  随后 `SpaceFootprint` 根据 MX FP8 操作数等更严格的对齐要求调整顺序。
+  随后 `SpaceFootprint` 满足更严格的对齐要求（如 MX FP8 操作数、跨核 Mat 的 512 B
+  以及显式地址 Vec FIFO 根的 256 B）。
 - DDR MemRef 被跳过（地址由外部管理）
 
 **视图 MemRef（切片）共享同一个 slot**：
@@ -227,8 +239,8 @@ Pass AllocateMemoryAddr();
 - `dsa_adapter::BuildProblems` 按内存空间划分分配信息和复用惩罚
 - `dsa::CanonicalGreedySolver` 搜索满足容量的放置，
   `dsa::ValidateSolution` 独立验证结果
-- `MemRefUpdateMutator` 在一次遍历中更新变量与表达式类型中的 MemRef，并改写已解析的
-  `system.reserve_buffer` base；`tile.alloc` 保持为指针与大小声明
+- `MemRefUpdateMutator` 在一次遍历中更新变量与表达式类型中的 MemRef，并为需要显式地址的
+  所有者 `tile.alloc` 根写回解析后的 `addr` 属性；普通 Tile 的 `tile.alloc` 声明保持不变
 
 **Python 绑定**：`python/bindings/modules/passes.cpp`
 
@@ -298,21 +310,24 @@ class MyBackend : public Backend {
 
 ## 容量校验
 
-即使某个空间没有 Tile，两种规划器也会计入对齐后的最大预留末地址。预留末地址
-恰好等于上限时允许分配。`PlanWithPyPTO` 检查完整占用量，计入私有 Tile、未绑定的
-槽位和符号偏移量。`AllocateMemoryAddr` 在构建 `DSA_RP` 问题之前拒绝超出容量的
-预留区。求解器在各空间中施加容量约束，分配器验证求解结果。
+即使某个空间没有 Tile，两种规划器也会计入所有存活的所有者 `tile.alloc` 根
+（含固定基址与可移动根）。分配末地址恰好等于上限时允许通过。`PlanWithPyPTO`
+检查完整占用量，计入私有 Tile、未绑定的槽位和符号偏移量。`AllocateMemoryAddr`
+在构建 `DSA_RP` 问题之前拒绝超出容量的固定基址预留区。求解器在各空间中施加容量约束，
+分配器验证求解结果。
 
-独立运行的 `AllocatedMemoryAddr` 属性校验器检查预留末地址与静态 Tile 最大末地址
-（`addr + size`）中的较大值，每个溢出空间只报告一次容量诊断。Tile 地址已包含
-前导预留区。容量上限未知时跳过容量检查。
+独立运行的 `AllocatedMemoryAddr` 属性校验器检查所有者 `tile.alloc` 根与静态 Tile
+的最大末地址（`addr + size`），校验所有者根的对齐与互不重叠，并核对每个
+`is_remote=True` 根匹配唯一的所有者 `shared_id` 且空间与大小一致。每个溢出空间只报告
+一次容量诊断；容量上限未知时跳过容量检查。
 
-由于 `system.reserve_buffer` 预留的是一段前导窗口、其后所有 tile 才依次分配，这些字节会计入高水位，但它们**不是** MemRef——在作者能查看的逐 tile 账目中完全不可见。因此当溢出的空间正是为某个 reserve buffer 付费的那个空间时，诊断会显式指出这段窗口。它表述为分配**下界**（`reserved_end_by_space`，即 tile 被放置于其上的对齐后最大末地址），而非“这些 buffer 占用的字节数”：显式指定 base 的 buffer 或对齐空隙都会让下界超过各 buffer 大小之和，而计入本次溢出的正是这个下界。
+当溢出空间包含显式地址的 FIFO 或预留 Mat `tile.alloc` 根时，这些字节会计入高水位，
+但它们没有静态 `TileType` MemRef，在逐 tile 账目中不可见。因此诊断会显式归因这些预留字节：
 
 ```text
 Function 'qk_pv_aic': Mat buffer usage (1064960 bytes) exceeds platform limit (524288 bytes).
-The first 1048576 bytes of that space are reserved by system.reserve_buffer, so tiles
-are allocated above them — this is the cross-core pipe ring. Lower its depth with
+1048576 bytes of that space are occupied by reserved cross-core tile.alloc buffers —
+this is the cross-core pipe ring. Lower its depth with
 optimizations=[pl.cross_core_slot(slot_num=N)] on the enclosing pl.at(...), or shrink the
 tile that crosses the cube/vector boundary
 ```

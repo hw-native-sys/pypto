@@ -22,7 +22,8 @@ COLS = 16
 VALID_ROWS = 8
 VALID_COLS = 16
 SLOT_SIZE_BYTES = ROWS * COLS * 4
-BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * 4
+SLOT_COUNT = 4
+BUFFER_SIZE_BYTES = SLOT_SIZE_BYTES * SLOT_COUNT
 
 
 class C2VTpushValidShapeTestCase(PTOTestCase):
@@ -62,6 +63,7 @@ class C2VTpushValidShapeTestCase(PTOTestCase):
                 pl.aic_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_peer,
                 )
 
@@ -103,6 +105,7 @@ class C2VTpushValidShapeTestCase(PTOTestCase):
                 pl.aiv_initialize_pipe(
                     dir_mask=1,
                     slot_size=SLOT_SIZE_BYTES,
+                    slot_num=SLOT_COUNT,
                     c2v_consumer_buf=c2v_buf,
                 )
 
@@ -191,7 +194,9 @@ class V2SetValidShapeOnVectorTestCase(PTOTestCase):
                 output: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
             ):
                 c2v_peer = pl.import_peer_buffer(name="c2v_slot_buffer", peer_func="vector_consumer")
-                pl.aic_initialize_pipe(dir_mask=1, slot_size=SLOT_SIZE_BYTES, c2v_consumer_buf=c2v_peer)
+                pl.aic_initialize_pipe(
+                    dir_mask=1, slot_size=SLOT_SIZE_BYTES, slot_num=SLOT_COUNT, c2v_consumer_buf=c2v_peer
+                )
                 a_mat: pl.Tile[[ROWS, COLS], pl.BF16, pl.Mem.Mat] = pl.load(
                     a, [0, 0], [ROWS, COLS], target_memory=pl.MemorySpace.Mat
                 )
@@ -223,7 +228,9 @@ class V2SetValidShapeOnVectorTestCase(PTOTestCase):
                 output: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
             ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
                 c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=BUFFER_SIZE_BYTES, base=0x2000)
-                pl.aiv_initialize_pipe(dir_mask=1, slot_size=SLOT_SIZE_BYTES, c2v_consumer_buf=c2v_buf)
+                pl.aiv_initialize_pipe(
+                    dir_mask=1, slot_size=SLOT_SIZE_BYTES, slot_num=SLOT_COUNT, c2v_consumer_buf=c2v_buf
+                )
 
                 popped: pl.Tile[[ROWS, COLS], pl.FP32, pl.Mem.Vec, pl.TileView()] = pl.tpop_from_aic(split=1)
                 # set_validshape requires a locally allocated source tile (PTOAS

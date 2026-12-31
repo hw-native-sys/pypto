@@ -454,15 +454,17 @@ PTOAS 继续检查两端配置和切分方式。预留缓冲区与 FIFO 槽位�
   的 tile 在 `split = 3` 下，lane 0 弹出 `[9, 128]`，lane 1 弹出 `[8, 128]`。
 - `system.tfree_*` 的 `split` 来自其 tile 参数，因此前端必须释放由 `tile.tpop_*` 产生的那个确切 SSA 值，即使 PTO 指令本身并不显式接收该 tile 作为操作数
 - `ExpandMixedKernel` 现在会在 split 生成的消费侧 `tile.tpop_*` 之后自动补 `system.tfree_*`，保持 `tpop -> direct users -> tfree -> next tpop`
-- `reserve_buffer` 和 `import_reserved_buffer` 返回 `i32` SSA 值；`initialize_pipe` 以操作数引用这些值
+- 归一化后的跨核 FIFO 与预留 Mat `tile.alloc` 根分别降级为 `pto.reserve_buffer`（所有者）与 `pto.import_reserved_buffer`（带 `peer_func` 的 `is_remote=True` 对端），返回 `i32` SSA 值供 `initialize_pipe` 作为操作数引用；普通与直接共享 `pl.MemRef` 的 `tile.alloc` 均不发射这两个 op
 - `memory_planner=PYPTO` 或 `DSA_RP` 时，`AllocateMemoryAddr` 会在 PTO 输出前
-  解析 `reserve_buffer(base=AUTO)`，因此 PTO 输出
+  把解析后的 `addr` 写回所有者 `tile.alloc` 根，因此 PTO 输出
   `auto = false, base = <value>`；`memory_planner=PTOAS` 跳过该 pass，PTO 输出
   `auto = true` 且省略 `base`（ptoas 不接受两者同时出现），由 ptoas
-  `PlanMemory` 放置该预留区
-- `reserve_buffer` location 对于 AIC 函数为 `mat`，对于 AIV/InCore 函数为 `vec`
-- `import_reserved_buffer` 使用 MLIR 符号语法（`@func_name`）表示 `peer_func`
-- 缓冲区名称和 peer_func 字符串由 `CheckSafeIdentifier` 验证（仅允许字母数字和下划线）
+  `PlanMemory` 放置该预留区。
+  显式指定 `reserve_buffer(base=...)`（包括地址零）时，请使用 `PYPTO` 或
+  `DSA_RP`。PTOAS 的 level 2 不支持固定地址，若该核委托 PTOAS 分配，PyPTO 会报错。
+- `pto.reserve_buffer` 的 location 由 `tile.alloc` 内存空间决定（AIC / L1 为 `mat`，AIV / UB 为 `vec`）
+- `pto.import_reserved_buffer` 使用 MLIR 符号语法（`@func_name`）表示 `peer_func`
+- 所有者和对端用相同规则编码 `shared_id`。`SanitizePtoIdentifier` 将标点转义为 `_xHH`，同时转义名称中原有的 `_x` 前缀，防止限定名与用户命名冲突。
 
 ### 参数类型处理
 

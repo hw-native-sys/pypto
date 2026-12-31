@@ -25,7 +25,6 @@ from .storage_test_utils import without_call_memrefs
 _A5_MAT_BYTES = 524288  # 512 KiB L1
 _A5_VEC_BYTES = 245760  # 240 KiB UB
 _TILE_ALLOC = ir.get_op("tile.alloc").name
-_RESERVE_BUFFER = ir.get_op("system.reserve_buffer").name
 
 
 def _run_to_pass(
@@ -196,18 +195,19 @@ def _const_int(expr: ir.Expr) -> int:
 
 
 def _reserve_buffer_range(func: ir.Function, name: str) -> tuple[int, int]:
-    """Return the resolved ``[base, base + size)`` byte range of a ``reserve_buffer``."""
+    """Return the resolved ``[addr, addr + size)`` byte range of a normalized reserved ``tile.alloc``."""
     for stmt in ir.flatten_to_stmts(func.body):
         if (
             isinstance(stmt, ir.AssignStmt)
             and isinstance(stmt.value, ir.Call)
-            and stmt.value.op.name == _RESERVE_BUFFER
-            and stmt.value.kwargs.get("name") == name
+            and stmt.value.op.name == _TILE_ALLOC
+            and stmt.value.kwargs.get("shared_id") == name
+            and not stmt.value.kwargs.get("is_remote", False)
         ):
-            base = int(stmt.value.kwargs["base"])
-            size = int(stmt.value.kwargs["size"])
+            base = int(stmt.value.kwargs["addr"])
+            size = _const_int(stmt.value.args[1])
             return base, base + size
-    raise AssertionError(f"system.reserve_buffer {name!r} not found in {func.name}")
+    raise AssertionError(f"reserved tile.alloc {name!r} not found in {func.name}")
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
@@ -240,7 +240,7 @@ def test_group_allocation_after_reserved_mat(planner):
         @pl.function(type=pl.FunctionType.AIC)
         def cube(self):
             data: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 512, pinned=True, shared_id="group::data")
-            _res: pl.Ptr = pl.system.reserve_buffer(name="weights", size=1024, base=0)
+            _res: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 1024, pinned=True, shared_id="weights", addr=0)
             _weights: pl.Tile[[16, 16], pl.FP16, pl.MemRef(_res, pl.const(0, pl.INDEX), 512), pl.Mem.Mat] = (
                 pl.tile.from_buffer(_res, [16, 16], pl.FP16)
             )
@@ -267,7 +267,9 @@ def test_group_allocation_after_reserved_mat(planner):
     ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
-def _build_reverse_size_program(*, explicit_group: bool, reserve_owner_bytes: int = 0) -> ir.Program:
+def _build_reverse_size_program(
+    *, explicit_group: bool, reserve_owner_bytes: int = 0, reserve_owner_base: int | None = None
+) -> ir.Program:
     """Build an AIC/AIV Group where ``z_act_l1`` is forced to a non-zero L1 base.
 
     ``a_big_l1`` (256 KiB) and ``z_act_l1`` (128 KiB) both carry 512 B cross-core
@@ -275,8 +277,9 @@ def _build_reverse_size_program(*, explicit_group: bool, reserve_owner_bytes: in
     base 0 (or after any reserve) and ``z_act_l1`` at 262144 (or higher). Any
     peer bug that defaults to 0 or lays out AIV independently will disagree.
     """
+    base_arg = f", base={reserve_owner_base}" if reserve_owner_base is not None else ""
     reserve_line = (
-        f'        _res = pl.system.reserve_buffer(name="custom_l1", size={reserve_owner_bytes})\n'
+        f'        _res = pl.system.reserve_buffer(name="custom_l1", size={reserve_owner_bytes}{base_arg})\n'
         if reserve_owner_bytes > 0
         else ""
     )
@@ -1085,19 +1088,20 @@ class DsaBidirGroup:
 
 
 def test_dsa_rp_reserve_buffer_shifts_owner_and_peer():
-    """Owner ``system.reserve_buffer`` under DSA_RP shifts both owner and peer past reserved_end."""
+    """Owner ``system.reserve_buffer`` under DSA_RP does not overlap owner/peer shared L1 tiles."""
     program = _build_reverse_size_program(explicit_group=True, reserve_owner_bytes=65536)
     after = _run_dsa_rp_alloc(program)
     aic = after.get_function("aic")
     aiv = after.get_function("aiv")
     assert aic is not None and aiv is not None
-    _, res_end = _reserve_buffer_range(aic, "custom_l1")
-    assert res_end == 65536
+    res_start, res_end = _reserve_buffer_range(aic, "custom_l1")
+    assert res_end - res_start == 65536
     big_owner = _const_int(_tile_memref(aic, "big0").byte_offset_)
     owner_base = _const_int(_tile_memref(aic, "slot0").byte_offset_)
     peer_base = _const_int(_tile_memref(aiv, "aiv_slot0").byte_offset_)
-    assert big_owner >= res_end
-    assert owner_base == peer_base >= res_end
+    assert big_owner + 262144 <= res_start or res_end <= big_owner
+    assert owner_base == peer_base
+    assert owner_base + 131072 <= res_start or res_end <= owner_base
     assert owner_base % 512 == 0
 
 
@@ -1198,7 +1202,7 @@ class RemoteOnlyPeer:
 
 
 def test_reserve_buffer_shifts_owner_and_peer_without_overlap():
-    """Owner's ``system.reserve_buffer`` must push both owner and peer above ``reserved_end``."""
+    """Owner's ``system.reserve_buffer`` must not overlap owner or peer shared L1 tiles."""
     program = _build_reverse_size_program(explicit_group=True, reserve_owner_bytes=65536)
     # Run the allocation sub-pipeline directly (matching test_allocate_memory_addr_pass.py):
     # ExpandMixedKernel rejects a standalone reserve_buffer with no matching pipe init.
@@ -1211,16 +1215,19 @@ def test_reserve_buffer_shifts_owner_and_peer_without_overlap():
     aiv = after.get_function("aiv")
     assert aic is not None and aiv is not None
 
-    _, res_end = _reserve_buffer_range(aic, "custom_l1")
-    assert res_end == 65536
+    res_start, res_end = _reserve_buffer_range(aic, "custom_l1")
+    assert res_end - res_start == 65536
 
     big_owner = _const_int(_tile_memref(aic, "big0").byte_offset_)
     big_peer = _const_int(_tile_memref(aiv, "aiv_big0").byte_offset_)
     owner_base = _const_int(_tile_memref(aic, "slot0").byte_offset_)
     peer_base = _const_int(_tile_memref(aiv, "aiv_slot0").byte_offset_)
-    assert big_owner == big_peer >= res_end
-    assert owner_base == peer_base >= res_end
-    assert _const_int(_tile_memref(aic, "weight").byte_offset_) >= res_end
+    weight_addr = _const_int(_tile_memref(aic, "weight").byte_offset_)
+    assert big_owner == big_peer
+    assert owner_base == peer_base
+    assert big_owner + 262144 <= res_start or res_end <= big_owner
+    assert owner_base + 131072 <= res_start or res_end <= owner_base
+    assert weight_addr + 32768 <= res_start or res_end <= weight_addr
 
 
 def _build_dynamic_slot_program() -> ir.Program:
@@ -1388,8 +1395,8 @@ def test_msgpack_serialization_roundtrip_preserves_cross_core_fields():
 
 
 def test_mat_owner_base_aligned_to_512b_after_unaligned_reserve():
-    """A 128 B ``reserve_buffer`` must push cross-core ``Mat`` owners to 512 B on both cores."""
-    program = _build_reverse_size_program(explicit_group=True, reserve_owner_bytes=128)
+    """A 128 B fixed-base ``reserve_buffer`` must push cross-core ``Mat`` owners to 512 B on both cores."""
+    program = _build_reverse_size_program(explicit_group=True, reserve_owner_bytes=128, reserve_owner_base=0)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         after = passes.allocate_memory_addr()(
             passes.memory_reuse()(passes.materialize_semantic_aliases()(passes.init_mem_ref()(program)))
