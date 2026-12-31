@@ -307,8 +307,11 @@ std::string IRPythonPrinter::PrintMemRef(const MemRef& memref) {
     append_optional_metadata();
     if (memref.byte_offset_) {
       const auto const_off = As<ConstInt>(memref.byte_offset_);
-      if (!const_off || const_off->value_ != 0) {
+      if (!const_off) {
         oss << ", offset=" << PrintSubExpr(memref.byte_offset_, true);
+      } else if (const_off->value_ != 0) {
+        // The declaration parser expects offset= to contain a Python integer.
+        oss << ", offset=" << const_off->value_;
       }
     }
     oss << ")";
