@@ -96,6 +96,11 @@ target_link_libraries(pypto_backend_extension_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_backend_extension_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_backend_extension_test COMMAND pypto_backend_extension_test)
 
+add_executable(pypto_op_cost_test op_cost_test.cpp)
+target_link_libraries(pypto_op_cost_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_op_cost_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_op_cost_test COMMAND pypto_op_cost_test)
+
 add_executable(pypto_signature_contract_test signature_contract_test.cpp)
 target_link_libraries(pypto_signature_contract_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_signature_contract_test PRIVATE -UNDEBUG)

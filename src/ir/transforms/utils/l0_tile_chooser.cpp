@@ -12,7 +12,6 @@
 #include "pypto/ir/transforms/utils/l0_tile_chooser.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -20,8 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 
 namespace pypto {
@@ -39,10 +38,6 @@ constexpr int64_t AlignDown(int64_t x, int64_t a) { return (x / a) * a; }
 constexpr int64_t AlignUp(int64_t x, int64_t a) { return ((x + a - 1) / a) * a; }
 
 constexpr int64_t CeilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
-
-// A zero `reduction_iterations` means "unknown": price one source block as a
-// lower bound. Otherwise the enclosing source pipeline repeats the reduction.
-int ReductionRepetitions(const L0TileConfig& cfg) { return std::max(1, cfg.reduction_iterations); }
 
 // Physical extent after the caller's boxed-layout padding. Reuse the shared
 // overflow-safe L0C alignment helper rather than duplicating unsigned
@@ -98,11 +93,8 @@ struct Candidate {
   int m = 0;
   int n = 0;
   int k = 0;
-  int64_t traffic = 0;
-  int64_t cost_cycles = 0;
-  int64_t padded_compute = 0;
-  double load_cycles = 0;  // C_load — a wall-tie-break (hidden under max() when MAD-bound)
-  Regime regime;           // the (stationarity, dbC) this tile was scored under
+  backend::AscendL0CostModel::MatmulCost cost;
+  Regime regime;
 };
 
 // All legal k values for a fixed (m, n), ascending. k is a REAL search axis:
@@ -144,136 +136,35 @@ std::vector<int> EnumerateLegalKs(int m, int n, const L0TileConfig& cfg, int64_t
   return ks;
 }
 
-// One traversal of each operand includes all its panels and K blocks.
-// Derive the orientation, issue cost and diagnostic traffic together so a
-// hoisted panel is counted the same way in all three results.
-struct OperandMoves {
-  bool rows_outer;
-  double cycles;
-  int64_t bytes;
-};
-
-OperandMoves PriceOperandMoves(int m, int n, int k, const L0TileConfig& cfg, Stationarity stat) {
-  const auto panels_m = CeilDiv(cfg.M, m);
-  const auto panels_n = CeilDiv(cfg.N, n);
-  const auto blocks_k = CeilDiv(cfg.K, k);
-  const int64_t bytes_a = static_cast<int64_t>(cfg.bytes_a) * cfg.M * cfg.K;
-  const int64_t bytes_b = static_cast<int64_t>(cfg.bytes_b) * cfg.K * cfg.N;
-  const double a =
-      cfg.cost_model.MoveCycles(MemorySpace::Left, static_cast<double>(bytes_a), panels_m * blocks_k);
-  const double b =
-      cfg.cost_model.MoveCycles(MemorySpace::Right, static_cast<double>(bytes_b), panels_n * blocks_k);
-
-  // Split K retains partial sums. Independent output windows also stream
-  // both operands. Otherwise the outer loop holds one operand resident.
-  const bool os = stat == Stationarity::kOutputStationary;
-  const bool stream_both = os && (cfg.independent_output_tiles || k < cfg.K);
-  const bool hold_a_is_cheaper =
-      a + b * static_cast<double>(panels_m) <= a * static_cast<double>(panels_n) + b;
-  const bool rows_outer = stat == Stationarity::kAStationary || (os && hold_a_is_cheaper);
-  const auto passes_a = stream_both || !rows_outer ? panels_n : 1;
-  const auto passes_b = stream_both || rows_outer ? panels_m : 1;
-  const double cycles = a * static_cast<double>(passes_a) + b * static_cast<double>(passes_b);
-  return {rows_outer, cycles, bytes_a * passes_a + bytes_b * passes_b};
-}
-
-int64_t EstimateTraffic(const OperandMoves& moves, const L0TileConfig& cfg) {
-  const int64_t gamma_c = cfg.c_read ? 2 : 1;
-  const int64_t c_traffic = gamma_c * static_cast<int64_t>(cfg.bytes_c) * cfg.M * cfg.N;
-  const int64_t repetitions = ReductionRepetitions(cfg);
-  CHECK(moves.bytes <= (std::numeric_limits<int64_t>::max() - c_traffic) / repetitions)
-      << "ChooseL0Tile: repeated reduction traffic exceeds int64 range";
-  return moves.bytes * repetitions + c_traffic;
-}
-
-int64_t RepeatedReductionWork(int64_t work, const L0TileConfig& cfg) {
-  const int64_t repetitions = ReductionRepetitions(cfg);
-  CHECK(work >= 0 && work <= std::numeric_limits<int64_t>::max() / repetitions)
-      << "ChooseL0Tile: repeated reduction work exceeds int64 range";
-  return work * repetitions;
-}
-
-int64_t PaddedComputeVolume(int m, int n, int k, const L0TileConfig& cfg) {
-  return RepeatedReductionWork(CeilDiv(cfg.M, m) * m * CeilDiv(cfg.N, n) * n * CeilDiv(cfg.K, k) * k, cfg);
-}
-
-// Charge the instructions the emitter runs, including the narrower K peel.
-int64_t MadCycles(int m, int n, int k, const L0TileConfig& cfg) {
-  const auto bits = static_cast<int64_t>(cfg.bytes_a) * 8;
-  int64_t per_output = (cfg.K / k) * cfg.cost_model.MadCycles(m, k, n, bits);
-  if (const int tail = cfg.K % k) per_output += cfg.cost_model.MadCycles(m, tail, n, bits);
-  return RepeatedReductionWork(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n) * per_output, cfg);
-}
-
-int64_t PipelinedInnerFullTiles(int m, int n, const L0TileConfig& cfg, Stationarity stat) {
-  return PriceOperandMoves(m, n, cfg.K, cfg, stat).rows_outer ? cfg.N / n : cfg.M / m;
-}
-
-double StoreWindowCycles(int m, int n, const L0TileConfig& cfg) {
-  return cfg.cost_model.DrainCycles(m, n, cfg.bytes_c, cfg.drain_target);
-}
-
-double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) {
-  const int tail_m = cfg.M % m;
-  const int tail_n = cfg.N % n;
-  const double full = StoreWindowCycles(m, n, cfg);
-  if (!cfg.price_direct_store_edges || double_buffer_c || (tail_m == 0 && tail_n == 0)) {
-    return static_cast<double>(CeilDiv(cfg.M, m)) * static_cast<double>(CeilDiv(cfg.N, n)) * full;
+// Only full-K sweeps can hold one panel across output tiles. Selection
+// of the cheaper legal traversal and all cycle estimates belong to the model.
+backend::AscendL0CostModel::MatmulPlan TilePlan(int m, int n, int k, const L0TileConfig& cfg,
+                                                const Regime& regime) {
+  using Reuse = backend::AscendL0CostModel::PanelReuse;
+  auto reuse = Reuse::ChooseCheaper;
+  if (regime.stat == Stationarity::kAStationary) {
+    reuse = Reuse::HoldLeft;
+  } else if (regime.stat == Stationarity::kBStationary) {
+    reuse = Reuse::HoldRight;
+  } else if (cfg.independent_output_tiles || k < cfg.K) {
+    reuse = Reuse::StreamBoth;
   }
-  const int full_m = cfg.M / m;
-  const int full_n = cfg.N / n;
-  double cycles = static_cast<double>(full_m) * full_n * full;
-  if (tail_n) cycles += full_m * StoreWindowCycles(m, tail_n, cfg);
-  if (tail_m) cycles += full_n * StoreWindowCycles(tail_m, n, cfg);
-  if (tail_m && tail_n) cycles += StoreWindowCycles(tail_m, tail_n, cfg);
-  return cycles;
-}
-
-// Roofline wall in cycles. With a single L0C (drain_hidden=false) the FIXPIPE
-// drain is exposed -- the cube stalls on each tile's store -- so it ADDS to the
-// pipe maximum. With L0C double-buffered (drain_hidden=true) drain(i) overlaps
-// compute(i+1), so the T output-tile drains JOIN the maximum instead of adding --
-// but the pipeline is not perfectly overlapped end to end: the first tile's
-// compute (fill) and the last tile's drain (drain) have no partner to hide behind.
-// So the ideal all-hidden T*max(C,D) roofline undercounts by exactly one tile's
-// *non-dominant* pipe:
-//     wall_dbc = T*max(C_tile, D_tile) + min(C_tile, D_tile)
-//              = max(compute, drain) + min(compute, drain) / T      (T = num tiles)
-// At a 2x2 grid (T=4) this restores ~25% of the smaller pipe the old
-// all-drains-hidden form dropped, so dbC is not over-picked on small grids and is
-// not biased toward drain-heavy tiles whose exposed tail otherwise read as free.
-// The exposed pipe is the drain when compute-bound and the compute (fill) when
-// drain-bound. The bubble uses average tile costs (C_tile=compute/T,
-// D_tile=drain/T). A narrower tail can have a higher irregular-width penalty,
-// so the uniform-window estimate can underprice or overprice a peeled tail.
-int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r, double load_cycles) {
-  const double compute = std::max(load_cycles, static_cast<double>(MadCycles(m, n, k, cfg)));
-  const double drain = DrainCycles(m, n, cfg, r.dbc);
-  double wall;
-  if (r.dbc) {
-    const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
-    wall = std::max(compute, drain) + std::min(compute, drain) / num_tiles;
-  } else {
-    wall = compute + drain;
-  }
-  // Guard the float->int cast: a non-finite or out-of-exact-range wall would be UB.
-  // Given the validated positive bandwidths and aligned-bounded dims this never fires.
-  INTERNAL_CHECK(std::isfinite(wall) && wall <= 9007199254740992.0)  // 2^53
-      << "Internal error: ChooseL0Tile wall cycles " << wall << " is non-finite or out of range";
-  return static_cast<int64_t>(std::llround(wall));
+  return {{cfg.M, cfg.N, cfg.K},       {m, n, k}, cfg.bytes_a,      cfg.bytes_b, cfg.bytes_c,
+          cfg.reduction_iterations,    reuse,     cfg.drain_target, cfg.c_read,  regime.dbc,
+          cfg.price_direct_store_edges};
 }
 
 // Ordering: lower is better. Primary key is the roofline wall (cycles); ties
 // (equal cycles) break by lex (padded_compute, ceil(K/k), C_load, -m*n, -k).
 bool Better(const Candidate& a, const Candidate& b, const L0TileConfig& cfg) {
-  if (a.cost_cycles != b.cost_cycles) return a.cost_cycles < b.cost_cycles;
-  if (a.padded_compute != b.padded_compute) return a.padded_compute < b.padded_compute;
+  if (a.cost.cycles != b.cost.cycles) return a.cost.cycles < b.cost.cycles;
+  if (a.cost.padded_compute != b.cost.padded_compute) return a.cost.padded_compute < b.cost.padded_compute;
   const int64_t a_kblocks = CeilDiv(cfg.K, a.k);
   const int64_t b_kblocks = CeilDiv(cfg.K, b.k);
   if (a_kblocks != b_kblocks) return a_kblocks < b_kblocks;
   // Prefer less hidden MTE1 work when the MAD term masks a difference
   // in traversal count, bandwidth or instruction startup.
-  if (a.load_cycles != b.load_cycles) return a.load_cycles < b.load_cycles;
+  if (a.cost.load_cycles != b.cost.load_cycles) return a.cost.load_cycles < b.cost.load_cycles;
   const int64_t a_area = static_cast<int64_t>(a.m) * a.n;
   const int64_t b_area = static_cast<int64_t>(b.m) * b.n;
   if (a_area != b_area) return a_area > b_area;  // larger area preferred
@@ -291,14 +182,8 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
   const bool is_full_k_output_grid = k == cfg.K && (m != cfg.M || n != cfg.N);
   const bool output_stationary = regime.stat == Stationarity::kOutputStationary;
   const bool n_resource_is_pipelined = regime.stat == Stationarity::kAStationary || output_stationary;
-  const auto moves = PriceOperandMoves(m, n, k, cfg, regime.stat);
-  const bool n_resource_is_nested = output_stationary && moves.rows_outer;
   if (cfg.max_n_pipelined > 0 && is_full_k_output_grid && n_resource_is_pipelined &&
       n > cfg.max_n_pipelined) {
-    return std::nullopt;
-  }
-  if (cfg.max_n_nested_pipelined > 0 && is_full_k_output_grid && n_resource_is_nested &&
-      n > cfg.max_n_nested_pipelined) {
     return std::nullopt;
   }
   // Without padding, the chosen tile must not exceed the problem dimensions.
@@ -307,16 +192,12 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
   if (!cfg.allow_padding && (m > cfg.M || n > cfg.N)) return std::nullopt;
   auto c_elements = CandidateL0cPhysicalElements(m, n, cfg);
   if (!c_elements || *c_elements > static_cast<uint64_t>(C0)) return std::nullopt;
-  Candidate c;
-  c.m = m;
-  c.n = n;
-  c.k = k;
-  c.traffic = EstimateTraffic(moves, cfg);
-  c.load_cycles = moves.cycles * ReductionRepetitions(cfg);
-  c.cost_cycles = WallCycles(m, n, k, cfg, regime, c.load_cycles);
-  c.padded_compute = PaddedComputeVolume(m, n, k, cfg);
-  c.regime = regime;
-  return c;
+  const auto plan = TilePlan(m, n, k, cfg, regime);
+  if (cfg.max_n_nested_pipelined > 0 && is_full_k_output_grid && output_stationary &&
+      n > cfg.max_n_nested_pipelined && cfg.cost_model.PreferRowsOuter(plan)) {
+    return std::nullopt;
+  }
+  return Candidate{m, n, k, cfg.cost_model.EstimateMatmul(plan), regime};
 }
 
 // Enumerate the legal aligned (m, n, k) grid under capacity C0 for one
@@ -369,9 +250,9 @@ std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& re
     const int64_t n_max = std::min<int64_t>(n_hi, C0 / physical_m);
     for (int64_t n = n_min; n <= n_max; n += cfg.align_n) {
       if (n < cfg.N && n % cfg.n_origin_alignment != 0) continue;
-      if (require_inner_pair &&
-          PipelinedInnerFullTiles(static_cast<int>(m), static_cast<int>(n), cfg, regime.stat) < 2) {
-        continue;
+      if (require_inner_pair) {
+        const auto plan = TilePlan(static_cast<int>(m), static_cast<int>(n), cfg.K, cfg, regime);
+        if ((cfg.cost_model.PreferRowsOuter(plan) ? cfg.N / n : cfg.M / m) < 2) continue;
       }
       for (const int k : EnumerateLegalKs(static_cast<int>(m), static_cast<int>(n), cfg, A0, B0)) {
         if (require_full_k && k != cfg.K) continue;
@@ -552,7 +433,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
         // never displaces the already-scored output-stationary baseline. This is
         // a deterministic "prefer the simpler lowering" rule, not enumeration
         // order. (Within a regime, Better() applies the full lexicographic key.)
-        if (cand && (!best || cand->cost_cycles < best->cost_cycles)) best = cand;
+        if (cand && (!best || cand->cost.cycles < best->cost.cycles)) best = cand;
       }
     }
   }
@@ -565,14 +446,13 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   result.m = best->m;
   result.n = best->n;
   result.k = best->k;
-  result.estimated_traffic_bytes = best->traffic;
-  result.estimated_cost_cycles = best->cost_cycles;
-  result.padded_compute_volume = best->padded_compute;
+  result.estimated_traffic_bytes = best->cost.traffic_bytes;
+  result.estimated_cost_cycles = best->cost.cycles;
+  result.padded_compute_volume = best->cost.padded_compute;
   result.stationarity = best->regime.stat;
   result.double_buffer_c = best->regime.dbc;
   // This flag describes the full-K output-stationary emitter only.
-  result.os_holds_a =
-      PriceOperandMoves(best->m, best->n, cfg.K, cfg, Stationarity::kOutputStationary).rows_outer;
+  result.os_holds_a = cfg.cost_model.PreferRowsOuter(TilePlan(best->m, best->n, cfg.K, cfg, base_regime));
 
   // 6. Perf-hint diagnostics for borderline cases (callers may forward via
   //    EmitDiagnostics with severity PerfHint).

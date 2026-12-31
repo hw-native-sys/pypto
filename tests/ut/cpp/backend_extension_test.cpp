@@ -203,7 +203,8 @@ void TestL0Spec(const pypto::backend::Backend& backend, bool is_910) {
   const auto narrow = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Vec, 4096, 64);
   const auto wide = model.GmTransferCycles(MemorySpace::DDR, MemorySpace::Vec, 4096, 8);
   assert(narrow && wide && (is_910 ? *narrow > *wide : *narrow == *wide));
-  assert(model.GmTransferCycles(MemorySpace::Vec, MemorySpace::DDR, 4096, 32).value() > 0);
+  const auto write = model.GmTransferCycles(MemorySpace::Vec, MemorySpace::DDR, 4096, 32);
+  assert(write && *write > 0);
   assert(model.VectorCycles(Op::Elementwise, 16, 128, DataType::FP16) == (is_910 ? 43 : 81));
   assert(model.VectorCycles(Op::Special, 16, 128, DataType::FP32) == (is_910 ? 96 : 136));
   assert(model.VectorCycles(Op::Reduction, 16, 128, DataType::FP16) == (is_910 ? 172 : 205));
@@ -236,7 +237,7 @@ void TestL0Spec(const pypto::backend::Backend& backend, bool is_910) {
     assert(model.MoveCycles(MemorySpace::Right, 8192) == 60);
   }
 
-  // Force one output window. Only the chooser should account for overlap.
+  // Force one output window. The model accounts for overlap when scoring the grid.
   // Cover the same K peel when the last MAD is smaller than its predecessors.
   L0TileConfig cfg;
   cfg.cost_model = model;
