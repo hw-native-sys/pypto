@@ -967,6 +967,23 @@ def compile_calls(kernel, monkeypatch):
     return calls
 
 
+def test_inline_vf_separates_a5_in_process_cache(kernel, compile_calls, monkeypatch):
+    """A mode switch must work even when no persistent toolchain lookup runs."""
+    monkeypatch.setenv("PYPTO_CACHE", "0")
+    monkeypatch.delenv("PYPTO_INLINE_VF", raising=False)
+    config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+    native = kernel.compile(config=config)
+    simulated = kernel.compile()
+    monkeypatch.setenv("PYPTO_INLINE_VF", "1")
+    inline = kernel.compile(config=config)
+    assert inline is not native
+    assert kernel.compile(config=config) is inline
+    assert kernel.compile() is simulated
+    monkeypatch.setenv("PYPTO_INLINE_VF", "0")
+    assert kernel.compile(config=config) is native
+    assert len(compile_calls) == 3
+
+
 def test_default_and_runtime_only_requests_share_cache(kernel, compile_calls):
     cached = kernel.compile()
     for config in (
