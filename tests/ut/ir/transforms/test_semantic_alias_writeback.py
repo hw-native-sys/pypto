@@ -293,7 +293,7 @@ class Writeback:
     with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
         prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(pl.parse_program(source)))
         if after_write:
-            with pytest.raises(ValueError, match=r"updated.*y.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"view.*y.*overlapping ranges.*ping"):
                 if planner == passes.MemoryPlanner.PYPTO:
                     passes.memory_reuse()(prepared)
                 else:

@@ -11,8 +11,11 @@
 
 #include <algorithm>
 #include <any>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +35,7 @@
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -992,339 +996,1036 @@ bool NeedsLoadTpopHazardGuard(const FunctionPtr& func) {
   return split_mode.has_value() && *split_mode != SplitMode::None;
 }
 
-// A write lies on the path from a definition to a use when it falls strictly
-// between them in both branch orders. Opposite arms reverse their order.
-// Preserve both coordinates for each use: independent maxima can fabricate
-// a path through mutually exclusive arms.
-struct BoundMember {
-  const Var* var;
-  int point;
-  int reverse;
-  __int128 begin;
-  __int128 end;
-  uint64_t pitch;
-  uint64_t width;
+// Sort endpoints by allocation identity and byte offset without adding unrelated capacities.
+using StoragePoint = std::pair<uint64_t, uint64_t>;
+
+/// Each SSA view observes the bytes of its original producer. An independent
+/// write between that producer and a payload read invalidates the observation.
+struct StorageWindow {
+  VarPtr variable;
+  uint64_t begin;
+  uint64_t end;
+  const Var* owner;  // Preserved by aliases and in-place updates.
+  size_t version;
+  const Stmt* writer;
+
+  [[nodiscard]] StoragePoint Begin() const { return {TileMemRefBase(variable)->UniqueId(), begin}; }
+  [[nodiscard]] StoragePoint End() const { return {TileMemRefBase(variable)->UniqueId(), end}; }
 };
 
-struct BoundRead {
-  BoundMember origin;
-  int point;
-  int reverse;
-};
+void RejectOverlap(const StorageWindow& prev, const StorageWindow& cur) {
+  const auto* base = TileMemRefBase(prev.variable);
+  const bool same = prev.begin == cur.begin && prev.end == cur.end;
+  auto label = [same](const StorageWindow& w) {
+    auto name = "'" + w.variable->name_hint_ + "'";
+    if (!same) name += " (bytes [" + std::to_string(w.begin) + ", " + std::to_string(w.end) + "))";
+    return name;
+  };
+  CHECK_SPAN(false, cur.writer->span_)
+      << "Tiles " << label(prev) << " and " << label(cur)
+      << (same ? " are both bound to the same slot" : " are bound to overlapping ranges")
+      << " of the declared allocation '" << base->name_hint_ << "' and are live at the same time. "
+      << "A write would overwrite data that is still needed. Use disjoint bytes or separate lifetimes.";
+}
 
-// All readers and writers in this sweep share a byte of the slot.
-void CheckDeclaredUses(const Var* base, std::vector<BoundMember> writers,
-                       const std::vector<BoundRead>& reads) {
-  if (writers.empty() || reads.empty()) return;
-  std::sort(writers.begin(), writers.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
-  std::vector<int> coordinates;
-  coordinates.reserve(writers.size());
-  for (const auto& writer : writers) coordinates.push_back(writer.reverse);
-  std::sort(coordinates.begin(), coordinates.end());
+// Precompute the intervals used by WriteHistory. A patch writes only its
+// destination rectangle, but the result still reads the whole destination.
+// Project only windows sharing a coordinate system, before merging histories.
+class DeclaredWindows {
+  struct Range {
+    uint64_t begin;
+    uint64_t end;
+    uint64_t pitch;
+    uint64_t width;
+    const Stmt* patch = nullptr;
+  };
+  struct Rows {
+    VarPtr root;
+    std::optional<ExprPtr> origin;
+    bool mixed = false;
+  };
 
-  // A Fenwick tree counts writes at each else-first coordinate. The two
-  // queries for a use subtract the prefix through its writer from the prefix
-  // strictly before the use. This leaves only intervening writes in O(log N).
-  std::vector<int> counts(coordinates.size() + 1);
-  auto prefix = [&](int bound) {
-    int total = 0;
-    for (size_t i = std::lower_bound(coordinates.begin(), coordinates.end(), bound) - coordinates.begin();
-         i != 0; i &= i - 1) {
-      total += counts[i];
+ public:
+  explicit DeclaredWindows(const BufferViewAnalysis& views) : views_(views) {}
+
+  void Collect(const VarPtr& var, const AssignStmtPtr& definition, const backend::Backend* target,
+               uint64_t capacity) {
+    const auto tile = GetTileTypeWithMemRef(var->GetType());
+    const auto space = tile->GetMemorySpace();
+    const auto call = definition ? As<Call>(definition->value_) : nullptr;
+    const auto assemble = IsOp(call, "tile.assemble") ? call : nullptr;
+    if (space == MemorySpace::Left || space == MemorySpace::Right) {
+      CollectRows(var, assemble, definition.get(), capacity);
+      return;
     }
-    return total;
-  };
-  struct Query {
-    int point;
-    size_t writer;
-    int reverse_end;
-    size_t use;
-    bool starts;
-  };
-  std::vector<Query> queries;
-  for (size_t i = 0; i < reads.size(); ++i) {
-    const auto& read = reads[i];
-    const auto& writer = read.origin;
-    if (read.point <= writer.point + 1 || read.reverse <= writer.reverse + 1) continue;
-    const size_t use = queries.size() / 2;
-    queries.push_back({writer.point + 1, i, read.reverse, use, true});
-    queries.push_back({read.point, i, read.reverse, use, false});
+    if (space != MemorySpace::Vec) return;
+    const auto ref = GetDefinedMemRef(tile);
+    const auto start = As<ConstInt>(ref->byte_offset_);
+    const auto access = GetAccessWindow(var, views_, target);
+    const auto* base = ref->base_.get();
+    if (!start || start->value_ < 0 || !access || static_cast<uint64_t>(start->value_) >= capacity ||
+        access->bytes > capacity - static_cast<uint64_t>(start->value_)) {
+      unknown_.insert(base);
+      return;
+    }
+    const auto begin = static_cast<uint64_t>(start->value_);
+    Range range{begin, begin + access->bytes, access->pitch, access->width};
+    auto& group = vec_[base];
+    group.push_back(&reads_.emplace(var.get(), range).first->second);
+    if (assemble) {
+      RestrictAssembleWrite(assemble, range);
+      range.patch = definition.get();
+      group.push_back(&writes_.emplace(var.get(), range).first->second);
+    }
   }
-  std::sort(queries.begin(), queries.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
-  std::vector<int> before(queries.size() / 2);
-  size_t next = 0;
-  for (const auto& query : queries) {
-    while (next < writers.size() && writers[next].point < query.point) {
-      const auto pos = std::lower_bound(coordinates.begin(), coordinates.end(), writers[next++].reverse);
-      for (size_t i = pos - coordinates.begin() + 1; i < counts.size(); i += i & -i) ++counts[i];
+
+  void Finish(std::vector<StoragePoint>& coords) {
+    for (auto& [base, ranges] : vec_) {
+      if (!unknown_.count(base)) ProjectColumns(ranges);
     }
-    const auto& writer = reads[query.writer].origin;
-    const int count = prefix(query.reverse_end) - prefix(writer.reverse + 1);
-    if (query.starts) {
-      before[query.use] = count;
-      continue;
-    }
-    if (count == before[query.use]) continue;
-    // The first conflict ends the pass. Recover its witness once for the
-    // diagnostic without storing an allocation-wide set of overlapping pairs.
-    for (const auto& other : writers) {
-      if (writer.point < other.point && other.point < query.point && writer.reverse < other.reverse &&
-          other.reverse < query.reverse_end) {
-        CHECK_SPAN(false, other.var->span_)
-            << "Tiles '" << writer.var->name_hint_ << "' at " << writer.var->span_.to_string() << " and '"
-            << other.var->name_hint_ << "' are both bound to the same slot of the declared allocation '"
-            << base->name_hint_ << "' but are live at the same time. The later write overwrites data still "
-            << "needed by the earlier tile. Use separate allocations or slots.";
+    for (const auto* table : {&reads_, &writes_}) {
+      for (const auto& [var, range] : *table) {
+        const auto id = GetDefinedMemRef(GetTileTypeWithMemRef(var->GetType()))->base_->UniqueId();
+        coords.emplace_back(id, range.begin);
+        coords.emplace_back(id, range.end);
       }
     }
   }
-}
 
-// Most declared slots share an origin. Only mixed windows need a second
-// dimension: split the sorted byte endpoints by their highest differing bit, checking a pair
-// as soon as either of its windows covers the current interval. Each window
-// has at most two partial boundaries per level. There are at most 128
-// levels, so even the mixed case costs O(N log N) with fixed-width offsets.
-void CheckDeclaredRanges(const Var* base, const std::vector<BoundMember>& writers,
-                         const std::vector<BoundRead>& reads, const std::vector<__int128>& endpoints,
-                         size_t lo, size_t hi) {
-  if (writers.empty() || reads.empty()) return;
-  if (hi == lo + 1) return CheckDeclaredUses(base, writers, reads);
-  const auto covers = [&](const BoundMember& member) {
-    return member.begin <= endpoints[lo] && endpoints[hi] <= member.end;
-  };
-  std::vector<BoundMember> full_writes, partial_writes;
-  std::vector<BoundRead> full_reads, partial_reads;
-  for (const auto& write : writers) {
-    (covers(write) ? full_writes : partial_writes).push_back(write);
-  }
-  for (const auto& read : reads) {
-    (covers(read.origin) ? full_reads : partial_reads).push_back(read);
-  }
-  CheckDeclaredUses(base, std::move(full_writes), reads);
-  CheckDeclaredUses(base, partial_writes, full_reads);
-  if (partial_writes.empty() || partial_reads.empty()) return;
-  // The elementary segments have distinct starts in [lo, hi). Bias the
-  // sign bit to preserve signed order, then skip the shared prefix.
-  const auto key = [](__int128 value) {
-    return static_cast<unsigned __int128>(value) ^ (static_cast<unsigned __int128>(1) << 127);
-  };
-  const auto high = key(endpoints[hi - 1]);
-  unsigned __int128 bit = 1;
-  for (auto diff = key(endpoints[lo]) ^ high; diff > 1; diff >>= 1) bit <<= 1;
-  const auto split = high & ~(bit - 1);
-  const auto range_begin = endpoints.begin() + static_cast<std::ptrdiff_t>(lo);
-  const auto range_end = endpoints.begin() + static_cast<std::ptrdiff_t>(hi);
-  const auto pivot = std::lower_bound(range_begin, range_end, split,
-                                      [&](auto value, auto bound) { return key(value) < bound; });
-  const size_t mid = static_cast<size_t>(pivot - endpoints.begin());
-  for (const auto& [first, last] : {std::pair{lo, mid}, std::pair{mid, hi}}) {
-    const auto intersects = [begin = endpoints[first], end = endpoints[last]](const BoundMember& member) {
-      return member.begin < end && begin < member.end;
-    };
-    std::vector<BoundMember> next_writes;
-    std::vector<BoundRead> next_reads;
-    for (const auto& write : partial_writes) {
-      if (intersects(write)) next_writes.push_back(write);
+  void Refine(StorageWindow& window, bool write) const {
+    const auto* base = TileMemRefBase(window.variable);
+    const auto rows = rows_.find(base);
+    if (rows != rows_.end() && rows->second.mixed) return;
+    const auto* var = window.variable.get();
+    if (write) {
+      if (auto it = writes_.find(var); it != writes_.end() && it->second.patch == window.writer) {
+        window.begin = it->second.begin;
+        window.end = it->second.end;
+        return;
+      }
     }
-    for (const auto& read : partial_reads) {
-      if (intersects(read.origin)) next_reads.push_back(read);
+    if (auto it = reads_.find(var); it != reads_.end()) {
+      window.begin = it->second.begin;
+      window.end = it->second.end;
     }
-    CheckDeclaredRanges(base, next_writes, next_reads, endpoints, first, last);
   }
-}
 
-struct DeclaredSlot {
-  std::vector<BoundMember> writers;
-  std::vector<BoundRead> reads;
+ private:
+  // With a common row pitch and identical row spans, column overlap
+  // is identical in every row. Dense accesses must cover that entire
+  // band or miss it. Otherwise retain the enclosing byte intervals.
+  static void ProjectColumns(const std::vector<Range*>& ranges) {
+    const auto it =
+        std::find_if(ranges.begin(), ranges.end(), [](const Range* r) { return r->width < r->pitch; });
+    if (it == ranges.end()) return;
+    const auto& first = **it;
+    const auto pitch = first.pitch;
+    const auto start = first.begin - first.begin % pitch;
+    const auto stop = first.end - first.width - first.begin % pitch;
+    for (const auto* r : ranges) {
+      if (r->width == r->pitch) {
+        if (r->end <= start || (r->begin >= stop && r->begin - stop >= pitch)) continue;
+        if (r->begin > start || r->end < stop || r->end - stop < pitch) return;
+      } else if (r->pitch != pitch || r->begin < start || r->begin - start > pitch - r->width ||
+                 r->end - r->width != stop + (r->begin - start)) {
+        return;
+      }
+    }
+    for (auto* r : ranges) {
+      if (r->width < r->pitch) r->end = r->begin + r->width;
+    }
+  }
 
-  // Native L0 layouts are boxed. Compare direct slices in their parent's
-  // logical rows instead of treating a subview as a flat byte interval.
-  // Every range in this slot must use the same coordinate system. An
-  // unrelated origin or a whole-parent access can touch any projected row.
-  VarPtr row_root;
-  ExprPtr row_base;
-  bool mixed_row_origins = false;
-
-  void ProjectL0Rows(const VarPtr& var, const CallPtr& assemble, const BufferViewAnalysis& views,
-                     BoundMember& member) {
-    member.begin = -static_cast<__int128>(UINT64_MAX);
-    member.end = static_cast<__int128>(UINT64_MAX) + 1;
-    member.pitch = member.width = 0;
-    const auto view = views.Get(var);
+  // Boxed L0A/B layouts do not have a flat row pitch. Compare direct
+  // slices and inserts in logical rows of one common parent. The parent
+  // covers all such rows, including when the common origin is symbolic.
+  void CollectRows(const VarPtr& var, const CallPtr& assemble, const Stmt* definition, uint64_t capacity) {
+    const auto view = views_.Get(var);
+    auto& rows = rows_[TileMemRefBase(var)];
+    if (!rows.root) rows.root = view.root;
+    if (!view.root || rows.root != view.root) rows.mixed = true;
     const auto op = assemble ? assemble : view.slice;
-    if (!view.root || !op || op->args_.size() < 3) return;
-    // An assemble result still names its entire destination. Only an
-    // unwindowed parent keeps offsets relative to the original root.
-    const auto parent = views.Get(op->args_[0]);
+    if (!op || rows.mixed) return;
+    // An unprojectable subview must not mix physical bytes with logical rows.
+    rows.mixed = true;
+    if (op->args_.size() < 3) return;
+    const auto parent = views_.Get(op->args_[0]);
     if (parent.window || parent.root != view.root) return;
     const auto tile = As<TileType>((assemble ? op->args_[1] : var)->GetType());
     const auto offsets = As<MakeTuple>(op->args_[2]);
     if (!tile || tile->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) return;
-    const auto rows = As<ConstInt>(tile->shape_[0]);
-    if (!rows || rows->value_ <= 0) return;
+    const auto height = As<ConstInt>(tile->shape_[0]);
+    const auto ref = GetTypeMemRef(view.root->GetType()).value_or(nullptr);
+    const auto start = ref ? As<ConstInt>(ref->byte_offset_) : nullptr;
+    if (!height || height->value_ <= 0 || !start || start->value_ < 0) return;
     const auto origin = SplitOrigin(offsets->elements_[0]);
-    if (!row_root) {
-      row_root = view.root;
-      row_base = origin.symbolic;
-    }
-    if (row_root != view.root || !AreExprsEqual(row_base, origin.symbolic)) {
-      mixed_row_origins = true;
+    if (!rows.origin) rows.origin = origin.symbolic;
+    const auto begin = start->value_ + origin.displacement;
+    const auto end = begin + height->value_;
+    if (!AreExprsEqual(*rows.origin, origin.symbolic) || origin.displacement < 0 || end > capacity) {
       return;
     }
-    member.begin = origin.displacement;
-    member.end = member.begin + rows->value_;
+    rows.mixed = false;
+    auto& table = assemble ? writes_ : reads_;
+    table[var.get()] = {static_cast<uint64_t>(begin), static_cast<uint64_t>(end), 0, 0, definition};
   }
 
-  // When windows share a row, their overlap at a common pitch is exactly
-  // their overlap in that row. This distinguishes disjoint columns whose
-  // enclosing byte ranges overlap, without expanding the rows.
-  void ProjectColumns() {
-    uint64_t pitch = 0;
-    for (const auto& write : writers) {
-      if (write.pitch > write.width) pitch = write.pitch;
+  // Narrow only the write. Later reads of the assembled result can still
+  // observe any byte of the destination. Keep the full window for unknown
+  // offsets and for layouts where a row pitch cannot describe the transfer.
+  static void RestrictAssembleWrite(const CallPtr& call, Range& write) {
+    if (!write.pitch || call->args_.size() != 3) return;
+    const auto dst = As<TileType>(call->args_[0]->GetType());
+    const auto src = As<TileType>(call->args_[1]->GetType());
+    const auto offsets = As<MakeTuple>(call->args_[2]);
+    if (!dst || dst->GetMemorySpace() != MemorySpace::Vec || dst->shape_.size() != 2 ||
+        !tile_view_semantics::GetEffectiveTileLayout(*dst).IsND() || !src || src->shape_.size() != 2 ||
+        !offsets || offsets->elements_.size() != 2) {
+      return;
     }
-    for (const auto& read : reads) {
-      if (read.origin.pitch > read.origin.width) pitch = read.origin.pitch;
+    const auto row = As<ConstInt>(offsets->elements_[0]);
+    const auto col = As<ConstInt>(offsets->elements_[1]);
+    const auto rows = As<ConstInt>(src->shape_[0]);
+    const auto cols = As<ConstInt>(src->shape_[1]);
+    const auto bits = dst->dtype_.GetBit();
+    if (!row || !col || !rows || !cols || row->value_ < 0 || col->value_ < 0 || rows->value_ <= 0 ||
+        cols->value_ <= 0 || bits <= 0 || bits % 8 != 0) {
+      return;
     }
-    if (!pitch) return;
-    __int128 first = 0;
-    __int128 last = writers.front().end / pitch;
-    const auto compatible = [&](const BoundMember& member) {
-      if (member.begin < 0) return false;
-      const auto phase = member.begin % pitch;
-      const bool dense = member.pitch == member.width;
-      if (dense ? phase != 0 || member.end % pitch != 0
-                : member.pitch != pitch || phase + member.width > pitch) {
-        return false;
-      }
-      first = std::max(first, member.begin / pitch);
-      last = std::min(last, (member.end - 1) / pitch);
-      return first <= last;
-    };
-    for (const auto& write : writers) {
-      if (!compatible(write)) return;
-    }
-    for (const auto& read : reads) {
-      if (!compatible(read.origin)) return;
-    }
-    const auto project = [&](BoundMember& member) {
-      member.begin %= pitch;
-      member.end = member.begin + (member.pitch == member.width ? pitch : member.width);
-    };
-    for (auto& write : writers) project(write);
-    for (auto& read : reads) project(read.origin);
+    const __int128 bytes = bits / 8;
+    const __int128 pitch = write.pitch;
+    const auto last_row = static_cast<__int128>(row->value_) + rows->value_ - 1;
+    const auto right = (static_cast<__int128>(col->value_) + cols->value_) * bytes;
+    if (right > write.width || last_row > (write.end - write.begin - right) / pitch) return;
+    write.end = static_cast<uint64_t>(write.begin + last_row * pitch + right);
+    write.begin += static_cast<uint64_t>(row->value_ * pitch + col->value_ * bytes);
+    write.width = static_cast<uint64_t>(cols->value_ * bytes);
   }
 
-  void Check(const Var* base) {
-    if (writers.empty() || reads.empty()) return;
-    // Avoid choosing a privileged origin based on pointer traversal order.
-    if (mixed_row_origins) return CheckDeclaredUses(base, writers, reads);
-    ProjectColumns();
-    std::vector<__int128> endpoints;
-    auto latest = writers.front().begin;
-    auto earliest = writers.front().end;
-    const auto add = [&](const BoundMember& member) {
-      latest = std::max(latest, member.begin);
-      earliest = std::min(earliest, member.end);
-      endpoints.push_back(member.begin);
-      endpoints.push_back(member.end);
-    };
-    for (const auto& writer : writers) add(writer);
-    for (const auto& read : reads) add(read.origin);
-    if (latest < earliest) return CheckDeclaredUses(base, writers, reads);
-    std::sort(endpoints.begin(), endpoints.end());
-    endpoints.erase(std::unique(endpoints.begin(), endpoints.end()), endpoints.end());
-    CheckDeclaredRanges(base, writers, reads, endpoints, 0, endpoints.size() - 1);
-  }
+  const BufferViewAnalysis& views_;
+  std::unordered_map<const Var*, Range> reads_;
+  std::unordered_map<const Var*, Range> writes_;
+  std::unordered_map<const Var*, Rows> rows_;
+  std::unordered_set<const Var*> unknown_;
+  std::unordered_map<const Var*, std::vector<Range*>> vec_;
 };
 
-// Narrow only the write. Later reads of the assembled result can still
-// observe any byte of the destination. Keep the full window for unknown
-// offsets and for layouts where a row pitch cannot describe the transfer.
-void RestrictAssembleWrite(const CallPtr& call, BoundMember& write) {
-  if (!write.pitch || call->args_.size() != 3) return;
-  const auto dst = As<TileType>(call->args_[0]->GetType());
-  const auto src = As<TileType>(call->args_[1]->GetType());
-  const auto offsets = As<MakeTuple>(call->args_[2]);
-  if (!dst || dst->GetMemorySpace() != MemorySpace::Vec || dst->shape_.size() != 2 ||
-      !tile_view_semantics::GetEffectiveTileLayout(*dst).IsND() || !src || src->shape_.size() != 2 ||
-      !offsets || offsets->elements_.size() != 2) {
-    return;
-  }
-  const auto row = As<ConstInt>(offsets->elements_[0]);
-  const auto col = As<ConstInt>(offsets->elements_[1]);
-  const auto rows = As<ConstInt>(src->shape_[0]);
-  const auto cols = As<ConstInt>(src->shape_[1]);
-  const auto bits = dst->dtype_.GetBit();
-  if (!row || !col || !rows || !cols || row->value_ < 0 || col->value_ < 0 || rows->value_ <= 0 ||
-      cols->value_ <= 0 || bits <= 0 || bits % 8 != 0) {
-    return;
-  }
-  const __int128 bytes = bits / 8;
-  const __int128 pitch = write.pitch;
-  const auto last_row = static_cast<__int128>(row->value_) + rows->value_ - 1;
-  const auto right = (static_cast<__int128>(col->value_) + cols->value_) * bytes;
-  if (right > write.width || last_row > (write.end - write.begin - right) / pitch) return;
-  write.end = write.begin + last_row * pitch + right;
-  write.begin += row->value_ * pitch + col->value_ * bytes;
-  write.width = static_cast<uint64_t>(cols->value_ * bytes);
-}
+/// A region exports the reads that can see its input, the last writes that
+/// can reach its output, and whether any path preserves the input (per byte).
+/// Sequence checks only the crossing write/read pairs. Choice unions the two
+/// alternatives without checking one arm against the other.
+class WriteHistory {
+  // Only an access from a different owner can invalidate an observation.
+  // The two oldest observations / newest writes with distinct owners suffice.
+  template <bool Oldest>
+  struct Owners {
+    const StorageWindow* first = nullptr;
+    const StorageWindow* second = nullptr;
 
-void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const LifetimeAnalysisResult& lifetimes,
-                            const BufferViewAnalysis& views) {
-  const auto* context = PassContext::Current();
-  const auto* target = context ? context->TryGetBackend()
-                               : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
-  std::map<std::pair<const Var*, int64_t>, DeclaredSlot> slots;
-  for (const auto& entry : lifetimes.declared_uses) {
-    const auto* writer = entry.first;
-    const auto& value = entry.second;
-    const auto ref = GetDefinedMemRef(GetTileTypeWithMemRef(writer->GetType()));
-    const auto* base = ref->base_.get();
-    if (!pinned_bases.count(base)) continue;
-    // A view's offset includes its displacement inside the slot. The
-    // declaration's slot index survives that displacement and rebasing.
-    int64_t index = 0;
-    if (ref->slot_count_ != 1) {
-      const auto slot = ref->slot_index_ ? As<ConstInt>(*ref->slot_index_) : nullptr;
-      if (!slot) continue;  // A runtime rotation remains the author's responsibility.
-      index = slot->value_;
-    }
-    auto& slot = slots[{base, index}];
-    const auto member = [&](const VarPtr& view, const CallPtr& assemble = nullptr) {
-      const auto tile = GetTileTypeWithMemRef(view->GetType());
-      const auto region = tile ? GetDefinedMemRef(tile) : ref;
-      const auto space = tile ? tile->GetMemorySpace() : std::nullopt;
-      if (space == MemorySpace::Left || space == MemorySpace::Right) {
-        BoundMember result{writer, value.definition.first, value.definition.second, 0, 0, 0, 0};
-        slot.ProjectL0Rows(view, assemble, views, result);
-        return result;
+    void Include(const Owners& other) {
+      for (auto* value : {other.first, other.second}) {
+        if (!value) break;
+        auto better = [&](const StorageWindow* old) {
+          return !old || (Oldest ? value->version < old->version : value->version > old->version);
+        };
+        if (better(first)) {
+          if (first && first->owner != value->owner) second = first;
+          first = value;
+        } else if (first->owner != value->owner && better(second)) {
+          second = value;
+        }
       }
-      const auto offset = As<ConstInt>(region->byte_offset_);
-      const auto window = tile ? GetAccessWindow(view, views, target) : std::nullopt;
-      const __int128 begin = offset ? offset->value_ : 0;
-      const uint64_t bytes = window ? window->bytes : std::max<uint64_t>(1, region->size_);
-      const __int128 end = offset ? begin + bytes : static_cast<__int128>(UINT64_MAX) + 1;
-      return BoundMember{writer,
-                         value.definition.first,
-                         value.definition.second,
-                         begin,
-                         end,
-                         window && offset ? window->pitch : 0,
-                         window && offset ? window->width : 0};
-    };
-    if (value.is_write) {
-      auto write = member(value.writer, value.assemble);
-      if (value.assemble) RestrictAssembleWrite(value.assemble, write);
-      slot.writers.push_back(write);
     }
-    for (const auto& use : value.uses) {
-      slot.reads.push_back({member(use.view), use.point, use.reverse});
+  };
+
+  struct Ends {
+    Owners<true> reads;
+    Owners<false> writes;
+
+    void Include(const Ends& other) {
+      reads.Include(other.reads);
+      writes.Include(other.writes);
+    }
+  };
+
+  // Keep the oldest observation a backedge could invalidate. The actual
+  // loop entry decides whether its definition predates this iteration.
+  struct Conflict {
+    const StorageWindow* read = nullptr;
+    const StorageWindow* write = nullptr;
+
+    void Include(Conflict other) {
+      if (other.read && (!read || other.read->version < read->version)) *this = other;
+    }
+
+    static Conflict Between(const Ends& before, const Ends& after) {
+      for (auto* r : {after.reads.first, after.reads.second}) {
+        if (!r) break;
+        const auto* w = before.writes.first;
+        if (w && w->owner == r->owner) w = before.writes.second;
+        if (w && w->version > r->version) return {r, w};
+      }
+      return {};
+    }
+
+    void Check(size_t entry = std::numeric_limits<size_t>::max()) const {
+      if (read && read->version < entry) RejectOverlap(*read, *write);
+    }
+  };
+
+  // Uniform operations either retain or replace each end, then add a
+  // constant set of accesses. This form is closed under composition.
+  struct Update {
+    Ends add;
+    bool keep_reads = true;
+    bool keep_writes = true;
+    bool through = true;
+  };
+
+  // Bytes with and without a write-free path respond differently to a
+  // preceding write or following read. Group them by their state before
+  // pending updates; pending.through gives their current state.
+  struct Group {
+    bool present = false;
+    Ends ends;
+    Conflict loop;
+    Update pending;
+
+    void Apply(const Update& op) {
+      if (!op.keep_reads) {
+        ends.reads = pending.add.reads = {};
+        pending.keep_reads = false;
+        loop = {};
+      }
+      if (!op.keep_writes) {
+        ends.writes = pending.add.writes = {};
+        pending.keep_writes = false;
+        loop = {};
+      }
+      // Only uniform additions touch every byte. Never cross the extrema
+      // of disjoint children when pulling their summaries up the tree.
+      loop.Include(Conflict::Between(ends, op.add));
+      ends.Include(op.add);
+      loop.Include(Conflict::Between(op.add, ends));
+      pending.add.Include(op.add);
+      pending.through = op.through;
+    }
+  };
+
+ public:
+  enum class Merge { Sequence, Choice };
+
+  // All regions use the same compressed interval tree. A leaf summarizes a
+  // uniform interval. Only a partial access splits it, O(log N) per access.
+  struct Region {
+    std::array<Group, 2> groups;
+    std::unique_ptr<Region[]> children;
+
+    // A leaf always uses group 1, even after a write closes its input path.
+    Region() { groups[1].present = true; }
+
+    void Push() {
+      if (!children) {
+        children = std::make_unique<Region[]>(2);
+        for (int i : {0, 1}) children[i].groups[1] = groups[1];
+      } else {
+        for (int i : {0, 1}) {
+          for (auto& part : children[i].groups) {
+            if (part.present) part.Apply(groups[part.pending.through].pending);
+          }
+        }
+      }
+    }
+
+    void Pull() {
+      groups = {};
+      for (int i : {0, 1}) {
+        for (const auto& part : children[i].groups) {
+          if (!part.present) continue;
+          auto& dst = groups[part.pending.through];
+          dst.present = true;
+          dst.pending.through = part.pending.through;
+          dst.ends.Include(part.ends);
+          dst.loop.Include(part.loop);
+        }
+      }
+    }
+
+    void CloseLoop(size_t start, bool repeats, bool may_skip) {
+      for (auto& part : groups) {
+        if (repeats) part.loop.Check(start);
+        if (may_skip) part.pending.through = true;
+      }
+    }
+
+    void Combine(const Ends& uniform, bool through, Merge mode, bool prepend = false) {
+      for (auto& part : groups) {
+        if (!part.present) continue;
+        const bool open = part.pending.through;
+        Update op{uniform};
+        if (mode == Merge::Choice) {
+          op.through = open || through;
+        } else {
+          // For A followed by B, export B's reads only where A can pass
+          // input through. Export A's writes only where B can do the same.
+          const auto& a = prepend ? uniform : part.ends;
+          const auto& b = prepend ? part.ends : uniform;
+          Conflict::Between(a, b).Check();
+          op.through = open && through;
+          if (prepend) {
+            op.keep_reads = through;
+            if (!open) op.add.writes = {};
+          } else {
+            op.keep_writes = through;
+            if (!open) op.add.reads = {};
+          }
+        }
+        part.Apply(op);
+      }
+    }
+
+    // A uniform side costs O(1). Each recursive merge consumes one split
+    // permanently. With O(log N) splits per access, all joins cost O(N log N).
+    void Join(Region other, Merge mode) {
+      if (!other.children) {
+        Combine(other.groups[1].ends, other.groups[1].pending.through, mode);
+      } else if (!children) {
+        other.Combine(groups[1].ends, groups[1].pending.through, mode, true);
+        *this = std::move(other);
+      } else {
+        Push();
+        other.Push();
+        for (int i : {0, 1}) children[i].Join(std::move(other.children[i]), mode);
+        Pull();
+      }
+    }
+  };
+
+  explicit WriteHistory(std::vector<StoragePoint> coords) : coords_(std::move(coords)) {
+    std::sort(coords_.begin(), coords_.end());
+    coords_.erase(std::unique(coords_.begin(), coords_.end()), coords_.end());
+  }
+
+  void Record(Region& region, const StorageWindow& window, bool write, const DeclaredWindows& ranges) const {
+    Ends ends;
+    auto& access = write ? ends.writes.first : ends.reads.first;
+    access = &window;
+    auto interval = window;
+    ranges.Refine(interval, write);
+    Record(region, 0, coords_.size() - 1, Index(interval.Begin()), Index(interval.End()), ends);
+  }
+
+ private:
+  [[nodiscard]] size_t Index(StoragePoint point) const {
+    const auto it = std::lower_bound(coords_.begin(), coords_.end(), point);
+    INTERNAL_CHECK(it != coords_.end() && *it == point) << "Missing declared storage endpoint";
+    return it - coords_.begin();
+  }
+
+  static void Record(Region& region, size_t lo, size_t hi, size_t begin, size_t end, const Ends& ends) {
+    if (begin <= lo && hi <= end) {
+      region.Combine(ends, !ends.writes.first, Merge::Sequence);
+      return;
+    }
+    region.Push();
+    const auto mid = lo + (hi - lo) / 2;
+    if (begin < mid) Record(region.children[0], lo, mid, begin, end, ends);
+    if (mid < end) Record(region.children[1], mid, hi, begin, end, ends);
+    region.Pull();
+  }
+
+  std::vector<StoragePoint> coords_;
+};
+
+/// Validate the storage chosen by the author before either planner packs it.
+/// A read uses the history on its own control-flow path. In particular, a read
+/// in one arm never observes a write in the other, even for an outer value.
+class DeclaredStorageValidator : public IRVisitor {
+ public:
+  DeclaredStorageValidator(const std::map<const Var*, uint64_t>& sizes, const StmtPtr& body,
+                           const backend::Backend* backend, const BufferViewAnalysis& views)
+      : tuple_results_(body),
+        backend_(backend),
+        sizes_(sizes),
+        ranges_(views),
+        history_(CollectEndpoints(body)) {}
+
+  void Validate(const StmtPtr& body) {
+    VisitStmt(body);
+
+    // TPUSH control reads can outlive their branch. Scaling writes must agree
+    // on the owner even across mutually exclusive paths. A sorted sweep needs
+    // only the furthest end, since overlapping intervals must share an owner.
+    const StorageWindow* active = nullptr;
+    for (const auto& [begin, window] : scaling_) {
+      if (active && begin < active->End() && active->owner != window->owner) {
+        const auto [earlier, later] =
+            std::minmax(active, window, [](auto* a, auto* b) { return a->version < b->version; });
+        RejectOverlap(*earlier, *later);
+      }
+      if (!active || active->End() < window->End()) active = window;
     }
   }
-  for (auto& [key, slot] : slots) slot.Check(key.first);
-}
+
+ private:
+  using UnobservedYields = std::set<std::pair<const ControlFlowBody*, size_t>>;
+
+  class StorageUseCollector : public IRVisitor {
+   public:
+    explicit StorageUseCollector(DeclaredStorageValidator& validator) : validator_(validator) {}
+
+    void CollectUnobserved(UnobservedYields& unused) {
+      // Results are consumed after their definition, so one reverse walk
+      // propagates demand through chains of same-window yields.
+      for (auto it = forwards_.rbegin(); it != forwards_.rend(); ++it) {
+        if (it->may_exit && observed_.count(it->result)) {
+          observed_.insert(it->source);
+        } else if (!it->may_repeat) {
+          unused.emplace(it->body, it->index);
+        }
+      }
+    }
+
+    std::vector<StoragePoint> coords;
+
+   private:
+    void RecordVar(const VarPtr& var, const AssignStmtPtr& definition = nullptr) {
+      if (!var) return;
+      const auto* base = TileMemRefBase(var);
+      const auto range = validator_.sizes_.find(base);
+      if (range == validator_.sizes_.end() || !recorded_.insert(var.get()).second) return;
+      validator_.ranges_.Collect(var, definition, validator_.backend_, range->second);
+      const auto tile = GetTileTypeWithMemRef(var->GetType());
+      const auto ref = GetDefinedMemRef(tile);
+      const auto start = As<ConstInt>(ref->byte_offset_);
+      if (!start || start->value_ < 0) return;
+      const auto begin = static_cast<uint64_t>(start->value_);
+      if (begin >= range->second) return;
+      const auto space = tile->GetMemorySpace().value_or(ref->declared_space_.value_or(MemorySpace::DDR));
+      const auto remaining = range->second - begin;
+      coords.emplace_back(base->UniqueId(), begin);
+      if (ref->size_ <= remaining) coords.emplace_back(base->UniqueId(), begin + ref->size_);
+      if (auto phys = utils::StaticPhysicalAllocationBytes(tile, space, validator_.backend_);
+          phys && *phys <= remaining) {
+        coords.emplace_back(base->UniqueId(), begin + *phys);
+      }
+    }
+
+    // A counted loop can forward a value to its next iteration or to its
+    // caller. Prove reachability for each domain without expanding the loop.
+    struct LoopPaths {
+      arith::Analyzer earlier;
+      arith::Analyzer last;
+      std::unordered_set<const Var*> local_joins;
+
+      static std::unique_ptr<LoopPaths> Analyze(const LoopStmtPtr& op) {
+        auto loop = As<ForStmt>(op);
+        if (!loop || loop->iter_args_.empty() || GetScalarDtype(loop->loop_var_) != DataType::INDEX) {
+          return nullptr;
+        }
+        const auto start = transform_utils::EvalConstInt(loop->start_);
+        const auto stop = transform_utils::EvalConstInt(loop->stop_);
+        const auto step = transform_utils::EvalConstInt(loop->step_);
+        if (!start || !stop || !step) return nullptr;
+        const auto count = transform_utils::ComputeStaticTripCount(*start, *stop, *step);
+        if (count <= 1 || count == std::numeric_limits<int64_t>::max()) return nullptr;
+        const auto last = static_cast<int64_t>(*start + static_cast<__int128>(*step) * (count - 1));
+        const auto prev = last - *step;
+        auto paths = std::make_unique<LoopPaths>();
+        paths->earlier.const_int_bound.Update(loop->loop_var_,
+                                              {std::min(*start, prev), std::max(*start, prev)});
+        paths->last.Bind(loop->loop_var_, std::make_shared<ConstInt>(last, DataType::INDEX, op->span_));
+        return paths;
+      }
+
+      // Reaching the true arm of a conjunction or the false arm of a
+      // disjunction requires both operands to take that value.
+      static bool MayTake(arith::Analyzer& facts, const ExprPtr& condition, bool taken) {
+        if (auto both = As<And>(condition); both && taken) {
+          return MayTake(facts, both->left_, true) && MayTake(facts, both->right_, true);
+        }
+        if (auto either = As<Or>(condition); either && !taken) {
+          return MayTake(facts, either->left_, false) && MayTake(facts, either->right_, false);
+        }
+        return !facts.CanProve(taken ? MakeNot(condition, condition->span_) : condition);
+      }
+
+      void BindIndex(const AssignStmtPtr& op) {
+        // Propagate numeric facts through SSA without inlining an expression tree.
+        for (auto* facts : {&earlier, &last}) {
+          const auto bound = facts->const_int_bound(op->value_);
+          facts->const_int_bound.Update(op->var_, bound);
+          if (bound.is_const() && bound.min_value > arith::ConstIntBound::kNegInf &&
+              bound.max_value < arith::ConstIntBound::kPosInf) {
+            facts->rewrite_simplify.Update(
+                op->var_, std::make_shared<ConstInt>(bound.min_value, DataType::INDEX, op->span_));
+          }
+        }
+      }
+    };
+
+    struct Forward {
+      const ControlFlowBody* body;
+      size_t index;
+      const Var* source;
+      const Var* result;
+      bool may_repeat;
+      bool may_exit;
+    };
+
+    void VisitVarLike_(const VarPtr& var) override {
+      RecordVar(var);
+      if (As<TileType>(var->GetType())) observed_.insert(var.get());
+    }
+    void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
+
+    void VisitStmt_(const AssignStmtPtr& op) override {
+      RecordVar(op->var_, op);
+      if (paths_ && As<ScalarType>(op->var_->GetType()) && GetScalarDtype(op->var_) == DataType::INDEX &&
+          !As<Call>(op->value_)) {
+        paths_->BindIndex(op);
+      }
+      IRVisitor::VisitStmt_(op);
+    }
+
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
+      for (const auto& arg : op->iter_args_) {
+        if (arg->initValue_) VisitExpr(arg->initValue_);
+        RecordVar(arg);
+      }
+      if (auto loop = As<WhileStmt>(op)) VisitExpr(loop->condition_);
+      if (auto loop = As<ForStmt>(op)) {
+        VisitExpr(loop->start_);
+        VisitExpr(loop->stop_);
+        VisitExpr(loop->step_);
+      }
+      auto outer = std::exchange(paths_, LoopPaths::Analyze(op));
+      VisitArm(op, op->body_, memory_reuse::LoopMayExecute(op, true), true);
+      paths_ = std::move(outer);
+      for (const auto& result : op->return_vars_) RecordVar(result);
+    }
+
+    void VisitStmt_(const IfStmtPtr& op) override {
+      VisitExpr(op->condition_);
+      auto visit = [&](const ControlFlowBodyPtr& body, bool taken) {
+        if (!body) return;
+        const bool can_repeat =
+            repeat_ && (!paths_ || LoopPaths::MayTake(paths_->earlier, op->condition_, taken));
+        const bool can_exit = exit_ && (!paths_ || LoopPaths::MayTake(paths_->last, op->condition_, taken));
+        VisitArm(op, body, can_repeat, can_exit);
+      };
+      visit(op->then_body_, true);
+      visit(op->else_body_, false);
+      for (const auto& result : op->return_vars_) {
+        RecordVar(result);
+        if (paths_ && result) paths_->local_joins.insert(result.get());
+      }
+    }
+
+    void VisitArm(const ControlFlowStmtPtr& op, const ControlFlowBodyPtr& body, bool repeat, bool exit) {
+      if (!body) return;
+      const auto saved_repeat = std::exchange(repeat_, repeat);
+      const auto saved_exit = std::exchange(exit_, exit);
+      VisitStmt(body->stmts_);
+      for (size_t i = 0; i < body->yield_values_.size(); ++i) {
+        const auto& value = body->yield_values_[i];
+        auto source = AsVarLike(value);
+        auto result = i < op->return_vars_.size() ? op->return_vars_[i] : nullptr;
+        auto from = source ? GetTypeMemRef(source->GetType()).value_or(nullptr) : nullptr;
+        auto to = result ? GetTypeMemRef(result->GetType()).value_or(nullptr) : nullptr;
+        if (from && to && memory_reuse::SamePhysicalWindow(from, to)) {
+          RecordVar(source);
+          // The last iteration of an inner loop can still supply an outer
+          // backedge. Only joins in this loop share its exit condition.
+          if (repeat && (!paths_ || !paths_->local_joins.count(source.get()))) {
+            observed_.insert(source.get());
+          }
+          forwards_.push_back({body.get(), i, source.get(), result.get(), repeat, exit});
+        } else {
+          VisitExpr(value);
+        }
+      }
+      repeat_ = saved_repeat;
+      exit_ = saved_exit;
+    }
+
+    bool repeat_ = false;
+    bool exit_ = true;
+    std::unique_ptr<LoopPaths> paths_;
+    std::unordered_set<const Var*> recorded_;
+    std::unordered_set<const Var*> observed_;
+    std::vector<Forward> forwards_;
+    DeclaredStorageValidator& validator_;
+  };
+
+  std::vector<StoragePoint> CollectEndpoints(const StmtPtr& body) {
+    StorageUseCollector collector(*this);
+    collector.VisitStmt(body);
+    collector.CollectUnobserved(unobserved_);
+    ranges_.Finish(collector.coords);
+    return std::move(collector.coords);
+  }
+
+  [[nodiscard]] const StorageWindow* Lookup(const ExprPtr& expr) const {
+    const auto it = bindings_.find(AsVarLike(expr).get());
+    return it == bindings_.end() ? nullptr : it->second;
+  }
+
+  // Unrolled stages often test (step // group) % count against distinct
+  // constants. Keep the SSA index and both divisors in the selector key.
+  using StageSelector = std::tuple<VarPtr, int64_t, int64_t>;
+  struct StageGuard {
+    StageSelector selector;
+    int64_t stage;
+  };
+  std::map<StageSelector, std::vector<int64_t>> active_stages_;
+  std::map<const Var*, StageGuard> guarded_payloads_;
+  std::unordered_set<const Var*> handles_;
+
+  static std::optional<StageGuard> GetStageGuard(const ExprPtr& condition) {
+    const auto eq = As<Eq>(condition);
+    const auto stage = eq ? As<ConstInt>(eq->right_) : nullptr;
+    const auto mod = eq ? As<FloorMod>(eq->left_) : nullptr;
+    const auto count = mod ? As<ConstInt>(mod->right_) : nullptr;
+    if (!stage || !count || count->value_ <= 0 || GetScalarDtype(mod) != DataType::INDEX) {
+      return std::nullopt;
+    }
+    const auto div = As<FloorDiv>(mod->left_);
+    const auto group = div ? As<ConstInt>(div->right_) : nullptr;
+    if (div && (!group || group->value_ <= 0 || GetScalarDtype(div) != DataType::INDEX)) {
+      return std::nullopt;
+    }
+    const auto index = AsVarLike(div ? div->left_ : mod->left_);
+    if (!index || GetScalarDtype(index) != DataType::INDEX) return std::nullopt;
+    return StageGuard{{index, group ? group->value_ : 1, count->value_}, stage->value_};
+  }
+
+  // Only the then arm wrote a payload. A later, mutually exclusive stage
+  // necessarily sees the else arm's handle. Outside that arm the payload
+  // remains live through every forwarding use.
+  bool ForwardsHandleOnThisPath(const Var* owner) const {
+    const auto guard = guarded_payloads_.find(owner);
+    if (guard == guarded_payloads_.end()) return false;
+    const auto& stages = active_stages_.at(guard->second.selector);
+    return !stages.empty() && stages.back() != guard->second.stage;
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    VisitExpr(op->condition_);
+    const auto guard = GetStageGuard(op->condition_);
+    auto prefix = std::exchange(region_, {});
+    if (guard) active_stages_[guard->selector].push_back(guard->stage);
+    VisitControlFlowBody(op->then_body_);
+    if (guard) active_stages_.at(guard->selector).pop_back();
+    auto arms = std::exchange(region_, {});
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
+    arms.Join(std::move(region_), WriteHistory::Merge::Choice);
+    prefix.Join(std::move(arms), WriteHistory::Merge::Sequence);
+    region_ = std::move(prefix);
+
+    // The arms observe their own yielded values. The result starts at the
+    // join, in the result window chosen by InitMemRef and yield repair.
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto* result = Bind(op->return_vars_[i], nullptr, nullptr);
+      if (!result || !op->HasElse() || i >= op->then_body_->yield_values_.size() ||
+          i >= op->else_body_->yield_values_.size()) {
+        continue;
+      }
+      const auto* lhs = Lookup(op->then_body_->yield_values_[i]);
+      const auto* rhs = Lookup(op->else_body_->yield_values_[i]);
+      const auto forwards = [result](const StorageWindow* source) {
+        return source && source->Begin() == result->Begin() && source->End() == result->End();
+      };
+      if (!forwards(lhs) || !forwards(rhs) || !handles_.count(rhs->owner)) continue;
+      if (handles_.count(lhs->owner)) {
+        handles_.insert(result->owner);
+      } else if (guard) {
+        guarded_payloads_.emplace(result->owner, *guard);
+      }
+    }
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    // Evaluate loop-entry expressions in the enclosing scope before entering the loop.
+    for (const auto& arg : op->iter_args_) {
+      if (arg && arg->initValue_) VisitExpr(arg->initValue_);
+    }
+    if (auto for_stmt = As<ForStmt>(op)) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    }
+
+    auto prefix = std::exchange(region_, {});
+    const auto start = ++position_;
+    std::vector<const StorageWindow*> carry_windows(op->iter_args_.size(), nullptr);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      if (!arg) continue;
+      carry_windows[i] = BindCarry(arg, Lookup(arg->initValue_));
+    }
+    if (auto while_stmt = As<WhileStmt>(op)) {
+      VisitExpr(while_stmt->condition_);
+    }
+    if (op->body_ && memory_reuse::LoopMayExecute(op, false)) {
+      VisitControlFlowBody(op->body_);
+      // A yield outside its carry window causes a copy back at the end of each iteration.
+      const auto& yields = op->body_->yield_values_;
+      for (size_t i = 0; i < carry_windows.size() && i < yields.size(); ++i) {
+        const auto* carry = carry_windows[i];
+        if (!carry) continue;
+        const auto yielded_var = AsVarLike(yields[i]);
+        if (yielded_var.get() == op->iter_args_[i].get()) continue;
+        const auto* yielded_win = Lookup(yields[i]);
+        if (yielded_win && TileMemRefBase(yielded_win->variable) == TileMemRefBase(carry->variable) &&
+            yielded_win->begin == carry->begin && yielded_win->end == carry->end &&
+            yielded_win->version > start) {
+          continue;
+        }
+        auto backedge = *carry;
+        backedge.writer = op.get();
+        backedge.version = ++position_;
+        Write(windows_.emplace_back(backedge));
+      }
+    }
+
+    // A byte reaching the next iteration is either unchanged or comes
+    // from a last write in this body. No second walk or fixed point is needed.
+    const auto loop = As<ForStmt>(op);
+    region_.CloseLoop(start, memory_reuse::LoopMayExecute(op, true),
+                      !loop || !transform_utils::EvalConstTripCount(loop).value_or(0));
+    prefix.Join(std::move(region_), WriteHistory::Merge::Sequence);
+    region_ = std::move(prefix);
+
+    // Loop results start at loop exit, matching IfStmt return variables.
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto* carry = i < carry_windows.size() ? carry_windows[i] : nullptr;
+      BindCarry(op->return_vars_[i], carry);
+    }
+  }
+
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    if (!body) return;
+    TagYieldCopies(body);
+    VisitStmt(body->stmts_);
+    for (size_t i = 0; i < body->yield_values_.size(); ++i) {
+      const auto& value = body->yield_values_[i];
+      const auto* window = Lookup(value);
+      if (window && ForwardsHandleOnThisPath(window->owner)) continue;
+      if (!unobserved_.count({body.get(), i})) VisitExpr(value);
+    }
+  }
+
+  void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
+
+  void VisitVarLike_(const VarPtr& var) override {
+    if (const auto* window = Lookup(var)) history_.Record(region_, *window, false, ranges_);
+  }
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (tuple_results_.IsProjection(op)) return;
+    Evaluate(op.get(), op->value_, op->var_);
+  }
+
+  void VisitStmt_(const EvalStmtPtr& op) override { Evaluate(op.get(), op->expr_, nullptr); }
+
+  void Evaluate(const Stmt* stmt, const ExprPtr& value, const VarPtr& output) {
+    const auto call = As<Call>(value);
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    const auto* parent = Lookup(op_predicates::GetBufferAliasSource(value));
+    if (AsVarLike(value) ||
+        (entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess)) {
+      if (output) {
+        const auto* bound = Bind(output, parent, nullptr);
+        if (bound && IsOp(call, "tile.create")) handles_.insert(bound->owner);
+      }
+      return;
+    }
+
+    // Consume inputs before publishing writes. A writeback may have no SSA
+    // result; its operand effect is still a write through the existing window.
+    const bool mutates = entry && entry->GetIRStage() == OpIRStage::Functional && entry->WritesAnyArg();
+    if (mutates) {
+      for (size_t i = 0; i < call->args_.size(); ++i) {
+        if (ArgEffectReads(entry->GetArgEffect(i, call->kwargs_)) || !AsVarLike(call->args_[i])) {
+          VisitExpr(call->args_[i]);
+        }
+      }
+    } else {
+      VisitExpr(value);
+    }
+    if (output) {
+      if (const auto* tuple = tuple_results_.Get(output)) {
+        for (const auto& var : tuple->outputs) Bind(var, nullptr, stmt);
+      } else {
+        const auto* result = Bind(output, parent, stmt, std::nullopt, call);
+        // Writes through a descriptor refresh it, but each SSA result
+        // observes that particular update, including through later views.
+        if (result && parent && (IsOp(call, "tile.extract_into") || IsOp(call, "tile.matmul_acc"))) {
+          auto snapshot = *result;
+          snapshot.owner = output.get();
+          bindings_[output.get()] = &windows_.emplace_back(snapshot);
+        }
+      }
+    }
+    if (!mutates) return;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (!ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) continue;
+      const auto* target = Lookup(call->args_[i]);
+      if (!target || (target == parent && output && Lookup(output))) continue;
+      auto update = *target;
+      update.writer = stmt;
+      update.version = ++position_;
+      Write(windows_.emplace_back(update));
+    }
+  }
+
+  // Overlapping tail copies from yield repair can carry identical bytes.
+  // Group them by (dst_base, dst_slot, src_base, src_slot, space, dst_off - src_off)
+  // and verify against the group leader using the same CopiesAgreeOnOverlap proof
+  // as YieldFixup, even when copies for distinct slots interleave.
+  void TagYieldCopies(const ControlFlowBodyPtr& body) {
+    const auto seq = As<SeqStmts>(body->stmts_);
+    if (!seq || body->yield_values_.size() < 2) return;
+    std::unordered_set<const Var*> yielded;
+    for (const auto& value : body->yield_values_) {
+      if (auto var = AsVarLike(value)) yielded.insert(var.get());
+    }
+    auto const_slot = [](const MemRefPtr& ref) -> int64_t {
+      const auto slot = ref->slot_index_ ? As<ConstInt>(*ref->slot_index_) : nullptr;
+      return slot ? slot->value_ : -1;
+    };
+    using CopyGroupKey = std::tuple<const Var*, int64_t, const Var*, int64_t, MemorySpace, int64_t>;
+    std::map<CopyGroupKey, AssignStmtPtr> leaders;
+    for (auto it = seq->stmts_.rbegin(); it != seq->stmts_.rend(); ++it) {
+      const auto move = As<AssignStmt>(*it);
+      if (!move || !yielded.count(move->var_.get())) break;
+      const auto call = As<Call>(move->value_);
+      if (!IsOp(call, "tile.move") || call->args_.size() != 1) break;
+      const auto dst_tile = GetTileTypeWithMemRef(move->var_->GetType());
+      const auto src_tile = GetTileTypeWithMemRef(call->args_[0]->GetType());
+      if (!src_tile || !dst_tile) continue;
+      const auto space = dst_tile->GetMemorySpace();
+      if (!space || space != src_tile->GetMemorySpace()) continue;
+      const auto dst_ref = GetDefinedMemRef(dst_tile);
+      const auto src_ref = GetDefinedMemRef(src_tile);
+      if (!dst_ref || !src_ref || !dst_ref->base_ || !src_ref->base_ || dst_ref->size_ != src_ref->size_ ||
+          !sizes_.count(dst_ref->base_.get())) {
+        continue;
+      }
+      const auto dst_off = As<ConstInt>(dst_ref->byte_offset_);
+      const auto src_off = As<ConstInt>(src_ref->byte_offset_);
+      if (!dst_off || !src_off || dst_off->value_ < 0 || src_off->value_ < 0) continue;
+      const CopyGroupKey key{dst_ref->base_.get(),
+                             const_slot(dst_ref),
+                             src_ref->base_.get(),
+                             const_slot(src_ref),
+                             *space,
+                             dst_off->value_ - src_off->value_};
+      auto [entry, inserted] = leaders.emplace(key, move);
+      if (!inserted &&
+          memory_reuse::CopiesAgreeOnOverlap(
+              call->args_[0], move->var_, As<Call>(entry->second->value_)->args_[0], entry->second->var_)) {
+        copy_owners_[move->var_.get()] = entry->second->var_.get();
+      }
+    }
+  }
+
+  const StorageWindow* BindCarry(const VarPtr& var, const StorageWindow* seed) {
+    if (!var) return nullptr;
+    std::optional<uint64_t> seed_bytes;
+    if (seed) {
+      const auto* base = TileMemRefBase(var);
+      const auto tile = GetTileTypeWithMemRef(var->GetType());
+      const auto ref = tile ? GetDefinedMemRef(tile) : nullptr;
+      const auto start = ref ? As<ConstInt>(ref->byte_offset_) : nullptr;
+      if (base && TileMemRefBase(seed->variable) == base && start && start->value_ >= 0 &&
+          static_cast<uint64_t>(start->value_) == seed->begin) {
+        seed_bytes = seed->end - seed->begin;
+      }
+    }
+    return Bind(var, nullptr, nullptr, seed_bytes);
+  }
+
+  const StorageWindow* Bind(const VarPtr& var, const StorageWindow* parent, const Stmt* writer,
+                            std::optional<uint64_t> inherited_bytes = std::nullopt,
+                            const CallPtr& call = nullptr) {
+    if (!var) return nullptr;
+    const auto* base = TileMemRefBase(var);
+    auto range = sizes_.find(base);
+    if (range == sizes_.end()) return nullptr;
+    const auto tile = GetTileTypeWithMemRef(var->GetType());
+    const auto ref = GetDefinedMemRef(tile);
+    if (parent && TileMemRefBase(parent->variable) != base) parent = nullptr;
+    const auto space = tile->GetMemorySpace().value_or(ref->declared_space_.value_or(MemorySpace::DDR));
+    const auto start = As<ConstInt>(ref->byte_offset_);
+    uint64_t begin = 0;
+    uint64_t bytes = 0;
+    if (!start) {
+      // A dynamic slice of a known slot can touch its parent's window. A
+      // runtime-selected slot has no static window; the author owns rotation.
+      if (!parent) return nullptr;
+      begin = parent->begin;
+      bytes = parent->end - begin;
+    } else {
+      if (start->value_ < 0) return nullptr;
+      begin = static_cast<uint64_t>(start->value_);
+      const auto source = parent ? GetTypeMemRef(parent->variable->GetType()).value_or(nullptr) : nullptr;
+      if (inherited_bytes) {
+        bytes = *inherited_bytes;
+      } else if (source && !memory_reuse::SamePhysicalWindow(source, ref)) {
+        // InitMemRef already measured this subview in its parent's layout,
+        // including any row pitch. Full-window aliases inherit the payload span.
+        bytes = ref->size_;
+      } else if (parent) {
+        bytes = parent->end - parent->begin;
+      } else {
+        // A zero-offset MemRef may carry the whole slot's capacity.
+        bytes = utils::StaticPhysicalAllocationBytes(tile, space, backend_).value_or(ref->size_);
+      }
+    }
+    if (!bytes) return nullptr;
+    const auto capacity = range->second;
+    INTERNAL_CHECK_SPAN(begin < capacity && bytes <= capacity - begin, var->span_)
+        << "Tile '" << var->name_hint_ << "' exceeds the declared allocation '" << base->name_hint_ << "'";
+    const auto* owner = parent ? parent->owner : var.get();
+    if (parent && writer) {
+      if (IsOp(call, "tile.assemble") ||
+          (IsOp(call, "tile.fillpad_inplace") && parent->variable.get() != parent->owner)) {
+        owner = var.get();
+      }
+    }
+    if (auto copy = copy_owners_.find(var.get()); copy != copy_owners_.end()) {
+      owner = copy->second;
+    }
+    ++position_;
+    const size_t version = parent && !writer ? parent->version : position_;
+    auto& window = windows_.emplace_back(StorageWindow{var, begin, begin + bytes, owner, version, writer});
+    bindings_[var.get()] = &window;
+    if (writer) Write(window);
+    return &window;
+  }
+
+  void Write(const StorageWindow& window) {
+    if (As<TileType>(window.variable->GetType())->memory_space_ == MemorySpace::Scaling) {
+      scaling_.emplace(window.Begin(), &window);
+    }
+    history_.Record(region_, window, true, ranges_);
+  }
+
+  BufferTupleResults tuple_results_;
+  const backend::Backend* backend_;
+  const std::map<const Var*, uint64_t>& sizes_;
+  UnobservedYields unobserved_;
+  DeclaredWindows ranges_;
+  WriteHistory history_;
+  WriteHistory::Region region_;
+  std::multimap<StoragePoint, const StorageWindow*> scaling_;
+  size_t position_ = 0;
+  std::deque<StorageWindow> windows_;  // Stable addresses for region summaries.
+  std::unordered_map<const Var*, const StorageWindow*> bindings_;
+  std::unordered_map<const Var*, const Var*> copy_owners_;
+};
 
 /// Collect the full byte extent of allocations declared by the author.
 ///
@@ -1390,8 +2091,7 @@ std::set<const Var*> CollectRemoteAllocBases(const StmtPtr& body, const Span& sp
 // retains individual output keys, which selection planning folds by base.
 void CollectAccessConstraints(const FunctionPtr& func,
                               const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                              AllocationConstraintAnalysis& result,
-                              const LifetimeAnalysisResult* lifetimes = nullptr) {
+                              AllocationConstraintAnalysis& result) {
   result.needs_load_tpop_hazard_guard = NeedsLoadTpopHazardGuard(func);
   if (result.needs_load_tpop_hazard_guard) {
     HazardInputCollector collector;
@@ -1412,15 +2112,18 @@ void CollectAccessConstraints(const FunctionPtr& func,
       workspace_collector.TakePipelineScratchBases();
 
   std::optional<BufferViewAnalysis> views;
-  const bool buffer_selected = context && context->GetEnableBufferIR() && IsBufferIRSelected(func);
-  if (buffer_selected) views.emplace(func->body_);
+  if (context && context->GetEnableBufferIR() && IsBufferIRSelected(func)) views.emplace(func->body_);
   std::optional<BufferViewAnalysis> declared_views;
   if (!result.declared_allocation_bases.empty()) {
     declared_views.emplace(func->body_, true);
-    if (lifetimes) ValidateDeclaredAllocs(result.declared_allocation_bases, *lifetimes, *declared_views);
+    const auto* backend = context
+                              ? context->TryGetBackend()
+                              : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+    DeclaredStorageValidator(result.declared_allocation_sizes, func->body_, backend, *declared_views)
+        .Validate(func->body_);
   }
   ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr,
-                                        declared_views ? &*declared_views : nullptr, buffer_selected,
+                                        declared_views ? &*declared_views : nullptr, views.has_value(),
                                         func->body_, result.declared_allocation_bases);
   forbid_collector.VisitStmt(func->body_);
   result.forbid_alias = forbid_collector.Take();
@@ -1438,7 +2141,7 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     result.declared_allocation_bases.insert(base);
   }
   result.remote_allocation_bases = CollectRemoteAllocBases(func->body_, func->span_, consumer);
-  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result, &lifetimes);
+  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.
   // Keep this proof out of the shared, lifetime-free storage-selection path.
   if (!result.target_hazard_inputs.retirable_pipeline_scratch_bases.empty()) {

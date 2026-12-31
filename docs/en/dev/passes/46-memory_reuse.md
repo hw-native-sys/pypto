@@ -228,52 +228,63 @@ Repeated use of the same symbolic index identifies the same slot. Unresolved
 rotations remain the author's responsibility and do not establish disjointness
 for Buffer IR verification. Packing-only restrictions remain placement rules.
 
-**Overlap check.** Each declared write stays live through the uses of its bare
-SSA aliases and views, including a slice followed by a reshape. A later write
-to the same static slot cannot intervene between the definition and a read
-of overlapping bytes. The slot index identifies the slot even when a view
-starts at a nonzero displacement. A writeback creates a new value with the
-destination's storage, so reads of its result keep that write live.
-A write-only operand such as the destination of `tile.extract_into` does
-not read the old value, even when the call repeats in a loop.
-Creating a handle with `tile.create` leaves the slot untouched. A read-write
-operation such as `tile.matmul_acc` through that handle uses the current
-contents of the slot. Reads of a specific update's result still protect
-that value. A branch result is a handle only if both arms forward handles.
-If either arm yields a written value, the planner preserves it through later
-yields wherever that arm can reach them. For example, if stage 0 writes
-a value and all other stages forward a handle, a branch guarded by stage 1
-of the same index can safely forward the handle. A loop initialized with
-`tile.create` can still return data. A read through the loop result or a
-later iteration keeps the carried payload live, even if both stages use
-the initializer's slot.
-`tile.fillpad_inplace` preserves the valid elements, so both
-the input and result keep the original producer live. Filling a narrower
-view can overwrite valid elements of its parent and still counts as a write.
-For direct L0A and L0B slices and assemble patches, the check compares
-logical row ranges when they share a parent and a common row expression.
-For example, 64 rows at `slot * 128` end just before the 64 rows at
-`slot * 128 + 64`. Unrelated row expressions may overlap.
-For a static 2D row-major Vec `tile.assemble`, the check uses the patch
-shape, destination offset and row pitch to locate the write. A later read
-of the result can still access the whole tile. Unknown offsets or layouts
-keep the full destination as the possible write range.
-The final read may occur in the same
-statement as the next write if the operand contract permits it.
+**Overlap check.** Independently written tiles whose static physical byte ranges
+overlap must not clobber a value that is still read later on the same control-flow path.
+For each byte range, `DeclaredStorageValidator` in `AnalyzeAllocationConstraints`
+tracks the reads that can observe the incoming value, the last writes that can
+reach the exit and whether a path preserves the incoming value. It combines
+branch alternatives before checking the preceding writes. At a loop backedge,
+only reads of values defined before the loop can conflict with the previous
+iteration's writes.
 
-The check uses both branch orders to distinguish exclusive arms. An invariant
-input read inside a repeating loop remains live through the last body write,
-including a read and write in the same final statement. A carried update reads
-the current iteration's value. An inner repeating loop can extend that read
-across its own backedge even when both loops start at the same statement.
-Reuse immediately after the loop is allowed
-once the old value is dead. Different static slots can be live together.
-Runtime slot rotation remains the author's responsibility.
-A branch or loop result becomes live at its join in the destination slot.
-When a yield requires a transfer, later reads keep that destination live
-and allow reuse of the source after the transfer.
-A tile yielded from `then` can share its slot with a tile defined in the matching `else`
-arm. After the join, a write to that slot still conflicts if the yielded value is needed later.
+With N accesses and control-flow nodes, the balanced interval tree has O(log N)
+levels. Each access splits at most two boundary intervals per level. A merge
+takes constant time when either side is uniform. Merging two split intervals
+consumes one split before recursing, so all merges together take O(N log N) time.
+
+Tiles on *different* slots of a `pl.MemRef(slots=N)` declaration or disjoint `offset=` /
+`tile.slice` sub-ranges may be live together, and touching lifetimes remain legal
+(a tile's last read may be the statement that overwrites its bytes, including in-place
+loop-carried accumulators). A pure-write operation (`ArgEffect::Write` without read,
+such as `tile.mark_remote_written` or `tile.extract_into`) refreshes a descriptor
+view's observation point along the path where it executes. A path that skips the
+write retains its incoming value. Every path reaching a read must supply valid
+bytes, including each loop backedge and the path that skips a loop entirely.
+
+Reading a refreshed descriptor observes its current contents. Reading the
+result of an earlier `tile.extract_into` or `tile.matmul_acc` still requires
+the bytes produced by that update. Filling the padding of a narrower view
+can also overwrite valid elements of its parent.
+
+For a static 2D row-major Vec `tile.assemble`, only the patch is written.
+The result can still read the whole destination. Windows spanning the same
+rows at a common pitch can be compared by column when every dense access
+covers those rows or misses them. For direct L0A and L0B slices and inserts
+with a common parent and row expression, the validator compares logical rows.
+For example, 64 rows at `slot * 128` end just before the 64 rows at
+`slot * 128 + 64`. Unrelated expressions may overlap.
+
+If one stage writes a payload and the other arm forwards a newly created
+handle, a different stage of the same index can forward that handle without
+reading the payload. The index, group size and stage count must all match.
+A loop result or carry can hold earlier data even when its initializer was
+an empty handle.
+
+Forwarding a tile through a yield in the same physical window needs no copy.
+When a counted loop can no longer repeat, the validator checks such a yield
+only if the result can still be observed. It keeps the check on possible
+backedges and on transfers between different windows. For a declared accumulator,
+a loop-local descriptor can receive a new seed on each outer iteration.
+
+When a branch result needs a copy, its destination must preserve later reads of
+the declared bytes, even through a descriptor created after the branch.
+A runtime slot index
+(`l0c[i % 2]`) has no static byte window, so the overlap check is skipped there — the
+rotation is the author's to get right — while isolation from every other allocation
+still holds.
+A tile written or yielded in `then` never conflicts with reads or writes in the matching
+`else` arm; after the join, a write overlapping the yielded range still conflicts if the
+result is needed later.
 Scaling buffers retain their asynchronous TPUSH lifetime.
 When a branch returns two tiles in swapped slots, the compiler uses a temporary to preserve both values.
 If a branch yields a tile and its slice, assigning the slice to another name before the yield
@@ -284,14 +295,9 @@ destination comparisons grows linearly with the number of results.
 To order the copies, the pass groups overlapping source and destination windows into regions.
 Each copy contributes one edge between regions. If a swap would overwrite several slices of one
 tile, the slices can share a snapshot of that tile when it uses at most as much scratch space.
-The declared-use check retains the individual writer and read positions.
-For N accesses to one slot, the two-order sweep costs O(N log N). When
-windows share a byte, one sweep suffices. Mixed windows split the sorted
-byte endpoints at the highest differing bit, with at most two partial
-boundaries per window at each of at most 128 levels. If every access to the
-slot has compatible pitch and all share a row, the check compares columns
-within that row. Otherwise the check uses enclosing byte intervals.
-The packer continues to use the allocation-wide lifetime.
+Tiles that land on the allocation by inheritance rather than by binding — views, in-place
+results, bare SSA aliases — are excluded: they are the same data as their source, so
+overlapping with it is expected.
 
 Because the isolation guarantee lives here, and ptoas replaces this pass wholesale,
 A declared allocation under `memory_planner=PTOAS` is **rejected** at InitMemRef rather than

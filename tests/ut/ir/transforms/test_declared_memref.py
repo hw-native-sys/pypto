@@ -2124,7 +2124,7 @@ class Writes:
             body += "\npl.store(v2, [0, 0], out)"
         body += "\npl.store(y, [0, 0], out)"
         if slot == 0 and not read_first:
-            with pytest.raises(ValueError, match=r"x.*y.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"v2.*y.*(?:same slot|overlapping ranges).*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2142,7 +2142,7 @@ class Writes:
         first, second = (read, write) if reverse else (write, read)
         body = f"v = pl.tile.slice(x, [4, 32], [4, 0])\nif flag > 0:\n    {first}\nelse:\n    {second}"
         if after_join:
-            with pytest.raises(ValueError, match=r"x.*y.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"v.*y.*overlapping ranges.*ping"):
                 self._allocate(body + "\n" + read, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2171,7 +2171,7 @@ for i in pl.range(3):
         pl.store(y, [0, 0], out)
     else:
         pl.store(v, [0, 0], out)"""
-        with pytest.raises(ValueError, match=r"x.*y.*same slot.*ping"):
+        with pytest.raises(ValueError, match=r"v.*y.*overlapping ranges.*ping"):
             self._allocate(body, planner, buffer_ir)
 
     @pytest.mark.parametrize(
@@ -2197,7 +2197,7 @@ for i in pl.range(3):
     result = pl.yield_({yielded})
 pl.store(result, [0, 0], out)"""
         if (read, yielded, read_first) != ("state", "y", True):
-            with pytest.raises(ValueError, match=r"x.*y.*same slot.*ping"):
+            with pytest.raises(ValueError, match=rf"{read}.*y.*same slot.*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2232,7 +2232,8 @@ else:
             first, second = (write, use) if case == "exclusive" else (use, write)
             body += f"if flag > 1:\n    {first}\nelse:\n    {second}"
         if case in ("direct", "loop"):
-            with pytest.raises(ValueError, match=r"r.*y.*same slot.*ping"):
+            pattern = r"v.*y.*overlapping ranges.*ping" if view else r"r.*y.*same slot.*ping"
+            with pytest.raises(ValueError, match=pattern):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2276,7 +2277,7 @@ class ResultSlot:
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
             program = pl.parse_program(source)
             if slot == 0:
-                with pytest.raises(ValueError, match=r"result.*w.*same slot.*ping"):
+                with pytest.raises(ValueError, match=r"v.*w.*overlapping ranges.*ping"):
                     _run_full_pipeline(program, "AllocateMemoryAddr")
                 return
             refs = _tile_memrefs(_run_full_pipeline(program, "AllocateMemoryAddr"))
@@ -2304,10 +2305,17 @@ class Extract:
             pl.store(pl.matmul(updated, rhs), [0, 0], out)
 """
         if read_old:
-            source += "        pl.store(pl.matmul(dst, rhs), [0, 0], out)\n"
-            with pytest.raises(ValueError, match=r"dst.*updated.*same slot.*left"):
+            # A descriptor sees the latest extract. A saved SSA result still
+            # needs the bytes from the extract that produced it.
+            source = source.replace(
+                "        for i in pl.range(2):",
+                "        earlier = pl.tile.extract_into(dst, src, 0, 0)\n        for i in pl.range(2):",
+            )
+            source += "        pl.store(pl.matmul(earlier, rhs), [0, 0], out)\n"
+            with pytest.raises(ValueError, match=r"earlier.*updated.*same slot.*left"):
                 TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
             return
+        source += "        pl.store(pl.matmul(dst, rhs), [0, 0], out)\n"
         refs = TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
         assert _const_offset(refs["dst"]) == _const_offset(refs["updated"])
 
@@ -2331,7 +2339,7 @@ pl.store(x, [0, 0], out)"""
         body += """view = pl.tile.set_validshape(x, 8, 32)
 pl.store(view, [0, 0], out)"""
         if overwrite:
-            with pytest.raises(ValueError, match=r"x.*w.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"view.*w.*same slot.*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2567,14 +2575,14 @@ class Windows:
         tail = pl.tile.slice(dst, [64, 64], [slot * 192 + 128, 0])
         first = pl.tile.extract_into(lo, src, 0, 0)
         second = pl.tile.extract_into(hi, src, 64, 0)
-        third = pl.tile.extract_into(tail, src, 0, 0)
-        result = pl.tile.assemble(dst, first, [slot * 192, 0])
 """
+        first_read = "        result = pl.tile.assemble(dst, first, [slot * 192, 0])\n"
         if overlaps:
-            # End at the first read to isolate the conflicting extracts.
+            # Isolate the two conflicting extracts before introducing the tail.
             with pytest.raises(ValueError, match=r"first.*second.*same slot.*right"):
-                TestDeclaredAliasContracts._allocate(source, planner, buffer_ir)
+                TestDeclaredAliasContracts._allocate(source + first_read, planner, buffer_ir)
             return
+        source += "        third = pl.tile.extract_into(tail, src, 0, 0)\n" + first_read
         source += f"""
         middle = pl.tile.assemble(result, second, [{row}, 0])
         final = pl.tile.assemble(middle, third, [slot * 192 + 128, 0])
@@ -2600,7 +2608,7 @@ updated = pl.tile.assemble(x, patch, [{offset}])
 pl.store(v, [0, 0], out)
 pl.store(updated, [0, 0], out)"""
         if overlaps:
-            with pytest.raises(ValueError, match=r"x.*updated.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"v.*updated.*overlapping ranges.*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2635,7 +2643,7 @@ result = pl.tile.assemble(v, src, [0, 0])
 pl.store(result, [0, 0], out)
 pl.store(w, [0, 0], out)"""
         if slot == 0:
-            with pytest.raises(ValueError, match=r"result.*w.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"result.*w.*overlapping ranges.*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
@@ -2674,7 +2682,7 @@ class Siblings:
     result = pl.yield_(w)
 pl.store(result, [0, 0], out)"""
         if trips > 1 and slot == 0:
-            with pytest.raises(ValueError, match=r"x.*y.*same slot.*ping"):
+            with pytest.raises(ValueError, match=r"state.*y.*same slot.*ping"):
                 self._allocate(body, planner, buffer_ir)
             return
         refs = self._allocate(body, planner, buffer_ir)
