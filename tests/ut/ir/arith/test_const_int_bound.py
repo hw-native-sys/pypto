@@ -517,6 +517,34 @@ class TestConstBoolFloat:
         assert b.min_value == 3  # floor(3.7)
         assert b.max_value == 4  # ceil(3.7)
 
+    def test_const_float_huge_negative(self):
+        # The -1e30 "negative infinity" fill value of masked_fill / clamp_max is
+        # finite but outside int64_t. Its upper endpoint used to be cast
+        # unclamped (undefined behavior: INT64_MIN on x86/aarch64), landing
+        # below kNegInf and inverting the interval; both endpoints now take
+        # the sentinel, so the bound stays usable by Update().
+        b = analyzer(ir.ConstFloat(-1e30, DataType.FP32, S))
+        assert b.min_value == ConstIntBound.kNegInf
+        assert b.max_value == ConstIntBound.kNegInf
+        assert b.min_value <= b.max_value
+
+    def test_const_float_huge_positive(self):
+        b = analyzer(ir.ConstFloat(1e30, DataType.FP32, S))
+        assert b.min_value == ConstIntBound.kPosInf
+        assert b.max_value == ConstIntBound.kPosInf
+
+    def test_const_float_at_int64_limits(self):
+        # -2^63 is INT64_MIN exactly and stays a finite bound; 2^63 (the value
+        # kMax rounds up to from INT64_MAX) is not representable and takes the
+        # positive sentinel instead of an out-of-range cast. Both are powers of
+        # two, so FP32 carries them exactly.
+        b = analyzer(ir.ConstFloat(-(2.0**63), DataType.FP32, S))
+        assert b.min_value == -(2**63)
+        assert b.max_value == -(2**63)
+        b = analyzer(ir.ConstFloat(2.0**63, DataType.FP32, S))
+        assert b.min_value == ConstIntBound.kPosInf
+        assert b.max_value == ConstIntBound.kPosInf
+
 
 # ============================================================================
 # Power

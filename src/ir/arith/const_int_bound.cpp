@@ -204,14 +204,24 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
   Bound VisitExpr_(const ConstFloatPtr& op) override {
     double v = op->value_;
     if (std::isnan(v) || std::isinf(v)) return Everything();
-    // Guard against finite values outside int64_t range (cast would be UB)
-    constexpr auto kMax = static_cast<double>(Bound::kPosInf);
-    constexpr auto kMin = static_cast<double>(Bound::kNegInf);
-    double lo = std::floor(v);
-    double hi = std::ceil(v);
-    int64_t lo_i = (lo < kMin) ? Bound::kNegInf : static_cast<int64_t>(lo);
-    int64_t hi_i = (hi > kMax) ? Bound::kPosInf : static_cast<int64_t>(hi);
-    return {lo_i, hi_i};
+    // A finite value can still lie outside int64_t, where the cast is undefined
+    // behavior (x86 and aarch64 both yield INT64_MIN for either sign). Each
+    // endpoint therefore takes its own infinity sentinel when it is not
+    // representable: a huge negative constant, such as the -1e30 "negative
+    // infinity" fill value, bounds as {kNegInf, kNegInf} and a huge positive one
+    // as {kPosInf, kPosInf}; both keep min <= max, which Update() requires. The
+    // upper endpoint used to be cast unclamped and came out as INT64_MIN, below
+    // kNegInf, which inverted the interval and failed that check.
+    constexpr auto kMax = static_cast<double>(Bound::kPosInf);  // rounds up to 2^63
+    constexpr auto kMin = static_cast<double>(Bound::kNegInf);  // rounds down to -2^63
+    auto clamp = [](double endpoint) {
+      // kMax is 2^63 itself, which int64_t (topping out at 2^63 - 1) cannot
+      // represent, so equality takes the sentinel too; -2^63 is representable.
+      if (endpoint >= kMax) return Bound::kPosInf;
+      if (endpoint < kMin) return Bound::kNegInf;
+      return static_cast<int64_t>(endpoint);
+    };
+    return {clamp(std::floor(v)), clamp(std::ceil(v))};
   }
 
   Bound VisitExpr_(const ConstBoolPtr& op) override {
