@@ -358,8 +358,7 @@ std::string HostStorage(DistributedCodegen& cg, const std::string& tensor, const
 // Materialize just the selected values. Torch never aliases the Worker mapping.
 std::string DecodeHostValues(const std::string& torch, const std::string& values, const DataType& dtype) {
   const auto storage = HostStorageType(dtype);
-  auto result =
-      torch + ".tensor(" + values + ", dtype=" + torch + "." + TorchDType(storage) + ")";
+  auto result = torch + ".tensor(" + values + ", dtype=" + torch + "." + TorchDType(storage) + ")";
   if (storage != dtype) result += ".view(" + torch + "." + TorchDType(dtype) + ")";
   return result;
 }
@@ -368,8 +367,7 @@ std::string ConvertAssemblyValues(const std::string& torch, const std::string& v
                                   const DataType& target) {
   // Convert as a tensor before the first write. Constructing individual target
   // scalars can reject narrowing values that a tensor assignment would wrap.
-  auto result =
-      DecodeHostValues(torch, values, source) + ".to(" + torch + "." + TorchDType(target) + ")";
+  auto result = DecodeHostValues(torch, values, source) + ".to(" + torch + "." + TorchDType(target) + ")";
   const auto storage = HostStorageType(target);
   if (storage != target) result += ".view(" + torch + "." + TorchDType(storage) + ")";
   return result + ".tolist()";

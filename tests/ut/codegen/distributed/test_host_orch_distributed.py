@@ -106,8 +106,9 @@ def test_host_orch_allocates_within_while_iteration():
             self.chip(x, worker=0)
 
     source = _lower(Prog, convert_to_ssa=True)
-    assert source.index("while ") < source.index("orch.alloc(")
-    assert "orch.scope(" not in source
+    # The CHIP snapshot scope starts after the allocation and covers only the submission.
+    assert source.index("while ") < source.index("orch.alloc(") < source.index("with orch.scope():")
+    assert source.count("with orch.scope():") == source.count("orch.submit_next_level(") == 2
     assert "yield " not in source
     compile(source, "<host_orch>", "exec")
 
