@@ -101,6 +101,25 @@ class DispatchArgumentHoister : public IRMutator {
     if (plan.hoisted.empty() && body == op->body_) return op;
     auto scope = MutableCopy(op);
     scope->body_ = plan.new_body;
+    // Outlining matches dump tags by Var identity. After hoisting, a slice
+    // can replace its parent in the capture list. Keep both tags in case
+    // the kernel consumes both, following chains in definition order.
+    auto dumps = op->template GetAttr<std::vector<VarPtr>>(kAttrDumpVars);
+    if (!dumps.empty()) {
+      std::unordered_set<const Var*> tagged;
+      for (const auto& var : dumps) tagged.insert(var.get());
+      for (const auto& stmt : plan.hoisted) {
+        auto def = As<AssignStmt>(stmt);
+        if (!def) continue;
+        auto slice = As<Call>(def->value_);
+        if (!IsOp(slice, "tensor.slice")) continue;
+        auto base = AsVarLike(slice->args_.front());
+        if (base && tagged.count(base.get()) && tagged.insert(def->var_.get()).second) {
+          dumps.push_back(def->var_);
+        }
+      }
+      scope->attrs_ = WithDumpVarsAttr(std::move(scope->attrs_), std::move(dumps));
+    }
     plan.hoisted.push_back(scope);
     return SeqStmts::Flatten(std::move(plan.hoisted), op->span_);
   }
