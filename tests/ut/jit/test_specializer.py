@@ -43,7 +43,7 @@ from pypto.jit.specializer import (
     specialize,
     tile_annotation_fingerprints,
 )
-from pypto.language.parser.diagnostics import UndefinedVariableError
+from pypto.language.parser.diagnostics import InvalidOperationError, UndefinedVariableError
 from pypto.pypto_core import DataType, ir, passes
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
@@ -2081,6 +2081,312 @@ class TestVariableRebinding:
         assert "x_v1 = 2" in out  # intra-branch rebind still versioned
         assert "use(x_v1)" in out  # in-branch read follows the rename
 
+    def test_selected_guard_keeps_scratch_local_to_each_arm(self):
+        """Only the returned value crosses the join, even when both arms use tile."""
+        source = """
+            def select(flag, x):
+                if flag:
+                    tile = load(x)
+                    if True:
+                        tile = convert(tile)
+                    result = consume(tile)
+                else:
+                    tile = load(x)
+                    result = consume(tile)
+                return result
+        """
+        tree = ast.parse(self._transform(source))
+        branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If))
+        assert ast.unparse(branch.body[-1]) == "result = consume(tile_v1)"
+        assert ast.unparse(branch.orelse[-1]) == "result = consume(tile)"
+
+    def test_nested_branch_publishes_selected_result(self):
+        source = """
+            def f(first, second):
+                if first:
+                    result = 4
+                elif second:
+                    result = 1
+                    if True:
+                        result = result + 1
+                else:
+                    result = 3
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](True, False) == 4
+        assert namespace["f"](False, True) == 2
+        assert namespace["f"](False, False) == 3
+
+    @pytest.mark.parametrize("jump", ["break", "continue"])
+    def test_branch_join_precedes_loop_jump(self, jump: str):
+        source = f"""
+            def f(flag, mode):
+                for i in range(2):
+                    if flag:
+                        out = 1
+                        if True or mode == 2:
+                            out = 2
+                        {jump}
+                    else:
+                        out = 3
+                    use(out)
+                return out
+        """
+        transformed = self._transform(source)
+        branch = next(node for node in ast.walk(ast.parse(transformed)) if isinstance(node, ast.If))
+        assert ast.unparse(branch.body[-1]) == jump
+        namespace: dict[str, Any] = {"use": lambda x: x}
+        exec(transformed, namespace)
+        assert namespace["f"](True, 0) == 2
+        assert namespace["f"](False, 0) == 3
+
+    @pytest.mark.parametrize("wrapper", [None, "manual_scope", "scope"])
+    def test_branch_join_keeps_outlined_tile_private(self, wrapper):
+        def kernel(input_name: str, rebind: bool) -> str:
+            body = (
+                f"with pl.at(level=pl.Level.CORE_GROUP):\n    tile = pl.load({input_name}, [0, 0], [8, 8])\n"
+            )
+            if rebind:
+                body += "    tile = pl.add(tile, tile)\n"
+            body += "    pl.store(tile, [0, 0], out)\n"
+            if wrapper:
+                return f"with pl.{wrapper}():\n" + textwrap.indent(body, "    ")
+            return body
+
+        source = (
+            "def f(flag, x, y, out):\n    if flag:\n"
+            + textwrap.indent(kernel("x", True), "        ")
+            + "    else:\n"
+            + textwrap.indent(kernel("y", False), "        ")
+            + textwrap.indent(kernel("x", False), "    ")
+            + "    return out\n"
+        )
+        tree = ast.parse(self._transform(source))
+        branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If))
+        for arm in (branch.body, branch.orelse):
+            assert len(arm) == 1 and isinstance(arm[0], ast.With)
+
+    @pytest.mark.parametrize("wrapper", ["scope", "manual_scope"])
+    def test_pending_join_escapes_transparent_scope(self, wrapper: str):
+        source = f"""
+            def f(flag, cond, mode):
+                if flag:
+                    with pl.{wrapper}():
+                        if cond:
+                            n = 1
+                            if False and mode == 2:
+                                n = 99
+                            else:
+                                n = 2
+                        else:
+                            n = 3
+                else:
+                    n = 4
+                return n
+        """
+        namespace: dict[str, Any] = {"pl": SimpleNamespace(scope=nullcontext, manual_scope=nullcontext)}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](True, True, 0) == 2
+        assert namespace["f"](True, False, 0) == 3
+        assert namespace["f"](False, True, 0) == 4
+
+    def test_selected_result_escapes_manual_scope(self):
+        source = """
+            def f(mode):
+                if mode == 1:
+                    with pl.manual_scope():
+                        n = 1
+                        if True or mode == 2:
+                            n = 3
+                else:
+                    n = 5
+                return n
+        """
+        namespace: dict[str, Any] = {"pl": SimpleNamespace(manual_scope=nullcontext)}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](1) == 3
+        assert namespace["f"](0) == 5
+
+    def test_branch_result_used_only_by_shape(self):
+        """A generated tensor.dim can be the only read of a branch result."""
+        source = """
+            def f(flag, mode, x, y):
+                if flag:
+                    item = x
+                    if True or mode == 2:
+                        item = y
+                else:
+                    item = x
+                return item.shape[0]
+        """
+        meta = TensorMeta((64, 128), DataType.FP32)
+        transformed = self._transform(source, tensor_meta={"x": meta, "y": meta})
+        namespace: dict[str, Any] = {
+            "pl": SimpleNamespace(tensor=SimpleNamespace(dim=lambda tensor, axis: tensor[axis]))
+        }
+        exec(transformed, namespace)
+        for flag in (True, False):
+            assert namespace["f"](flag, 0, (64, 128), (64, 128)) == 64
+
+    def test_selected_write_feeds_next_while_condition(self):
+        """The condition may be the only read of a value from a sibling loop."""
+        source = """
+            def f(mode):
+                for i in range(1):
+                    n = 1
+                step = 0
+                while n < 3 and step < 4:
+                    if True or mode == 2:
+                        n = 3
+                    step = step + 1
+                return step
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 1
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "for i in range(1): n = 1",
+            "for i, (v,) in pl.range(1, init_values=(0,)): n = pl.yield_(v + 1)",
+        ],
+    )
+    def test_selected_write_preserves_value_when_next_loop_is_empty(self, setup: str):
+        source = f"""
+            def f(trips):
+                {setup}
+                for j in range(trips):
+                    if True or trips == 2:
+                        n = 3
+                return n
+        """
+        namespace: dict[str, Any] = {
+            "pl": SimpleNamespace(range=lambda count, init_values: [(0, init_values)], yield_=lambda x: x)
+        }
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 1
+        assert namespace["f"](1) == 3
+
+    @pytest.mark.parametrize(
+        "second_write", ["    result = 30", "result = 30", "if mode == 3 or True: result = 30"]
+    )
+    def test_repeated_selected_writes_preserve_sibling_input(self, second_write: str):
+        source = f"""
+            def f(mode, trips):
+                for k in range(1):
+                    result = 10
+                for j in range(trips):
+                    if True or mode == 2:
+                        result = 20
+                    {second_write}
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0) == 10
+        assert namespace["f"](0, 1) == 30
+        assert namespace["f"](0, 3) == 30
+
+    @pytest.mark.parametrize(
+        ("jump", "tail"), [("break", ""), ("continue", ""), ("break", "else: "), ("continue", "else: ")]
+    )
+    def test_repeated_selected_write_before_loop_exit(self, jump: str, tail: str):
+        source = f"""
+            def f(mode, trips):
+                for k in range(1):
+                    result = 10
+                for j in range(trips):
+                    if True or mode == 2:
+                        result = 20
+                        result = 30
+                    if mode == 0:
+                        {jump}
+                    {tail}result = 40
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0) == 10
+        assert namespace["f"](0, 1) == 30
+        assert namespace["f"](1, 1) == 40
+
+    def test_empty_third_loop_retains_pending_output(self):
+        source = """
+            def f(mode, m, n):
+                for i in range(1):
+                    result = 10
+                for j in range(m):
+                    if True or mode == 2:
+                        result = 20
+                        result = 30
+                for k in range(n):
+                    result = 40
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0, 0) == 10
+        assert namespace["f"](0, 1, 0) == 30
+        assert namespace["f"](0, 1, 1) == 40
+
+    def test_empty_loop_retains_last_version_of_sibling(self):
+        source = """
+            def f(trips):
+                for k in range(1):
+                    result = 10
+                    result = 11
+                for j in range(trips):
+                    result = 20
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 11
+        assert namespace["f"](1) == 20
+
+    def test_sibling_loop_scratch_rebind_stays_local(self):
+        source = """
+            def f(x, mode):
+                for i in range(0):
+                    tile = load(x)
+                    tile = cast(tile)
+                    store(tile)
+                for j in range(1):
+                    if True or mode == 2:
+                        tile = load(x)
+                        tile = cast(tile)
+                    store(tile)
+                for k in range(1):
+                    tile = load(x)
+                    tile = cast(tile)
+                    store(tile)
+        """
+        tree = ast.parse(self._transform(source))
+        for loop in (node for node in ast.walk(tree) if isinstance(node, ast.For)):
+            stores = [
+                node.id
+                for node in ast.walk(loop)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            ]
+            assert len(stores) == len(set(stores)) == 3  # Induction variable, load and cast.
+
+    def test_dead_guard_does_not_read_empty_sibling_loop_local(self):
+        source = """
+            def f():
+                for i in range(0):
+                    value = 1
+                for j in range(1):
+                    if False:
+                        value = value + 1
+                return 42
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"]() == 42
+
     def test_single_for_loop_carried_unchanged(self):
         """A single for loop with loop-carried variable is NOT renamed."""
         src = """
@@ -3974,6 +4280,335 @@ def test_runtime_condition_remains_an_ir_branch():
     tree = ast.parse("if count == 2:\n    x = 1\nelse:\n    x = 3\n")
     transformed = BodyTransformer({}, set(), param_names=["count"]).visit(tree)
     assert any(isinstance(node, ast.If) for node in ast.walk(transformed))
+
+
+def test_selected_guard_allows_local_tile_cast():
+    """A selected arm in a kernel may rebind a fresh local to a different dtype."""
+
+    @pl.jit
+    def convert(
+        x: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.InOut[pl.Tensor[[128, 128], pl.FP16]],
+        cast_fp16: pl.constexpr,
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            tile = pl.load(x, [0, 0], [128, 128])
+            if cast_fp16:
+                tile = pl.cast(tile, pl.FP16)
+            pl.store(tile, [0, 0], out)
+        return out
+
+    program = convert.specialize(cast_fp16=True)
+    assert program.get_function("convert") is not None
+
+
+def test_selected_guard_allows_loop_local_tile_cast():
+    """A tile first defined in a selected arm is local to each loop iteration."""
+
+    @pl.jit
+    def convert(
+        x: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.InOut[pl.Tensor[[128, 128], pl.FP16]],
+        enabled: pl.constexpr,
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            for i in pl.range(2):
+                if enabled:
+                    tile = pl.load(x, [i * 64, 0], [64, 128])
+                tile = pl.cast(tile, pl.FP16)
+                pl.store(tile, [i * 64, 0], out)
+        return out
+
+    program = convert.specialize(enabled=True)
+    assert program.get_function("convert") is not None
+
+
+def test_decisive_boolean_operand_prunes_before_shape_check():
+    """Only the single-partition path can reshape the input into 4096 rows."""
+
+    @pl.jit
+    def entry(x: pl.Tensor[[2048], pl.FP32], mode: pl.Scalar[pl.INT32], partitions: pl.constexpr):
+        if partitions == 1 and (mode == 2 or mode >= 5):
+            full = pl.reshape(x, [4096])
+            result = pl.yield_(full)
+        else:
+            result = pl.yield_(x)
+        return result
+
+    program = passes.simplify()(entry.specialize(partitions=2))
+    assert "if " not in python_print(program, format=False)
+    with pytest.raises(InvalidOperationError, match="cannot reshape"):
+        entry.specialize(partitions=1)
+
+
+def test_nested_boolean_guard_prunes_before_shape_check():
+    """Both disjuncts are impossible on CP2, even for an unknown mode."""
+
+    @pl.jit
+    def entry(x: pl.Tensor[[2048], pl.FP32], mode: pl.Scalar[pl.INT32], partitions: pl.constexpr):
+        if (partitions == 1 and mode == -1) or (not (partitions > 1) and mode == 5):
+            full = pl.reshape(x, [4096])
+            result = pl.yield_(full)
+        else:
+            result = pl.yield_(x)
+        return result
+
+    program = passes.simplify()(entry.specialize(partitions=2))
+    assert "if " not in python_print(program, format=False)
+    with pytest.raises(InvalidOperationError, match="cannot reshape"):
+        entry.specialize(partitions=1)
+
+
+def test_static_guard_prunes_before_checking_captured_graph():
+    """Binding the graph completion must not force the other arm through shape checking."""
+
+    @pl.jit(auto_scope=False)
+    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], partitions: pl.constexpr):
+        with pl.manual_scope():
+            if partitions == 1:
+                with pl.graph("full_rows") as ready:
+                    full = pl.reshape(c, [256, 128])
+                    with pl.at(level=pl.Level.CORE_GROUP) as _local:
+                        pl.store(pl.load(full, [0, 0], [128, 128]), [0, 0], c)
+            else:
+                with pl.graph("local_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+        return c
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        function = chain.specialize(partitions=2).get_function("chain")
+        with pytest.raises(InvalidOperationError, match="cannot reshape"):
+            chain.specialize(partitions=1)
+    _assert_local_graph_dependency(function)
+
+
+@pytest.mark.parametrize("partitions", [2, 4])
+def test_decisive_boolean_operand_preserves_selected_graph_capture(partitions: int):
+    """The downstream task must wait for the selected graph's completion."""
+
+    @pl.jit(auto_scope=False)
+    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], mode: pl.Scalar[pl.INT32]):
+        with pl.manual_scope():
+            if partitions == 1 and (mode == 2 or mode >= 5):
+                with pl.graph("full_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            else:
+                with pl.graph("local_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+        return c
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        function = chain.specialize().get_function("chain")
+        chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    _assert_local_graph_dependency(function)
+
+
+def _assert_local_graph_dependency(function: ir.Function | None) -> None:
+    assert function is not None and isinstance(function.body, ir.SeqStmts)
+    runtime = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.RuntimeScopeStmt))
+    assert isinstance(runtime.body, ir.SeqStmts)
+    (graph,) = (stmt for stmt in runtime.body.stmts if isinstance(stmt, ir.GraphScopeStmt))
+    (consumer,) = (stmt for stmt in runtime.body.stmts if isinstance(stmt, ir.InCoreScopeStmt))
+    assert graph.name_hint == "local_rows"
+    (dependency,) = consumer.attrs["manual_dep_edges"]
+    assert dependency.same_as(graph.attrs["task_id_var"])
+
+
+def test_mixed_guard_replaces_folded_dimension_at_function_scope():
+    source = """
+        def select(x, mode, width):
+            n = x.shape[0]
+            if True or mode == 2:
+                n = width
+            return n
+    """
+    tree = BodyTransformer({"x": TensorMeta((64,), DataType.FP32)}, set()).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    assert namespace["select"](None, 3, 17) == 17
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "n = x.shape[0]\nif True or mode == 2:\n    n = n + width",
+        "n = x.shape[0]\nif True:\n    n = n + width",
+        "n = x.shape[0]\nif True or mode == 2:\n    if mode == 3 or True:\n        n = n + width",
+        "if True or mode == 2:\n    n = x.shape[0]\nn = n + width",
+        "if True or mode == 2:\n    n = x.shape[0]\nif mode == 3 or True:\n    n = n + width",
+    ],
+    ids=["mixed", "literal", "nested", "write_after_guard", "consecutive"],
+)
+def test_selected_guard_replaces_branch_local_shape_after_rhs(body: str):
+    """Only the RHS can use the folded 64, including across successive selected arms."""
+    source = """
+        def select(flag, x, mode, width):
+            if flag:
+                BODY
+            else:
+                n = 0
+            return n
+    """.replace("                BODY", textwrap.indent(body, "                "))
+    tree = BodyTransformer({"x": TensorMeta((64,), DataType.FP32)}, set()).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    assert namespace["select"](True, None, 3, 17) == 81
+    assert namespace["select"](False, None, 3, 17) == 0
+
+
+def test_mixed_guard_keeps_nested_scope_result_in_ssa():
+    @pl.jit(auto_scope=False)
+    def select(
+        flag: pl.Scalar[pl.BOOL],
+        cond: pl.Scalar[pl.BOOL],
+        mode: pl.Scalar[pl.INT32],
+        partitions: pl.constexpr,
+    ):
+        if flag:
+            with pl.manual_scope():
+                if cond:
+                    n = 1
+                    if partitions == 1 and mode == 2:
+                        n = 99
+                    else:
+                        n = 2
+                else:
+                    n = 3
+        else:
+            n = 4
+        return n
+
+    program = passes.simplify()(passes.convert_to_ssa()(select.specialize(partitions=2)))
+    printed = python_print(program, format=False)
+    assert "pl.yield_(2)" in printed, printed
+    assert "__FREE_VAR" not in printed, printed
+
+
+def test_mixed_guard_keeps_zero_trip_loop_input_in_ssa():
+    @pl.jit
+    def update(mode: pl.Scalar[pl.INT32], trips: pl.Scalar[pl.INT32]):
+        for k in pl.range(1):
+            result = 10
+        for j in pl.range(trips):
+            if True or mode == 2:
+                result = 20
+                result = 30
+        return result
+
+    program = passes.simplify()(passes.convert_to_ssa()(update.specialize()))
+    printed = python_print(program, format=False)
+    assert "__FREE_VAR" not in printed, printed
+
+
+def test_mixed_guard_preserves_enclosing_branch_result():
+    source = """
+        def select(flag, mode, x, y, z):
+            if flag:
+                out = x
+                if partitions == 1 and mode == 2:
+                    out = unreachable
+                else:
+                    out = y
+            else:
+                out = x
+                if partitions != 1 or mode == 2:
+                    out = z
+            return out
+    """
+    tree = BodyTransformer({}, set(), constexpr_values={"partitions": "2"}).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    assert not any(isinstance(node, ast.Name) and node.id == "unreachable" for node in ast.walk(tree))
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    x, y, z = object(), object(), object()
+    for mode in (2, 3):
+        assert namespace["select"](True, mode, x, y, z) is y
+        assert namespace["select"](False, mode, x, y, z) is z
+
+
+@pytest.mark.parametrize("loop", ["for j in range(n):", "while i < n:"])
+def test_mixed_guard_preserves_sibling_loop_carry(loop: str):
+    source = f"""
+        def accumulate(mode, n):
+            for k in range(1):
+                result = 10
+            i = 0
+            {loop}
+                if mode == 2 or True:
+                    result = result + 1
+                i = i + 1
+            return result
+    """
+    tree = BodyTransformer({}, set()).visit(ast.parse(textwrap.dedent(source)))
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    assert namespace["accumulate"](3, 0) == 10
+    assert namespace["accumulate"](3, 1) == 11
+    assert namespace["accumulate"](3, 4) == 14
+
+
+def test_decisive_boolean_operand_keeps_name_checks():
+    ctx = _make_ctx(
+        "guard",
+        """
+        def guard(x: pl.Tensor[[8], pl.FP32]):
+            if unknown == 2 or True:
+                return x
+            else:
+                return x
+        """,
+        func_type="inline",
+        param_names=["x"],
+        tensor_meta={"x": TensorMeta((8,), DataType.FP32)},
+        auto_scope=False,
+    )
+    ctx.py_globals = {"pl": pl}
+    with pytest.raises(UndefinedVariableError, match="unknown"):
+        _specialized_function(ctx)
+
+
+@pytest.mark.parametrize(
+    ("condition", "selected"),
+    [
+        ("mode == 2 or True", [1]),
+        ("False and (mode == 2 or mode == 5)", [0]),
+        ("mode == 2 and True", [1, 0]),
+        ("mode == 2 or False", [1, 0]),
+        ("True and (mode == 2 or mode == 5)", [1, 0]),
+        ("mode == 2 or (False and mode == 5)", [1, 0]),
+        ("not (True or mode == 2)", [0]),
+        ("not False and 4 == 1 and mode != 0", [0]),
+        ("False and not (mode == 2)", [0]),
+        ("False and mode == -1", [0]),
+        ("-1 < 0 or mode == 5", [1]),
+        ("(False and mode == 2) or (False and mode == 5)", [0]),
+        ("(True or mode == 2) and (True or mode == 5)", [1]),
+        ("not (False or mode == 2)", [1, 0]),
+        ("False and (True or check(mode))", [1, 0]),
+        ("(True or mode == 2) or values[mode] == 2", [1, 0]),
+        ("True or mode == -other", [1, 0]),
+        ("False and check(mode)", [1, 0]),
+        ("True or 1 // mode > 0", [1, 0]),
+        ("False and values[mode] == 2", [1, 0]),
+    ],
+)
+def test_decisive_boolean_operand_only_selects_pure_guards(condition, selected):
+    tree = ast.parse(f"if {condition}:\n    x = 1\nelse:\n    x = 0\n")
+    transformed = BodyTransformer({}, set(), param_names=["mode"]).visit(tree)
+    assignments = [node.value for node in ast.walk(transformed) if isinstance(node, ast.Assign)]
+    assert [value.value for value in assignments if isinstance(value, ast.Constant)] == selected
 
 
 @pytest.mark.parametrize(
