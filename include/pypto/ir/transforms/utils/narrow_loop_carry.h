@@ -55,10 +55,12 @@ namespace narrow_loop_carry {
  *     every ``valid_shape`` is bounded by that box, so a dynamic yield extent is already
  *     trusted to fit inside it. An init that is *itself* already narrowed is never widened
  *     on an undecidable relation.
- *   * for carries from explicit matmul branches, only when the pitches may differ
- *     (``AccPitchesCoincide``, shared with ``AccCompactValid``) or an already-narrowed
- *     seed needs its compact mode aligned with the yield. Predicated updates preserve
- *     the product's valid M and N at equal row pitches as well.
+ *   * both explicit matmul branches and predicated updates preserve the product's
+ *     narrowed valid M and N even when row pitches coincide (``AccPitchesCoincide``,
+ *     e.g. ``[16, N]`` accumulators), because ``tmatmul.acc`` and post-loop ``tstore``
+ *     consume the carry's ``valid_shape`` on both axes. Predicated updates retain the
+ *     seed's compact mode when pitches coincide; explicit branches align with the
+ *     yield's compact mode so ``if`` and ``for`` types agree.
  *   * only where the narrowed extents are visible *before* the loop. The re-declared seed
  *     sits there, and the common spelling puts the row count next to the slice it bounds,
  *     inside the body -- hoisting that would leave codegen with a symbol it cannot bind.
